@@ -121,12 +121,25 @@ public:
     }
     void addF(float v, int prec) { add("%.*f", prec, (double)v); }
 
+    // Ставит запятую-разделитель, только если она действительно нужна:
+    // в начале объекта/массива и после уже выведенной запятой — лишняя.
+    // Именно из-за ручного чередования «запятая после значения» и
+    // «запятая перед именем» в вывод попадали пропущенные и двойные
+    // запятые, и JSON переставал разбираться.
+    void sep() {
+        if (len_ == 0) return;
+        const char c = buf_[len_ - 1];
+        if (c == '{' || c == '[' || c == ',') return;
+        ch(',');
+    }
+
     // --- именованные поля ---
-    void kv(const char* k, float v, int prec) { add("\"%s\":", k); addF(v, prec); add(","); }
-    void kv(const char* k, int v)             { add("\"%s\":%d,", k, v); }
-    void kvU(const char* k, unsigned v)       { add("\"%s\":%u,", k, (unsigned)v); }
-    void kvB(const char* k, bool v)           { add("\"%s\":%s,", k, v ? "true" : "false"); }
-    void kvS(const char* k, const char* v)    { add("\"%s\":", k); str(v); add(","); }
+    void key(const char* k) { sep(); add("\"%s\":", k); }
+    void kv(const char* k, float v, int prec) { key(k); addF(v, prec); }
+    void kv(const char* k, int v)             { key(k); add("%d", v); }
+    void kvU(const char* k, unsigned v)       { key(k); add("%u", (unsigned)v); }
+    void kvB(const char* k, bool v)           { key(k); add("%s", v ? "true" : "false"); }
+    void kvS(const char* k, const char* v)    { key(k); str(v); }
 
     void str(const char* v) {
         add("\"");
@@ -435,8 +448,9 @@ static void wifiTick(uint32_t nowMs) {
 
     if ((uint32_t)(nowMs - g_wifiAttemptMs) < TH_WIFI_RETRY_MS) { ledTick(nowMs); return; }
 
-    g_wifiAttemptMs = nowMs;
-    g_wifiState    = WST_CONNECTING;
+    g_wifiAttemptMs     = nowMs;
+    g_wifiConnectStartMs = nowMs;   // ОБЯЗАТЕЛЬНО: отсчёт таймаута идёт отсюда
+    g_wifiState         = WST_CONNECTING;
     if (g_staFirstFailMs == 0) g_staFirstFailMs = nowMs;
     logPrint(tlog::LVL_INFO, "WiFi connecting to \"%s\" (known channel %u, not forced)...",
              g_ssid, (unsigned)g_staChannel);
@@ -715,17 +729,17 @@ static void handleStatus() {
     j.kvS("rom0", s.sensor0HasAddr ? t0 : "");
     j.kvB("online0", s.sensor0Online);
     j.kvB("valid0",  s.sensor0Valid);
-    j.add("\"raw0\":");    j.addF(s.sensor0Temperature, 2);
-    j.add("\"filtered0\":");j.addF(s.sensor0Filtered, 2);
+    j.kv("raw0", s.sensor0Temperature, 2);
+    j.kv("filtered0", s.sensor0Filtered, 2);
     j.kv("failures0", (int)s.sensor0Failures, 0);
     j.kvS("rom1", s.sensor1HasAddr ? t1 : "");
     j.kvB("online1", s.sensor1Online);
     j.kvB("valid1",  s.sensor1Valid);
-    j.add("\"raw1\":");    j.addF(s.sensor1Temperature, 2);
-    j.add("\"filtered1\":");j.addF(s.sensor1Filtered, 2);
+    j.kv("raw1", s.sensor1Temperature, 2);
+    j.kv("filtered1", s.sensor1Filtered, 2);
     j.kv("failures1", (int)s.sensor1Failures, 0);
     j.kv("onlineCount", (int)s.onlineCount, 0);
-    j.add("\"recoverySamples\":%u", (unsigned)s.recoverySamples);
+    j.kvU("recoverySamples", s.recoverySamples);
     j.kvB("recovering", s.recovering);
     j.kvB("skipFilters", s.skipFilters);
     j.kvU("crcErrors", s.crcErrors);
@@ -734,14 +748,14 @@ static void handleStatus() {
     // --- резервный режим ---
     j.add(",\"backup\":{");
     j.kvB("available", s.backupAvailable);
-    j.add("\"phase\":"); j.raw(s.backupHeatingPhase ? "\"HEATING\"" : "\"COOLING\"");
-    j.add(",\"phaseDuration\":");  j.str(pd);
-    j.add(",\"phaseElapsed\":");   j.str(pe);
-    j.add(",\"phaseRemaining\":"); j.str(pr);
-    j.add(",\"estimatedHeating\":"); j.str(eh);
-    j.add(",\"estimatedCooling\":"); j.str(ec);
-    j.add(",\"estimatedHeatingSeconds\":%u", (unsigned)s.estimatedHeatingSeconds);
-    j.add(",\"estimatedCoolingSeconds\":%u",  (unsigned)s.estimatedCoolingSeconds);
+    j.kvS("phase", s.backupHeatingPhase ? "HEATING" : "COOLING");
+    j.kvS("phaseDuration", pd);
+    j.kvS("phaseElapsed", pe);
+    j.kvS("phaseRemaining", pr);
+    j.kvS("estimatedHeating", eh);
+    j.kvS("estimatedCooling", ec);
+    j.kvU("estimatedHeatingSeconds", s.estimatedHeatingSeconds);
+    j.kvU("estimatedCoolingSeconds",  s.estimatedCoolingSeconds);
     j.add("}");
 
     // --- система ---
@@ -769,13 +783,12 @@ static void handleStatus() {
     j.kvS("ssid", g_ssid);
     j.kvB("apActive", g_apActive);
     j.kvS("apSsid", g_apSsid);
-    j.ch(',');
-    j.add("\"apIp\":\"192.168.4.1\"");
+    j.kvS("apIp", "192.168.4.1");
     // Причину неудачи показываем и в общем статусе, а не только в /api/wifi:
     // карточка сети рисует его при каждом опросе, и без этих полей
     // пользователь видел бы просто «не подключено» без объяснения.
-    j.add(",\"wlStatus\":"); j.str(wlStatusName(g_lastStatus));
-    j.add(",\"fails\":%u", (unsigned)g_staFailCount);
+    j.kvS("wlStatus", wlStatusName(g_lastStatus));
+    j.kvU("fails", g_staFailCount);
     j.add("}");
 
     j.add("}");
@@ -872,10 +885,10 @@ static void handlePutSettings() {
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"ok\":true,\"settings\":{");
-    j.add("\"setpoint\":");   j.addF(settings().setpoint(), 2);
-    j.add(",\"hysteresis\":");j.addF(settings().hysteresis(), 2);
-    j.add(",\"k\":");         j.addF(settings().k(), 2);
-    j.add(",\"autoMode\":");  j.raw(settings().autoMode() ? "true" : "false");
+    j.kv("setpoint", settings().setpoint(), 2);
+    j.kv("hysteresis", settings().hysteresis(), 2);
+    j.kv("k", settings().k(), 2);
+    j.kvB("autoMode", settings().autoMode());
     j.add("},\"note\":\"saved to flash after 5 s of idle\"}");
     sendJson(j.c_str());
 }
@@ -898,19 +911,17 @@ static void handleSensors() {
         j.kvS("rom", si.hasAddress ? (i == 0 ? t0 : t1) : "");
         j.kvB("online", si.online);
         j.kvB("valid", si.lastReadValid);
-        j.add("\"raw\":");     j.addF(si.raw, 2);
-        j.add(",\"median\":"); j.addF(si.median, 2);
-        j.add(",\"filtered\":");j.addF(si.filtered, 2);
+        j.kv("raw", si.raw, 2);
+        j.kv("median", si.median, 2);
+        j.kv("filtered", si.filtered, 2);
         j.kv("failures", (int)si.failCount, 0);
         j.kv("resolution", (int)si.resolution, 0);
         j.kvB("state", si.state == SENSOR_ONLINE);
         j.add("}");
     }
-    j.add("],\"recoverySamples\":%u,", (unsigned)thermostat().recoverySamples());
-    j.add("\"recovering\":"); j.raw(thermostat().recoveryInProgress() ? "true" : "false");
-    j.ch(',');
-    j.add("\"skipFilters\":"); j.raw(sensors().skipFilters() ? "true" : "false");
-    j.ch(',');
+    j.add("],\"recoverySamples\":%u", (unsigned)thermostat().recoverySamples());
+    j.kvB("recovering", thermostat().recoveryInProgress());
+    j.kvB("skipFilters", sensors().skipFilters());
     j.kvU("crcErrors", sensors().crcErrors());
     j.add("}");
     sendJson(j.c_str());
@@ -988,6 +999,10 @@ static void handleGraph() {
 // --- GET /api/wifi ---
 static void handleWifi() {
     logRequest(g_server.uri().c_str());
+
+    char mdnsUrl[64];
+    snprintf(mdnsUrl, sizeof(mdnsUrl), "http://%s.local", g_host);
+
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{");
@@ -996,19 +1011,19 @@ static void handleWifi() {
     j.kvS("ip", api().networkIp());
     j.kvS("mac", api().networkMac());
     j.kvS("mdns", g_host);
-    j.add("\"mdnsUrl\":\"http://"); j.raw(g_host); j.add(".local\"");
-    j.ch(',');
+    j.kvS("mdnsUrl", mdnsUrl);
     j.kv("rssi", (int)api().networkRssi(), 0);
     j.kvS("state", g_wifiState == WST_CONNECTED ? "CONNECTED" :
                      (g_wifiState == WST_CONNECTING ? "CONNECTING" : "IDLE"));
-    j.add(",\"apActive\":"); j.raw(g_apActive ? "true" : "false");
+    j.kvB("apActive", g_apActive);
     j.kvS("apSsid", g_apSsid);
-    j.add(",\"apIp\":\"192.168.4.1\"");
-    j.add(",\"wlStatus\":"); j.str(wlStatusName(g_lastStatus));
-    j.add(",\"wlStatusCode\":%d", (int)g_lastStatus);
-    j.add(",\"hasPassword\":"); j.raw(settings().networkHasPassword() ? "true" : "false");
-    j.add(",\"fails\":%u", (unsigned)g_staFailCount);
-    j.add(",\"staChannel\":%u,\"apChannel\":%u", (unsigned)g_staChannel, (unsigned)g_apChannel);
+    j.kvS("apIp", "192.168.4.1");
+    j.kvS("wlStatus", wlStatusName(g_lastStatus));
+    j.kv("wlStatusCode", (int)g_lastStatus);
+    j.kvB("hasPassword", settings().networkHasPassword());
+    j.kvU("fails", g_staFailCount);
+    j.kv("staChannel", (int)g_staChannel);
+    j.kv("apChannel", (int)g_apChannel);
     j.add("}");
     sendJson(j.c_str());
 }
@@ -1194,7 +1209,7 @@ static void handleExport() {
     emit("\"settings\":{\"setpoint\":%.2f,\"hysteresis\":%.2f,\"k\":%.2f,\"autoMode\":%s,",
          (double)st.setpoint, (double)st.hysteresis, (double)st.k,
          st.autoMode ? "true" : "false");
-    emit("\"limits\":{\"setpoint\":[%.2f,%.2f],\"hysteresis\":[%.2f,%.2f],\"k\":[%.2f,%.2f]},",
+    emit("\"limits\":{\"setpoint\":[%.2f,%.2f],\"hysteresis\":[%.2f,%.2f],\"k\":[%.2f,%.2f]}},",
          (double)TH_SETPOINT_MIN, (double)TH_SETPOINT_MAX,
          (double)TH_HYSTERESIS_MIN, (double)TH_HYSTERESIS_MAX,
          (double)TH_K_MIN, (double)TH_K_MAX);
