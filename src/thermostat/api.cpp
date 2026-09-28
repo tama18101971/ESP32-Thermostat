@@ -1,0 +1,293 @@
+/**
+ * api.cpp — Thermostat API.
+ */
+#include "api.h"
+#include "settings/settings.h"
+#include "history/history.h"
+#include "temperature/temperature.h"
+#include "safety/safety.h"
+#include "storage/storage.h"
+#include "log.h"
+#include <stdlib.h>
+#include <string.h>
+
+namespace th {
+
+ThermostatApi& api() {
+    static ThermostatApi instance;
+    return instance;
+}
+
+void ThermostatApi::begin() {
+    rebootRequested_       = false;
+    factoryResetRequested_ = false;
+    safety::setNvsHealthy(storage().ready());
+}
+
+// ---------------------------------------------------------------------------
+//  Снимок состояния
+// ---------------------------------------------------------------------------
+void ThermostatApi::snapshot(StatusSnapshot& o) const {
+    const Thermostat& t = thermostat();
+    const Settings    s = settings().get();
+
+    // --- режим и управление ---
+    o.mode         = t.mode();
+    o.modeName     = thermostatModeName(t.mode());
+    o.relay        = t.relayState();
+    o.autoMode     = s.autoMode;
+    o.forcedOff    = safety::relayForcedOff();
+    o.relayChanges = t.relayChanges();
+
+    // --- температуры ---
+    o.setpoint   = s.setpoint;
+    o.hysteresis = s.hysteresis;
+    o.k          = s.k;
+
+    const SensorInfo& i0 = sensors().info(0);
+    const SensorInfo& i1 = sensors().info(1);
+
+    o.sensor0Online  = i0.online;
+    o.sensor1Online  = i1.online;
+    o.sensor0Valid   = i0.lastReadValid;
+    o.sensor1Valid   = i1.lastReadValid;
+    o.sensor0HasAddr = i0.hasAddress;
+    o.sensor1HasAddr = i1.hasAddress;
+    memcpy(o.rom0, i0.rom, 8);
+    memcpy(o.rom1, i1.rom, 8);
+    o.sensor0Temperature = i0.raw;
+    o.sensor1Temperature = i1.raw;
+    o.sensor0Filtered    = i0.filtered;
+    o.sensor1Filtered    = i1.filtered;
+    o.sensor0Failures    = i0.failCount;
+    o.sensor1Failures    = i1.failCount;
+    o.onlineCount        = sensors().onlineCount();
+    o.recoverySamples    = t.recoverySamples();
+    o.recovering         = t.recoveryInProgress();
+    o.skipFilters        = sensors().skipFilters();
+
+    o.temperatureValid    = (i0.online && i0.lastReadValid) || (i1.online && i1.lastReadValid);
+    o.temperature         = t.measured();
+    o.filteredTemperature = t.filtered();
+
+    // --- циклы ---
+    const CycleHistory& h = cycleHistory();
+    o.currentCycleSeconds     = t.currentCycleSeconds();
+    o.lastHeatingSeconds      = t.lastHeatingSeconds();
+    o.lastCoolingSeconds      = t.lastCoolingSeconds();
+    o.heatingCycleCount       = h.heatingCount();
+    o.coolingCycleCount       = h.coolingCount();
+    for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
+        o.heatingCycles[i] = h.heating()[i];
+        o.coolingCycles[i]  = h.cooling()[i];
+    }
+
+    // --- резервный режим ---
+    o.estimatedHeatingSeconds  = h.estimatedHeating();
+    o.estimatedCoolingSeconds  = h.estimatedCooling();
+    o.backupHeatingPhase       = t.backupPhaseHeating();
+    o.phaseDurationSeconds     = t.backupPhaseDuration();
+    o.phaseElapsedSeconds      = t.backupPhaseElapsed();
+    o.phaseRemainingSeconds    = t.backupPhaseRemaining();
+    o.backupAvailable          = h.hasEnoughForBackup();
+
+    // --- система ---
+    o.uptimeSeconds  = t.uptimeSeconds();
+    o.freeHeap       = ESP.getFreeHeap();
+    o.nvsHealthy     = storage().ready();
+    o.nvsWrites      = storage().writes();
+    o.nvsErases      = storage().erases();
+    o.nvsRotations   = storage().rotations();
+    o.settingsDirty  = settings().dirty();
+    o.settingsSaveCount = settings().saveCount();
+    o.cycleSaveCount    = h.saveCount();
+    o.crcErrors         = sensors().crcErrors();
+    o.interruptedCycleSeconds = t.interruptedSeconds();
+}
+
+// ---------------------------------------------------------------------------
+//  Сеттеры настроек
+// ---------------------------------------------------------------------------
+void ThermostatApi::setSetpoint(float v)   { settings().setSetpoint(v); }
+void ThermostatApi::setHysteresis(float v) { settings().setHysteresis(v); }
+void ThermostatApi::setK(float v)          { settings().setK(v); }
+void ThermostatApi::setAutoMode(bool on)   { settings().setAutoMode(on); }
+
+void ThermostatApi::setWifi(const char* ssid, const char* pass, const char* hostname,
+                           uint8_t staChannel) {
+    settings().setNetwork(ssid, pass, hostname, staChannel);
+}
+
+void ThermostatApi::setNetworkInfo(bool connected, int8_t rssi, const char* ip, const char* mac) {
+    netConnected_ = connected;
+    netRssi_      = rssi;
+    if (ip)  { strncpy(netIp_,  ip,  sizeof(netIp_) - 1);  netIp_[sizeof(netIp_) - 1]  = '\0'; }
+    if (mac) { strncpy(netMac_, mac, sizeof(netMac_) - 1); netMac_[sizeof(netMac_) - 1] = '\0'; }
+}
+
+// ---------------------------------------------------------------------------
+//  Отложенные операции
+// ---------------------------------------------------------------------------
+void ThermostatApi::service() {
+    if (factoryResetRequested_) {
+        factoryResetRequested_ = false;
+        logWarn(F("Factory reset requested"));
+        settings().factoryReset();
+        cycleHistory().factoryReset();
+        // Сбрасываем и NVS, включая адреса датчиков.
+        storage().eraseAll();
+        logWarn(F("Factory reset complete, restarting"));
+        delay(100);
+        ESP.restart();
+    }
+
+    if (rebootRequested_) {
+        rebootRequested_ = false;
+        logWarn(F("Reboot requested"));
+        // Перед перезагрузкой фиксируем состояние реле и незавершённый цикл.
+        RuntimePayload rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.relayOn          = thermostat().relayState() ? 1 : 0;
+        rp.cycleSeconds     = thermostat().currentCycleSeconds();
+        rp.structureVersion = 1;
+        storage().write(REC_RUNTIME, &rp, sizeof(rp));
+        delay(100);
+        ESP.restart();
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Минимальный разбор JSON без внешних библиотек
+// ---------------------------------------------------------------------------
+namespace {
+
+struct JsonCursor {
+    const char* p;
+    const char* end;
+};
+
+// Ищет "key" : и возвращает указатель на значение после двоеточия.
+const char* findKey(const char* body, size_t len, const char* key) {
+    const size_t klen = strlen(key);
+
+    for (size_t i = 0; i + klen + 1 < len; i++) {
+        if (body[i] != '"') continue;
+        if (i + klen + 1 >= len) break;
+        if (body[i + 1] != key[0]) continue;
+        if (memcmp(body + i + 1, key, klen) != 0) continue;
+        if (body[i + 1 + klen] != '"') continue;
+
+        size_t j = i + 2 + klen;
+        while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
+        if (j < len && body[j] == ':') {
+            j++;
+            while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
+            return (j < len) ? body + j : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+bool parseNumber(const char* v, size_t len, float* out) {
+    if (!v) return false;
+    char buf[48];
+    size_t n = 0;
+    while (n < len && n < sizeof(buf) - 1) {
+        char c = v[n];
+        if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\r' || c == '\n') break;
+        buf[n] = c;
+        n++;
+    }
+    buf[n] = '\0';
+    if (n == 0) return false;
+
+    char* endp = nullptr;
+    float f = strtof(buf, &endp);
+    if (endp == buf) return false;
+    // Отсекаем мусор вроде "25abc" — но допускаем "25.0" и "-1e1".
+    if (*endp != '\0') return false;
+    if (f != f) return false;   // NaN
+    *out = f;
+    return true;
+}
+
+bool parseString(const char* v, size_t len, char* out, size_t outLen) {
+    if (!v || outLen == 0) return false;
+    if (*v != '"') return false;
+    v++; len--;
+    size_t n = 0;
+    while (n < len && v[n] != '"') {
+        if (v[n] == '\\' && n + 1 < len) n++;   // простой учёт escape
+        if (n + 1 < outLen) out[n] = v[n];
+        n++;
+    }
+    out[(n < outLen) ? n : (outLen - 1)] = '\0';
+    return true;
+}
+
+} // namespace
+
+bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
+                                      ParsedSettings& out, char* err, size_t errLen) {
+    if (!body || len == 0) {
+        if (err && errLen) strncpy(err, "empty body", errLen - 1);
+        return false;
+    }
+
+    const char* v;
+
+    v = findKey(body, len, "setpoint");
+    if (v && parseNumber(v, len - (size_t)(v - body), &out.setpoint)) out.hasSetpoint = true;
+
+    v = findKey(body, len, "hysteresis");
+    if (v && parseNumber(v, len - (size_t)(v - body), &out.hysteresis)) out.hasHysteresis = true;
+
+    v = findKey(body, len, "k");
+    if (v && parseNumber(v, len - (size_t)(v - body), &out.k)) out.hasK = true;
+
+    v = findKey(body, len, "autoMode");
+    if (v) {
+        if (v[0] == 't' || v[0] == '1') { out.autoMode = true;  out.hasAutoMode = true; }
+        else if (v[0] == 'f' || v[0] == '0') { out.autoMode = false; out.hasAutoMode = true; }
+    }
+
+    // Канал выбранной сети. Нужен ESP8266, чтобы держать точку доступа
+    // и подключение к роутеру на одном канале, иначе связь рвётся.
+    v = findKey(body, len, "staChannel");
+    if (v) {
+        float ch = 0.0f;
+        if (parseNumber(v, len - (size_t)(v - body), &ch) && ch >= 1.0f && ch <= 13.0f) {
+            out.staChannel = (uint8_t)ch;
+        }
+    }
+
+    // --- Wi-Fi (необязательный блок) ---
+    v = findKey(body, len, "ssid");
+    if (v && parseString(v, len - (size_t)(v - body), out.ssid, sizeof(out.ssid))) {
+        out.hasWifi = true;
+    }
+    v = findKey(body, len, "password");
+    if (v) {
+        out.hasPassword = true;
+        if (!parseString(v, len - (size_t)(v - body), out.password, sizeof(out.password))) {
+            out.password[0] = '\0';
+        }
+        // Явный пустой пароль = сеть без пароля. Такой запрос тоже
+        // считаем сетевым, иначе нельзя переключиться на открытую сеть.
+        out.hasWifi = true;
+    }
+    v = findKey(body, len, "hostname");
+    if (v && parseString(v, len - (size_t)(v - body), out.hostname, sizeof(out.hostname))) {
+        if (out.hostname[0]) out.hasWifi = true;
+    }
+
+    if (err && errLen) err[0] = '\0';
+    if (!out.hasSetpoint && !out.hasHysteresis && !out.hasK &&
+        !out.hasAutoMode && !out.hasWifi) {
+        if (err && errLen) strncpy(err, "no known fields", errLen - 1);
+        return false;
+    }
+    return true;
+}
+
+} // namespace th

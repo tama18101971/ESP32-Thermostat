@@ -1,0 +1,107 @@
+/**
+ * settings.h — настройки термостата и отложенное сохранение.
+ *
+ * Хранятся в NVS-журнале (тип REC_SETTINGS) как единая запись:
+ *     setpoint, hysteresis, k, флаг автоматического режима.
+ *
+ * ЗАЩИТА FLASH [SPEC §16].
+ * Каждое изменение из Web UI только обновляет ОЗУ и ставит флаг dirty.
+ * Через SETTINGS_SAVE_DELAY (5 с) без новых изменений выполняется ОДНА
+ * запись. Движение слайдера 25.00 -> 25.01 -> ... -> 25.10 даёт
+ * одну запись, а не десять.
+ */
+#ifndef TH_SETTINGS_H
+#define TH_SETTINGS_H
+
+#include <Arduino.h>
+#include "config.h"
+#include "storage/storage.h"
+
+namespace th {
+
+struct Settings {
+    float    setpoint   = TH_DEFAULT_SETPOINT;   // [ORIGINAL] 25.00
+    float    hysteresis = TH_DEFAULT_HYSTERESIS; // [ORIGINAL] 0.50
+    float    k          = TH_DEFAULT_K;          // [ORIGINAL] 0.5
+    bool     autoMode   = true;                  // автоматическое регулирование
+};
+
+class SettingsStore {
+public:
+    /** Загружает настройки из NVS. При отсутствии/повреждении — значения
+     *  по умолчанию (и метка needsSave, чтобы записать их один раз). */
+    void begin();
+
+    // --- геттеры (копии, потокобезопасно: Web читает, ядро пишет) ---
+    float setpoint()   const { return s_.setpoint; }
+    float hysteresis() const { return s_.hysteresis; }
+    float k()          const { return s_.k; }
+    bool  autoMode()   const { return s_.autoMode; }
+
+    Settings get() const { return s_; }
+
+    // --- сеттеры: только ОЗУ + отложенная запись ---
+    void setSetpoint(float v);
+    void setHysteresis(float v);
+    void setK(float v);
+    void setAutoMode(bool on);
+
+    /** Отложенная запись. Вызывается из основного цикла. */
+    void tick(uint32_t nowMs);
+
+    /** Немедленная запись (например, перед перезагрузкой/сбросом). */
+    bool flush();
+
+    /** Сброс к заводским значениям. */
+    void factoryReset();
+
+    bool dirty() const { return dirty_; }
+    bool loaded() const { return loaded_; }
+    uint32_t saveCount() const { return saveCount_; }
+    uint32_t lastSaveMs() const { return lastSaveMs_; }
+
+    // --- сеть (тоже в NVS, тип REC_NETWORK) ---
+    // pass == nullptr означает «пароль НЕ менять». Это важно: UI никогда
+    // не показывает сохранённый пароль, поэтому пустое поле ввода не должно
+    // затирать рабочий пароль в NVS. Явную открытую сеть задают, передав
+    // пустую строку "".
+    void setNetwork(const char* ssid, const char* pass, const char* hostname,
+                    uint8_t staChannel = 0);
+    bool getNetwork(char* ssid, size_t ssidLen, char* pass, size_t passLen,
+                    char* host, size_t hostLen) const;
+    /** Канал сохранённой сети (1..13) или 0, если неизвестен. */
+    uint8_t networkChannel() const { return net_.staChannel; }
+    /** Сохранён ли пароль: нужно UI, чтобы не требовать ввод повторно. */
+    bool networkHasPassword() const { return net_.password[0] != '\0'; }
+
+    // --- адреса датчиков (тип REC_SENSOR_ADDRS) ---
+    bool getSensorAddrs(SensorAddrsPayload& out) const;
+    bool setSensorAddrs(const SensorAddrsPayload& in);
+
+    /** Валидация/нормализация значений. Защищает от NaN, inf и выхода
+     *  за границы, заданные оригиналом. */
+    static float clampSetpoint(float v);
+    static float clampHysteresis(float v);
+    static float clampK(float v);
+    static bool  isFinite(float v);
+
+private:
+    void markDirty(uint32_t nowMs);
+    bool persist();
+
+    Settings s_;
+    bool     dirty_       = false;
+    bool     loaded_      = false;
+    uint32_t dirtySinceMs_ = 0;
+    uint32_t lastSaveMs_  = 0;
+    uint32_t saveCount_   = 0;
+
+    NetworkPayload     net_{};
+    SensorAddrsPayload addrs_{};
+};
+
+SettingsStore& settings();
+
+} // namespace th
+
+#endif // TH_SETTINGS_H

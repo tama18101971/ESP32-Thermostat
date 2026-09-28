@@ -1,0 +1,1218 @@
+﻿/**
+ * web.cpp — Уровень 2: Wi-Fi + mDNS + REST API + WebSocket + Web UI.
+ */
+#include "web.h"
+#include "config.h"
+#include "log.h"
+#include "thermostat/api.h"
+#include "settings/settings.h"
+#include "history/history.h"
+#include "thermostat/thermostat.h"
+#include "temperature/temperature.h"
+
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <LittleFS.h>
+
+#include "websocket.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace th {
+namespace web {
+
+// ===========================================================================
+//  Объекты
+// ===========================================================================
+static ESP8266WebServer  g_server(TH_MDNS_DEFAULT_PORT);
+static WebSocketServer   g_ws;
+static bool     g_fsMounted   = false;
+
+// --- Wi-Fi автомат ---------------------------------------------------------
+enum WifiState : uint8_t { WST_IDLE = 0, WST_CONNECTING, WST_CONNECTED };
+static WifiState g_wifiState = WST_IDLE;
+static uint32_t  g_wifiAttemptMs = 0;
+static uint32_t  g_wifiConnectStartMs = 0;
+static char      g_ssid[33]  = {0};
+static char      g_pass[65]  = {0};
+static char      g_host[33]  = {0};
+static char      g_ip[16]    = {0};
+static bool      g_ledState  = false;
+static uint32_t  g_ledMs     = 0;
+
+// --- Резервная точка доступа ---
+static bool      g_apActive  = false;
+static char      g_apSsid[36] = {0};
+static uint32_t  g_staFirstFailMs = 0;   // когда начались неудачные попытки
+static uint32_t  g_staFailCount   = 0;   // счётчик неудачных попыток
+
+// Канал выбранной сети. Нужен для важной особенности ESP8266:
+// в режиме AP_STA точка доступа держит СВОЙ канал, а STA переключается
+// на канал роутера. Если каналы разные, чип вынужден прыгать между
+// каналами, и подключение к роутеру часто срывается по таймауту.
+// Поэтому после выбора сети точка доступа переводится на её же канал.
+static uint8_t      g_staChannel = 1;
+static uint8_t      g_apChannel  = 1;
+static wl_status_t  g_lastStatus = WL_IDLE_STATUS;
+
+/** Человекочитаемое имя состояния Wi-Fi — чтобы по логу и в UI было
+ *  видно причину неудачи (неверный пароль / сеть не найдена / …). */
+static const char* wlStatusName(wl_status_t s) {
+    switch (s) {
+        case WL_IDLE_STATUS:      return "IDLE";
+        case WL_NO_SSID_AVAIL:    return "сеть не найдена";
+        case WL_SCAN_COMPLETED:   return "скан завершён";
+        case WL_CONNECTED:        return "подключено";
+        case WL_CONNECT_FAILED:   return "ошибка входа (неверный пароль?)";
+        case WL_CONNECTION_LOST:  return "соединение потеряно";
+        case WL_DISCONNECTED:     return "отключено";
+        default:                  return "?";
+    }
+}
+static bool      g_mdnsStarted = false;
+
+// --- Servers HTTP i WebSocket: pri smene rezhima Wi-Fi setevoy stek
+// pere sozdaetsya, i slushayushchie sokety starogo vida perestayut
+// prinimat' soedineniya. Nuzhno pere sozdat' ih zanovo.
+static uint8_t g_serverMode = 0xFF;
+
+// ===========================================================================
+//  Мини-конструктор JSON
+// ===========================================================================
+class Json {
+public:
+    void begin(char* buf, size_t cap) {
+        buf_ = buf; cap_ = cap; len_ = 0; ovf_ = false;
+        buf_[0] = '\0';
+    }
+    void reset() { len_ = 0; ovf_ = false; if (cap_) buf_[0] = '\0'; }
+
+    void raw(const char* s) { if (s) add("%s", s); }
+
+    void add(const char* fmt, ...) {
+        if (ovf_ || !buf_) return;
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(buf_ + len_, cap_ - len_, fmt, ap);
+        va_end(ap);
+        if (n < 0 || (size_t)n >= cap_ - len_) { ovf_ = true; return; }
+        len_ += (size_t)n;
+    }
+    void addF(float v, int prec) { add("%.*f", prec, (double)v); }
+
+    // --- именованные поля ---
+    void kv(const char* k, float v, int prec) { add("\"%s\":", k); addF(v, prec); add(","); }
+    void kv(const char* k, int v)             { add("\"%s\":%d,", k, v); }
+    void kvU(const char* k, unsigned v)       { add("\"%s\":%u,", k, (unsigned)v); }
+    void kvB(const char* k, bool v)           { add("\"%s\":%s,", k, v ? "true" : "false"); }
+    void kvS(const char* k, const char* v)    { add("\"%s\":", k); str(v); add(","); }
+
+    void str(const char* v) {
+        add("\"");
+        if (v) {
+            for (const char* p = v; *p && len_ + 8 < cap_; p++) {
+                char c = *p;
+                if (c == '"' || c == '\\') { add("\\%c", c); }
+                else if ((unsigned char)c < 0x20) { add("\\u%04x", (unsigned)(unsigned char)c); }
+                else add("%c", c);
+            }
+        }
+        add("\"");
+    }
+    void ch(char c) { add("%c", c); }
+
+    // Убирает завершающую запятую и закрывает объект/массив.
+    void endObj() { if (len_ && buf_[len_ - 1] == ',') len_--; if (len_ + 1 < cap_) { buf_[len_] = '}'; buf_[len_ + 1] = '\0'; len_++; } }
+    void endArr() { if (len_ && buf_[len_ - 1] == ',') len_--; if (len_ + 1 < cap_) { buf_[len_] = ']'; buf_[len_ + 1] = '\0'; len_++; } }
+
+    const char* c_str()  const { return buf_; }
+    size_t      size()   const { return len_; }
+    bool        overflow() const { return ovf_; }
+    char*       buffer() const { return buf_; }
+    size_t      capacity() const { return cap_; }
+
+private:
+    char*   buf_ = nullptr;
+    size_t  cap_ = 0;
+    size_t  len_ = 0;
+    bool    ovf_ = false;
+};
+
+// Вспомогательное: ЧЧ:ММ:СС из секунд.
+// Буфер должен вмещать 6-значные часы (при аномально большом uptime),
+// поэтому минимальная длина — 20 байт.
+static void fmtDuration(char* out, size_t outLen, uint32_t sec) {
+    if (!out || outLen < 20) return;
+    const uint32_t h = sec / 3600UL;
+    const uint32_t m = (sec % 3600UL) / 60UL;
+    const uint32_t s = sec % 60UL;
+    snprintf(out, outLen, "%02u:%02u:%02u", (unsigned)h, (unsigned)m, (unsigned)s);
+}
+
+static void fmtRom(char* out, size_t outLen, const uint8_t* rom) {
+    if (!out || outLen == 0) return;
+    // Формат DallasTemperature: "28-FF0000000001" = 15 символов + '\0'.
+    char tmp[20];
+    snprintf(tmp, sizeof(tmp), "%02X-%02X%02X%02X%02X%02X%02X",
+             rom[0], rom[1], rom[2], rom[3], rom[4], rom[5], rom[6]);
+    strncpy(out, tmp, outLen - 1);
+    out[outLen - 1] = '\0';
+}
+
+// ===========================================================================
+//  Wi-Fi: неблокирующий автомат
+// ===========================================================================
+static void ledTick(uint32_t nowMs) {
+#if TH_STATUS_LED_USE
+    if ((uint32_t)(nowMs - g_ledMs) < 200UL) return;
+    g_ledMs = nowMs;
+    // Светодиод статуса (активный низ, как на плате):
+    //   быстро  ~5 Гц  — идёт подключение
+    //   редко  ~0.5 Гц — подключено, всё хорошо
+    //   не горит      — нет сети, но точка доступа поднята
+    const uint16_t period = (g_wifiState == WST_CONNECTED) ? 1000
+                          : (g_wifiState == WST_CONNECTING) ? 100 : 0;
+    bool on = false;
+    if (period == 0) {
+        on = false;
+    } else {
+        if ((uint32_t)(nowMs - g_ledMs) < period) return;
+        g_ledMs = nowMs;
+        g_ledState = !g_ledState;
+        on = g_ledState;
+    }
+    digitalWrite(TH_STATUS_LED_PIN, on ? LOW : HIGH);   // активный низ на плате
+#else
+    (void)nowMs;
+#endif
+}
+
+static void onWifiDisconnected();
+
+// Выравнивание канала точки доступа по фактическому каналу STA.
+static void syncApChannelToSta();
+
+static void onWifiConnected() {
+    g_wifiState = WST_CONNECTED;
+    WiFi.localIP().toString().c_str();
+    strncpy(g_ip, WiFi.localIP().toString().c_str(), sizeof(g_ip) - 1);
+
+    api().setNetworkInfo(true, WiFi.RSSI(), g_ip, WiFi.macAddress().c_str());
+
+    // mDNS [SPEC §20]
+    if (MDNS.begin(g_host)) {
+        MDNS.addService("http", "tcp", TH_MDNS_DEFAULT_PORT);
+        logPrint(tlog::LVL_INFO, "mDNS: http://%s.local", g_host);
+    } else {
+        logWarn(F("mDNS: begin failed"));
+    }
+    logPrint(tlog::LVL_INFO, "WiFi connected, IP: %s", g_ip);
+
+    // Теперь известен РЕАЛЬНЫЙ канал роутера. Если он отличается от
+    // канала точки доступа, пересоздаём AP на нужном канале: в AP_STA
+    // ESP8266 обязан держать оба интерфейса на одном канале, иначе чип
+    // прыгает между ними и рвёт связь. Это надёжнее, чем угадывать канал
+    // по сохранённому значению.
+    g_staChannel = (uint8_t)WiFi.channel();
+    syncApChannelToSta();
+}
+
+static void onWifiDisconnected() {
+    g_wifiState = WST_IDLE;
+    api().setNetworkInfo(false, 0, "", "");
+    logWarn(F("WiFi disconnected, thermostat keeps working"));
+}
+
+// ---------------------------------------------------------------------------
+//  Самотест TCP-сервера
+//
+//  ВАЖНО: в режиме точки доступа такая проверка даёт ЛОЖНЫЙ ОТКАЗ.
+//  ESP8266 не маршрутизирует локальное соединение к собственному IP
+//  точки доступа, поэтому connect() к 192.168.4.1 изнутри всегда
+//  провалится, даже если сервер полностью работоспособен.
+//  Поэтому самотест запускается ТОЛЬКО при подключённой STA-сети, где
+//  соединение с самим собой обрабатывается корректно.
+//  В AP-режиме вместо самотеста достаточно смотреть журнал входящих
+//  запросов (см. logRequest).
+// ---------------------------------------------------------------------------
+static WiFiClient g_selfClient;
+static bool      g_selfTestDone  = false;
+static bool      g_selfTestAsked = false;
+static uint32_t  g_selfTestStartMs = 0;
+
+static void startSelfTest() {
+    g_selfTestDone  = false;
+    g_selfTestStartMs = millis();
+    // connect() без таймаута возвращает сразу, результат проверяем в tick.
+    g_selfClient.connect(WiFi.localIP(), 80);
+}
+
+static void selfTestTick(uint32_t nowMs) {
+    // Самотест осмыслен только в STA-режиме: в AP-режиме он всегда
+    // «провалится» (см. комментарий выше) и только вводит в заблуждение.
+    const bool staUp = (WiFi.getMode() == WIFI_STA || WiFi.getMode() == WIFI_AP_STA)
+                       && WiFi.status() == WL_CONNECTED;
+
+    if (staUp && !g_selfTestAsked) {
+        g_selfTestAsked = true;
+        startSelfTest();
+        return;
+    }
+    if (!staUp) {
+        g_selfTestAsked = false;
+        if (!g_selfTestDone) g_selfTestDone = true;   // не запускаем вовсе
+        return;
+    }
+    if (g_selfTestDone) return;
+
+    if (g_selfClient.connected()) {
+        logPrint(tlog::LVL_INFO, "Self-test: TCP to self OK (mode=0x%02X)",
+                 (unsigned)WiFi.getMode());
+        g_selfClient.stop();
+        g_selfTestDone = true;
+        return;
+    }
+    if ((uint32_t)(nowMs - g_selfTestStartMs) > 4000) {
+        logPrint(tlog::LVL_WARN, "Self-test: TCP to self FAILED (mode=0x%02X, ip=%s)",
+                 (unsigned)WiFi.getMode(), WiFi.localIP().toString().c_str());
+        g_selfClient.stop();
+        g_selfTestDone = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Резервная точка доступа
+//
+//  Поднимается ВСЕГДА, пока устройство не подключено к сети.
+//  Это и есть смысл аварийного входа: если SSID не задан или роутер
+//  недоступен, устройство обязано оставаться настраиваемым.
+//  Работает ОДНОВРЕМЕННО с STA: если роутер вернётся, термостат
+//  подключится к нему, а AP останется доступен как аварийный вход.
+// ---------------------------------------------------------------------------
+static void startApFallback(const __FlashStringHelper* reason) {
+    if (g_apActive) return;
+
+    // SSID строим из трёх последних октетов MAC-адреса без разделителей:
+    // "02:00:00:01:02:03" -> "Thermostat-010203".
+    // Двоеточия в SSID допустимы, но мешают вводить имя вручную с телефона.
+    const String mac = WiFi.macAddress();
+    const char*  p   = mac.c_str();
+    const size_t n   = mac.length();
+    const size_t from = (n >= 9) ? 9 : 0;      // пропускаем первые 3 октета
+
+    char digits[8] = {0};
+    size_t o = 0;
+    for (size_t i = from; i < n && o + 1 < sizeof(digits); i++) {
+        if (p[i] != ':' && p[i] != '-') digits[o++] = p[i];
+    }
+    digits[o] = '\0';
+    snprintf(g_apSsid, sizeof(g_apSsid), "%s%s", TH_WIFI_AP_SSID_PREFIX,
+             o ? digits : "SETUP");
+
+    // ВАЖЕН ПОРЯДОК: softAPConfig() ДО softAP(). При обратном порядке
+    // точка доступа поднимается со старым IP, а адрес меняется уже после,
+    // из-за чего часть соединений (в т.ч. TCP) может не доходить.
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAPConfig(IPAddress(TH_WIFI_AP_IP), IPAddress(TH_WIFI_AP_IP),
+                      IPAddress(TH_WIFI_AP_MASK));
+    const bool ok = WiFi.softAP(g_apSsid, TH_WIFI_AP_PASSWORD, g_apChannel);
+    if (!ok) {
+        logError(F("AP fallback: softAP failed"));
+        WiFi.mode(WIFI_STA);        // возвращаемся в исходный режим
+        return;
+    }
+
+    g_apActive = true;
+    logPrint(tlog::LVL_WARN, "AP fallback ON: ssid=\"%s\" ip=192.168.4.1 (%s)",
+             g_apSsid, reason ? reason : F(""));
+
+    // ВАЖНО: пересоздаём серверы ПОСЛЕ подъёма точки доступа.
+    // У ESP8266 listening-сокет, созданный до полной инициализации AP,
+    // не привязывается к сетевому интерфейсу точки: устройство пингуется,
+    // но ни один TCP-порт не отвечает. Смена режима Wi-Fi пересоздаёт
+    // сетевой стек, поэтому серверы должны быть подняты заново.
+    g_server.stop();
+    g_server.begin();
+    g_ws.stop();
+    g_ws.begin(WebSocketServer::WS_PORT);
+    g_serverMode = (uint8_t)WiFi.getMode();
+
+    // mDNS в AP-режиме не рассчитываем: он работает в пределах одного
+    // L2-сегмента, а AP — отдельный. В UI показываем IP явно.
+}
+
+// ---------------------------------------------------------------------------
+//  Синхронизация канала точки доступа с каналом роутера
+//
+//  Вызывается сразу после успешного подключения, когда WiFi.channel()
+//  отдаёт достоверное значение. Если точка доступа уже поднята на
+//  другом канале, её нужно пересоздать: в AP_STA ESP8266 держит оба
+//  интерфейса на одном канале, и расхождение заставляет чип прыгать
+//  между ними, обрывая и STA, и AP.
+//
+//  Пересоздание здесь безопасно: клиент к этому моменту уже отдал
+//  HTTP-запрос и ждёт следующий, а AP поднимается заново быстро.
+// ---------------------------------------------------------------------------
+static void syncApChannelToSta() {
+    if (!g_apActive) return;
+    if (g_apChannel == g_staChannel) return;
+
+    logPrint(tlog::LVL_INFO, "AP channel %u -> %u (match router)",
+             (unsigned)g_apChannel, (unsigned)g_staChannel);
+    g_apChannel = g_staChannel;
+    g_apActive  = false;      // разрешаем startApFallback() создать AP заново
+    startApFallback(F("channel synced with router"));
+}
+
+// ---------------------------------------------------------------------------
+static void wifiTick(uint32_t nowMs) {
+    const wl_status_t st = WiFi.status();
+
+    if (st == WL_CONNECTED) {
+        if (g_wifiState != WST_CONNECTED) onWifiConnected();
+        // Успешное подключение сбрасывает счётчик неудач.
+        g_staFirstFailMs = 0;
+        g_staFailCount   = 0;
+        g_lastStatus    = WL_CONNECTED;
+        ledTick(nowMs);
+        return;
+    }
+
+    if (g_wifiState == WST_CONNECTED) onWifiDisconnected();
+
+    // Точка доступа поднимается ВСЕГДА, пока устройство не подключено
+    // к сети. Это и есть смысл аварийного входа: если SSID не задан или
+    // роутер недоступен, устройство обязано оставаться настраиваемым.
+    //
+    // Раньше AP появлялся только через TH_WIFI_AP_FAIL_AFTER_MS (200 с)
+    // после загрузки, и всё это время термостат был «невидим» — найти
+    // его на телефоне было невозможно. Пользователю это выглядело как
+    // «устройство пропало».
+    startApFallback(F("not connected to STA network"));
+
+    // Пустой SSID -> устройство намеренно работает без сети.
+    if (g_ssid[0] == '\0') {
+        g_wifiState = WST_IDLE;
+        ledTick(nowMs);
+        return;
+    }
+
+    if (g_wifiState == WST_CONNECTING) {
+        if ((uint32_t)(nowMs - g_wifiConnectStartMs) > TH_WIFI_CONNECT_TIMEOUT) {
+            // Сообщаем ПРИЧИНУ: без неё пользователь видит только молчание.
+            g_lastStatus = WiFi.status();
+            g_staFailCount++;
+            logPrint(tlog::LVL_WARN, "WiFi connect timeout #%u to \"%s\": %s (code %d)",
+                     (unsigned)g_staFailCount, g_ssid,
+                     wlStatusName(g_lastStatus), (int)g_lastStatus);
+            WiFi.disconnect();
+            g_wifiState = WST_IDLE;
+        }
+        ledTick(nowMs);
+        return;
+    }
+
+    if ((uint32_t)(nowMs - g_wifiAttemptMs) < TH_WIFI_RETRY_MS) { ledTick(nowMs); return; }
+
+    g_wifiAttemptMs = nowMs;
+    g_wifiState    = WST_CONNECTING;
+    if (g_staFirstFailMs == 0) g_staFirstFailMs = nowMs;
+    logPrint(tlog::LVL_INFO, "WiFi connecting to \"%s\" (known channel %u, not forced)...",
+             g_ssid, (unsigned)g_staChannel);
+
+    // Канал намеренно НЕ передаётся. Обращение WiFi.begin(..., channel)
+    // жёстко фиксирует канал: если роутер сменит канал (или сохранённое
+    // значение окажется неверным), подключение падает с WL_CONNECT_FAILED
+    // (code 7) навсегда — ровно это и произошло на стенде при смене
+    // канала роутера 1 -> 8. Без канала чип сканирует эфир и находит сеть
+    // на любом канале; AP_STA это не мешает, что подтверждено успешным
+    // подключением и параллельной работой точки доступа.
+    WiFi.begin(g_ssid, g_pass);   // НЕ БЛОКИРУЕТ
+
+    ledTick(nowMs);
+}
+
+// ===========================================================================
+//  WebSocket: live-обновление
+// ===========================================================================
+static uint32_t g_wsLastPushMs = 0;
+static char     g_wsBuf[320];
+
+static void buildWsMessage(char* buf, size_t cap) {
+    StatusSnapshot s;
+    api().snapshot(s);
+
+    Json j;
+    j.begin(buf, cap);
+    j.add("{\"t\":");    j.addF(s.temperature, 2);
+    j.add(",\"tf\":");   j.addF(s.filteredTemperature, 2);
+    j.add(",\"sp\":");   j.addF(s.setpoint, 2);
+    j.add(",\"hy\":");   j.addF(s.hysteresis, 2);
+    j.add(",\"k\":");    j.addF(s.k, 2);
+    j.add(",\"r\":");    j.raw(s.relay ? "true" : "false");
+    j.add(",\"m\":");    j.str(s.modeName);
+    j.add(",\"cs\":%u",  (unsigned)s.currentCycleSeconds);
+    j.add(",\"am\":");   j.raw(s.autoMode ? "true" : "false");
+    j.add(",\"s0\":");   j.raw(s.sensor0Valid ? "true" : "false");
+    j.add(",\"s1\":");   j.raw(s.sensor1Valid ? "true" : "false");
+    j.add(",\"rs\":%u",  (unsigned)s.recoverySamples);
+    j.add(",\"rc\":%u",  (unsigned)s.recovering ? 1u : 0u);
+    j.add(",\"bt\":%u",  (unsigned)s.uptimeSeconds);
+    // Фаза резервного режима [SPEC §5]
+    j.add(",\"ph\":");   j.raw(s.backupHeatingPhase ? "\"H\"" : "\"C\"");
+    j.add(",\"pd\":%u",  (unsigned)s.phaseDurationSeconds);
+    j.add(",\"pe\":%u",  (unsigned)s.phaseElapsedSeconds);
+    j.add(",\"pr\":%u",  (unsigned)s.phaseRemainingSeconds);
+    j.add("}");
+}
+
+static void wsBroadcast(const char* msg) {
+    g_ws.broadcastText(msg);
+}
+
+// ---------------------------------------------------------------------------
+//  Сканирование Wi-Fi (неблокирующее)
+//
+//  Синхронный scanNetworks() блокирует loop() на 1–3 с, что недопустимо:
+//  термостат не должен терять темп из-за запроса из браузера. Поэтому
+//  сканирование асинхронное, результат отдаётся когда готов.
+//
+//  Состояния: IDLE -> RUNNING -> DONE -> IDLE
+//
+//  Два неочевидных, но обязательных момента:
+//
+//  1) Скан стартует НЕ из обработчика HTTP, а из следующего прохода loop().
+//     Если вызвать scanNetworks() прямо в обработчике, радио уходит на
+//     сканирование ДО отправки ответа, и TCP-соединение, через которое
+//     пришёл запрос, рвётся. Браузер остаётся ждать ответа, который
+//     никогда не придёт, — кнопка «молчит».
+//
+//  2) Результат хранится в памяти TH_WIFI_SCAN_KEEP_MS. Пока скан идёт,
+//     точка доступа фактически не отвечает (чип перебирает каналы), и
+//     первый же опрос браузера может не дойти. Кэш позволяет отдать
+//     результат позднее, когда клиент снова свяжется с устройством.
+// ---------------------------------------------------------------------------
+enum ScanState : uint8_t { SCAN_IDLE = 0, SCAN_RUNNING, SCAN_DONE };
+static ScanState g_scanState   = SCAN_IDLE;
+static bool      g_scanRequested = false;   // ждёт старта в следующем loop()
+static uint32_t   g_scanStartMs = 0;
+static int        g_scanCount   = 0;
+static bool       g_scanTimeout = false;
+static bool       g_resultFresh = false;    // результат готов и ещё актуален
+static uint32_t   g_resultMs    = 0;
+static uint8_t    g_resultCh[16] = {0};     // каналы найденных сетей
+
+#define TH_WIFI_SCAN_KEEP_MS  30000UL
+
+static void wifiScanTick(uint32_t nowMs) {
+    // Старт отложен на следующий проход цикла: ответ HTTP должен уйти
+    // ДО того, как радио уйдёт на сканирование.
+    if (g_scanRequested && g_scanState == SCAN_IDLE) {
+        g_scanRequested = false;
+        g_scanTimeout   = false;
+        g_scanCount     = 0;
+        g_resultFresh   = false;
+        g_scanState     = SCAN_RUNNING;
+        g_scanStartMs   = nowMs;
+        WiFi.scanDelete();          // освобождаем память прошлого скана
+        logPrint(tlog::LVL_INFO, "WiFi scan started (mode=0x%02X)", (unsigned)WiFi.getMode());
+        WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false);
+        return;
+    }
+
+    // Результат протухает — следующий запрос запустит новый скан.
+    if (g_resultFresh && (uint32_t)(nowMs - g_resultMs) > TH_WIFI_SCAN_KEEP_MS) {
+        g_resultFresh = false;
+    }
+
+    if (g_scanState != SCAN_RUNNING) return;
+
+    const int done = WiFi.scanComplete();
+    if (done >= 0) {
+        g_scanCount = done;
+        g_scanState = SCAN_DONE;
+        g_resultFresh = true;
+        g_resultMs    = nowMs;
+        for (int i = 0; i < done && i < 16; i++) g_resultCh[i] = (uint8_t)WiFi.channel(i);
+        logPrint(tlog::LVL_INFO, "WiFi scan done: %d network(s)", done);
+        return;
+    }
+    // Скан может «зависнуть»: при активной точке доступа чип переключает
+    // канал, и если STA не видит ни одной сети, скан не завершается.
+    if ((uint32_t)(nowMs - g_scanStartMs) > TH_WIFI_SCAN_TIMEOUT_MS) {
+        WiFi.scanDelete();
+        g_scanCount   = 0;
+        g_scanTimeout = true;
+        g_scanState   = SCAN_DONE;
+        g_resultFresh = true;
+        g_resultMs    = nowMs;
+        logWarn(F("WiFi scan timeout (AP may interfere)"));
+    }
+}
+
+// ===========================================================================
+//  REST API
+// ===========================================================================
+static char g_jsonBuf[2048];
+
+static void sendJson(const char* json) {
+    g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    g_server.sendHeader("Pragma", "no-cache");
+    g_server.send(200, "application/json; charset=utf-8", json);
+}
+
+static void logRequest(const char* uri);
+
+static void handleWifiScan() {
+    logRequest(g_server.uri().c_str());
+
+    // Нет свежего результата и скан не идёт -> ставим ЗАПРОС на запуск.
+    // Сам запуск выполнит wifiScanTick() на следующем проходе loop(),
+    // то есть уже ПОСЛЕ того, как этот ответ уйдёт клиенту.
+    if (g_scanState == SCAN_IDLE && !g_resultFresh) {
+        g_scanRequested = true;
+
+        Json j;
+        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+        j.add("{\"scanning\":true,\"started\":true}");
+        g_server.send(202, "application/json", j.c_str());
+        return;
+    }
+
+    if (g_scanState == SCAN_RUNNING) {
+        Json j;
+        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+        j.add("{\"scanning\":true,\"started\":false}");
+        g_server.send(202, "application/json", j.c_str());
+        return;
+    }
+
+    // Готов результат -> отдаём его. Результат остаётся в кэше на 30 с,
+    // поэтому повторный запрос тоже получит данные, даже если первый
+    // ответ потерялся из-за помех от сканирования.
+    const int  n       = g_scanTimeout ? 0 : g_scanCount;
+    const bool timeout = g_scanTimeout;
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"scanning\":false,\"count\":%d", n);
+    if (timeout) j.add(",\"error\":\"scan timeout\"");
+    j.add(",\"networks\":[");
+    for (int i = 0; i < n; i++) {
+        if (i) j.ch(',');
+        j.add("{\"ssid\":");
+        j.str(WiFi.SSID(i).c_str());
+        j.add(",\"rssi\":%d,\"secure\":%d,\"channel\":%d}", (int)WiFi.RSSI(i),
+              (WiFi.encryptionType(i) != ENC_TYPE_NONE) ? 1 : 0,
+              (i < 16) ? (int)g_resultCh[i] : (int)WiFi.channel(i));
+    }
+    j.add("]}");
+    g_resultFresh = false;
+    g_scanState   = SCAN_IDLE;
+    sendJson(j.c_str());
+}
+
+
+// ---------------------------------------------------------------------------
+//  Журнал входящих запросов
+//
+//  Единственный достоверный способ убедиться, что HTTP-сервер принимает
+//  соединения: видеть реальные запросы от клиента. Остальные проверки
+//  (ping, connect к самому себе) в режиме точки доступа дают ложный
+//  результат, потому что к AP-IP нельзя обратиться снаружи из того же
+//  сегмента и нельзя подключиться к нему изнутри.
+//
+//  /api/status пропускаем: браузер опрашивает его постоянно, и в журнале
+//  не должно быть десятка строк в секунду.
+// ---------------------------------------------------------------------------
+static void logRequest(const char* uri) {
+    if (uri && strcmp(uri, "/api/status") == 0) return;
+    if (uri && strcmp(uri, "/favicon.ico") == 0) return;
+    logPrint(tlog::LVL_INFO, "HTTP %s from %s (mode=0x%02X)", uri,
+             g_server.client().remoteIP().toString().c_str(),
+             (unsigned)WiFi.getMode());
+}
+
+// --- GET /api/ping: простейшая проверка доступности сервера ---
+static void handlePing() {
+    logRequest(g_server.uri().c_str());
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"pong\":true,\"uptime\":%u,\"mode\":%u,\"ip\":\"%s\"}",
+          (unsigned)(millis() / 1000UL), (unsigned)WiFi.getMode(),
+          WiFi.getMode() == WIFI_AP_STA ? "192.168.4.1"
+              : WiFi.localIP().toString().c_str());
+    sendJson(j.c_str());
+}
+
+// --- GET /api/status ---
+static void handleStatus() {
+    StatusSnapshot s;
+    api().snapshot(s);
+
+    char t0[20], t1[20], cs[20], lh[20], lc[20];
+    char dur[20], pd[20], pe[20], pr[20], eh[20], ec[20];
+    fmtRom(t0, sizeof(t0), s.rom0);
+    fmtRom(t1, sizeof(t1), s.rom1);
+    fmtDuration(cs, sizeof(cs), s.currentCycleSeconds);
+    fmtDuration(lh, sizeof(lh), s.lastHeatingSeconds);
+    fmtDuration(lc, sizeof(lc), s.lastCoolingSeconds);
+    fmtDuration(pd, sizeof(pd), s.phaseDurationSeconds);
+    fmtDuration(pe, sizeof(pe), s.phaseElapsedSeconds);
+    fmtDuration(pr, sizeof(pr), s.phaseRemainingSeconds);
+    fmtDuration(eh, sizeof(eh), s.estimatedHeatingSeconds);
+    fmtDuration(ec, sizeof(ec), s.estimatedCoolingSeconds);
+    fmtDuration(dur, sizeof(dur), s.interruptedCycleSeconds);
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"mode\":");            j.str(s.modeName);
+    j.add(",\"modeCode\":%u", (unsigned)s.mode);
+    j.add(",\"temperature\":");     j.addF(s.temperature, 2);
+    j.add(",\"temperatureValid\":");j.raw(s.temperatureValid ? "true" : "false");
+    j.add(",\"filteredTemperature\":"); j.addF(s.filteredTemperature, 2);
+    j.add(",\"setpoint\":");        j.addF(s.setpoint, 2);
+    j.add(",\"hysteresis\":");      j.addF(s.hysteresis, 2);
+    j.add(",\"k\":");               j.addF(s.k, 2);
+    j.add(",\"relay\":");           j.raw(s.relay ? "true" : "false");
+    j.add(",\"relayForcedOff\":");  j.raw(s.forcedOff ? "true" : "false");
+    j.add(",\"autoMode\":");        j.raw(s.autoMode ? "true" : "false");
+    j.add(",\"sensor0\":");         j.raw(s.sensor0Valid ? "true" : "false");
+    j.add(",\"sensor1\":");         j.raw(s.sensor1Valid ? "true" : "false");
+    j.add(",\"currentCycleSeconds\":%u", (unsigned)s.currentCycleSeconds);
+    j.add(",\"lastHeatingSeconds\":%u",  (unsigned)s.lastHeatingSeconds);
+    j.add(",\"lastCoolingSeconds\":%u",   (unsigned)s.lastCoolingSeconds);
+
+    // --- расширенная часть ---
+    j.add(",\"currentCycle\":");    j.str(cs);
+    j.add(",\"lastHeating\":");     j.str(lh);
+    j.add(",\"lastCooling\":");     j.str(lc);
+    j.add(",\"interruptedCycleSeconds\":%u", (unsigned)s.interruptedCycleSeconds);
+    j.add(",\"interruptedCycle\":"); j.str(dur);
+
+    j.add(",\"sensors\":{");
+    j.kvS("rom0", s.sensor0HasAddr ? t0 : "");
+    j.kvB("online0", s.sensor0Online);
+    j.kvB("valid0",  s.sensor0Valid);
+    j.add("\"raw0\":");    j.addF(s.sensor0Temperature, 2);
+    j.add("\"filtered0\":");j.addF(s.sensor0Filtered, 2);
+    j.kv("failures0", (int)s.sensor0Failures, 0);
+    j.kvS("rom1", s.sensor1HasAddr ? t1 : "");
+    j.kvB("online1", s.sensor1Online);
+    j.kvB("valid1",  s.sensor1Valid);
+    j.add("\"raw1\":");    j.addF(s.sensor1Temperature, 2);
+    j.add("\"filtered1\":");j.addF(s.sensor1Filtered, 2);
+    j.kv("failures1", (int)s.sensor1Failures, 0);
+    j.kv("onlineCount", (int)s.onlineCount, 0);
+    j.add("\"recoverySamples\":%u", (unsigned)s.recoverySamples);
+    j.kvB("recovering", s.recovering);
+    j.kvB("skipFilters", s.skipFilters);
+    j.kvU("crcErrors", s.crcErrors);
+    j.add("}");
+
+    // --- резервный режим ---
+    j.add(",\"backup\":{");
+    j.kvB("available", s.backupAvailable);
+    j.add("\"phase\":"); j.raw(s.backupHeatingPhase ? "\"HEATING\"" : "\"COOLING\"");
+    j.add(",\"phaseDuration\":");  j.str(pd);
+    j.add(",\"phaseElapsed\":");   j.str(pe);
+    j.add(",\"phaseRemaining\":"); j.str(pr);
+    j.add(",\"estimatedHeating\":"); j.str(eh);
+    j.add(",\"estimatedCooling\":"); j.str(ec);
+    j.add(",\"estimatedHeatingSeconds\":%u", (unsigned)s.estimatedHeatingSeconds);
+    j.add(",\"estimatedCoolingSeconds\":%u",  (unsigned)s.estimatedCoolingSeconds);
+    j.add("}");
+
+    // --- система ---
+    j.add(",\"system\":{");
+    j.kvS("firmware", TH_FIRMWARE_VERSION);
+    j.kvS("device", TH_DEVICE_MODEL);
+    j.kvS("mdns", g_host);
+    j.kvU("uptimeSeconds", s.uptimeSeconds);
+    j.kvU("freeHeap", s.freeHeap);
+    j.kvU("relayChanges", s.relayChanges);
+    j.kvB("nvsHealthy", s.nvsHealthy);
+    j.kvU("nvsWrites", s.nvsWrites);
+    j.kvU("nvsErases", s.nvsErases);
+    j.kvU("nvsRotations", s.nvsRotations);
+    j.kvB("settingsDirty", s.settingsDirty);
+    j.kvU("settingsSaves", s.settingsSaveCount);
+    j.kvU("cycleSaves", s.cycleSaveCount);
+    j.add("}");
+
+    j.add(",\"wifi\":{");
+    j.kvB("connected", api().networkConnected());
+    j.kv("rssi", (int)api().networkRssi(), 0);
+    j.kvS("ip", api().networkIp());
+    j.kvS("mac", api().networkMac());
+    j.kvS("ssid", g_ssid);
+    j.kvB("apActive", g_apActive);
+    j.kvS("apSsid", g_apSsid);
+    j.ch(',');
+    j.add("\"apIp\":\"192.168.4.1\"");
+    // Причину неудачи показываем и в общем статусе, а не только в /api/wifi:
+    // карточка сети рисует его при каждом опросе, и без этих полей
+    // пользователь видел бы просто «не подключено» без объяснения.
+    j.add(",\"wlStatus\":"); j.str(wlStatusName(g_lastStatus));
+    j.add(",\"fails\":%u", (unsigned)g_staFailCount);
+    j.add("}");
+
+    j.add("}");
+    sendJson(j.c_str());
+}
+
+// --- GET /api/settings ---
+static void handleGetSettings() {
+    Settings s = settings().get();
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"setpoint\":");     j.addF(s.setpoint, 2);
+    j.add(",\"hysteresis\":");   j.addF(s.hysteresis, 2);
+    j.add(",\"k\":");            j.addF(s.k, 2);
+    j.add(",\"autoMode\":");     j.raw(s.autoMode ? "true" : "false");
+    j.add(",\"dirty\":");        j.raw(settings().dirty() ? "true" : "false");
+    j.add(",\"limits\":{\"setpointMin\":");    j.addF(TH_SETPOINT_MIN, 2);
+    j.add(",\"setpointMax\":");  j.addF(TH_SETPOINT_MAX, 2);
+    j.add(",\"hysteresisMin\":");j.addF(TH_HYSTERESIS_MIN, 2);
+    j.add(",\"hysteresisMax\":");j.addF(TH_HYSTERESIS_MAX, 2);
+    j.add(",\"kMin\":");         j.addF(TH_K_MIN, 2);
+    j.add(",\"kMax\":");         j.addF(TH_K_MAX, 2);
+    j.add("}}");
+    sendJson(j.c_str());
+}
+
+// --- PUT /api/settings ---
+static void handlePutSettings() {
+    logRequest(g_server.uri().c_str());
+    if (!g_server.hasArg("plain")) {
+        sendJson("{\"ok\":false,\"error\":\"empty body\"}");
+        g_server.send(400, "application/json", "{\"ok\":false,\"error\":\"empty body\"}");
+        return;
+    }
+
+    const String body = g_server.arg("plain");
+    if (body.length() > TH_HTTP_MAX_BODY) {
+        g_server.send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
+        return;
+    }
+
+    ParsedSettings p;
+    char err[64] = {0};
+    if (!ThermostatApi::parseSettingsJson(body.c_str(), body.length(), p, err, sizeof(err))) {
+        Json j;
+        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+        j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "parse error"); j.add("}");
+        g_server.send(400, "application/json", j.c_str());
+        return;
+    }
+
+    // Всё изменение идёт ЧЕРЕЗ Thermostat API. Прямого доступа к
+    // внутренним переменным регулятора у Web-слоя нет.
+    if (p.hasSetpoint)   api().setSetpoint(p.setpoint);
+    if (p.hasHysteresis) api().setHysteresis(p.hysteresis);
+    if (p.hasK)         api().setK(p.k);
+    if (p.hasAutoMode)   api().setAutoMode(p.autoMode);
+    // Ключ "password" в теле запроса означает «пароль задаём заново».
+    // Его отсутствие — «оставить прежний»: UI не показывает сохранённый
+    // пароль, иначе пустое поле затирало бы рабочий пароль в NVS.
+    if (p.hasWifi) {
+        api().setWifi(p.ssid, p.hasPassword ? p.password : nullptr,
+                      p.hostname, p.staChannel);
+    }
+
+    // Если изменились сетевые настройки — перечитать и переподключиться.
+    if (p.hasWifi) {
+        settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass), g_host, sizeof(g_host));
+        g_wifiState      = WST_IDLE;
+        g_wifiAttemptMs  = 0;
+        g_staFirstFailMs = 0;
+        g_staFailCount   = 0;
+        g_lastStatus     = WL_IDLE_STATUS;
+
+        // Сбрасываем и публичное состояние сети. Раньше здесь менялся только
+        // внутренний g_wifiState, а api().setNetworkInfo(false) не вызывался,
+        // поэтому UI и heartbeat продолжали показывать «подключено»,
+        // хотя STA не подключался вовсе. Термостат при этом работал верно —
+        // врали только показания.
+        api().setNetworkInfo(false, 0, "", "");
+        g_ip[0] = '\0';
+
+        // Канал из UI сохраняем только как справочное значение для отчёта
+        // и подсказки. Принудительно переводить на него точку доступа нельзя:
+        // если значение устарело, AP уйдёт не на тот канал и связь с
+        // роутером будет рваться. Реальный канал выравнивается по факту
+        // подключения в onWifiConnected().
+        g_staChannel = (p.staChannel >= 1 && p.staChannel <= 13) ? p.staChannel : 1;
+
+        WiFi.disconnect();
+    }
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"ok\":true,\"settings\":{");
+    j.add("\"setpoint\":");   j.addF(settings().setpoint(), 2);
+    j.add(",\"hysteresis\":");j.addF(settings().hysteresis(), 2);
+    j.add(",\"k\":");         j.addF(settings().k(), 2);
+    j.add(",\"autoMode\":");  j.raw(settings().autoMode() ? "true" : "false");
+    j.add("},\"note\":\"saved to flash after 5 s of idle\"}");
+    sendJson(j.c_str());
+}
+
+// --- GET /api/sensors ---
+static void handleSensors() {
+    logRequest(g_server.uri().c_str());
+    char t0[20], t1[20];
+    fmtRom(t0, sizeof(t0), sensors().info(0).rom);
+    fmtRom(t1, sizeof(t1), sensors().info(1).rom);
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"count\":2,\"onlineCount\":%u,", (unsigned)sensors().onlineCount());
+    j.add("\"sensors\":[");
+    for (uint8_t i = 0; i < 2; i++) {
+        const SensorInfo& si = sensors().info(i);
+        if (i) j.ch(',');
+        j.add("{\"index\":%u,", (unsigned)i);
+        j.kvS("rom", si.hasAddress ? (i == 0 ? t0 : t1) : "");
+        j.kvB("online", si.online);
+        j.kvB("valid", si.lastReadValid);
+        j.add("\"raw\":");     j.addF(si.raw, 2);
+        j.add(",\"median\":"); j.addF(si.median, 2);
+        j.add(",\"filtered\":");j.addF(si.filtered, 2);
+        j.kv("failures", (int)si.failCount, 0);
+        j.kv("resolution", (int)si.resolution, 0);
+        j.kvB("state", si.state == SENSOR_ONLINE);
+        j.add("}");
+    }
+    j.add("],\"recoverySamples\":%u,", (unsigned)thermostat().recoverySamples());
+    j.add("\"recovering\":"); j.raw(thermostat().recoveryInProgress() ? "true" : "false");
+    j.ch(',');
+    j.add("\"skipFilters\":"); j.raw(sensors().skipFilters() ? "true" : "false");
+    j.ch(',');
+    j.kvU("crcErrors", sensors().crcErrors());
+    j.add("}");
+    sendJson(j.c_str());
+}
+
+// --- GET /api/history ---
+static void handleHistory() {
+    logRequest(g_server.uri().c_str());
+    const CycleHistory& h = cycleHistory();
+    char lh[20], lc[20], eh[20], ec[20];
+    fmtDuration(lh, sizeof(lh), thermostat().lastHeatingSeconds());
+    fmtDuration(lc, sizeof(lc), thermostat().lastCoolingSeconds());
+    fmtDuration(eh, sizeof(eh), h.estimatedHeating());
+    fmtDuration(ec, sizeof(ec), h.estimatedCooling());
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"heating\":[");
+    for (uint8_t i = 0; i < h.heatingCount(); i++) {
+        if (i) j.ch(',');
+        j.add("{\"index\":%u,\"seconds\":%u,\"duration\":\"%u min\"}",
+              (unsigned)i, (unsigned)h.heating()[i], (unsigned)(h.heating()[i] / 60));
+    }
+    j.add("],\"cooling\":[");
+    for (uint8_t i = 0; i < h.coolingCount(); i++) {
+        if (i) j.ch(',');
+        j.add("{\"index\":%u,\"seconds\":%u,\"duration\":\"%u min\"}",
+              (unsigned)i, (unsigned)h.cooling()[i], (unsigned)(h.cooling()[i] / 60));
+    }
+    j.add("],\"counts\":{\"heating\":%u,\"cooling\":%u},",
+          (unsigned)h.heatingCount(), (unsigned)h.coolingCount());
+    j.add("\"lastHeating\":");   j.str(lh);
+    j.add(",\"lastCooling\":"); j.str(lc);
+    j.add(",\"estimatedHeating\":"); j.str(eh);
+    j.add(",\"estimatedCooling\":"); j.str(ec);
+    j.add(",\"estimatedHeatingSeconds\":%u", (unsigned)h.estimatedHeating());
+    j.add(",\"estimatedCoolingSeconds\":%u",  (unsigned)h.estimatedCooling());
+    j.add(",\"backupAvailable\":"); j.raw(h.hasEnoughForBackup() ? "true" : "false");
+    j.add(",\"minCyclesForBackup\":%u", (unsigned)TH_MIN_CYCLES_FOR_BACKUP);
+    j.add(",\"weights\":[");
+    for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
+        if (i) j.ch(',');
+        j.add("%u", (unsigned)TH_BACKUP_WEIGHTS[i]);
+    }
+    j.add("],\"currentCycleSeconds\":%u", (unsigned)thermostat().currentCycleSeconds());
+    j.add(",\"interruptedCycleSeconds\":%u", (unsigned)thermostat().interruptedSeconds());
+    j.add(",\"rejected\":%u", (unsigned)h.rejected());
+    j.add("}");
+    sendJson(j.c_str());
+}
+
+// --- GET /api/graph ---
+static void handleGraph() {
+    logRequest(g_server.uri().c_str());
+    GraphHistory& g = graphHistory();
+    // Точки отдаются компактными массивами: [uptime, raw*100, filt*100, setp*100, relay, mode]
+    // Целочисленные сотые градуса экономят ~40% трафика.
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"intervalSec\":%u,\"count\":%u,\"capacity\":%u,\"points\":[",
+          (unsigned)(TH_GRAPH_SAMPLE_MS / 1000UL), (unsigned)g.count(), (unsigned)g.capacity());
+    // ВАЖНО: счётчик uint16_t, а не uint8_t. Ёмкость кольца 288 > 255,
+    // и при uint8_t индекс переполнялся бы на 256 и цикл не закончился бы.
+    for (uint16_t i = 0; i < g.count(); i++) {
+        GraphPoint p;
+        if (!g.get(i, p)) break;
+        if (i) j.ch(',');
+        j.add("[%u,%d,%d,%d,%u,%u]", (unsigned)p.ts, (int)p.raw, (int)p.filt,
+              (int)p.setp, (unsigned)p.relay, (unsigned)p.mode);
+    }
+    j.add("]}");
+    sendJson(j.c_str());
+}
+
+// --- GET /api/wifi ---
+static void handleWifi() {
+    logRequest(g_server.uri().c_str());
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{");
+    j.kvB("connected", api().networkConnected());
+    j.kvS("ssid", g_ssid);
+    j.kvS("ip", api().networkIp());
+    j.kvS("mac", api().networkMac());
+    j.kvS("mdns", g_host);
+    j.add("\"mdnsUrl\":\"http://"); j.raw(g_host); j.add(".local\"");
+    j.ch(',');
+    j.kv("rssi", (int)api().networkRssi(), 0);
+    j.kvS("state", g_wifiState == WST_CONNECTED ? "CONNECTED" :
+                     (g_wifiState == WST_CONNECTING ? "CONNECTING" : "IDLE"));
+    j.add(",\"apActive\":"); j.raw(g_apActive ? "true" : "false");
+    j.kvS("apSsid", g_apSsid);
+    j.add(",\"apIp\":\"192.168.4.1\"");
+    j.add(",\"wlStatus\":"); j.str(wlStatusName(g_lastStatus));
+    j.add(",\"wlStatusCode\":%d", (int)g_lastStatus);
+    j.add(",\"hasPassword\":"); j.raw(settings().networkHasPassword() ? "true" : "false");
+    j.add(",\"fails\":%u", (unsigned)g_staFailCount);
+    j.add(",\"staChannel\":%u,\"apChannel\":%u", (unsigned)g_staChannel, (unsigned)g_apChannel);
+    j.add("}");
+    sendJson(j.c_str());
+}
+
+// --- POST /api/reboot ---
+static void handleReboot() {
+    logRequest(g_server.uri().c_str());
+    api().requestReboot();
+    g_server.send(202, "application/json", "{\"ok\":true,\"action\":\"reboot\",\"pending\":true}");
+}
+
+// --- POST /api/factory-reset ---
+static void handleFactoryReset() {
+    logRequest(g_server.uri().c_str());
+    api().requestFactoryReset();
+    g_server.send(202, "application/json", "{\"ok\":true,\"action\":\"factory-reset\",\"pending\":true}");
+}
+
+// --- Отдача файла из LittleFS блоками (без полного чтения в ОЗУ) ---
+static void serveFile(const char* path, const char* contentType) {
+    File f = LittleFS.open(path, "r");
+    if (!f || f.size() == 0) {
+        if (f) f.close();
+        g_server.send(404, "text/plain", "not found");
+        return;
+    }
+
+    // Запрещаем кеширование. Иначе после обновления прошивки телефон или
+    // браузер продолжит отдавать старый app.js из своего кеша, и правки
+    // будут выглядеть как «ничего не изменилось». Файлы маленькие, а
+    // устройство обычно доступно напрямую — кеш тут только вредит.
+    g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    g_server.sendHeader("Pragma", "no-cache");
+    g_server.sendHeader("Expires", "0");
+
+    g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    g_server.send(200, contentType, "");
+
+    uint8_t buf[1400];
+    size_t  n;
+    while ((n = f.read(buf, sizeof(buf))) > 0) {
+        g_server.sendContent_P((const char*)buf, n);
+    }
+    f.close();
+    g_server.sendContent_P("", 0);   // завершение chunked-ответа
+}
+
+
+static void ensureServers() {
+    const uint8_t mode = (uint8_t)WiFi.getMode();
+    if (mode == g_serverMode) return;
+
+    g_server.stop();
+    g_ws.stop();
+    g_server.begin();
+    g_ws.begin(WebSocketServer::WS_PORT);
+    g_serverMode = mode;
+
+    logPrint(tlog::LVL_WARN, "Servers restarted for WiFi mode 0x%02X", (unsigned)mode);
+}
+
+// ===========================================================================
+//  Инициализация
+// ===========================================================================
+bool begin() {
+    // --- файловая система с Web UI ---
+    g_fsMounted = LittleFS.begin();
+    if (g_fsMounted) {
+        logInfo(F("LittleFS mounted"));
+        if (!LittleFS.exists("/index.html")) {
+            logWarn(F("LittleFS: /index.html missing - upload with: pio run -t uploadfs"));
+        }
+    } else {
+        logError(F("LittleFS mount failed - Web UI unavailable"));
+    }
+
+    // --- Web UI ---
+    //
+    // ВАЖНО: НЕ используем serveStatic("/", LittleFS, "/")!
+    // Он создаёт StaticDirectoryRequestHandler, у которого
+    // canHandle() == requestUri.startsWith("/"), то есть он перехватывает
+    // ВСЕ пути, включая /api/*. Зарегистрированный раньше маршрутов API,
+    // он отдавал для них 404, а index.html/css/js отдавал нормально —
+    // страница выглядела рабочей, но ни один API-запрос не проходил.
+    //
+    // Поэтому отдаём файлы UI по ЯВНОМУ белому списку путей. Это надёжнее:
+    //   * маршруты API не могут быть перекрыты никогда;
+    //   * наружу не торчит ничего, кроме трёх файлов интерфейса.
+    if (g_fsMounted) {
+        g_server.on("/",           HTTP_GET, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
+        g_server.on("/index.html", HTTP_GET, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
+        g_server.on("/style.css",   HTTP_GET, []() { serveFile("/style.css",  "text/css; charset=utf-8"); });
+        g_server.on("/app.js",      HTTP_GET, []() { serveFile("/app.js",     "application/javascript; charset=utf-8"); });
+    } else {
+        // Файловой системы нет — отдаём минимальную страницу, чтобы
+        // устройство было видно в сети и не выглядело «мёртвым».
+        g_server.on("/", HTTP_GET, []() {
+            String page;
+            page.reserve(1400);
+            page += F("<!doctype html><meta charset=utf-8>"
+                      "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                      "<title>Thermostat</title>"
+                      "<style>body{font:16px system-ui;margin:1.5rem;background:#111;color:#eee;"
+                      "max-width:34rem}h1{font-size:1.2rem}a{color:#6cf}"
+                      "code{background:#222;padding:.15em .4em;border-radius:4px}"
+                      ".box{background:#1b2028;border:1px solid #2a323d;border-radius:10px;"
+                      "padding:1rem;margin:1rem 0}</style>"
+                      "<h1>ESP8266 Thermostat</h1>"
+                      "<p>Web UI не загружен. Выполните <code>pio run -t uploadfs</code>.</p>");
+            page += "<div class=box><b>Подключение к сети</b><br>"
+                    "1. Откройте настройки Wi-Fi и подключитесь к точке доступа<br>"
+                    "2. Пароль точки доступа: <code>thermostat</code><br>"
+                    "3. Откройте <a href=http://192.168.4.1>192.168.4.1</a> и укажите SSID "
+                    "и пароль роутера</div>";
+            page += F("<p>REST API доступен: <a href=/api/status>/api/status</a>, "
+                      "<a href=/api/sensors>/api/sensors</a>, "
+                      "<a href=/api/history>/api/history</a>.</p>"
+                      "<p>Thermostat Core работает независимо от этой страницы.</p>");
+            g_server.send(200, "text/html; charset=utf-8", page);
+        });
+    }
+
+    // --- REST API ---
+    g_server.on("/api/ping",    HTTP_GET,  handlePing);
+    g_server.on("/api/status",   HTTP_GET,  handleStatus);
+    g_server.on("/api/settings", HTTP_GET,  handleGetSettings);
+    g_server.on("/api/settings", HTTP_PUT,  handlePutSettings);
+    g_server.on("/api/settings", HTTP_POST, handlePutSettings);
+    g_server.on("/api/sensors",  HTTP_GET,  handleSensors);
+    g_server.on("/api/history",  HTTP_GET,  handleHistory);
+    g_server.on("/api/graph",    HTTP_GET,  handleGraph);
+    g_server.on("/api/wifi",     HTTP_GET,  handleWifi);
+    g_server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
+    g_server.on("/api/wifi/scan", HTTP_POST, handleWifiScan);
+    g_server.on("/api/reboot",        HTTP_POST, handleReboot);
+    g_server.on("/api/factory-reset", HTTP_POST, handleFactoryReset);
+
+    logPrint(tlog::LVL_INFO, "API routes registered: ping, status, settings(GET/PUT/POST), "
+             "sensors, history, graph, wifi, wifi/scan(GET/POST), reboot, factory-reset");
+
+    g_server.onNotFound([]() {
+        // Очень полезно для диагностики: сразу видно, КАКОЙ именно запрос
+        // не совпал ни с одним маршрутом (метод, путь, откуда).
+        logPrint(tlog::LVL_WARN, "404 no route: %s %s from %s",
+                 g_server.method() == HTTP_GET ? "GET" :
+                 g_server.method() == HTTP_POST ? "POST" :
+                 g_server.method() == HTTP_PUT ? "PUT" : "?",
+                 g_server.uri().c_str(),
+                 g_server.client().remoteIP().toString().c_str());
+        g_server.send(404, "application/json", "{\"ok\":false,\"error\":\"not found\"}");
+    });
+
+    // --- Wi-Fi ---
+    // Порядок ВАЖЕН: сначала поднимаем точку доступа (если она нужна),
+    // и только потом стартуем серверы. Смена режима Wi-Fi пересоздаёт
+    // сетевой стек, поэтому сервер, поднятый ДО переключения, перестаёт
+    // принимать соединения (устройство пингуется, но HTTP не отвечает).
+    settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass), g_host, sizeof(g_host));
+
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.hostname(g_host);
+    WiFi.setSleep(false);          // не спим: термостат должен отвечать в сети
+    g_wifiAttemptMs = 0;           // первая попытка — сразу, но НЕ блокируя
+
+    if (g_ssid[0] == '\0') {
+        logWarn(F("WiFi: no SSID configured, starting setup access point"));
+        startApFallback(F("no SSID configured"));
+    } else {
+        // Канал сохранённой сети берём из NVS только для отчёта и стартовой
+        // настройки точки доступа. WiFi.begin() канал не получает намеренно
+        // (см. wifiTick): жёсткая фиксация канала ломает подключение при
+        // смене канала роутера.
+        const uint8_t ch = settings().networkChannel();
+        if (ch >= 1 && ch <= 13) {
+            g_staChannel = ch;
+            g_apChannel  = ch;
+        }
+        logPrint(tlog::LVL_INFO, "WiFi: saved SSID \"%s\" on channel %u",
+                 g_ssid, (unsigned)g_staChannel);
+    }
+
+    g_server.begin();
+    g_ws.begin(WebSocketServer::WS_PORT);
+    g_serverMode = (uint8_t)WiFi.getMode();
+
+    logPrint(tlog::LVL_INFO, "Web: HTTP on port %d, WebSocket on port 81, mode 0x%02X",
+             TH_MDNS_DEFAULT_PORT, (unsigned)g_serverMode);
+    return true;
+}
+
+// ===========================================================================
+//  Обслуживание
+// ===========================================================================
+void loop() {
+    const uint32_t now = millis();
+
+    wifiTick(now);
+    wifiScanTick(now);
+    ensureServers();
+    selfTestTick(now);
+
+    if (api().networkConnected()) MDNS.update();
+
+    g_server.handleClient();
+    g_ws.loop();
+
+    // Live-обновление по WebSocket: не чаще TH_WS_PUSH_INTERVAL_MS [SPEC §12]
+    if (g_ws.clientCount() > 0 && (uint32_t)(now - g_wsLastPushMs) >= TH_WS_PUSH_INTERVAL_MS) {
+        g_wsLastPushMs = now;
+        buildWsMessage(g_wsBuf, sizeof(g_wsBuf));
+        wsBroadcast(g_wsBuf);
+    }
+}
+
+bool        wifiConnected()   { return api().networkConnected(); }
+int8_t      wifiRssi()        { return api().networkRssi(); }
+const char* wifiIp()          { return api().networkIp(); }
+const char* wifiHostname()    { return g_host; }
+bool        fsMounted()       { return g_fsMounted; }
+uint16_t    wsClients()       { return g_ws.clientCount(); }
+
+} // namespace web
+} // namespace th

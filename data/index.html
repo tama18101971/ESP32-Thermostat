@@ -1,0 +1,254 @@
+﻿<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e1116">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Thermostat</title>
+<link rel="stylesheet" href="/style.css?v=1.0.4">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#127777;</text></svg>">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="dot" id="linkDot"></span>
+    <h1>THERMOSTAT</h1>
+  </div>
+  <div class="topmeta">
+    <span class="badge" id="modeBadge">BOOT</span>
+    <span class="conn" id="connText">offline</span>
+  </div>
+</header>
+
+<main>
+
+  <!-- ================= ОСНОВНОЙ БЛОК ================= -->
+  <section class="card hero" id="cardHero">
+    <div class="hero-temp">
+      <div class="label">Current temperature</div>
+      <div class="value" id="curTemp">--.--<span class="unit">°C</span></div>
+      <div class="sub" id="curTempSub">filtered: --.-- °C</div>
+    </div>
+    <div class="hero-relay">
+      <div class="label">Relay</div>
+      <div class="relay-state" id="relayState">OFF</div>
+      <div class="sub" id="cycleText">cycle 00:00:00</div>
+    </div>
+  </section>
+
+  <!-- ================= ДАТЧИКИ ================= -->
+  <section class="card">
+    <h2>Sensors</h2>
+    <div class="grid2">
+      <div class="sensor" id="sensor0Box">
+        <div class="sname">Sensor 1</div>
+        <div class="sval" id="sensor0Temp">--.-- °C</div>
+        <div class="srom" id="sensor0Rom">—</div>
+        <span class="pill" id="sensor0State">unknown</span>
+      </div>
+      <div class="sensor" id="sensor1Box">
+        <div class="sname">Sensor 2</div>
+        <div class="sval" id="sensor1Temp">--.-- °C</div>
+        <div class="srom" id="sensor1Rom">—</div>
+        <span class="pill" id="sensor1State">unknown</span>
+      </div>
+    </div>
+    <div class="row small" id="recoveryLine" hidden>
+      Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
+    </div>
+  </section>
+
+  <!-- ================= НАСТРОЙКИ ================= -->
+  <section class="card">
+    <h2>Settings</h2>
+
+    <div class="ctrl">
+      <label for="setpoint">Setpoint <span class="hint" id="setpointHint">10 … 30 °C</span></label>
+      <div class="ctrl-row">
+        <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25">
+        <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00">
+      </div>
+    </div>
+
+    <div class="ctrl">
+      <label for="hysteresis">Hysteresis <span class="hint" id="hysteresisHint">0.10 … 10.00 °C</span></label>
+      <div class="ctrl-row">
+        <input type="range" id="hysteresis" min="0.1" max="10" step="0.01" value="0.5">
+        <input type="number" id="hysteresisNum" min="0.1" max="10" step="0.01" value="0.50">
+      </div>
+    </div>
+
+    <div class="ctrl">
+      <label for="k">K <span class="hint" id="kHint">0.00 … 1.00</span></label>
+      <div class="ctrl-row">
+        <input type="range" id="k" min="0" max="1" step="0.01" value="0.5">
+        <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50">
+      </div>
+    </div>
+
+    <div class="ctrl switch">
+      <label for="autoMode">Автоматический режим (регулирование)</label>
+      <input type="checkbox" id="autoMode" class="toggle" checked>
+    </div>
+
+    <div class="row small" id="saveState">Изменения сохраняются в Flash через 5 с после последнего изменения.</div>
+  </section>
+
+  <!-- ================= ГРАФИК ================= -->
+  <section class="card">
+    <h2>Chart <span class="hint" id="graphHint">24 h</span></h2>
+    <canvas id="chart" height="220"></canvas>
+    <div class="legend">
+      <span><i class="l-raw"></i>температура</span>
+      <span><i class="l-filt"></i>filtered</span>
+      <span><i class="l-setp"></i>setpoint</span>
+      <span><i class="l-relay"></i>реле</span>
+    </div>
+  </section>
+
+  <!-- ================= ЦИКЛЫ ================= -->
+  <section class="card">
+    <h2>Cycles</h2>
+    <div class="grid3">
+      <div><div class="label">Last heating</div><div class="value sm" id="lastHeating">--</div></div>
+      <div><div class="label">Last cooling</div><div class="value sm" id="lastCooling">--</div></div>
+      <div><div class="label">Current</div><div class="value sm" id="curCycle">--</div></div>
+    </div>
+
+    <div class="cycles">
+      <div class="cyc-col">
+        <h3>Heating history</h3>
+        <ol id="heatingList" class="cyc-list"><li class="empty">нет данных</li></ol>
+      </div>
+      <div class="cyc-col">
+        <h3>Cooling history</h3>
+        <ol id="coolingList" class="cyc-list"><li class="empty">нет данных</li></ol>
+      </div>
+    </div>
+    <div class="row small" id="interrupted" hidden></div>
+  </section>
+
+  <!-- ================= РЕЗЕРВНЫЙ РЕЖИМ ================= -->
+  <section class="card" id="backupCard" hidden>
+    <h2>Sensor backup</h2>
+    <div class="warn">Оба датчика недоступны. Управление ведётся по статистике завершённых циклов.</div>
+    <div class="grid2">
+      <div>
+        <div class="label">Текущая фаза</div>
+        <div class="value sm" id="backupPhase">—</div>
+        <div class="sub" id="backupElapsed">прошло 00:00:00</div>
+      </div>
+      <div>
+        <div class="label">Осталось</div>
+        <div class="value sm" id="backupRemaining">—</div>
+        <div class="sub" id="backupDuration">из 00:00:00</div>
+      </div>
+    </div>
+    <div class="row small" id="backupCycles"></div>
+  </section>
+
+  <!-- ================= СЕТЬ ================= -->
+  <section class="card">
+    <h2>Сеть Wi-Fi</h2>
+
+    <!-- Живой статус подключения. Раньше результат жил только в строке под
+         кнопкой сохранения, а её текст легко затирался следующим запросом,
+         и непонятно было, подключился термостат или нет. Этот блок
+         обновляется при каждом общем опросе статуса. -->
+    <div class="netstatus" id="netStatus" data-state="idle">
+      <span class="dot"></span>
+      <span id="netStatusText">состояние неизвестно</span>
+    </div>
+
+    <div class="ctrl">
+      <label for="ssid">Сеть (SSID)</label>
+      <div class="ctrl-row">
+        <!-- input + datalist вместо select: позволяет и выбрать найденную
+             сеть из списка, и вписать имя вручную. Если сканирование не
+             сработает (точка доступа глушит скан), настройка всё равно
+             остаётся возможной. -->
+        <input type="text" id="ssid" class="netinput" list="ssidList"
+               autocomplete="off" placeholder="выберите или введите имя сети">
+        <datalist id="ssidList"></datalist>
+        <button id="btnScan" class="btn small" type="button">Сканировать</button>
+      </div>
+      <div class="row small" id="scanState"></div>
+    </div>
+
+    <div class="ctrl">
+      <label for="wifiPass">Пароль сети</label>
+      <!-- Показываем сохранённый пароль только при явном желании сменить его.
+           Иначе пустое поле читалось бы как «стереть пароль» и затирало
+           рабочий пароль в NVS, после чего устройство переставало
+           подключаться к роутеру. -->
+      <div class="ctrl-row">
+        <input type="password" id="wifiPass" class="netinput" autocomplete="off"
+               placeholder="оставьте пустым, чтобы не менять">
+        <button id="btnShowPass" class="btn small" type="button"
+                aria-pressed="false" title="Показать или скрыть пароль">Показать</button>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="wifiOpen"> сеть без пароля (стирает сохранённый)
+      </label>
+      <div class="row small" id="passHint"></div>
+    </div>
+
+    <div class="ctrl">
+      <label for="wifiHost">Имя устройства (mDNS)</label>
+      <input type="text" id="wifiHost" class="netinput" autocomplete="off"
+             placeholder="thermostat">
+    </div>
+
+    <div class="btnrow">
+      <button id="btnWifiSave" class="btn">Сохранить и подключиться</button>
+    </div>
+    <div class="row small" id="wifiSaveState">
+      Настройки сети сохраняются в NVS. Устройство продолжит работать
+      автономно, пока подключается.
+    </div>
+    <div class="ctrl">
+      <label>Точка доступа (аварийный вход)</label>
+      <div class="row small" id="apHelp">
+        Подключитесь к этой сети, если роутер недоступен: настройки и
+        управление реле работают и без него. Адрес: <b>http://192.168.4.1</b>,
+        пароль точки доступа: <b id="apPass">thermostat</b>.
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= СИСТЕМА ================= -->
+  <section class="card">
+    <h2>System</h2>
+    <div class="kv"><span>Wi-Fi</span><b id="wifiState">—</b></div>
+    <div class="kv"><span>IP / mDNS</span><b id="wifiNet">—</b></div>
+    <div class="kv" id="apRow" hidden><span>Резервная точка</span><b id="apInfo">—</b></div>
+    <div class="kv"><span>Uptime</span><b id="uptime">—</b></div>
+    <div class="kv"><span>Firmware</span><b id="firmware">—</b></div>
+    <div class="kv"><span>Свободная память</span><b id="heap">—</b></div>
+    <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
+  </section>
+
+  <!-- ================= СЕРВИС ================= -->
+  <section class="card danger">
+    <h2>Service</h2>
+    <div class="btnrow">
+      <button id="btnReload" class="btn">Обновить данные</button>
+      <button id="btnReboot" class="btn warn">Перезагрузить ESP</button>
+      <button id="btnFactory" class="btn bad">Заводские настройки</button>
+    </div>
+    <div class="row small">Reboot и factory reset выполняются ядром в следующем проходе цикла, а не обработчиком HTTP.</div>
+  </section>
+
+</main>
+
+<div id="toast" class="toast" hidden></div>
+
+<footer class="foot">
+  <span>Thermostat Core работает автономно: потеря Wi-Fi не влияет на управление реле.</span>
+</footer>
+
+<script src="/app.js?v=1.0.4"></script>
+</body>
+</html>

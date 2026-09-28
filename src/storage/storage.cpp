@@ -1,0 +1,448 @@
+/**
+ * storage.cpp — журнал записей с wear leveling (см. подробное описание в storage.h).
+ */
+#include "storage.h"
+#include "log.h"
+// Даёт макросы FS_start/FS_end/EEPROM_start — значения из ld-скрипта.
+// Используем FS_end, чтобы проверка диапазона NVS автоматически
+// соответствовала реальной разметке Flash.
+#include <flash_hal.h>
+
+namespace th {
+
+// --- Константы формата -----------------------------------------------------
+static const uint32_t REC_MAGIC    = 0x31434552UL;  // 'REC1'
+static const uint32_t SLOT_MAGIC   = 0x314C4C53UL;  // 'SLS1'
+static const uint32_t COMMIT_MARK  = 0xC0DEC0DEUL;
+
+// --- Коды ошибок -----------------------------------------------------------
+enum : uint32_t {
+    ERR_NONE          = 0,
+    ERR_BAD_RANGE     = 1,
+    ERR_FLASH_READ    = 2,
+    ERR_FLASH_WRITE   = 3,
+    ERR_FLASH_ERASE   = 4,
+    ERR_NO_SLOT       = 5,
+    ERR_SLOT_HEADER   = 6,
+    ERR_BAD_ARGUMENT  = 7,
+    ERR_NO_SPACE      = 8
+};
+
+// ---------------------------------------------------------------------------
+//  CRC-32/IEEE  (полином 0xEDB88320)
+//  Таблица не используется: записи пишутся редко, а размер данных мал
+//  (максимум 192 байта). Экономим 1 КБ Flash.
+// ---------------------------------------------------------------------------
+static inline uint32_t crcBegin() { return 0xFFFFFFFFUL; }
+
+static uint32_t crcFeed(uint32_t crc, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    while (len--) {
+        crc ^= *p++;
+        for (uint8_t i = 0; i < 8; i++) {
+            crc = (crc >> 1) ^ (0xEDB88320UL & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+static inline uint32_t crcEnd(uint32_t crc) { return crc ^ 0xFFFFFFFFUL; }
+
+static inline uint32_t align4(uint32_t v) { return (v + 3u) & ~3u; }
+
+uint32_t Storage::crc32(const void* data, size_t len) {
+    return crcEnd(crcFeed(crcBegin(), data, len));
+}
+
+// ---------------------------------------------------------------------------
+//  Низкий уровень: SPI Flash
+// ---------------------------------------------------------------------------
+bool Storage::flashRead(uint32_t addr, void* dst, size_t len) const {
+    return ESP.flashRead(addr, static_cast<uint8_t*>(dst), len);
+}
+
+bool Storage::flashWrite(uint32_t addr, const void* src, size_t len) {
+    if (len == 0) return true;
+    return ESP.flashWrite(addr, static_cast<const uint8_t*>(src), len);
+}
+
+bool Storage::flashEraseSlot(uint32_t slot) {
+    // ESP.flashEraseSector() принимает НОМЕР сектора, а не адрес.
+    return ESP.flashEraseSector(slotAddr(slot) / TH_NVS_SECTOR_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+//  Проверка диапазона NVS
+//
+//  ВАЖНО: ESP8266 API Flash принимает смещения ОТНОСИТЕЛЬНО 0x40200000
+//  (это следует из того, что spi_flash_erase_sector() принимает uint16_t
+//  номер сектора, а штатный EEPROM считает его как
+//  (EEPROM_start - 0x40200000) / 4096). Поэтому все проверки идут
+//  в относительных смещениях.
+// ---------------------------------------------------------------------------
+bool Storage::validateRange() const {
+    if (base_ < TH_FLASH_MAP_BASE) return false;
+
+    const uint32_t relBase   = base_ - TH_FLASH_MAP_BASE;
+    const uint32_t need      = TH_NVS_SLOT_COUNT * TH_NVS_SECTOR_SIZE;
+    const uint32_t chipSize  = ESP.getFlashChipSize();
+
+    // 1) NVS не должен начинаться раньше конца файловой системы.
+    //    FS_end берётся из ld-скрипта, поэтому при смене разметки
+    //    Flash проверка остаётся верной автоматически.
+    if (relBase < (FS_end - TH_FLASH_MAP_BASE)) return false;
+    // 2) NVS не должен перекрывать служебные секторы rfcal/wifi.
+    if (relBase + need > (TH_NVS_FORBIDDEN_FROM - TH_FLASH_MAP_BASE)) return false;
+    // 3) NVS должен помещаться в физическую микросхему.
+    if (relBase + need > chipSize) return false;
+    // 4) Номер сектора должен помещаться в uint16_t, который принимает
+    //    spi_flash_erase_sector(): (relBase + need)/4096 <= 0xFFFF.
+    if (((relBase + need) / TH_NVS_SECTOR_SIZE) > 0xFFFFu) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Проверка, что хвост слота свободен для записи
+// ---------------------------------------------------------------------------
+bool Storage::tailIsErased(uint32_t slot, uint32_t fromOffset) const {
+    if (fromOffset >= TH_NVS_SECTOR_SIZE) return false;
+
+    alignas(4) static uint8_t buf[128];
+    const uint32_t addr  = slotAddr(slot) + fromOffset;
+    uint32_t       left  = TH_NVS_SECTOR_SIZE - fromOffset;
+
+    while (left > 0) {
+        uint32_t chunk = (left > sizeof(buf)) ? (uint32_t)sizeof(buf) : left;
+        if (!flashRead(addr + (TH_NVS_SECTOR_SIZE - fromOffset - left), buf, chunk)) return false;
+        for (uint32_t i = 0; i < chunk; i++) {
+            if (buf[i] != 0xFF) return false;
+        }
+        left -= chunk;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Сканирование слота
+// ---------------------------------------------------------------------------
+bool Storage::scanSlot(uint32_t slot, SlotInfo& info) {
+    info = SlotInfo();
+
+    SlotHeader sh;
+    if (!flashRead(slotAddr(slot), &sh, sizeof(sh))) return false;
+    if (sh.magic != SLOT_MAGIC) return false;
+
+    uint32_t c = crcBegin();
+    c = crcFeed(c, &sh.magic,    4);
+    c = crcFeed(c, &sh.baseSeq,  4);
+    c = crcFeed(c, &sh.reserved, 4);
+    if (crcEnd(c) != sh.crc) return false;
+
+    info.headerValid = true;
+    info.baseSeq     = sh.baseSeq;
+    info.maxSeq      = 0;
+    info.endOffset   = STORAGE_SLOT_HDR_SIZE;
+    info.recordCount = 0;
+
+    uint32_t off = STORAGE_SLOT_HDR_SIZE;
+
+    while (off + sizeof(RecordHeader) <= TH_NVS_SECTOR_SIZE) {
+        RecordHeader rh;
+        if (!flashRead(slotAddr(slot) + off, &rh, sizeof(rh))) break;
+        if (rh.magic != REC_MAGIC) break;
+        if (rh.type == REC_INVALID || rh.type > REC_TYPE_MAX) break;
+        if (rh.commit != (COMMIT_MARK ^ rh.sequence)) break;
+        if (rh.length > STORAGE_MAX_PAYLOAD) break;
+
+        const uint32_t recSize = sizeof(RecordHeader) + align4(rh.length);
+        if (off + recSize > TH_NVS_SECTOR_SIZE) break;
+
+        // Проверка CRC по содержимому записи.
+        uint32_t cc = crcBegin();
+        cc = crcFeed(cc, &rh.type,   2);
+        cc = crcFeed(cc, &rh.length, 2);
+        if (rh.length) {
+            // payload читается блоками, чтобы не класть в стек 192 байта
+            alignas(4) uint8_t chunk[64];
+            uint32_t left = rh.length;
+            uint32_t p    = 0;
+            while (left) {
+                uint32_t take = (left > sizeof(chunk)) ? (uint32_t)sizeof(chunk) : left;
+                if (!flashRead(slotAddr(slot) + off + sizeof(RecordHeader) + p, chunk, take)) { left = 0; break; }
+                cc = crcFeed(cc, chunk, take);
+                p    += take;
+                left -= take;
+            }
+            if (left) break;
+        }
+        if (crcEnd(cc) != rh.crc) break;
+
+        // --- запись валидна ---
+        if (rh.sequence > info.maxSeq) info.maxSeq = rh.sequence;
+        info.recordCount++;
+        info.endOffset = off + recSize;
+
+        // Обновляем кэш значений, если эта запись новее уже известной.
+        if (rh.length && rh.type <= REC_TYPE_MAX) {
+            Cache& cache = cache_[rh.type];
+            if (!cache.valid || rh.sequence > cache.seq) {
+                if (!flashRead(slotAddr(slot) + off + sizeof(RecordHeader), cache.data, rh.length)) break;
+                cache.len   = rh.length;
+                cache.seq   = rh.sequence;
+                cache.valid = true;
+            }
+        }
+
+        off = info.endOffset;
+    }
+
+    info.appendable = tailIsErased(slot, info.endOffset);
+    return info.headerValid;
+}
+
+// ---------------------------------------------------------------------------
+//  Запись заголовка слота
+// ---------------------------------------------------------------------------
+bool Storage::writeSlotHeader(uint32_t slot, uint32_t baseSeq) {
+    SlotHeader sh;
+    sh.magic    = SLOT_MAGIC;
+    sh.baseSeq  = baseSeq;
+    sh.reserved = 0;
+
+    uint32_t c = crcBegin();
+    c = crcFeed(c, &sh.magic,    4);
+    c = crcFeed(c, &sh.baseSeq,  4);
+    c = crcFeed(c, &sh.reserved, 4);
+    sh.crc = crcEnd(c);
+
+    return flashWrite(slotAddr(slot), &sh, sizeof(sh));
+}
+
+// ---------------------------------------------------------------------------
+//  Добавление одной записи в активный слот
+//  Порядок: сначала payload, потом header. См. storage.h.
+// ---------------------------------------------------------------------------
+bool Storage::appendRecord(uint16_t type, const void* data, size_t len) {
+    if (active_ < 0) return false;
+
+    const uint32_t off    = slots_[active_].endOffset;
+    const uint32_t padded = align4((uint32_t)len);
+    const uint32_t recLen = sizeof(RecordHeader) + padded;
+
+    if (off + recLen > TH_NVS_SECTOR_SIZE) return false;
+
+    const uint32_t base = slotAddr(active_) + off;
+
+    // 1) payload
+    if (padded > 0) {
+        bool ok;
+        if (padded == len) {
+            ok = flashWrite(base + sizeof(RecordHeader), data, padded);
+        } else {
+            alignas(4) static uint8_t tmp[STORAGE_MAX_PAYLOAD + 4];
+            memset(tmp, 0, padded);
+            memcpy(tmp, data, len);
+            ok = flashWrite(base + sizeof(RecordHeader), tmp, padded);
+        }
+        if (!ok) { lastError_ = ERR_FLASH_WRITE; return false; }
+    }
+
+    // 2) header (содержит CRC и commit marker)
+    RecordHeader rh;
+    rh.magic    = REC_MAGIC;
+    rh.sequence = nextSeq_;
+    rh.type     = type;
+    rh.length   = (uint16_t)len;
+
+    uint32_t c = crcBegin();
+    c = crcFeed(c, &rh.type,   2);
+    c = crcFeed(c, &rh.length, 2);
+    c = crcFeed(c, data, len);
+    rh.crc    = crcEnd(c);
+    rh.commit = COMMIT_MARK ^ rh.sequence;
+
+    if (!flashWrite(base, &rh, sizeof(rh))) { lastError_ = ERR_FLASH_WRITE; return false; }
+
+    // 3) обновляем состояние только после успешной записи в Flash
+    slots_[active_].endOffset = off + recLen;
+    slots_[active_].recordCount++;
+    if (nextSeq_ > slots_[active_].maxSeq) slots_[active_].maxSeq = nextSeq_;
+
+    if (type <= REC_TYPE_MAX) {
+        Cache& cache = cache_[type];
+        if (len <= STORAGE_MAX_PAYLOAD) {
+            memcpy(cache.data, data, len);
+            cache.len   = (uint16_t)len;
+            cache.seq   = nextSeq_;
+            cache.valid = true;
+        }
+    }
+
+    nextSeq_++;
+    statWrites_++;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Переход на следующий слот
+// ---------------------------------------------------------------------------
+bool Storage::rotate(uint16_t skipType) {
+    // --- 1) выбор жертвы -------------------------------------------------
+    // Приоритет: невалидный (пустой) слот, иначе слот с минимальной sequence.
+    // Активный слот никогда не трогаем: он единственный гарантированно целый.
+    int16_t  victim   = -1;
+    uint32_t bestSeq  = 0xFFFFFFFFUL;
+    for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
+        if (static_cast<int16_t>(i) == active_) continue;
+        if (!slots_[i].headerValid) { victim = (int16_t)i; bestSeq = 0; break; }
+        if (slots_[i].maxSeq < bestSeq) { bestSeq = slots_[i].maxSeq; victim = (int16_t)i; }
+    }
+    if (victim < 0) { lastError_ = ERR_NO_SLOT; return false; }
+
+    const int16_t  prevActive  = active_;
+    const uint32_t prevNextSeq = nextSeq_;
+
+    // --- 2) стирание (единственный эрэйз за ~десятки записей) ------------
+    if (!flashEraseSlot((uint32_t)victim)) { lastError_ = ERR_FLASH_ERASE; return false; }
+    statErases_++;
+    statRotations_++;
+
+    slots_[victim].headerValid = false;
+    slots_[victim].appendable  = true;
+    slots_[victim].baseSeq     = nextSeq_;
+    slots_[victim].maxSeq      = 0;
+    slots_[victim].endOffset   = STORAGE_SLOT_HDR_SIZE;
+    slots_[victim].recordCount = 0;
+    active_ = victim;
+
+    // --- 3) перенос последних значений всех типов ------------------------
+    // Новый слот становится самодостаточным, поэтому в будущем его
+    // можно стереть в любой момент.
+    for (uint16_t t = REC_SETTINGS; t <= REC_TYPE_MAX; t++) {
+        if (t == skipType) continue;
+        if (!cache_[t].valid) continue;
+        if (!appendRecord(t, cache_[t].data, cache_[t].len)) {
+            active_   = prevActive;
+            nextSeq_  = prevNextSeq;
+            lastError_ = ERR_NO_SPACE;
+            return false;
+        }
+    }
+
+    // --- 4) SlotHeader пишется ПОСЛЕДНИМ ---------------------------------
+    // Пока он не записан, слот невалиден и при загрузке будет проигнорирован.
+    // Это и есть защита от потери данных при обрыве питания в момент переноса.
+    if (!writeSlotHeader((uint32_t)victim, slots_[victim].baseSeq)) {
+        active_    = prevActive;
+        nextSeq_   = prevNextSeq;
+        lastError_ = ERR_SLOT_HEADER;
+        return false;
+    }
+    slots_[victim].headerValid = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Публичный API
+// ---------------------------------------------------------------------------
+bool Storage::begin() {
+    ready_ = false;
+    base_  = TH_NVS_BASE_ADDR;
+    nextSeq_ = 1;
+    active_ = -1;
+    statWrites_ = statErases_ = statRotations_ = 0;
+    lastError_  = ERR_NONE;
+
+    memset(cache_, 0, sizeof(cache_));
+
+    if (!validateRange()) {
+        logPrint(tlog::LVL_ERROR,
+                 "NVS: invalid range base=0x%08X (rel=0x%06X) slots=%u chip=%u FS_end=0x%08X",
+                 (unsigned)base_, (unsigned)(base_ - TH_FLASH_MAP_BASE),
+                 (unsigned)TH_NVS_SLOT_COUNT, (unsigned)ESP.getFlashChipSize(),
+                 (unsigned)FS_end);
+        lastError_ = ERR_BAD_RANGE;
+        return false;
+    }
+
+    uint32_t globalMax = 0;
+    for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
+        scanSlot(i, slots_[i]);
+        if (slots_[i].headerValid && slots_[i].maxSeq > globalMax) {
+            globalMax = slots_[i].maxSeq;
+            active_   = (int16_t)i;
+        }
+    }
+    // Кэш уже заполнен внутри scanSlot: значения сравниваются по глобальной
+    // sequence, поэтому порядок обхода слотов не влияет на результат —
+    // побеждает всегда запись с максимальной sequence.
+
+    nextSeq_ = globalMax + 1;
+
+    ready_ = true;
+    logPrint(tlog::LVL_INFO,
+             "NVS: base=0x%08X (rel=0x%06X) slots=%u sector=%u active=%d nextSeq=%u erases=%u",
+             (unsigned)base_, (unsigned)(base_ - TH_FLASH_MAP_BASE),
+             (unsigned)TH_NVS_SLOT_COUNT,
+             (unsigned)((base_ - TH_FLASH_MAP_BASE) / TH_NVS_SECTOR_SIZE),
+             (int)active_, (unsigned)nextSeq_, (unsigned)statErases_);
+    return true;
+}
+
+bool Storage::read(uint16_t type, void* out, size_t len) {
+    if (!ready_ || type == REC_INVALID || type > REC_TYPE_MAX || !out) return false;
+    const Cache& c = cache_[type];
+    if (!c.valid) return false;
+    if (c.len != len) return false;   // структура изменилась — данные непригодны
+    memcpy(out, c.data, len);
+    return true;
+}
+
+bool Storage::write(uint16_t type, const void* data, size_t len) {
+    if (!ready_ || !data) { lastError_ = ERR_BAD_ARGUMENT; return false; }
+    if (type == REC_INVALID || type > REC_TYPE_MAX) { lastError_ = ERR_BAD_ARGUMENT; return false; }
+    if (len == 0 || len > STORAGE_MAX_PAYLOAD) { lastError_ = ERR_BAD_ARGUMENT; return false; }
+
+    const uint32_t recSize = sizeof(RecordHeader) + align4((uint32_t)len);
+
+    bool needRotate = false;
+    if (active_ < 0 || !slots_[active_].headerValid) {
+        needRotate = true;                                   // нет валидного слота
+    } else if (!slots_[active_].appendable) {
+        needRotate = true;                                   // хвост занят мусором
+    } else if (slots_[active_].endOffset + recSize > TH_NVS_SECTOR_SIZE) {
+        needRotate = true;                                   // слот заполнен
+    }
+
+    if (needRotate) {
+        if (!rotate(type)) return false;
+    }
+
+    return appendRecord(type, data, len);
+}
+
+bool Storage::eraseAll() {
+    if (!ready_) return false;
+
+    for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
+        if (!flashEraseSlot(i)) { lastError_ = ERR_FLASH_ERASE; return false; }
+        statErases_++;
+    }
+
+    memset(cache_, 0, sizeof(cache_));
+    memset(slots_, 0, sizeof(slots_));
+    active_   = -1;
+    nextSeq_  = 1;
+    lastError_ = ERR_NONE;
+
+    // Создаём чистый слот 0, чтобы устройство стартовало из известного состояния.
+    if (!rotate(REC_INVALID)) return false;
+    return true;
+}
+
+Storage& storage() {
+    static Storage instance;
+    return instance;
+}
+
+} // namespace th

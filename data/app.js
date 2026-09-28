@@ -1,0 +1,758 @@
+﻿/* app.js — логика Web UI термостата.
+ *
+ * ВАЖНО: этот файл НИКАК не влияет на Thermostat Core.
+ * Он только читает /api/* и шлёт настройки через PUT /api/settings.
+ * Управление реле выполняется исключительно прошивкой.
+ *
+ * Связь с устройством: WebSocket (живые данные раз в секунду).
+ * При обрыве WebSocket — автоматическое переподключение с backoff.
+ * Только если WebSocket недоступен — редкий опрос /api/status раз в 5 с.
+ */
+'use strict';
+
+// ---------------------------------------------------------------- утилиты
+const $ = (id) => document.getElementById(id);
+
+function fmtDur(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function fmtMin(sec) {
+  if (!sec) return '—';
+  if (sec < 60) return `${sec} s`;
+  return `${Math.round(sec / 60)} min`;
+}
+
+function fmtUptime(sec) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d) return `${d} d ${h} h ${m} m`;
+  if (h) return `${h} h ${m} m`;
+  return `${m} m ${Math.floor(sec % 60)} s`;
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 3500);
+}
+
+async function getJSON(url) {
+  const r = await fetch(url, { cache: 'no-store' });
+  if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
+  return r.json();
+}
+
+async function putJSON(url, body) {
+  const r = await fetch(url, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    cache: 'no-store',
+  });
+  if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
+  return r.json();
+}
+
+async function post(url) {
+  const r = await fetch(url, { method: 'POST', cache: 'no-store' });
+  if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
+  return r.json();
+}
+
+// ---------------------------------------------------------------- состояние
+const state = {
+  graph: [],        // [uptimeSec, raw*100, filt*100, setp*100, relay, mode]
+  graphInterval: 300,
+  last: null,       // последний снимок статуса
+  cyc: { heating: 0, cooling: 0, weights: '—' },
+  netChannels: {},        // ssid -> канал (нужен для синхронизации AP/STA)
+  ws: null,
+  wsRetry: 1000,
+  pollTimer: null,
+  settingsDirtyLocal: false,
+};
+
+// ================================================================ РЕНДЕР
+function renderStatus(s) {
+  state.last = s;
+
+  // --- режим ---
+  const badge = $('modeBadge');
+  badge.textContent = s.mode;
+  badge.className = 'badge ' + (
+    s.mode === 'NORMAL' ? 'normal'
+      : s.mode === 'SENSOR BACKUP' ? 'backup'
+        : s.mode === 'SAFE MODE' ? 'safe' : 'boot');
+
+  // --- температура ---
+  $('curTemp').innerHTML = (s.temperatureValid ? s.temperature.toFixed(2) : '--.--')
+    + '<span class="unit">°C</span>';
+  $('curTempSub').textContent =
+    `filtered: ${s.filteredTemperature.toFixed(2)} °C · hysteresis ${s.hysteresis.toFixed(2)} °C · k ${s.k.toFixed(2)}`;
+
+  // --- реле ---
+  const rs = $('relayState');
+  rs.textContent = s.relay ? 'ON' : 'OFF';
+  rs.className = 'relay-state' + (s.relay ? ' on' : '');
+  $('cardHero').querySelector('.hero-relay').classList.toggle('on', s.relay);
+  $('cycleText').textContent = 'cycle ' + (s.currentCycle || '00:00:00');
+  $('curCycle').textContent = s.currentCycle || '--';
+
+  // --- датчики ---
+  const sen = s.sensors || {};
+  paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0);
+  paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1);
+
+  if (s.recoverySamples !== undefined && s.recoverySamples > 0 && s.recoverySamples < 5) {
+    $('recoveryLine').hidden = false;
+    $('recoverySamples').textContent = s.recoverySamples;
+  } else if (s.recoverySamples >= 5 && (s.sensor0 || s.sensor1)) {
+    $('recoveryLine').hidden = false;
+    $('recoverySamples').textContent = s.recoverySamples;
+  } else {
+    $('recoveryLine').hidden = true;
+  }
+
+  // --- настройки (обновляем только если пользователь не печатает) ---
+  if (!state.settingsDirtyLocal) {
+    setInput('setpoint', s.setpoint);
+    setInput('hysteresis', s.hysteresis);
+    setInput('k', s.k);
+    $('autoMode').checked = !!s.autoMode;
+  }
+
+  // --- циклы ---
+  $('lastHeating').textContent = s.lastHeating ? `${s.lastHeating} (${fmtMin(s.lastHeatingSeconds)})` : '—';
+  $('lastCooling').textContent = s.lastCooling ? `${s.lastCooling} (${fmtMin(s.lastCoolingSeconds)})` : '—';
+
+  // --- резервный режим ---
+  const b = s.backup || {};
+  const backupOn = s.mode === 'SENSOR BACKUP' || s.mode === 'SAFE MODE';
+  $('backupCard').hidden = !backupOn;
+  if (backupOn) {
+    $('backupPhase').textContent = b.phase || '—';
+    $('backupElapsed').textContent = 'прошло ' + (b.phaseElapsed || '00:00:00');
+    $('backupRemaining').textContent = b.phaseRemaining || '—';
+    $('backupDuration').textContent = 'из ' + (b.phaseDuration || '00:00:00');
+    $('backupCycles').textContent =
+      `Оценка нагрева: ${b.estimatedHeating || '—'} · оценка остывания: ${b.estimatedCooling || '—'}` +
+      ` · доступных циклов: ${state.cyc.heating} нагрев / ${state.cyc.cooling} остывание` +
+      ` · веса ${state.cyc.weights}`;
+  }
+
+  // --- прерванный цикл ---
+  if (s.interruptedCycleSeconds > 0) {
+    $('interrupted').hidden = false;
+    $('interrupted').textContent =
+      `Предыдущая сессия закончилась незавершённым циклом (${fmtDur(s.interruptedCycleSeconds)}). ` +
+      `В историю он не записан — только завершённые циклы попадают в статистику.`;
+  } else {
+    $('interrupted').hidden = true;
+  }
+
+  // --- система ---
+  const sy = s.system || {};
+  const wf = s.wifi || {};
+  $('firmware').textContent = sy.firmware || '—';
+  $('uptime').textContent = fmtUptime(sy.uptimeSeconds || 0);
+  $('heap').textContent = sy.freeHeap ? `${(sy.freeHeap / 1024).toFixed(1)} KB` : '—';
+  $('nvsInfo').textContent = sy.nvsHealthy
+    ? `${sy.nvsWrites} записей / ${sy.nvsErases} стираний`
+    : 'NVS недоступна';
+
+  $('wifiState').textContent = wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено';
+  $('wifiNet').textContent = wf.connected ? `${wf.ip || '—'} · http://${wf.mdns}.local` : '—';
+
+  // Резервная точка доступа: аварийный вход, если роутер недоступен.
+  const apRow = $('apRow');
+  if (wf.apActive) {
+    apRow.hidden = false;
+    $('apInfo').textContent = `${wf.apSsid} → ${wf.apIp}`;
+  } else {
+    apRow.hidden = true;
+  }
+
+  // Живой статус подключения в карточке сети: пользователь должен в любой
+  // момент видеть, подключён термостат или нет, а не только сразу после
+  // нажатия «Сохранить».
+  const ns = $('netStatus');
+  const nsText = $('netStatusText');
+  if (wf.connected) {
+    ns.dataset.state = 'ok';
+    nsText.textContent = `подключено к «${wf.ssid}», IP ${wf.ip}` +
+                         (wf.apActive ? ' (точка доступа также доступна)' : '');
+  } else if (wf.ssid) {
+    ns.dataset.state = 'bad';
+    nsText.textContent = wf.wlStatus && wf.wlStatus !== 'IDLE' && wf.wlStatus !== 'подключено'
+      ? `не подключено к «${wf.ssid}»: ${wf.wlStatus}` +
+        (wf.fails ? `, попыток: ${wf.fails}` : '') +
+        (wf.apActive ? ' · настройка доступна через точку доступа' : '')
+      : `не подключено к «${wf.ssid}»` +
+        (wf.apActive ? ' · настройка доступна через точку доступа' : '');
+  } else {
+    ns.dataset.state = 'warn';
+    nsText.textContent = 'сеть не настроена';
+  }
+  $('apHelp').hidden = !wf.apActive;
+  $('graphHint').textContent = `${(state.graphInterval * state.graph.length / 3600).toFixed(0) || 24} h`;
+
+  drawChart();
+}
+
+function paintSensor(idx, online, valid, raw, rom, fails) {
+  const box = $(`sensor${idx}Box`);
+  const t = $(`sensor${idx}Temp`);
+  const p = $(`sensor${idx}State`);
+
+  box.classList.toggle('lost', !online);
+  t.textContent = (valid ? Number(raw).toFixed(2) : '--.--') + ' °C';
+  $(`sensor${idx}Rom`).textContent = rom || '—';
+
+  if (!rom)       { p.textContent = 'нет адреса'; p.className = 'pill'; }
+  else if (online && valid) { p.textContent = 'OK'; p.className = 'pill ok'; }
+  else if (online) { p.textContent = 'нет данных'; p.className = 'pill'; }
+  else { p.textContent = `ошибка (${fails || 0})`; p.className = 'pill lost'; }
+}
+
+// ================================================================ ГРАФИК
+function drawChart() {
+  const cv = $('chart');
+  if (!cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth;
+  const h = cv.clientHeight;
+  if (cv.width !== w * dpr || cv.height !== h * dpr) {
+    cv.width = w * dpr; cv.height = h * dpr;
+  }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const css = getComputedStyle(document.documentElement);
+  const C = (n) => css.getPropertyValue(n).trim();
+  const padL = 38, padR = 34, padT = 12, padB = 18;
+  const iw = w - padL - padR, ih = h - padT - padB;
+
+  const pts = state.graph.slice();
+  // Живая точка справа
+  if (state.last) {
+    const now = state.last.system ? state.last.system.uptimeSeconds : 0;
+    pts.push([now, state.last.temperature * 100, state.last.filteredTemperature * 100,
+              state.last.setpoint * 100, state.last.relay ? 1 : 0, 1]);
+  }
+  if (pts.length < 2) {
+    g.fillStyle = C('--fg-dim'); g.font = '12px system-ui'; g.textAlign = 'center';
+    g.fillText('накопление данных…', w / 2, h / 2);
+    return;
+  }
+
+  // --- шкалы ---
+  let tmin = Infinity, tmax = -Infinity;
+  for (const p of pts) {
+    if (p[1] > -1000) { tmin = Math.min(tmin, p[1]); tmax = Math.max(tmax, p[1]); }
+    if (p[2] > -1000) { tmin = Math.min(tmin, p[2]); tmax = Math.max(tmax, p[2]); }
+    tmin = Math.min(tmin, p[3]); tmax = Math.max(tmax, p[3]);
+  }
+  if (!isFinite(tmin) || !isFinite(tmax)) return;
+  if (tmax - tmin < 1) { tmax += 0.5; tmin -= 0.5; }
+  const pad = (tmax - tmin) * 0.12;
+  tmin -= pad; tmax += pad;
+
+  const t0 = pts[0][0], t1 = pts[pts.length - 1][0];
+  const span = Math.max(1, t1 - t0);
+  const X = (t) => padL + ((t - t0) / span) * iw;
+  const Y = (v) => padT + ih - ((v - tmin) / (tmax - tmin)) * ih;
+
+  // --- сетка и подписи оси Y ---
+  g.strokeStyle = C('--line'); g.lineWidth = 1;
+  g.fillStyle = C('--fg-dim'); g.font = '10px system-ui'; g.textAlign = 'right'; g.textBaseline = 'middle';
+  for (let i = 0; i <= 4; i++) {
+    const v = tmin + (tmax - tmin) * i / 4;
+    const y = Y(v);
+    g.beginPath(); g.moveTo(padL, y); g.lineTo(w - padR, y); g.stroke();
+    g.fillText(v.toFixed(1), padL - 5, y);
+  }
+  g.textAlign = 'center'; g.textBaseline = 'top';
+  g.fillText(hoursLabel(t0, span), padL, h - padB + 4);
+  g.fillText(hoursLabel(t1, span), w - padR, h - padB + 4);
+
+  // --- полосы реле (фоном) ---
+  g.fillStyle = C('--bad');
+  g.globalAlpha = 0.16;
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i][4]) {
+      const x0 = X(pts[i - 1][0]), x1 = X(pts[i][0]);
+      g.fillRect(x0, padT, Math.max(1, x1 - x0), ih);
+    }
+  }
+  g.globalAlpha = 1;
+
+  const line = (idx, color, width) => {
+    g.strokeStyle = color; g.lineWidth = width; g.lineJoin = 'round';
+    g.beginPath();
+    let started = false;
+    for (const p of pts) {
+      if (p[idx] <= -1000) { started = false; continue; }
+      const x = X(p[0]), y = Y(p[idx]);
+      if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
+    }
+    g.stroke();
+  };
+
+  line(3, C('--setp'), 1.5);          // setpoint
+  line(1, C('--raw'), 1.5);           // сырая температура
+  line(2, C('--filt'), 2.2);          // filtered
+
+  // --- маркер последней точки ---
+  const last = pts[pts.length - 1];
+  g.fillStyle = last[4] ? C('--bad') : C('--filt');
+  g.beginPath(); g.arc(X(last[0]), Y(last[2]), 3.2, 0, Math.PI * 2); g.fill();
+}
+
+function hoursLabel(t, span) {
+  const hoursAgo = Math.round((span - 0) / 3600);
+  if (hoursAgo <= 0) return 'сейчас';
+  if (hoursAgo < 24) return `-${hoursAgo} ч`;
+  return `-${Math.round(hoursAgo / 24)} дн`;
+}
+
+async function loadGraph() {
+  try {
+    const g = await getJSON('/api/graph');
+    state.graphInterval = g.intervalSec || 300;
+    state.graph = g.points || [];
+    drawChart();
+  } catch (e) { /* график не критичен */ }
+}
+
+async function loadHistory() {
+  try {
+    const h = await getJSON('/api/history');
+    fillList('heatingList', h.heating || []);
+    fillList('coolingList', h.cooling || []);
+    state.cyc.heating = h.counts ? h.counts.heating : 0;
+    state.cyc.cooling = h.counts ? h.counts.cooling : 0;
+    state.cyc.weights = h.weights ? `[${h.weights.join(', ')}]` : '—';
+    if (state.last) renderStatus(state.last);
+  } catch (e) { /* не критично */ }
+}
+
+function fillList(id, arr) {
+  const ol = $(id);
+  if (!arr.length) { ol.innerHTML = '<li class="empty">нет данных</li>'; return; }
+  ol.innerHTML = arr.map((c) => `<li>${c.duration} <span class="small">(${c.seconds} s)</span></li>`).join('');
+}
+
+// ================================================================ НАСТРОЙКИ
+function setInput(name, value) {
+  const r = $(name), n = $(`${name}Num`);
+  if (r && document.activeElement !== r) r.value = value;
+  if (n && document.activeElement !== n) n.value = Number(value).toFixed(2);
+}
+
+let saveTimer = null;
+function scheduleSave() {
+  state.settingsDirtyLocal = true;
+  $('saveState').textContent = 'Изменение ожидает сохранения…';
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(doSave, 500);   // клиентский debounce 0.5 с
+}
+
+async function doSave() {
+  const body = {
+    setpoint: parseFloat($('setpoint').value),
+    hysteresis: parseFloat($('hysteresis').value),
+    k: parseFloat($('k').value),
+    autoMode: $('autoMode').checked,
+  };
+  try {
+    const res = await putJSON('/api/settings', body);
+    state.settingsDirtyLocal = false;
+    $('saveState').textContent =
+      `Сохранено. Запись во Flash произойдёт через 5 с после последнего изменения (сейчас: ${res.settings.setpoint} / ${res.settings.hysteresis} / ${res.settings.k}).`;
+  } catch (e) {
+    $('saveState').textContent = 'Ошибка сохранения: ' + e.message;
+  }
+}
+
+function bindSettings() {
+  for (const name of ['setpoint', 'hysteresis', 'k']) {
+    const r = $(name), n = $(`${name}Num`);
+    const onChange = (v) => {
+      const clamped = Math.min(parseFloat(r.max), Math.max(parseFloat(r.min), v));
+      if (!isNaN(clamped)) { r.value = clamped; n.value = clamped.toFixed(2); scheduleSave(); }
+    };
+    r.addEventListener('input', () => { n.value = parseFloat(r.value).toFixed(2); scheduleSave(); });
+    n.addEventListener('input', () => {
+      const v = parseFloat(n.value);
+      if (!isNaN(v)) { r.value = v; scheduleSave(); }
+    });
+    r.addEventListener('change', () => onChange(parseFloat(r.value)));
+    n.addEventListener('change', () => onChange(parseFloat(n.value)));
+  }
+  $('autoMode').addEventListener('change', scheduleSave);
+
+  $('btnReload').addEventListener('click', async () => {
+    await refreshAll();
+    toast('Данные обновлены');
+  });
+
+  $('btnReboot').addEventListener('click', async () => {
+    if (!confirm('Перезагрузить ESP?')) return;
+    try { await post('/api/reboot'); toast('Перезагрузка…'); } catch (e) { toast('Ошибка: ' + e.message); }
+  });
+
+  $('btnFactory').addEventListener('click', async () => {
+    if (!confirm('Сбросить ВСЕ настройки, адреса датчиков и историю циклов?')) return;
+    if (!confirm('Точно? Действие необратимо.')) return;
+    try { await post('/api/factory-reset'); toast('Сброс выполнен, ожидается перезагрузка…'); }
+    catch (e) { toast('Ошибка: ' + e.message); }
+  });
+}
+
+async function loadSettings() {
+  try {
+    const s = await getJSON('/api/settings');
+    state.settingsDirtyLocal = false;
+    setInput('setpoint', s.setpoint);
+    setInput('hysteresis', s.hysteresis);
+    setInput('k', s.k);
+    $('autoMode').checked = !!s.autoMode;
+    if (s.limits) {
+      $('setpointHint').textContent = `${s.limits.setpointMin} … ${s.limits.setpointMax} °C`;
+      $('hysteresisHint').textContent = `${s.limits.hysteresisMin} … ${s.limits.hysteresisMax} °C`;
+      $('kHint').textContent = `${s.limits.kMin.toFixed(2)} … ${s.limits.kMax.toFixed(2)}`;
+    }
+  } catch (e) { /* не критично */ }
+}
+
+// ================================================================ WEBSOCKET
+function setLink(stateName) {
+  const d = $('linkDot'), t = $('connText');
+  if (stateName === 'ws') { d.className = 'dot on'; t.textContent = 'live'; }
+  else if (stateName === 'poll') { d.className = 'dot hb'; t.textContent = 'polling'; }
+  else { d.className = 'dot'; t.textContent = 'offline'; }
+}
+
+function connectWS() {
+  let ws;
+  try {
+    ws = new WebSocket(`ws://${location.hostname}:81/`);
+  } catch (e) {
+    setLink('offline');
+    scheduleReconnect();
+    return;
+  }
+  state.ws = ws;
+
+  ws.onopen = () => {
+    state.wsRetry = 1000;
+    setLink('ws');
+    stopPolling();
+    refreshAll();
+  };
+
+  ws.onmessage = (ev) => {
+    let d;
+    try { d = JSON.parse(ev.data); } catch (e) { return; }
+    applyLive(d);
+  };
+
+  ws.onclose = () => { setLink('offline'); scheduleReconnect(); };
+  ws.onerror = () => { try { ws.close(); } catch (e) { /* ignore */ } };
+}
+
+function scheduleReconnect() {
+  // backoff 1с → 2с → 4с … максимум 10с
+  setTimeout(connectWS, state.wsRetry);
+  state.wsRetry = Math.min(state.wsRetry * 2, 10000);
+}
+
+function applyLive(d) {
+  // Живые данные приходят компактными ключами (см. buildWsMessage в web.cpp).
+  const last = state.last;
+  const merged = {
+    ...(last || {}),
+    mode: d.m,
+    temperature: d.t,
+    temperatureValid: d.s0 || d.s1,
+    filteredTemperature: d.tf,
+    setpoint: d.sp,
+    hysteresis: d.hy,
+    k: d.k,
+    relay: d.r,
+    autoMode: d.am,
+    currentCycleSeconds: d.cs,
+    currentCycle: fmtDur(d.cs),
+    recoverySamples: d.rs,
+    recoveryInProgress: !!d.rc,
+    backup: {
+      ...((last && last.backup) || {}),
+      phase: d.ph === 'H' ? 'HEATING' : 'COOLING',
+      phaseDuration: fmtDur(d.pd),
+      phaseElapsed: fmtDur(d.pe),
+      phaseRemaining: fmtDur(d.pr),
+    },
+    system: last ? last.system : undefined,
+    wifi: last ? last.wifi : undefined,
+    sensors: last ? last.sensors : undefined,
+    interruptedCycleSeconds: last ? last.interruptedCycleSeconds : 0,
+  };
+
+  // Показания датчиков обновляем, когда их нет в полном снимке.
+  if (merged.sensors) {
+    merged.sensors.valid0 = !!d.s0;
+    merged.sensors.valid1 = !!d.s1;
+  }
+  renderStatus(merged);
+}
+
+// ================================================================ РЕЗЕРВНЫЙ ОПРОС
+function startPolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(() => {
+    getJSON('/api/status').then(renderStatus).catch(() => {});
+  }, 5000);
+}
+function stopPolling() {
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+}
+
+async function refreshAll() {
+  try {
+    const [s, g] = await Promise.all([getJSON('/api/status'), getJSON('/api/graph')]);
+    state.graphInterval = g.intervalSec || 300;
+    state.graph = g.points || [];
+    renderStatus(s);
+    loadHistory();
+  } catch (e) {
+    setLink('offline');
+  }
+}
+
+// ================================================================ СЕТЬ
+// После сохранения настроек Wi-Fi устройство может подключаться до 30 с.
+// Пользователь должен видеть ход дела, иначе кажется, что кнопка не сработала.
+let wifiPollTimer = null;
+
+function stopWifiPoll() {
+  if (wifiPollTimer) { clearInterval(wifiPollTimer); wifiPollTimer = null; }
+}
+
+function startWifiPoll() {
+  stopWifiPoll();
+  let waited = 0;
+  const box = $('wifiSaveState');
+  wifiPollTimer = setInterval(async () => {
+    waited += 2000;
+    try {
+      const w = await getJSON('/api/wifi');
+      if (w.connected) {
+        stopWifiPoll();
+        box.innerHTML = '<b class="ok">Подключено.</b> IP: ' + w.ip +
+          '. Откройте <b>http://' + w.mdns + '.local</b> или <b>http://' + w.ip + '</b>.' +
+          (w.apActive ? ' Точка доступа ' + w.apSsid + ' остаётся доступна.' : '');
+        toast('Устройство подключилось к сети');
+        // Перечитываем форму: там теперь реальный SSID.
+        loadWifiForm();
+        return;
+      }
+      box.textContent = `Подключение к «${w.ssid}»… ${Math.round(waited / 1000)} с ` +
+                        `(${(w.state || '').toLowerCase()})`;
+      if (w.fails > 0 && w.wlStatus && w.wlStatus !== 'IDLE' && w.wlStatus !== 'скан завершён') {
+        box.textContent += ` — последняя ошибка: ${w.wlStatus} (попыток: ${w.fails})`;
+      }
+    } catch (e) {
+      // Устройство пересоздаёт сетевой стек при смене режима, и на пару
+      // секунд пропадает. Это НЕ признак неудачи: если сеть уже включена,
+      // страница просто недоступна по адресу точки доступа.
+      if (waited > 20000) {
+        stopWifiPoll();
+        box.innerHTML = 'Устройство перестало отвечать по адресу точки доступа. ' +
+          'Скорее всего, оно уже подключилось к роутеру: ' +
+          'подключитесь к домашней сети и откройте <b>http://thermostat.local</b> ' +
+          'или найдите IP в списке клиентов роутера. ' +
+          'Если не помогло — вернитесь к точке доступа <b>Thermostat-…</b> и повторите.';
+      }
+    }
+  }, 2000);
+}
+
+async function scanWifi() {
+  const box = $('scanState');
+  box.textContent = 'Сканирование…';
+  let lastErr = '';
+  // Опрос: скан на ESP асинхронный, поэтому ответ может прийти не сразу.
+  // Во время сканирования точка доступа почти не отвечает (чип перебирает
+  // каналы), поэтому потерянные опросы — норма, а не ошибка: продолжаем.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const r = await getJSON('/api/wifi/scan');
+      if (!r.scanning) {
+        fillNetworks(r.networks || []);
+        box.textContent = r.error
+          ? 'Сеть не найдена: ' + r.error + ' (укажите имя вручную)'
+          : 'Найдено: ' + (r.networks || []).length;
+        return;
+      }
+      lastErr = '';
+      box.textContent = 'Сканирование…';
+    } catch (e) {
+      lastErr = e.message;
+      box.textContent = 'Сканирование… (ожидание, сеть временно недоступна)';
+    }
+    await new Promise((res) => setTimeout(res, 1500));
+  }
+  box.textContent = 'Сканирование не завершилось' + (lastErr ? ': ' + lastErr : '')
+                + ' — укажите имя сети вручную';
+}
+
+function fillNetworks(list) {
+  const box = $('ssidList');
+  // Сеть может иметь одинаковое имя на разных каналах — оставляем
+  // только лучшую по сигналу.
+  const best = new Map();
+  for (const n of list) {
+    const prev = best.get(n.ssid);
+    if (!prev || n.rssi > prev.rssi) best.set(n.ssid, n);
+  }
+  const items = [...best.values()].sort((a, b) => b.rssi - a.rssi);
+
+  // datalist: значение в поле остаётся тем, что ввёл пользователь,
+  // а подсказки показывают найденные сети с уровнем сигнала.
+  box.innerHTML = items.map((n) => {
+    const lock = n.secure ? '🔒' : '';
+    const bars = n.rssi > -60 ? '▂▄▆' : (n.rssi > -75 ? '▂▄' : '▂');
+    return `<option value="${n.ssid}">${lock} ${bars} ${n.rssi} dBm, канал ${n.channel}</option>`;
+  }).join('');
+
+  // Запоминаем канал каждой сети: его нужно передать при сохранении,
+  // чтобы ESP8266 держал точку доступа и STA на одном канале.
+  state.netChannels = {};
+  for (const n of items) state.netChannels[n.ssid] = n.channel;
+
+  $('scanState').textContent = items.length
+    ? `Найдено сетей: ${items.length}. Имя можно ввести и вручную.`
+    : 'Сети не найдены (точка доступа может мешать скану). Введите имя сети вручную.';
+}
+
+async function saveWifi() {
+  const ssid = $('ssid').value.trim();
+  const pass = $('wifiPass').value;
+  const host = $('wifiHost').value.trim() || 'thermostat';
+  const st = $('wifiSaveState');
+  if (!ssid) {
+    st.textContent = 'Укажите имя сети (SSID). Если сеть открытая, нажмите «Сохранить» с пустым паролем.';
+    return;
+  }
+  // Канал выбранной сети: ESP8266 не может держать точку доступа и
+  // подключение к роутеру на разных каналах — при расхождении связь рвётся.
+  const body = { ssid, hostname: host };
+  if (state.netChannels && state.netChannels[ssid]) {
+    body.staChannel = state.netChannels[ssid];
+  }
+  // Ключ password шлём ТОЛЬКО если поле непустое или это явно открытая сеть.
+  // Иначе устройство сохранит прежний пароль: показывать его в форме нельзя,
+  // и пустая строка затирала бы рабочий пароль (устройство переставало
+  // подключаться после сохранения без ввода пароля).
+  if (pass) {
+    body.password = pass;
+  } else if ($('wifiOpen').checked) {
+    body.password = '';
+  }
+  st.textContent = 'Сохранение…';
+  try {
+    await putJSON('/api/settings', body);
+    // Разделяем «сохранено» и «подключено»: это разные события, и раньше
+    // пользователь не мог понять, какое из них произошло.
+    st.innerHTML = '<b>Сохранено.</b> Подключение к сети… ' +
+                   'Состояние — в строке статуса выше.';
+    toast('Настройки сети сохранены, подключаемся…');
+    startWifiPoll();
+  } catch (e) {
+    st.textContent = 'Ошибка сохранения: ' + e.message;
+  }
+}
+
+async function loadWifiForm() {
+  try {
+    const w = await getJSON('/api/wifi');
+    if (w.ssid) $('ssid').value = w.ssid;
+    $('wifiHost').value = w.mdns || 'thermostat';
+    // Показываем, сохранён ли пароль, и подсказываем, что пустое поле
+    // означает «оставить прежний», а не «стереть».
+    $('passHint').textContent = w.hasPassword
+      ? 'Пароль сохранён. Оставьте поле пустым, чтобы не менять его.'
+      : 'Пароль не задан. Введите его или отметьте «сеть без пароля».';
+  } catch (e) { /* не критично */ }
+}
+
+// ================================================================ ПАРОЛЬ
+// Кнопка «Показать» переключает видимость символов. Без неё ввод пароля
+// на телефоне приходится проверять вслепую, а опечатка даёт лишь
+// «ошибка входа» спустя десятки секунд.
+// Возвращаем фокус в поле: на мобильных смена типа input сбрасывает
+// клавиатуру, и продолжать ввод без неё невозможно.
+function togglePassVisibility() {
+  const inp = $('wifiPass');
+  const btn = $('btnShowPass');
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  btn.textContent = show ? 'Скрыть' : 'Показать';
+  btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+  inp.focus();
+  try {
+    const n = inp.value.length;
+    inp.setSelectionRange(n, n);   // курсор в конец, а не в начало
+  } catch (e) { /* не все браузеры поддерживают для password */ }
+}
+
+// ================================================================ СТАРТ
+function init() {
+  bindSettings();
+  loadSettings();
+  refreshAll();
+
+  $('btnScan').addEventListener('click', scanWifi);
+  $('btnWifiSave').addEventListener('click', saveWifi);
+  $('btnShowPass').addEventListener('click', togglePassVisibility);
+  loadWifiForm();
+  connectWS();
+
+  // Если WebSocket так и не поднялся — переходим на редкий опрос,
+  // чтобы интерфейс оставался живым.
+  setTimeout(() => {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      setLink('poll');
+      startPolling();
+    }
+  }, 6000);
+
+  // Перерисовка при изменении размера окна / темы
+  let rt = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(rt); rt = setTimeout(drawChart, 120);
+  });
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => drawChart());
+  }
+
+  // Периодическое обновление редких блоков
+  setInterval(() => { loadHistory(); loadGraph(); }, 30000);
+
+  // Не даём странице «засыпать» на мобильных
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') { connectWS(); refreshAll(); }
+  });
+}
+
+document.addEventListener('DOMContentLoaded', init);

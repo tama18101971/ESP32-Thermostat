@@ -1,0 +1,301 @@
+/* Thermostat UI — адаптивная тема без внешних ресурсов.
+   Работает одинаково в Android, iOS, Windows, Linux/macOS.
+   Без CDN, шрифтов и картинок извне: страница полностью автономна. */
+
+:root {
+  --bg:        #0e1116;
+  --bg-card:   #161b22;
+  --bg-inner:  #1c232d;
+  --line:      #2a323d;
+  --fg:        #e6edf3;
+  --fg-dim:    #8b949e;
+  --accent:    #4c9aff;
+  --ok:        #3fb950;
+  --warn:      #d29922;
+  --bad:       #f85149;
+  --raw:       #58a6ff;
+  --filt:      #3fb950;
+  --setp:      #d29922;
+  --radius:    14px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f6f9; --bg-card: #ffffff; --bg-inner: #f0f3f7;
+    --line: #d8dee6; --fg: #1b1f24; --fg-dim: #5b6570;
+  }
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+html, body {
+  margin: 0; padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        "Helvetica Neue", Arial, sans-serif;
+  overscroll-behavior-y: none;
+}
+
+main {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 12px 12px 40px;
+  display: grid;
+  gap: 12px;
+}
+
+/* ---------------- Topbar ---------------- */
+.topbar {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; padding: 10px 14px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 9px; }
+.brand h1 { font-size: 15px; letter-spacing: .14em; margin: 0; font-weight: 700; }
+
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); flex: none; }
+.dot.on  { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.dot.hb  { background: var(--warn); }
+
+.topmeta { display: flex; align-items: center; gap: 8px; }
+.conn { font-size: 11px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+
+.badge {
+  font-size: 11px; font-weight: 700; letter-spacing: .06em;
+  padding: 4px 9px; border-radius: 999px;
+  background: var(--bg-inner); border: 1px solid var(--line); color: var(--fg-dim);
+  white-space: nowrap;
+}
+.badge.normal  { color: var(--ok);   border-color: var(--ok);   background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.badge.backup  { color: var(--warn); border-color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.badge.safe    { color: var(--bad);  border-color: var(--bad);  background: color-mix(in srgb, var(--bad) 14%, transparent); }
+.badge.boot    { color: var(--accent); }
+
+/* ---------------- Cards ---------------- */
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px;
+}
+.card h2 {
+  font-size: 12px; letter-spacing: .12em; text-transform: uppercase;
+  color: var(--fg-dim); margin: 0 0 12px; font-weight: 700;
+}
+.card h3 { font-size: 12px; color: var(--fg-dim); margin: 0 0 6px; font-weight: 600; }
+
+.label { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--fg-dim); }
+.sub   { font-size: 12px; color: var(--fg-dim); margin-top: 4px; }
+.hint  { font-size: 11px; color: var(--fg-dim); font-weight: 400; text-transform: none; letter-spacing: 0; }
+.row   { margin-top: 10px; }
+.small { font-size: 12px; color: var(--fg-dim); }
+.warn {
+  background: color-mix(in srgb, var(--warn) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  color: var(--fg); border-radius: 10px; padding: 9px 11px;
+  font-size: 13px; margin-bottom: 12px;
+}
+
+/* ---------------- Hero ---------------- */
+.hero { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+.hero-temp { flex: 1 1 240px; }
+.hero-relay { flex: 0 0 auto; text-align: right; min-width: 140px; }
+
+.value {
+  font-size: 46px; font-weight: 250; line-height: 1.05;
+  font-variant-numeric: tabular-nums; letter-spacing: -.02em;
+}
+.value .unit { font-size: 20px; color: var(--fg-dim); margin-left: 3px; }
+.value.sm { font-size: 22px; font-weight: 400; }
+
+.relay-state {
+  font-size: 26px; font-weight: 800; letter-spacing: .05em;
+  color: var(--fg-dim);
+}
+.relay-state.on {
+  color: var(--bad);
+  text-shadow: 0 0 18px color-mix(in srgb, var(--bad) 55%, transparent);
+}
+.hero-relay.on .relay-state { animation: pulse 2.4s ease-in-out infinite; }
+@keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .72 } }
+
+/* ---------------- Grids ---------------- */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; text-align: center; }
+@media (max-width: 420px) { .grid3 { grid-template-columns: 1fr; } }
+
+.sensor {
+  background: var(--bg-inner); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px; position: relative;
+}
+.sensor.lost { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 8%, var(--bg-inner)); }
+.sname { font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--fg-dim); }
+.sval  { font-size: 21px; font-weight: 400; margin: 3px 0; font-variant-numeric: tabular-nums; }
+.srom  { font-size: 10.5px; color: var(--fg-dim); font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+.pill {
+  display: inline-block; margin-top: 6px; font-size: 10px; font-weight: 700;
+  letter-spacing: .07em; text-transform: uppercase;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--line); color: var(--fg-dim);
+}
+.pill.ok   { background: color-mix(in srgb, var(--ok) 20%, transparent);   color: var(--ok); }
+.pill.lost { background: color-mix(in srgb, var(--bad) 20%, transparent);  color: var(--bad); }
+
+/* ---------------- Controls ---------------- */
+.ctrl { margin-bottom: 14px; }
+.ctrl > label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.ctrl-row { display: flex; gap: 8px; align-items: center; }
+
+input[type=range] {
+  flex: 1; -webkit-appearance: none; appearance: none;
+  height: 26px; background: transparent; margin: 0;
+}
+input[type=range]::-webkit-slider-runnable-track {
+  height: 5px; border-radius: 3px; background: var(--line);
+}
+input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 20px; height: 20px; margin-top: -7.5px;
+  border-radius: 50%; background: var(--accent);
+  border: 2px solid var(--bg-card);
+}
+input[type=range]::-moz-range-track { height: 5px; border-radius: 3px; background: var(--line); }
+input[type=range]::-moz-range-thumb {
+  width: 18px; height: 18px; border-radius: 50%;
+  background: var(--accent); border: 2px solid var(--bg-card);
+}
+
+input[type=number] {
+  width: 88px; flex: none; text-align: center;
+  background: var(--bg-inner); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 9px;
+  padding: 7px 6px; font: inherit; font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Поля настройки сети: на телефоне select и text занимают всю ширину */
+.netinput {
+  flex: 1; min-width: 0;
+  background: var(--bg-inner); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 9px;
+  padding: 9px 10px; font: inherit; font-size: 15px;
+  max-width: 100%;
+}
+.netinput:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.netinput option { background: var(--bg-card); color: var(--fg); }
+
+/* Строка состояния подключения в карточке сети. Цвет и точка несут
+   главный смысл: подключено / не подключено / сеть не настроена. */
+.netstatus {
+  display: flex; align-items: center; gap: 9px;
+  padding: 9px 11px; margin-bottom: 14px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg-inner);
+  font-size: 13px; line-height: 1.35;
+}
+.netstatus .dot {
+  flex: none; width: 10px; height: 10px; border-radius: 50%;
+  background: var(--fg-dim);
+}
+.netstatus[data-state="ok"]   { border-color: #2e7d4f; }
+.netstatus[data-state="ok"]   .dot { background: #35c46b; }
+.netstatus[data-state="bad"]  { border-color: #8a3b3b; }
+.netstatus[data-state="bad"]  .dot { background: #e2564d; }
+.netstatus[data-state="warn"] .dot { background: #d8a53a; }
+.row b.ok { color: #35c46b; }
+
+/* Чекбокс «сеть без пароля»: метка кликабельна целиком, иначе на телефоне
+   промахнуться мимо маленького квадратика легко. */
+label.check {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 8px; font-size: 13px; color: var(--fg-dim);
+  cursor: pointer; user-select: none;
+}
+label.check input { width: 18px; height: 18px; accent-color: var(--accent); }
+
+.btn.small { flex: none; padding: 9px 12px; font-size: 13px; }
+#btnScan { min-width: 104px; }
+@media (max-width: 520px) {
+  #btnScan { min-width: 92px; }
+}
+input[type=number]:focus, input[type=range]:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+
+.ctrl.switch {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding-top: 6px; border-top: 1px solid var(--line);
+}
+.ctrl.switch > label { margin: 0; font-weight: 500; }
+.toggle { appearance: none; -webkit-appearance: none; width: 50px; height: 28px; flex: none;
+  border-radius: 999px; background: var(--line); position: relative; margin: 0; transition: background .18s; }
+.toggle::after { content: ''; position: absolute; top: 3px; left: 3px;
+  width: 22px; height: 22px; border-radius: 50%; background: var(--fg); transition: transform .18s; }
+.toggle:checked { background: var(--ok); }
+.toggle:checked::after { transform: translateX(22px); }
+
+/* ---------------- Chart ---------------- */
+#chart {
+  width: 100%; height: 220px; display: block;
+  background: var(--bg-inner); border-radius: 10px; border: 1px solid var(--line);
+}
+.legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 9px; font-size: 11.5px; color: var(--fg-dim); }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.legend i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+.l-raw  { background: var(--raw); }
+.l-filt { background: var(--filt); }
+.l-setp { background: var(--setp); }
+.l-relay { background: var(--bad); height: 9px; width: 5px; border-radius: 2px; }
+
+/* ---------------- Cycles ---------------- */
+.cycles { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+@media (max-width: 520px) { .cycles { grid-template-columns: 1fr; } }
+.cyc-list { margin: 0; padding-left: 18px; font-size: 13px; }
+.cyc-list li { font-variant-numeric: tabular-nums; margin-bottom: 3px; }
+.cyc-list .empty { list-style: none; margin-left: -18px; color: var(--fg-dim); }
+
+/* ---------------- System ---------------- */
+.kv { display: flex; justify-content: space-between; gap: 10px;
+  font-size: 13px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.kv:last-child { border-bottom: none; }
+.kv span { color: var(--fg-dim); }
+.kv b { font-weight: 600; text-align: right; word-break: break-all; }
+
+/* ---------------- Buttons ---------------- */
+.danger { border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); }
+.btnrow { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn {
+  flex: 1 1 150px; padding: 11px 14px; font: inherit; font-size: 14px; font-weight: 600;
+  border-radius: 10px; cursor: pointer;
+  background: var(--bg-inner); color: var(--fg); border: 1px solid var(--line);
+}
+.btn:active { transform: translateY(1px); }
+.btn.warn { border-color: var(--warn); color: var(--warn); }
+.btn.bad  { border-color: var(--bad);  color: var(--bad); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ---------------- Toast ---------------- */
+.toast {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
+  background: var(--bg-card); color: var(--fg);
+  border: 1px solid var(--accent); border-radius: 10px;
+  padding: 11px 16px; font-size: 14px; z-index: 50;
+  box-shadow: 0 8px 30px rgba(0,0,0,.35); max-width: 90vw;
+}
+
+.foot { text-align: center; font-size: 11.5px; color: var(--fg-dim);
+  padding: 0 16px 24px; max-width: 1080px; margin: 0 auto; }
+
+/* Крупные цели касания на телефоне */
+@media (max-width: 560px) {
+  main { padding: 10px 10px 32px; }
+  .card { padding: 12px; border-radius: 12px; }
+  .value { font-size: 40px; }
+  .hero-relay { text-align: left; min-width: 100%; }
+  #chart { height: 180px; }
+}

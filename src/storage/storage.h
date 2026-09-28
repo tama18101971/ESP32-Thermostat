@@ -1,0 +1,241 @@
+/**
+ * storage.h — журнал записей в энергонезависимой памяти с wear leveling.
+ *
+ * ---------------------------------------------------------------------------
+ *  ПОЧЕМУ НЕ EEPROM.begin()/commit()
+ * ---------------------------------------------------------------------------
+ *  Штатная EEPROM-эмуляция ESP8266 занимает РОВНО ОДИН сектор (4096 Б) и её
+ *  commit() делает: ESP.flashEraseSector() + ESP.flashWrite() всего сектора.
+ *  То есть ОДНА запись настроек = ОДНО стирание сектора. Ресурс сектора
+ *  ~10 000 циклов стирания, и он расходуется на каждое сохранение.
+ *
+ *  Здесь реализована настоящая выравнивание износа:
+ *    * область NVS разбита на TH_NVS_SLOT_COUNT слотов по 4096 Б;
+ *    * внутри активного слота записи добавляются ТОЛЬКО ВПЕРЁД;
+ *    * ESP.flashWrite() не стирает сектор (проверено по исходнику Esp.cpp:
+ *      используется spi_flash_write_page_break, который только гасит биты),
+ *      поэтому в пределах слота эрэйзов нет вообще;
+ *    * стирание происходит только один раз — когда активный слот заполнен,
+ *      и затрагивает уже неиспользуемый слот.
+ *  Итог: 1 эрэйз на десятки записей вместо 1 эрэйза на 1 запись.
+ *
+ * ---------------------------------------------------------------------------
+ *  ЗАЩИТА ОТ ПОТЕРИ ПИТАНИЯ
+ * ---------------------------------------------------------------------------
+ *  Каждая запись состоит из заголовка и полезной нагрузки:
+ *
+ *      +--------------------------+  <- слот + 16 (SlotHeader)
+ *      | запись 0: header(20) + payload
+ *      | запись 1: header(20) + payload
+ *      | ...
+ *      +--------------------------+
+ *
+ *  Порядок записи в Flash: СНАЧАЛА payload, ПОТОМ header.
+ *  Следовательно:
+ *    * обрыв питания во время записи payload -> header остался 0xFFFFFFFF,
+ *      magic не совпал -> запись отброшена;
+ *    * обрыв питания во время записи header -> magic/CRC/commit marker
+ *      не совпадают -> запись отброшена.
+ *  Все ранее записанные записи при этом целы, т.к. пишутся только вперёд.
+ *  Запись считается успешной ТОЛЬКО если совпали magic, length, commit marker и CRC.
+ *
+ * ---------------------------------------------------------------------------
+ *  ЗАГРУЗКА
+ * ---------------------------------------------------------------------------
+ *  1. Для каждого слота проверяем SlotHeader (magic + CRC).
+ *  2. Идём по записям, пропуская/останавливаясь на битых.
+ *  3. По типу записи выбираем запись с максимальной sequence.
+ *  4. Повреждённые записи просто игнорируются.
+ *
+ * ---------------------------------------------------------------------------
+ *  САМОДОСТАТОЧНОСТЬ СЛОТОВ
+ * ---------------------------------------------------------------------------
+ *  При переходе на новый слот в него переносятся последние записи ВСЕХ типов.
+ *  Поэтому любой слот можно стереть в любой момент, не потеряв данных:
+ *  более старые слоты всегда содержат копии тех же значений.
+ */
+#ifndef TH_STORAGE_H
+#define TH_STORAGE_H
+
+#include <Arduino.h>
+#include <stdint.h>
+#include "config.h"
+
+namespace th {
+
+// ---------------------------------------------------------------------------
+//  Типы записей
+// ---------------------------------------------------------------------------
+enum RecordType : uint16_t {
+    REC_INVALID      = 0,
+    REC_SETTINGS     = 1,   // setpoint / hysteresis / k / autoMode
+    REC_SENSOR_ADDRS = 2,   // ROM-адреса двух DS18B20
+    REC_CYCLE_HISTORY= 3,   // heatingCycles[] / coolingCycles[]
+    REC_NETWORK      = 4,   // SSID / пароль / mDNS-имя
+    REC_RUNTIME      = 5,   // состояние реле и незавершённый цикл
+    REC_TYPE_MAX     = 5
+};
+
+// Максимальный размер полезной нагрузки одной записи.
+#define STORAGE_MAX_PAYLOAD   192u
+// Смещение первой записи от начала слота (после SlotHeader).
+#define STORAGE_SLOT_HDR_SIZE 16u
+
+// ---------------------------------------------------------------------------
+//  Заголовки (размеры кратны 4 => выравненные операции SPI Flash)
+// ---------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct RecordHeader {       // 20 байт
+    uint32_t magic;         // 'REC1' = 0x31434552
+    uint32_t sequence;      // глобальная монотонная последовательность
+    uint16_t type;          // RecordType
+    uint16_t length;        // длина payload
+    uint32_t crc;           // CRC32(type, length, payload)
+    uint32_t commit;        // 0xC0DEC0DE ^ sequence — маркер завершения
+};
+
+struct SlotHeader {         // 16 байт
+    uint32_t magic;         // 'SLS1' = 0x314C4C53
+    uint32_t baseSeq;       // sequence первой записи слота
+    uint32_t reserved;      // всегда 0
+    uint32_t crc;           // CRC32 первых трёх полей
+};
+
+// ---------------------------------------------------------------------------
+//  Полезные нагрузки (контракт между модулями и NVS)
+// ---------------------------------------------------------------------------
+struct SettingsPayload {    // 24 байта
+    float    setpoint;
+    float    hysteresis;
+    float    k;
+    uint32_t flags;         // бит 0: автоматический режим разрешён
+    uint32_t reserved;
+    uint32_t structureVersion;
+};
+
+struct SensorAddrsPayload { // 24 байта
+    uint8_t  rom[2][8];     // ROM-адреса датчиков
+    uint8_t  valid[2];      // 1 = адрес известен и подтверждён
+    uint8_t  reserved[6];
+};
+
+struct CycleHistoryPayload { // 48 байт
+    uint32_t heating[CYCLE_HISTORY_SIZE];
+    uint32_t cooling[CYCLE_HISTORY_SIZE];
+    uint8_t  heatingCount;
+    uint8_t  coolingCount;
+    uint8_t  reserved[2];
+    uint32_t structureVersion;
+};
+
+struct NetworkPayload {     // 140 байт
+    char     ssid[33];
+    char     password[65];
+    char     hostname[33];
+    uint8_t  staChannel;     // 1..13 — канал роутера. Нужен, чтобы точка доступа
+                             // и STA работали на одном канале: иначе ESP8266
+                             // прыгает между ними и рвёт связь.
+    uint8_t  reserved[8];
+};
+
+struct RuntimePayload {     // 16 байт
+    uint8_t  relayOn;       // состояние реле в момент последнего сохранения
+    uint8_t  reserved[3];
+    uint32_t cycleSeconds;  // длительность незавершённого цикла
+    uint32_t structureVersion;
+    uint32_t reserved2;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(RecordHeader) == 20, "RecordHeader must stay 20 bytes (4-byte aligned)");
+static_assert(sizeof(SlotHeader)  == 16, "SlotHeader must stay 16 bytes (4-byte aligned)");
+
+// ---------------------------------------------------------------------------
+//  Storage
+// ---------------------------------------------------------------------------
+class Storage {
+public:
+    bool begin();
+
+    /** Читает последнее валидное значение типа type в out.
+     *  @return true, если запись найдена, CRC валиден и скопирована. */
+    bool read(uint16_t type, void* out, size_t len);
+
+    bool exists(uint16_t type) const { return type <= REC_TYPE_MAX && cache_[type].valid; }
+
+    /** Добавляет запись в журнал. При необходимости переносит данные
+     *  на следующий слот (единственный момент со стиранием). */
+    bool write(uint16_t type, const void* data, size_t len);
+
+    /** Стирает все слоты. Используется только при factory reset. */
+    bool eraseAll();
+
+    // --- Диагностика ---
+    uint32_t sequence()   const { return nextSeq_; }
+    uint32_t writes()     const { return statWrites_; }
+    uint32_t erases()     const { return statErases_; }
+    uint32_t rotations()  const { return statRotations_; }
+    uint32_t lastError()  const { return lastError_; }
+    bool     ready()      const { return ready_; }
+    uint32_t baseAddr()   const { return base_; }
+    uint32_t activeSlot() const { return active_; }
+
+private:
+    struct Cache {
+        uint8_t  data[STORAGE_MAX_PAYLOAD];
+        uint16_t len;
+        uint32_t seq;
+        bool     valid;
+    };
+
+    struct SlotInfo {
+        bool     headerValid;
+        bool     appendable;   // хвост слота свободен (0xFF)
+        uint32_t baseSeq;
+        uint32_t maxSeq;
+        uint32_t endOffset;    // конец последней валидной записи
+        uint32_t recordCount;
+    };
+
+    // --- низкий уровень ---
+    bool     flashRead(uint32_t addr, void* dst, size_t len) const;
+    bool     flashWrite(uint32_t addr, const void* src, size_t len);
+    bool     flashEraseSlot(uint32_t slot);
+    /** Смещение слота ОТНОСИТЕЛЬНО базы окна Flash 0x40200000.
+     *  Именно такие смещения принимают ESP.flashRead/Write/EraseSector
+     *  на ESP8266: SDK сам прибавляет базу. Передавать memory-mapped
+     *  адрес нельзя — получится выход за пределы микросхемы. */
+    uint32_t slotAddr(uint32_t slot) const {
+        return (base_ - TH_FLASH_MAP_BASE) + slot * TH_NVS_SECTOR_SIZE;
+    }
+
+    // --- журнал ---
+    bool     scanSlot(uint32_t slot, SlotInfo& info);
+    bool     validateRange() const;
+    bool     appendRecord(uint16_t type, const void* data, size_t len);
+    bool     rotate(uint16_t skipType);
+    bool     writeSlotHeader(uint32_t slot, uint32_t baseSeq);
+    bool     tailIsErased(uint32_t slot, uint32_t fromOffset) const;
+
+    static uint32_t crc32(const void* data, size_t len);
+
+    // --- состояние ---
+    bool     ready_ = false;
+    uint32_t base_ = 0;      // MAPPED-адрес начала области NVS
+    uint32_t nextSeq_ = 1;
+    int16_t  active_ = -1;
+    SlotInfo slots_[TH_NVS_SLOT_COUNT];
+    Cache    cache_[REC_TYPE_MAX + 1];
+
+    uint32_t statWrites_ = 0;
+    uint32_t statErases_ = 0;
+    uint32_t statRotations_ = 0;
+    uint32_t lastError_ = 0;
+};
+
+// Единственный экземпляр NVS-журнала.
+Storage& storage();
+
+} // namespace th
+
+#endif // TH_STORAGE_H

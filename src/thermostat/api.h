@@ -1,0 +1,168 @@
+/**
+ * api.h — Thermostat API: единственная точка, через которую уровень 2
+ *          (Web/UI) обращается к уровню 1 (Thermostat Core).
+ *
+ * Архитектурное правило [SPEC §21, §29]:
+ *   Web UI и REST API НЕ МОГУТ менять внутренние переменные регулятора.
+ *   Единственный вход — методы этого класса. Они только пишут в Settings
+ *   (ОЗУ) и взводят отложенное сохранение; выключение Wi-Fi, обрыв
+ *   WebSocket или ошибка в UI не могут повлиять на управление реле.
+ *
+ * Опасные операции (перезагрузка, factory reset) не выполняются прямо в
+ * обработчике HTTP: выставляется запрос, который обслуживает основной цикл.
+ */
+#ifndef TH_THERMOSTAT_API_H
+#define TH_THERMOSTAT_API_H
+
+#include <Arduino.h>
+#include "config.h"
+#include "thermostat/thermostat.h"
+
+namespace th {
+
+// ---------------------------------------------------------------------------
+//  Снимок состояния для JSON
+// ---------------------------------------------------------------------------
+struct StatusSnapshot {
+    // --- режим и управление ---
+    uint8_t     mode            = THERMOSTAT_MODE_BOOT;
+    const char* modeName        = "BOOT";
+    bool        relay           = false;
+    bool        autoMode        = true;
+    bool        forcedOff       = false;
+    uint32_t    relayChanges    = 0;
+
+    // --- температуры ---
+    bool        temperatureValid = false;
+    float       temperature      = 0.0f;   // meassured (как в оригинале)
+    float       filteredTemperature = 0.0f;
+    float       setpoint         = 0.0f;
+    float       hysteresis       = 0.0f;
+    float       k                = 0.0f;
+
+    // --- датчики ---
+    bool        sensor0Online = false;
+    bool        sensor1Online = false;
+    bool        sensor0Valid  = false;
+    bool        sensor1Valid  = false;
+    bool        sensor0HasAddr= false;
+    bool        sensor1HasAddr= false;
+    uint8_t     rom0[8] = {0};
+    uint8_t     rom1[8] = {0};
+    float       sensor0Temperature = 0.0f;
+    float       sensor1Temperature = 0.0f;
+    float       sensor0Filtered    = 0.0f;
+    float       sensor1Filtered    = 0.0f;
+    uint8_t     sensor0Failures = 0;
+    uint8_t     sensor1Failures = 0;
+    uint8_t     onlineCount    = 0;
+    uint8_t     recoverySamples = 0;
+    bool        recovering     = false;
+    bool        skipFilters    = true;
+
+    // --- циклы ---
+    uint32_t    currentCycleSeconds     = 0;
+    uint32_t    lastHeatingSeconds      = 0;
+    uint32_t    lastCoolingSeconds      = 0;
+    uint32_t    interruptedCycleSeconds = 0;
+    uint8_t     heatingCycleCount = 0;
+    uint8_t     coolingCycleCount  = 0;
+    uint32_t    heatingCycles[CYCLE_HISTORY_SIZE] = {0};
+    uint32_t    coolingCycles[CYCLE_HISTORY_SIZE]  = {0};
+
+    // --- резервный режим ---
+    uint32_t    estimatedHeatingSeconds = 0;
+    uint32_t    estimatedCoolingSeconds  = 0;
+    bool        backupHeatingPhase = false;
+    uint32_t    phaseDurationSeconds = 0;
+    uint32_t    phaseElapsedSeconds  = 0;
+    uint32_t    phaseRemainingSeconds= 0;
+    bool        backupAvailable     = false;
+
+    // --- система ---
+    uint32_t    uptimeSeconds    = 0;
+    uint32_t    freeHeap         = 0;
+    bool        nvsHealthy       = true;
+    uint32_t    nvsWrites        = 0;
+    uint32_t    nvsErases        = 0;
+    uint32_t    nvsRotations     = 0;
+    bool        settingsDirty    = false;
+    uint32_t    settingsSaveCount= 0;
+    uint32_t    cycleSaveCount   = 0;
+    uint32_t    crcErrors        = 0;
+};
+
+// ---------------------------------------------------------------------------
+//  Разобранные настройки из PUT /api/settings
+// ---------------------------------------------------------------------------
+struct ParsedSettings {
+    bool  hasSetpoint   = false;
+    float setpoint      = 0.0f;
+    bool  hasHysteresis = false;
+    float hysteresis    = 0.0f;
+    bool  hasK          = false;
+    float k             = 0.0f;
+    bool  hasAutoMode   = false;
+    bool  autoMode      = false;
+    uint8_t staChannel  = 0;          // канал выбранной сети (1..13), 0 = неизвестен
+
+    bool  hasWifi       = false;
+    char  ssid[33]      = {0};
+    char  password[65]  = {0};
+    bool  hasPassword   = false;   // ключ "password" присутствует в теле
+    char  hostname[33]  = {0};
+};
+
+// ---------------------------------------------------------------------------
+//  ThermostatApi
+// ---------------------------------------------------------------------------
+class ThermostatApi {
+public:
+    void begin();
+
+    /** Собирает полный снимок состояния. */
+    void snapshot(StatusSnapshot& out) const;
+
+    // --- изменение настроек (только ОЗУ + отложенная запись) ---
+    void setSetpoint(float v);
+    void setHysteresis(float v);
+    void setK(float v);
+    void setAutoMode(bool on);
+    void setWifi(const char* ssid, const char* pass, const char* hostname,
+                 uint8_t staChannel = 0);
+
+    // --- сервисные операции (выполняются в основном цикле!) ---
+    void requestReboot()     { rebootRequested_ = true; }
+    void requestFactoryReset(){ factoryResetRequested_ = true; }
+    bool rebootPending()     const { return rebootRequested_; }
+    bool factoryResetPending()const { return factoryResetRequested_; }
+
+    /** Обслуживает отложенные запросы. Вызывается из loop(). */
+    void service();
+
+    // --- разбор JSON (без внешних библиотек) ---
+    static bool parseSettingsJson(const char* body, size_t len,
+                                  ParsedSettings& out, char* err, size_t errLen);
+
+    // --- сеть (заполняется модулем web) ---
+    void setNetworkInfo(bool connected, int8_t rssi, const char* ip, const char* mac);
+
+    bool        networkConnected() const { return netConnected_; }
+    int8_t      networkRssi() const      { return netRssi_; }
+    const char* networkIp() const        { return netIp_; }
+    const char* networkMac() const       { return netMac_; }
+
+private:
+    bool rebootRequested_      = false;
+    bool factoryResetRequested_ = false;
+    bool netConnected_         = false;
+    int8_t netRssi_            = 0;
+    char  netIp_[16]           = {0};
+    char  netMac_[18]          = {0};
+};
+
+ThermostatApi& api();
+
+} // namespace th
+
+#endif // TH_THERMOSTAT_API_H
