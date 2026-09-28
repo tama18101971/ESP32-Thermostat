@@ -16,6 +16,7 @@
 #include "temperature/temperature.h"
 #include "settings/settings.h"
 #include "history/history.h"
+#include "safety/safety.h"
 #include "../filters/filters.h"
 #include "log.h"
 
@@ -138,23 +139,41 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     //   if (dallas1) meassured += tempC1;
     //   if (dallas0 && dallas1) meassured = meassured / 2;
     float measured = 0.0f;
-    if (flt::averageSensors(ok0, t0, ok1, t1, &measured)) {
+    // Флаг нужны и для агрегата графика: накапливать нужно только реальные
+    // измерения, а не последнее удержанное значение при отвале датчика.
+    const bool measuredValid = flt::averageSensors(ok0, t0, ok1, t1, &measured);
+    if (measuredValid) {
         meassured_ = measured;
     }
 
     // Отфильтрованное значение для отображения — по тем же правилам.
     float fAvg = 0.0f;
-    if (flt::averageSensors(ok0, sensors().info(0).filtered,
-                            ok1, sensors().info(1).filtered, &fAvg)) {
+    const bool haveFiltered = flt::averageSensors(ok0, sensors().info(0).filtered,
+                                                   ok1, sensors().info(1).filtered, &fAvg);
+    if (haveFiltered) {
         filteredAvg_ = fAvg;
     }
 
-    // --- график: 5 минут, только ОЗУ ---
+    // [SAFETY] Снимаем аварийную блокировку реле только когда достоверная
+    // температура действительно есть. Основание для rearm() — не «цикл идёт»,
+    // а наличие валидного измерения: иначе блокировка слетела бы при
+    // потерянных датчиках, и реле включилось бы без данных.
+    if (safety::relayForcedOff() && haveFiltered && flt::isFiniteValue(fAvg)) {
+        safety::rearm();
+    }
+
+    // --- график: 5 минут, кольцо в ОЗУ (24 ч) ---
     if (graphHistory().isDue(nowMs)) {
         graphHistory().sample(nowMs / 1000UL,
                               meassured_, filteredAvg_, settings().setpoint(),
                               relay_, mode_);
     }
+
+    // --- накопление часового агрегата для истории в Flash [SPEC §13] ---
+    // Идёт раз в секунду, а не раз в 5 минут: агрегат должен видеть
+    // температуру на всём часе, иначе в минимуме/максимуме остались бы
+    // только значения, попавшие в 5-минутную сетку.
+    graphHistory().accumulateHour(measuredValid, meassured_, relay_, nowMs);
 
     // --- начальная инициализация режима ---
     if (mode_ == THERMOSTAT_MODE_BOOT) {
@@ -230,6 +249,11 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
 //  Управление реле
 // ===========================================================================
 void Thermostat::setRelay(bool on, uint32_t nowMs) {
+    // [SAFETY] Реле, выключенное watchdog'ом, нельзя включить обратно из
+    // живого цикла: иначе аварийное выключение длилось бы меньше одного
+    // тика регулятора (10 с) и теряло смысл. Снимает блокировку только
+    // rearm() — из handleSensorTick(), когда температура снова достоверна.
+    if (on && safety::relayForcedOff()) return;
     if (relay_ == on) return;
 
     const bool wasOn = relay_;

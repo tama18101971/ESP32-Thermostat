@@ -98,7 +98,13 @@
 
   <!-- ================= ГРАФИК ================= -->
   <section class="card">
-    <h2>Chart <span class="hint" id="graphHint">24 h</span></h2>
+    <h2>Chart</h2>
+    <!-- Переключатель глубины. 24 ч — детальные точки из ОЗУ (шаг 5 мин),
+         6 сут — часовые агрегаты из Flash, переживающие перезагрузку [SPEC §13]. -->
+    <div class="seg" role="group" aria-label="Период графика">
+      <button id="range24" class="segbtn on" type="button">24 ч</button>
+      <button id="range6d" class="segbtn" type="button">6 сут</button>
+    </div>
     <canvas id="chart" height="220"></canvas>
     <div class="legend">
       <span><i class="l-raw"></i>температура</span>
@@ -106,6 +112,7 @@
       <span><i class="l-setp"></i>setpoint</span>
       <span><i class="l-relay"></i>реле</span>
     </div>
+    <div class="row small" id="graphHint">24 ч · шаг 5 мин, из памяти</div>
   </section>
 
   <!-- ================= ЦИКЛЫ ================= -->
@@ -231,10 +238,29 @@
   </section>
 
   <!-- ================= СЕРВИС ================= -->
-  <section class="card danger">
+  <section class="card">
     <h2>Service</h2>
     <div class="btnrow">
       <button id="btnReload" class="btn">Обновить данные</button>
+      <button id="btnExport" class="btn">Скачать данные (JSON)</button>
+    </div>
+    <div class="row small" id="exportHint">
+      Выгрузка содержит настройки, датчики, историю циклов и счётчики износа Flash.
+      Удобно сохранить перед обновлением прошивки или сбросом настроек.
+    </div>
+    <div class="btnrow">
+      <a id="btnUpdate" class="btn" href="/update">Обновить прошивку (OTA)</a>
+    </div>
+    <div class="row small warn">
+      При прошивке отопление принудительно выключается — реле не должно остаться
+      включённым без контроля. После установки включите его вручную.
+    </div>
+  </section>
+
+  <!-- ================= ОПАСНЫЕ ОПЕРАЦИИ ================= -->
+  <section class="card danger">
+    <h2>Danger zone</h2>
+    <div class="btnrow">
       <button id="btnReboot" class="btn warn">Перезагрузить ESP</button>
       <button id="btnFactory" class="btn bad">Заводские настройки</button>
     </div>
@@ -242,8 +268,6 @@
   </section>
 
 </main>
-
-<div id="toast" class="toast" hidden></div>
 
 <footer class="foot">
   <span>Thermostat Core работает автономно: потеря Wi-Fi не влияет на управление реле.</span>

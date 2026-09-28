@@ -2,7 +2,10 @@
  * history.cpp — история циклов и буфер графика.
  */
 #include "history.h"
+#include "graph_agg.h"
 #include "log.h"
+#include <string.h>
+#include <stdint.h>
 
 namespace th {
 
@@ -158,11 +161,6 @@ GraphHistory& graphHistory() {
     return instance;
 }
 
-void GraphHistory::begin() {
-    clear();
-    lastSampleMs_ = 0;
-}
-
 static inline int16_t toCenti(float v) {
     // Ограничение ±327.67 °C покрывает весь диапазон DS18B20.
     float s = v * 100.0f;
@@ -199,6 +197,197 @@ bool GraphHistory::isDue(uint32_t nowMs) {
     }
     lastSampleMs_ = nowMs;
     return true;
+}
+
+// ===========================================================================
+//  Часовые агрегаты [SPEC §13]
+// ===========================================================================
+
+static const uint32_t HOUR_MS = 3600000UL;
+
+void GraphHistory::begin() {
+    clear();
+    lastSampleMs_ = 0;
+
+    accum_       = gagg::Accum();
+    lastHourMs_  = 0;
+
+    pageFill_     = 0;
+    haveBase_     = false;
+    memset(&page_, 0, sizeof(page_));
+    page_.structureVersion = 1;
+
+    outCount_      = 0;
+    outHead_       = 0;
+    baseEpochHour_ = 0;
+    timeKnown_     = false;
+    hourSaves_     = 0;
+    writePage_     = 0;
+    baseHourIdx_   = 0;
+
+    loadPersisted();
+}
+
+void GraphHistory::accumulateHour(bool tempValid, float tempC, bool relay, uint32_t nowMs) {
+    if (lastHourMs_ == 0) {          // первый вызов задаёт начало часа
+        lastHourMs_ = nowMs;
+        return;
+    }
+    // Время реле считается по реальному dt между вызовами, а не по их
+    // количеству: вызовов за час ~3600, и округление накапливало бы ошибку.
+    const uint32_t dtSec = (uint32_t)(nowMs - lastHourMs_) / 1000UL;
+    gagg::accumulate(accum_, tempValid, tempC, relay, dtSec);
+    lastHourMs_ = nowMs;
+}
+
+bool GraphHistory::isHourDue(uint32_t nowMs) {
+    if (lastHourMs_ == 0) return false;
+    return (uint32_t)(nowMs - lastHourMs_) >= HOUR_MS;
+}
+
+void GraphHistory::pushOut(const GraphHour& h) {
+    out_[outHead_] = h;
+    outHead_ = (uint16_t)((outHead_ + 1) % TH_GRAPH_PERSIST_HOURS);
+    if (outCount_ < (uint16_t)TH_GRAPH_PERSIST_HOURS) outCount_++;
+}
+
+bool GraphHistory::persistedGet(uint16_t idx, GraphHour& out) const {
+    if (idx >= outCount_) return false;
+    const uint16_t start = (uint16_t)((outHead_ + TH_GRAPH_PERSIST_HOURS - outCount_)
+                                       % TH_GRAPH_PERSIST_HOURS);
+    out = out_[(start + idx) % TH_GRAPH_PERSIST_HOURS];
+    return true;
+}
+
+void GraphHistory::tick(uint32_t nowMs) {
+    if (!isHourDue(nowMs)) return;
+
+    GraphHour h;
+    // Часовой индекс агрегата — через общую функцию gagg::hourIndex(),
+    // которую нативно проверяет тест (см. graph_agg.h).
+    h.hourIdx  = gagg::hourIndex(baseHourIdx_, pageFill_);
+    h.relaySec = accum_.relaySec;
+    gagg::close(accum_, h.minCenti, h.maxCenti, h.avgCenti);
+    pushOut(h);
+
+    // --- начало нового часа ---
+    accum_ = gagg::Accum();
+    lastHourMs_ = nowMs;
+
+    if (pageFill_ < (uint16_t)TH_GRAPH_PAGE_HOURS) {
+        page_.h[pageFill_] = h;
+        page_.count = (uint8_t)(pageFill_ + 1);
+        pageFill_++;
+        if (pageFill_ >= (uint16_t)TH_GRAPH_PAGE_HOURS) flushPage();
+    }
+}
+
+bool GraphHistory::flushPage() {
+    if (pageFill_ == 0) return false;
+    if (page_.count > TH_GRAPH_PAGE_HOURS) page_.count = TH_GRAPH_PAGE_HOURS;
+
+    page_.baseHourIdx      = baseHourIdx_;
+    page_.structureVersion = 1;
+
+    const uint8_t target = writePage_;
+    if (!storage().write(graphPageType(target), &page_, sizeof(page_))) {
+        logPrint(tlog::LVL_ERROR, "Graph: NVS write failed (err=%u)",
+                 (unsigned)storage().lastError());
+        // Страница остаётся в ОЗУ: при следующей попытке запишем её снова.
+        return false;
+    }
+
+    writePage_   = (uint8_t)((writePage_ + 1) % TH_GRAPH_PAGE_COUNT);
+    baseHourIdx_ = (uint16_t)(baseHourIdx_ + pageFill_);
+    pageFill_    = 0;
+    page_.count  = 0;
+    hourSaves_++;
+    logPrint(tlog::LVL_INFO, "Graph: page %u saved (%u hours in total)",
+             (unsigned)target, (unsigned)baseHourIdx_);
+    return true;
+}
+
+void GraphHistory::loadPersisted() {
+    // Ищем самую свежую страницу. Свежесть определяется baseHourIdx, а не
+    // порядком типов записей: страницы пишутся по кругу, и «последняя
+    // записанная» не обязана быть самой новой по часам.
+    int      best    = -1;
+    uint16_t bestBase = 0;
+    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
+        GraphPage pg;
+        memset(&pg, 0, sizeof(pg));
+        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
+        if (pg.structureVersion != 1) continue;
+        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
+        if (best < 0 || pg.baseHourIdx > bestBase) {
+            best    = (int)p;
+            bestBase = pg.baseHourIdx;
+        }
+    }
+
+    if (best < 0) {
+        logWarn(F("Graph: no persisted hours yet"));
+        return;
+    }
+
+    // Читаем ВСЕ страницы, а не только самую свежую: номер типа записи не
+    // говорит о времени, страницы пишутся по кругу.
+    //
+    // ПОРЯДОК КРИТИЧЕН. Кольцо выдачи (pushOut) трактует out_[head] как
+    // самую свежую запись, поэтому элементы должны попадать в него
+    // ОТ СТАРЫХ К НОВЫМ. Обход best, best-1, best-2 ... дал бы обратный
+    // порядок, и график шёл бы справа налево: подписи «N ч назад» и
+    // «сейчас» оказались бы перепутаны местами.
+    for (int k = (int)TH_GRAPH_PAGE_COUNT - 1; k >= 0; k--) {
+        const uint8_t p = (uint8_t)(((int)best - k + TH_GRAPH_PAGE_COUNT)
+                                    % TH_GRAPH_PAGE_COUNT);
+        GraphPage pg;
+        memset(&pg, 0, sizeof(pg));
+        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
+        if (pg.structureVersion != 1) continue;
+        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
+
+        // Страница может оказаться «дырявой»: если ESP перезагрузился
+        // посреди заполнения, часть агрегатов не записана. Такую страницу
+        // пропускаем целиком, иначе в середине временной шкалы появился бы
+        // разрыв на сутки.
+        if (pg.count < TH_GRAPH_PAGE_HOURS) {
+            const bool isNewest = (k == 0);
+            if (!isNewest) continue;
+        }
+
+        for (uint8_t i = 0; i < pg.count; i++) pushOut(pg.h[i]);
+    }
+
+    // Следующая запись пойдёт в самую старую страницу, hourIdx продолжится
+    // с конца самой свежей.
+    writePage_   = (uint8_t)(((int)best + 1) % TH_GRAPH_PAGE_COUNT);
+    baseHourIdx_ = (uint16_t)(bestBase + TH_GRAPH_PAGE_HOURS);
+    haveBase_    = true;
+
+    logPrint(tlog::LVL_INFO, "Graph: %u persisted hours loaded, next page %u",
+             (unsigned)outCount_, (unsigned)writePage_);
+}
+
+void GraphHistory::clearPersisted() {
+    outCount_     = 0;
+    outHead_      = 0;
+    pageFill_     = 0;
+    page_.count   = 0;
+    writePage_    = 0;
+    baseHourIdx_  = 0;
+    hourSaves_    = 0;
+    haveBase_     = false;
+
+    // Помечаем страницы пустыми (structureVersion = 0). Без этого старая
+    // история вернулась бы при следующей перезагрузке.
+    GraphPage empty;
+    memset(&empty, 0, sizeof(empty));
+    empty.structureVersion = 0;
+    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
+        storage().write(graphPageType(p), &empty, sizeof(empty));
+    }
+    logWarn(F("Graph: persisted history cleared"));
 }
 
 } // namespace th

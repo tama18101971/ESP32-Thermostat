@@ -73,7 +73,29 @@ enum RecordType : uint16_t {
     REC_CYCLE_HISTORY= 3,   // heatingCycles[] / coolingCycles[]
     REC_NETWORK      = 4,   // SSID / пароль / mDNS-имя
     REC_RUNTIME      = 5,   // состояние реле и незавершённый цикл
-    REC_TYPE_MAX     = 5
+
+    // Часовые агрегаты графика [SPEC §13] — хранятся ПОСТРАНИЧНО.
+    //
+    // Почему восемь типов записей, а не один: Storage держит в кэше только
+    // ПОСЛЕДНЮЮ запись каждого типа (поле cache_), и rotate() переносит
+    // ровно её. Одна запись типа «график» содержала бы лишь последний час,
+    // а 168 агрегатов по 10 байт (1680 Б) не влезают в лимит payload
+    // STORAGE_MAX_PAYLOAD = 192 Б.
+    //
+    // Поэтому агрегаты разбиты на 8 «страниц» — отдельных типов записей.
+    // Заполненная страница пишется один раз и больше не переписывается:
+    // износ равен 1 записи на 18 часов (~1,3 записи в сутки), а не
+    // 24 записи в сутки, как было бы при почасовой записи одиночного
+    // агрегата. Суммарная глубина: 8 * 18 = 144 часа (6 суток).
+    REC_GRAPH_P0     = 6,   // страница 0
+    REC_GRAPH_P1     = 7,
+    REC_GRAPH_P2     = 8,
+    REC_GRAPH_P3     = 9,
+    REC_GRAPH_P4     = 10,
+    REC_GRAPH_P5     = 11,
+    REC_GRAPH_P6     = 12,
+    REC_GRAPH_P7     = 13,  // страница 7 (самая свежая)
+    REC_TYPE_MAX     = 13
 };
 
 // Максимальный размер полезной нагрузки одной записи.
@@ -145,7 +167,51 @@ struct RuntimePayload {     // 16 байт
     uint32_t structureVersion;
     uint32_t reserved2;
 };
+
+// Часовой агрегат графика [SPEC §13].
+//
+// В ОЗУ живут 5-минутные точки (кольцо на 24 часа), они не переживают
+// перезагрузку. Для длительной истории сохраняем ЧАСОВЫЕ агрегаты: за час
+// температура меняется медленно, поэтому min/max/avg за час несут ту же
+// информацию, что и 12 точек по 5 минут, но занимают 10 байт вместо 144.
+#pragma pack(push, 1)
+struct GraphHour {          // 10 байт
+    uint16_t hourIdx;       // час от базового часа (не Unix-время!)
+    int16_t  minCenti;      // минимум температуры за час, *100
+    int16_t  maxCenti;      // максимум температуры за час, *100
+    int16_t  avgCenti;      // среднее температуры за час, *100
+    uint16_t relaySec;      // секунд работы реле за этот час
+};
+
+// Страница агрегатов. Размер подобран под STORAGE_MAX_PAYLOAD = 192:
+//   4 + 18 * 10 = 184 байта  <=  192
+//
+// hourIdx — индекс часа ОТ БАЗОВОГО, а не абсолютное Unix-время.
+// У ESP8266 нет RTC, а NTP не подключён: абсолютное время после
+// перезагрузки неизвестно. Индекс от базы переживает перезагрузку и
+// однозначно задаёт порядок, а календарную дату восстанавливает UI
+// (baseEpochHour + hourIdx), если время когда-то было известно.
+struct GraphPage {          // 184 байта
+    uint16_t baseHourIdx;   // hourIdx первого агрегата страницы
+    uint8_t  count;         // сколько агрегатов заполнено (0..18)
+    uint8_t  structureVersion;
+    GraphHour h[TH_GRAPH_PAGE_HOURS];
+};
 #pragma pack(pop)
+
+static_assert(sizeof(GraphHour) == 10, "GraphHour must stay 10 bytes");
+static_assert(sizeof(GraphPage) <= STORAGE_MAX_PAYLOAD,
+              "GraphPage must fit into STORAGE_MAX_PAYLOAD (192 bytes)");
+
+// Смещение типа записи страницы в диапазоне REC_GRAPH_P0..REC_GRAPH_P7.
+static inline uint16_t graphPageType(uint8_t page) {
+    return (uint16_t)(REC_GRAPH_P0 + page);
+}
+
+// Базовый час. Определяется один раз при первой записи страницы и дальше
+// не меняется: он превращает hourIdx в календарное время.
+
+
 
 static_assert(sizeof(RecordHeader) == 20, "RecordHeader must stay 20 bytes (4-byte aligned)");
 static_assert(sizeof(SlotHeader)  == 16, "SlotHeader must stay 16 bytes (4-byte aligned)");

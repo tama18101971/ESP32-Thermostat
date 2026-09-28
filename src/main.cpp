@@ -111,6 +111,9 @@ void loop() {
     // 2) Отложенные записи в Flash (debounce 5 с, циклы — по факту).
     th::settings().tick(now);
     th::cycleHistory().tick(now);
+    // Закрытие часа и запись страницы агрегатов графика: 1 запись в Flash
+    // на 18 часов, износ пренебрежимо мал [SPEC §13, §17].
+    th::graphHistory().tick(now);
 
     // 3) Отложенные опасные операции (reboot / factory reset).
     th::api().service();

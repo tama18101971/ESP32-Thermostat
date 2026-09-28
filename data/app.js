@@ -1,4 +1,4 @@
-﻿/* app.js — логика Web UI термостата.
+/* app.js — логика Web UI термостата.
  *
  * ВАЖНО: этот файл НИКАК не влияет на Thermostat Core.
  * Он только читает /api/* и шлёт настройки через PUT /api/settings.
@@ -36,18 +36,73 @@ function fmtUptime(sec) {
   return `${m} m ${Math.floor(sec % 60)} s`;
 }
 
-let toastTimer = null;
-function toast(msg) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 3500);
+// ---------------------------------------------------------------- уведомления
+//
+// Единый механизм с уровнями. Раньше был один молчаливый toast() без
+// уровня важности, и критичные события (потеря обоих датчиков, SAFE MODE)
+// выглядели так же, как «данные обновлены» — то есть незаметно.
+//
+// Правила:
+//   * error   — не скрывается сам, требует внимания пользователя;
+//   * warn    — держится 8 с (режим работы изменился);
+//   * ok/info — 3.5 с;
+//   * повтор того же текста продлевает таймер, но не плодит дубликаты;
+//   * не более MAX_VISIBLE одновременно, старые вытесняются.
+const TOAST_TTL = { error: 0, warn: 8000, ok: 3500, info: 3500 };
+const MAX_VISIBLE = 3;
+
+function toastEl() {
+  let box = $('toasts');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'toasts';
+    box.className = 'toasts';
+    box.setAttribute('role', 'status');
+    box.setAttribute('aria-live', 'polite');
+    document.body.appendChild(box);
+  }
+  return box;
+}
+
+function toast(msg, level = 'info') {
+  const box = toastEl();
+  const kind = TOAST_TTL[level] === undefined ? 'info' : level;
+
+  // Тот же текст — просто продлеваем время, без дубликата.
+  for (const n of box.children) {
+    if (n.dataset.msg === msg) {
+      clearTimeout(parseInt(n.dataset.timer || '0', 10));
+      if (kind === 'error') return;
+      n.dataset.timer = String(setTimeout(() => n.remove(), TOAST_TTL[kind]));
+      return;
+    }
+  }
+
+  const node = document.createElement('div');
+  node.className = 'toast toast-' + kind;
+  node.dataset.msg = msg;
+  node.textContent = msg;
+  if (kind === 'error') {
+    const close = document.createElement('button');
+    close.className = 'toast-x';
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Закрыть');
+    close.textContent = '×';
+    close.addEventListener('click', () => node.remove());
+    node.appendChild(close);
+  }
+  box.appendChild(node);
+
+  while (box.children.length > MAX_VISIBLE) box.firstChild.remove();
+
+  if (kind !== 'error') {
+    node.dataset.timer = String(setTimeout(() => node.remove(), TOAST_TTL[kind]));
+  }
 }
 
 async function getJSON(url) {
   const r = await fetch(url, { cache: 'no-store' });
-  if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
+  if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
   return r.json();
 }
 
@@ -58,13 +113,13 @@ async function putJSON(url, body) {
     body: JSON.stringify(body),
     cache: 'no-store',
   });
-  if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
+  if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
   return r.json();
 }
 
 async function post(url) {
   const r = await fetch(url, { method: 'POST', cache: 'no-store' });
-  if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
+  if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
   return r.json();
 }
 
@@ -72,9 +127,11 @@ async function post(url) {
 const state = {
   graph: [],        // [uptimeSec, raw*100, filt*100, setp*100, relay, mode]
   graphInterval: 300,
+  hours: [],        // [hourIdx, avg*100, min*100, max*100, relaySec, hasData]
+  range: '24h',     // '24h' — точки из ОЗУ, '6d' — агрегаты из Flash
   last: null,       // последний снимок статуса
   cyc: { heating: 0, cooling: 0, weights: '—' },
-  netChannels: {},        // ssid -> канал (нужен для синхронизации AP/STA)
+  netChannels: {},        // ssid → канал (нужен для синхронизации AP/STA)
   ws: null,
   wsRetry: 1000,
   pollTimer: null,
@@ -176,7 +233,8 @@ function renderStatus(s) {
   const apRow = $('apRow');
   if (wf.apActive) {
     apRow.hidden = false;
-    $('apInfo').textContent = `${wf.apSsid} → ${wf.apIp}`;
+    // Стрелка задана escape-последовательностью (см. fillNetworks).
+    $('apInfo').textContent = `${wf.apSsid} \u2192 ${wf.apIp}`;
   } else {
     apRow.hidden = true;
   }
@@ -203,9 +261,52 @@ function renderStatus(s) {
     nsText.textContent = 'сеть не настроена';
   }
   $('apHelp').hidden = !wf.apActive;
-  $('graphHint').textContent = `${(state.graphInterval * state.graph.length / 3600).toFixed(0) || 24} h`;
+  updateGraphHint();
+
+  // --- уведомления о смене режима -------------------------------------
+  // Отслеживаем ПЕРЕХОДЫ, а не состояние: иначе уведомление об аварии
+  // появлялось бы на каждом обновлении (раз в секунду) и забивало экран.
+  const prevMode = state.lastMode;
+  if (prevMode !== undefined && prevMode !== s.mode) {
+    if (s.mode === 'SAFE MODE') {
+      toast('SAFE MODE: оба датчика недоступны, отопление выключено', 'error');
+    } else if (s.mode === 'SENSOR BACKUP') {
+      toast('Оба датчика потеряны — работа по статистике циклов', 'warn');
+    } else if (s.mode === 'NORMAL') {
+      toast('Датчики восстановлены, режим NORMAL', 'ok');
+    }
+  }
+  state.lastMode = s.mode;
+
+  // Потеря одного датчика — предупреждение, но не авария.
+  const anySensor = s.sensor0 || s.sensor1;
+  if (state.sensorsOk === true && !anySensor) {
+    toast('Один из датчиков перестал отвечать — работаем на оставшемся', 'warn');
+  } else if (state.sensorsOk === false && anySensor) {
+    toast('Датчики снова на связи', 'ok');
+  }
+  state.sensorsOk = anySensor;
+
+  // Реле, выключенное watchdog'ом, — самое важное для безопасности.
+  if (s.relayForcedOff && !state.warnedForcedOff) {
+    toast('Реле принудительно выключено контролем живости цикла', 'error');
+  }
+  state.warnedForcedOff = !!s.relayForcedOff;
 
   drawChart();
+}
+
+// Подпись под графиком: какой период и с каким шагом сейчас показан.
+function updateGraphHint() {
+  const el = $('graphHint');
+  if (!el) return;
+  if (state.range === '6d') {
+    const n = (state.hours || []).length;
+    el.textContent = `6 сут · агрегаты по часам из Flash · доступно ${n} ч · шаг 1 ч`;
+  } else {
+    const h = state.graph.length ? (state.graphInterval * state.graph.length / 3600) : 24;
+    el.textContent = `24 ч · шаг 5 мин, из памяти · доступно ${h.toFixed(1)} ч`;
+  }
 }
 
 function paintSensor(idx, online, valid, raw, rom, fails) {
@@ -242,12 +343,29 @@ function drawChart() {
   const padL = 38, padR = 34, padT = 12, padB = 18;
   const iw = w - padL - padR, ih = h - padT - padB;
 
-  const pts = state.graph.slice();
-  // Живая точка справа
-  if (state.last) {
-    const now = state.last.system ? state.last.system.uptimeSeconds : 0;
-    pts.push([now, state.last.temperature * 100, state.last.filteredTemperature * 100,
-              state.last.setpoint * 100, state.last.relay ? 1 : 0, 1]);
+  // Точки для отрисовки приводятся к общему виду
+  //   [ось X, raw, filt, setp, relay, mode]
+  // Для суточного режима это часовые агрегаты из /api/graph/history:
+  //   [hourIdx, avg, min, max, relaySec, hasData]
+  // Ось X у агрегатов — индекс часа, а не uptime, поэтому живая точка
+  // справа добавляется только в режиме 24 ч.
+  let pts;
+  if (state.range === '6d') {
+    const n = state.hours || [];
+    if (!n.length) {
+      g.fillStyle = C('--fg-dim'); g.font = '12px system-ui'; g.textAlign = 'center';
+      g.fillText('история ещё не накоплена (нужен 1 час работы)', w / 2, h / 2);
+      return;
+    }
+    pts = n.map((a) => [a[0] * 3600, a[1], a[1], a[1], a[4] > 0 ? 1 : 0, a[5] ? 1 : 0]);
+  } else {
+    pts = state.graph.slice();
+    // Живая точка справа
+    if (state.last) {
+      const now = state.last.system ? state.last.system.uptimeSeconds : 0;
+      pts.push([now, state.last.temperature * 100, state.last.filteredTemperature * 100,
+                state.last.setpoint * 100, state.last.relay ? 1 : 0, 1]);
+    }
   }
   if (pts.length < 2) {
     g.fillStyle = C('--fg-dim'); g.font = '12px system-ui'; g.textAlign = 'center';
@@ -282,8 +400,13 @@ function drawChart() {
     g.fillText(v.toFixed(1), padL - 5, y);
   }
   g.textAlign = 'center'; g.textBaseline = 'top';
-  g.fillText(hoursLabel(t0, span), padL, h - padB + 4);
-  g.fillText(hoursLabel(t1, span), w - padR, h - padB + 4);
+  // В суточном режиме ось X — это часы от начала истории, поэтому
+  // подписываем «N ч назад», а не календарное время: ESP8266 без RTC,
+  // абсолютная дата неизвестна (см. GraphHour в storage.h).
+  g.fillText(state.range === '6d' ? `${Math.round(span / 3600)} ч назад` : hoursLabel(t0, span),
+             padL, h - padB + 4);
+  g.fillText(state.range === '6d' ? 'сейчас' : hoursLabel(t1, span),
+             w - padR, h - padB + 4);
 
   // --- полосы реле (фоном) ---
   g.fillStyle = C('--bad');
@@ -330,8 +453,31 @@ async function loadGraph() {
     const g = await getJSON('/api/graph');
     state.graphInterval = g.intervalSec || 300;
     state.graph = g.points || [];
+    if (state.range === '6d') await loadGraphHistory();
+    else updateGraphHint();
     drawChart();
   } catch (e) { /* график не критичен */ }
+}
+
+// Часовые агрегаты из Flash [SPEC §13]. Загружаются только когда выбран
+// суточный период: лишний запрос каждую секунду не нужен.
+async function loadGraphHistory() {
+  try {
+    const h = await getJSON('/api/graph/history');
+    state.hours = h.hours || [];
+  } catch (e) {
+    state.hours = [];
+  }
+  updateGraphHint();
+  drawChart();
+}
+
+function setRange(r) {
+  state.range = r;
+  $('range24').classList.toggle('on', r === '24h');
+  $('range6d').classList.toggle('on', r === '6d');
+  if (r === '6d') loadGraphHistory();
+  else { updateGraphHint(); drawChart(); }
 }
 
 async function loadHistory() {
@@ -403,20 +549,42 @@ function bindSettings() {
 
   $('btnReload').addEventListener('click', async () => {
     await refreshAll();
-    toast('Данные обновлены');
+    toast('Данные обновлены', 'ok');
   });
 
   $('btnReboot').addEventListener('click', async () => {
     if (!confirm('Перезагрузить ESP?')) return;
-    try { await post('/api/reboot'); toast('Перезагрузка…'); } catch (e) { toast('Ошибка: ' + e.message); }
+    try { await post('/api/reboot'); toast('Перезагрузка…', 'warn'); } catch (e) { toast('Ошибка: ' + e.message, 'error'); }
   });
 
   $('btnFactory').addEventListener('click', async () => {
     if (!confirm('Сбросить ВСЕ настройки, адреса датчиков и историю циклов?')) return;
     if (!confirm('Точно? Действие необратимо.')) return;
-    try { await post('/api/factory-reset'); toast('Сброс выполнен, ожидается перезагрузка…'); }
-    catch (e) { toast('Ошибка: ' + e.message); }
+    try { await post('/api/factory-reset'); toast('Сброс выполнен, ожидается перезагрузка…', 'warn'); }
+    catch (e) { toast('Ошибка: ' + e.message, 'error'); }
   });
+
+  // --- экспорт данных ---
+  // Ссылка, а не fetch: браузер сам сохранит файл, и не нужно держать
+  // в памяти большой JSON. Подсказка обновляется, чтобы пользователь
+  // знал, что файл действительно ушёл.
+  $('btnExport').addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.href = '/api/export';
+    a.download = 'thermostat-export.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    $('exportHint').innerHTML =
+      '<b class="ok">Файл отправлен на загрузку.</b> ' +
+      'В нём есть счётчики записей и стираний Flash — по ним видно, ' +
+      'как работает wear leveling.';
+    toast('Выгрузка началась');
+  });
+
+  // --- период графика ---
+  $('range24').addEventListener('click', () => setRange('24h'));
+  $('range6d').addEventListener('click', () => setRange('6d'));
 }
 
 async function loadSettings() {
@@ -513,6 +681,16 @@ function applyLive(d) {
     merged.sensors.valid0 = !!d.s0;
     merged.sensors.valid1 = !!d.s1;
   }
+  // ВАЖНО: обновляем и верхнеуровневые sensor0/sensor1. Раньше они брались
+  // только из /api/status, то есть в режиме WebSocket (раз в секунду) не
+  // обновлялись вовсе — уведомление о потере датчика не сработало бы
+  // именно тогда, когда оно нужнее всего.
+  merged.sensor0 = !!d.s0;
+  merged.sensor1 = !!d.s1;
+  // relayForcedOff в WebSocket не передаётся: watchdog не штатная ситуация,
+  // и ради одного флага опрашивать /api/status каждую секунду жалко.
+  if (last) merged.relayForcedOff = last.relayForcedOff;
+
   renderStatus(merged);
 }
 
@@ -561,7 +739,7 @@ function startWifiPoll() {
         box.innerHTML = '<b class="ok">Подключено.</b> IP: ' + w.ip +
           '. Откройте <b>http://' + w.mdns + '.local</b> или <b>http://' + w.ip + '</b>.' +
           (w.apActive ? ' Точка доступа ' + w.apSsid + ' остаётся доступна.' : '');
-        toast('Устройство подключилось к сети');
+        toast('Устройство подключилось к сети', 'ok');
         // Перечитываем форму: там теперь реальный SSID.
         loadWifiForm();
         return;
@@ -630,8 +808,13 @@ function fillNetworks(list) {
   // datalist: значение в поле остаётся тем, что ввёл пользователь,
   // а подсказки показывают найденные сети с уровнем сигнала.
   box.innerHTML = items.map((n) => {
-    const lock = n.secure ? '🔒' : '';
-    const bars = n.rssi > -60 ? '▂▄▆' : (n.rssi > -75 ? '▂▄' : '▂');
+    // Символы заданы escape-последовательностями: в исходнике они были
+    // UTF-8 литералами, и любая неаккуратная перекодировка файла ломала
+    // подсказку списка сетей. Unicode escape переживает любой редактор.
+    const lock = n.secure ? '\u{1F512}' : '';            // 🔒
+    const bars = n.rssi > -60 ? '\u2582\u2584\u2586'     // ▂▄▆
+                : (n.rssi > -75 ? '\u2582\u2584'          // ▂▄
+                                : '\u2582');              // ▂
     return `<option value="${n.ssid}">${lock} ${bars} ${n.rssi} dBm, канал ${n.channel}</option>`;
   }).join('');
 
@@ -676,7 +859,7 @@ async function saveWifi() {
     // пользователь не мог понять, какое из них произошло.
     st.innerHTML = '<b>Сохранено.</b> Подключение к сети… ' +
                    'Состояние — в строке статуса выше.';
-    toast('Настройки сети сохранены, подключаемся…');
+    toast('Настройки сети сохранены, подключаемся…', 'ok');
     startWifiPoll();
   } catch (e) {
     st.textContent = 'Ошибка сохранения: ' + e.message;

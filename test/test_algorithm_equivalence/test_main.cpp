@@ -30,6 +30,9 @@
 // --- Реализация в этом проекте ---
 #include "filters/filters.h"
 #include "thermostat/thermostat.h"
+// Чистая логика часового агрегата графика: тест вызывает тот же код,
+// что работает в прошивке (см. graph_agg.h).
+#include "history/graph_agg.h"
 
 #include <string.h>
 
@@ -314,6 +317,112 @@ static void test_relay_starts_off(void) {
     TEST_ASSERT_EQUAL(ref.input, mine.input);
 }
 
+// ===========================================================================
+//  9. Часовые агрегаты графика [SPEC §13]
+// ===========================================================================
+//
+// Тест вызывает НАСТОЯЩИЙ код из src/history/graph_agg.h — тот же, что
+// работает в прошивке. Это принципиально: первая версия теста содержала
+// копию логики, и баг с hourIdx (= 0 у всех агрегатов, из-за которого
+// график вырождался в пустую сетку) проходил её как «зелёный».
+// Теперь правка реального кода обязана ломать и тест.
+
+using th::gagg::Accum;
+
+static void test_graph_hour_min_max_avg(void) {
+    Accum a;
+    th::gagg::accumulate(a, true, 20.0f, true,  600);
+    th::gagg::accumulate(a, true, 22.5f, false, 600);
+    th::gagg::accumulate(a, true, 19.0f, true,  600);
+    th::gagg::accumulate(a, true, 21.0f, false, 600);
+
+    int16_t mn, mx, avg;
+    th::gagg::close(a, mn, mx, avg);
+    TEST_ASSERT_EQUAL(1900, mn);
+    TEST_ASSERT_EQUAL(2250, mx);
+    TEST_ASSERT_EQUAL(2062, avg);      // (2000+2250+1900+2100)/4
+    TEST_ASSERT_EQUAL(1200, a.relaySec); // реле работало в 2 интервалах по 600 с
+}
+
+// Невалидные измерения не должны попадать в агрегат: иначе после обрыва
+// датчика график рисовал бы выбросы по удержанному значению.
+static void test_graph_hour_skips_invalid_samples(void) {
+    Accum a;
+    th::gagg::accumulate(a, true,  20.0f, true,  300);
+    th::gagg::accumulate(a, false, -127.0f, false, 300);   // обрыв датчика
+    th::gagg::accumulate(a, false,   0.0f, false, 300);
+    th::gagg::accumulate(a, true,  22.0f, false, 300);
+
+    int16_t mn, mx, avg;
+    th::gagg::close(a, mn, mx, avg);
+    TEST_ASSERT_EQUAL(2000, mn);
+    TEST_ASSERT_EQUAL(2200, mx);
+    TEST_ASSERT_EQUAL(2100, avg);
+    TEST_ASSERT_EQUAL(2, a.samples);
+}
+
+static void test_graph_hour_empty_marks_no_data(void) {
+    Accum a;                            // ни одного достоверного измерения
+    int16_t mn, mx, avg;
+    th::gagg::close(a, mn, mx, avg);
+    TEST_ASSERT_EQUAL(th::gagg::NO_DATA, mn);
+    TEST_ASSERT_EQUAL(th::gagg::NO_DATA, mx);
+    TEST_ASSERT_EQUAL(th::gagg::NO_DATA, avg);
+
+    // При этом реле могло работать: сам факт работы реле ценен и без
+    // температуры, поэтому relaySec не обнуляется.
+    th::gagg::accumulate(a, false, 0.0f, true, 1800);
+    th::gagg::close(a, mn, mx, avg);
+    TEST_ASSERT_EQUAL(th::gagg::NO_DATA, mn);
+    TEST_ASSERT_EQUAL(1800, a.relaySec);
+}
+
+static void test_graph_hour_relay_time_accumulates(void) {
+    // Регресссия: время реле считается по реальному dt, а не по числу
+    // вызовов accumulate() (он зовётся раз в секунду). При сложении по
+    // вызовам накапливалась бы ошибка округления.
+    Accum a;
+    th::gagg::accumulate(a, true, 21.0f, true, 300);
+    th::gagg::accumulate(a, true, 21.1f, true, 300);
+    th::gagg::accumulate(a, true, 21.2f, true, 300);
+    TEST_ASSERT_EQUAL(900, a.relaySec);
+
+    // Насыщение не должно переполняться и заворачиваться.
+    Accum b;
+    th::gagg::accumulate(b, true, 21.0f, true, 100000);
+    TEST_ASSERT_EQUAL(0xFFFF, b.relaySec);
+}
+
+// Регрессия на hourIndex. Именно здесь стоял литерал 0 — все точки
+// попадали на один X, и график был пустым.
+static void test_graph_hour_idx_is_monotonic(void) {
+    const uint16_t base = 0;
+    uint16_t prev = th::gagg::hourIndex(base, 0);
+    for (uint16_t fill = 1; fill < TH_GRAPH_PAGE_HOURS; fill++) {
+        const uint16_t idx = th::gagg::hourIndex(base, fill);
+        TEST_ASSERT_TRUE_MESSAGE(idx > prev, "hourIdx must strictly increase");
+        prev = idx;
+    }
+    TEST_ASSERT_EQUAL(TH_GRAPH_PAGE_HOURS - 1, prev);
+}
+
+// hourIdx обязан продолжать расти через границу страницы: 8 страниц по
+// 18 часов дают 144 часа истории без разрыва по оси времени.
+static void test_graph_hour_idx_across_pages(void) {
+    uint16_t prev = 0;
+    const uint16_t total = (uint16_t)(TH_GRAPH_PAGE_HOURS * TH_GRAPH_PAGE_COUNT);
+    for (uint16_t i = 0; i < total; i++) {
+        // Имитируем flushPage(): страница заполнена -> переход к следующей.
+        const uint16_t base = (uint16_t)((i / TH_GRAPH_PAGE_HOURS) * TH_GRAPH_PAGE_HOURS);
+        const uint16_t fill = (uint16_t)(i % TH_GRAPH_PAGE_HOURS);
+        const uint16_t idx  = th::gagg::hourIndex(base, fill);
+        TEST_ASSERT_TRUE_MESSAGE(idx == i, "hourIdx must be gapless across pages");
+        prev = idx;
+    }
+    TEST_ASSERT_EQUAL(total - 1, prev);
+    TEST_ASSERT_EQUAL(144, total);
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -333,5 +442,11 @@ int main(int, char**) {
     RUN_TEST(test_relay_direction);
     RUN_TEST(test_two_sensor_average);
     RUN_TEST(test_relay_starts_off);
+    RUN_TEST(test_graph_hour_min_max_avg);
+    RUN_TEST(test_graph_hour_skips_invalid_samples);
+    RUN_TEST(test_graph_hour_empty_marks_no_data);
+    RUN_TEST(test_graph_hour_relay_time_accumulates);
+    RUN_TEST(test_graph_hour_idx_is_monotonic);
+    RUN_TEST(test_graph_hour_idx_across_pages);
     return UNITY_END();
 }

@@ -7,12 +7,14 @@
 #include "thermostat/api.h"
 #include "settings/settings.h"
 #include "history/history.h"
+#include "safety/safety.h"
 #include "thermostat/thermostat.h"
 #include "temperature/temperature.h"
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
+#include <Updater.h>
 #include <LittleFS.h>
 
 #include "websocket.h"
@@ -30,6 +32,22 @@ namespace web {
 static ESP8266WebServer  g_server(TH_MDNS_DEFAULT_PORT);
 static WebSocketServer   g_ws;
 static bool     g_fsMounted   = false;
+
+// --- OTA-обновление по локальной сети [SPEC §25: без облака] --------------
+//
+// Сервер уже есть в ядре ESP8266, поэтому новая зависимость не нужна.
+//
+// ГЛАВНОЕ: во время прошивки ESP перестаёт выполнять loop(), а цикл
+// прошивки занимает секунды. Обычный watchdog safety при этом сработал бы
+// через 15 с и погасил реле — но это означало бы, что отопление молча
+// выключается ПОСЛЕ установки новой прошивки. Поэтому перед началом
+// обновления реле выключается явно и блокируется: heating не
+// возобновляется, пока пользователь не подтвердит, что всё в порядке.
+// Маршруты OTA собраны вручную (см. ниже), а не готовой формой
+// ESP8266HTTPUpdateServer: нужен русский интерфейс и обязательное
+// принудительное отключение реле ДО записи во Flash.
+static bool g_otaActive   = false;   // идёт прошивка
+static bool g_otaRelayOff = false;   // реле принудительно отключено на время OTA
 
 // --- Wi-Fi автомат ---------------------------------------------------------
 enum WifiState : uint8_t { WST_IDLE = 0, WST_CONNECTING, WST_CONNECTED };
@@ -995,6 +1013,236 @@ static void handleWifi() {
     sendJson(j.c_str());
 }
 
+// --- GET /api/graph/history — часовые агрегаты, переживающие перезагрузку
+//
+// Отдельный маршрут, а не продолжение /api/graph: там лежат 5-минутные
+// точки за 24 часа (из ОЗУ), здесь — агрегаты по часам из Flash с
+// глубиной до TH_GRAPH_PERSIST_HOURS. Клиент сам решает, какой ряд
+// показать, и может переключать период без потери уже загруженного.
+static void handleGraphHistory() {
+    logRequest(g_server.uri().c_str());
+    GraphHistory& g = graphHistory();
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"intervalSec\":3600,\"count\":%u,\"capacity\":%u,\"saves\":%u,",
+          (unsigned)g.persistedCount(), (unsigned)TH_GRAPH_PERSIST_HOURS,
+          (unsigned)g.persistCount());
+    j.add("\"hours\":[");
+    for (uint16_t i = 0; i < g.persistedCount(); i++) {
+        GraphHour h;
+        if (!g.persistedGet(i, h)) break;
+        if (i) j.ch(',');
+        // INT16_MIN = «за весь час не было ни одного валидного измерения».
+        const bool noData = (h.avgCenti == INT16_MIN);
+        j.add("[%u,%d,%d,%d,%u,%u]",
+              (unsigned)h.hourIdx,
+              (int)(noData ? 0    : h.avgCenti),
+              (int)(noData ? 0    : h.minCenti),
+              (int)(noData ? 0    : h.maxCenti),
+              (unsigned)h.relaySec,
+              noData ? 0u : 1u);
+    }
+    j.add("]}");
+    sendJson(j.c_str());
+}
+
+// ===========================================================================
+//  OTA-обновление прошивки [SPEC §25 — только локально, без облака]
+// ===========================================================================
+//
+// Отдельные маршруты вместо готовой формы ESP8266HTTPUpdateServer, потому
+// что нужен русский интерфейс и обязательное отключение реле ДО записи
+// во Flash. Обработчик POST вызывается ядром сервера уже после приёма
+// всего файла, поэтому реле гасится заранее — на GET формы и на
+// подтверждении пользователя.
+//
+// Почему реле выключается: прошивка занимает секунды, в течение которых
+// loop() не выполняется. Без явного отключения термостат либо сработает
+// watchdog'ом по таймауту 15 с (отопление выключится ПОСЛЕ установки
+// прошивки без предупреждения), либо, что хуже, останется включённым
+// без контроля. Поэтому на время OTA реле принудительно OFF, а флаг
+// снимается только явным действием пользователя.
+static void otaPrepare() {
+    if (g_otaRelayOff) return;
+    g_otaRelayOff = true;
+    // Гасим реле и «запираем» его: Thermostat::setRelay() уважает
+    // safety::relayForcedOff(), поэтому регулятор не включит его снова.
+    safety::relayOff();
+    settings().flush();          // не потерять правки, ждущие debounce
+    logWarn(F("OTA: relay forced OFF for firmware update"));
+}
+
+static void handleUpdatePage() {
+    logRequest(g_server.uri().c_str());
+
+    // Статус готовим вручную: собственный экран нужен, чтобы показать
+    // русский текст и предупреждение об отключении реле.
+    String page;
+    page.reserve(1400);
+    page += F("<!doctype html><html lang=ru><meta charset=utf-8>"
+              "<meta name=viewport content='width=device-width,initial-scale=1'>"
+              "<title>Обновление прошивки</title><style>"
+              "body{font:16px system-ui;margin:1.2rem;background:#111;color:#eee;max-width:34rem}"
+              "h1{font-size:1.2rem}.box{background:#1b2028;border:1px solid #2a323d;"
+              "border-radius:10px;padding:1rem;margin:1rem 0}"
+              ".warn{border-left:4px solid #e0a33e}input,button{font:inherit;padding:.5rem;"
+              "width:100%;box-sizing:border-box;margin-top:.5rem}"
+              "button{background:#2b6cb0;color:#fff;border:0;border-radius:8px;cursor:pointer}"
+              "a{color:#6cf}</style><body><h1>Обновление прошивки</h1>");
+    page += F("<div class='box warn'><b>Внимание.</b> Во время прошивки отопление "
+              "<b>будет выключено</b>: реле отключается принудительно, чтобы "
+              "устройство не осталось с включённым нагретелем без контроля. "
+              "После установки прошивки включите реле вручную.</div>");
+    page += F("<div class='box'>Текущая прошивка: <b>");
+    page += TH_FIRMWARE_VERSION;
+    page += F("</b>, устройство: ");
+    page += TH_DEVICE_MODEL;
+    page += F("</div>");
+    page += F("<div class='box'><form method='POST' action='/api/update' "
+              "enctype='multipart/form-data'>"
+              "<b>Файл прошивки</b> (.bin из .pio/build/esp8266/firmware.bin)"
+              "<input type='file' name='firmware' accept='.bin,.bin.gz' required>"
+              "<button type='submit'>Установить и перезагрузить</button></form></div>");
+    page += F("<div class='box'><a href='/'>Вернуться к термостату</a></div></body></html>");
+
+    g_server.send(200, "text/html; charset=utf-8", page);
+}
+
+static void handleUpdatePost() {
+    logRequest(g_server.uri().c_str());
+
+    // Страховка: реле должно быть уже выключено (otaPrepare вызван на GET
+    // и на confirm), но если пользователь пришёл сюда напрямую — гасим.
+    otaPrepare();
+
+    bool ok = !Update.hasError();
+    const String err = Update.getErrorString();
+
+    if (ok) {
+        logWarn(F("OTA: update finished, restarting"));
+        // Страница ответа собирается вручную: send() ждёт одну строку, а
+        // макрос F() не допускает запятых внутри аргумента.
+        g_server.sendHeader("Connection", "close");
+        g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+        g_server.send(200, "text/html; charset=utf-8", "");
+        g_server.sendContent(F("<meta http-equiv=refresh content=8;url=/>"
+                               "<h3>Прошивка установлена. Перезагрузка...</h3>"
+                               "<p>Отопление останется выключенным: "
+                               "включите его в интерфейсе.</p>"));
+        g_server.sendContent_P("", 0);
+        // Отключаем клиент и перезагружаемся. delay(100) — единственное
+        // исключение из правила «без delay»: без него ответ не успевает
+        // уйти в сеть, и браузер покажет ошибку при успешной прошивке.
+        g_server.client().stop();
+        delay(200);
+        ESP.restart();
+    }
+
+    logError(F("OTA: update failed"));
+    g_server.send(200, "text/html; charset=utf-8",
+                  String(F("<h3>Ошибка обновления</h3><p>"))
+                  + err + F("</p><p><a href='/update'>Повторить</a></p>"));
+}
+
+// POST /api/update/confirm — снять блокировку реле после прошивки.
+// Отдельный маршрут: перезагрузка стирает состояние, и пользователь
+// должен явно подтвердить, что готов возобновить отопление.
+static void handleUpdateConfirm() {
+    logRequest(g_server.uri().c_str());
+    g_otaRelayOff = false;
+    g_otaActive   = false;
+    // Снимаем аварийную блокировку; фактическое включение реле произойдёт
+    // на ближайшем тике регулятора, если температура ниже уставки.
+    safety::rearm();
+    logWarn(F("OTA: relay control restored by user"));
+    sendJson("{\"ok\":true,\"relayRestored\":true}");
+}
+
+// --- GET /api/export — выгрузка настроек и статистики в JSON
+//
+// Файл скачивается браузером целиком: это самый надёжный способ забрать
+// данные перед.factory reset или для архива. Отдаём потоком, не собирая
+// весь документ в ОЗУ.
+static void handleExport() {
+    logRequest(g_server.uri().c_str());
+
+    StatusSnapshot s;
+    api().snapshot(s);
+    const Settings st = settings().get();
+    const CycleHistory& h = cycleHistory();
+
+    g_server.sendHeader("Content-Disposition",
+                        "attachment; filename=thermostat-export.json");
+    g_server.sendHeader("Cache-Control", "no-store");
+    g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    g_server.send(200, "application/json; charset=utf-8", "");
+
+    char buf[600];
+    auto emit = [&](const char* fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        if (n > 0 && (size_t)n < sizeof(buf)) g_server.sendContent_P(buf, (size_t)n);
+    };
+
+    emit("{\"firmware\":\"%s\",\"device\":\"%s\",\"uptimeSeconds\":%u,",
+         TH_FIRMWARE_VERSION, TH_DEVICE_MODEL, (unsigned)s.uptimeSeconds);
+
+    // --- настройки ---
+    emit("\"settings\":{\"setpoint\":%.2f,\"hysteresis\":%.2f,\"k\":%.2f,\"autoMode\":%s,",
+         (double)st.setpoint, (double)st.hysteresis, (double)st.k,
+         st.autoMode ? "true" : "false");
+    emit("\"limits\":{\"setpoint\":[%.2f,%.2f],\"hysteresis\":[%.2f,%.2f],\"k\":[%.2f,%.2f]},",
+         (double)TH_SETPOINT_MIN, (double)TH_SETPOINT_MAX,
+         (double)TH_HYSTERESIS_MIN, (double)TH_HYSTERESIS_MAX,
+         (double)TH_K_MIN, (double)TH_K_MAX);
+
+    // --- датчики ---
+    char rom0[20], rom1[20];
+    fmtRom(rom0, sizeof(rom0), s.rom0);
+    fmtRom(rom1, sizeof(rom1), s.rom1);
+    emit("\"sensors\":[{\"index\":0,\"rom\":\"%s\",\"online\":%s,\"valid\":%s,\"raw\":%.2f,"
+         "\"failures\":%u},{\"index\":1,\"rom\":\"%s\",\"online\":%s,\"valid\":%s,\"raw\":%.2f,"
+         "\"failures\":%u}],",
+         s.sensor0HasAddr ? rom0 : "", s.sensor0Online ? "true" : "false",
+         s.sensor0Valid ? "true" : "false", (double)s.sensor0Temperature,
+         (unsigned)s.sensor0Failures,
+         s.sensor1HasAddr ? rom1 : "", s.sensor1Online ? "true" : "false",
+         s.sensor1Valid ? "true" : "false", (double)s.sensor1Temperature,
+         (unsigned)s.sensor1Failures);
+
+    // --- история циклов ---
+    emit("\"cycles\":{\"heating\":[");
+    for (uint8_t i = 0; i < h.heatingCount(); i++) {
+        emit("%s%u", i ? "," : "", (unsigned)h.heating()[i]);
+    }
+    emit("],\"cooling\":[");
+    for (uint8_t i = 0; i < h.coolingCount(); i++) {
+        emit("%s%u", i ? "," : "", (unsigned)h.cooling()[i]);
+    }
+    emit("],\"weights\":[");
+    for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
+        emit("%s%u", i ? "," : "", (unsigned)TH_BACKUP_WEIGHTS[i]);
+    }
+    emit("],\"estimatedHeating\":%u,\"estimatedCooling\":%u},",
+         (unsigned)h.estimatedHeating(), (unsigned)h.estimatedCooling());
+
+    // --- система: счётчики износа Flash ---
+    emit("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
+         "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
+         "\"crcErrors\":%u,\"freeHeap\":%u},",
+         (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
+         (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
+         (unsigned)graphHistory().persistCount(), (unsigned)s.crcErrors,
+         (unsigned)s.freeHeap);
+    emit("\"mode\":\"%s\",\"relay\":%s}\n",
+         s.modeName, s.relay ? "true" : "false");
+
+    g_server.sendContent_P("", 0);
+}
+
 // --- POST /api/reboot ---
 static void handleReboot() {
     logRequest(g_server.uri().c_str());
@@ -1122,14 +1370,52 @@ bool begin() {
     g_server.on("/api/sensors",  HTTP_GET,  handleSensors);
     g_server.on("/api/history",  HTTP_GET,  handleHistory);
     g_server.on("/api/graph",    HTTP_GET,  handleGraph);
+    g_server.on("/api/graph/history", HTTP_GET, handleGraphHistory);
+    g_server.on("/api/export",   HTTP_GET,  handleExport);
     g_server.on("/api/wifi",     HTTP_GET,  handleWifi);
     g_server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
     g_server.on("/api/wifi/scan", HTTP_POST, handleWifiScan);
     g_server.on("/api/reboot",        HTTP_POST, handleReboot);
     g_server.on("/api/factory-reset", HTTP_POST, handleFactoryReset);
 
+    // --- OTA [SPEC §25] ---
+    // GET /update открывает форму и СРАЗУ гасит реле: пока пользователь
+    // выбирает файл, отопление уже выключено, а не во время самой записи.
+    g_server.on("/update", HTTP_GET, []() {
+        otaPrepare();
+        handleUpdatePage();
+    });
+    // Потоковая загрузка: файл не хранится в ОЗУ целиком, что важно —
+    // прошивка занимает ~400 КБ, а свободной кучи после HTTP-сервера
+    // столько может не быть.
+    g_server.on("/api/update", HTTP_POST,
+        []() {
+            HTTPUpload& up = g_server.upload();
+            if (up.status == UPLOAD_FILE_START) {
+                otaPrepare();
+                g_otaActive = true;
+                logPrint(tlog::LVL_WARN, "OTA: receiving %s (%u bytes)",
+                         up.name.c_str(), (unsigned)up.totalSize);
+                if (!Update.begin((size_t)up.totalSize)) {
+                    logError(F("OTA: Update.begin failed"));
+                }
+            } else if (up.status == UPLOAD_FILE_WRITE) {
+                Update.write(up.buf, up.currentSize);
+            } else if (up.status == UPLOAD_FILE_END) {
+                if (Update.end(true)) {
+                    logPrint(tlog::LVL_WARN, "OTA: %u bytes written",
+                             (unsigned)Update.size());
+                } else {
+                    logError(F("OTA: Update.end failed"));
+                }
+            }
+        },
+        handleUpdatePost);
+    g_server.on("/api/update/confirm", HTTP_POST, handleUpdateConfirm);
+
     logPrint(tlog::LVL_INFO, "API routes registered: ping, status, settings(GET/PUT/POST), "
-             "sensors, history, graph, wifi, wifi/scan(GET/POST), reboot, factory-reset");
+             "sensors, history, graph, graph/history, export, wifi, wifi/scan(GET/POST), "
+             "reboot, factory-reset, update(OTA)");
 
     g_server.onNotFound([]() {
         // Очень полезно для диагностики: сразу видно, КАКОЙ именно запрос

@@ -43,10 +43,18 @@ bool begin() {
 
 void relayOff() {
     digitalWrite(TH_RELAY_PIN, LOW);
+    // Пина LOW недостаточно: живой цикл включил бы реле снова на следующем
+    // тике регулятора. Блокировка снимается только rearm().
     if (s_forcedOff) return;
     s_forcedOff   = true;
     s_forcedCount++;
     logError(F("Safety: relay forced OFF by watchdog"));
+}
+
+void rearm() {
+    if (!s_forcedOff) return;
+    s_forcedOff = false;
+    logWarn(F("Safety: relay re-armed (main loop alive)"));
 }
 
 void feed() {
