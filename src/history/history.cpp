@@ -218,7 +218,7 @@ void GraphHistory::begin() {
     page_.structureVersion = 1;
 
     outCount_      = 0;
-    outHead_       = 0;
+    lastHourValid_ = false;
     baseEpochHour_ = 0;
     timeKnown_     = false;
     hourSaves_     = 0;
@@ -245,18 +245,42 @@ bool GraphHistory::isHourDue(uint32_t nowMs) {
     return (uint32_t)(nowMs - lastHourMs_) >= HOUR_MS;
 }
 
-void GraphHistory::pushOut(const GraphHour& h) {
-    out_[outHead_] = h;
-    outHead_ = (uint16_t)((outHead_ + 1) % TH_GRAPH_PERSIST_HOURS);
+// Последний закрытый агрегат хранится в ОЗУ (одна запись), чтобы
+// /api/graph/history не читал Flash ради самого свежего часа.
+void GraphHistory::setLastHour(const GraphHour& h) {
+    lastHour_      = h;
+    lastHourValid_ = true;
     if (outCount_ < (uint16_t)TH_GRAPH_PERSIST_HOURS) outCount_++;
 }
 
 bool GraphHistory::persistedGet(uint16_t idx, GraphHour& out) const {
     if (idx >= outCount_) return false;
-    const uint16_t start = (uint16_t)((outHead_ + TH_GRAPH_PERSIST_HOURS - outCount_)
-                                       % TH_GRAPH_PERSIST_HOURS);
-    out = out_[(start + idx) % TH_GRAPH_PERSIST_HOURS];
-    return true;
+
+    // Последний агрегат ещё не записан в страницу — отдаём из ОЗУ.
+    if (idx + 1 == outCount_ && lastHourValid_) {
+        out = lastHour_;
+        return true;
+    }
+
+    // Остальное читаем из Flash на лету. В ОЗУ копии нет намеренно:
+    // 144 агрегата по 10 байт съедали 1.4 КБ DRAM, которого не хватало
+    // стеку (см. комментарий у полей класса).
+    //
+    // Страницы обходятся от самой свежей к самой старой, поэтому сначала
+    // находим номер страницы, содержащей нужный hourIdx.
+    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
+        GraphPage pg;
+        memset(&pg, 0, sizeof(pg));
+        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
+        if (pg.structureVersion != 1) continue;
+        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
+        // Внутри страницы hourIdx возрастает начиная с baseHourIdx.
+        if (idx >= pg.baseHourIdx && idx < pg.baseHourIdx + pg.count) {
+            out = pg.h[idx - pg.baseHourIdx];
+            return true;
+        }
+    }
+    return false;
 }
 
 void GraphHistory::tick(uint32_t nowMs) {
@@ -268,7 +292,7 @@ void GraphHistory::tick(uint32_t nowMs) {
     h.hourIdx  = gagg::hourIndex(baseHourIdx_, pageFill_);
     h.relaySec = accum_.relaySec;
     gagg::close(accum_, h.minCenti, h.maxCenti, h.avgCenti);
-    pushOut(h);
+    setLastHour(h);
 
     // --- начало нового часа ---
     accum_ = gagg::Accum();
@@ -308,6 +332,7 @@ bool GraphHistory::flushPage() {
 }
 
 void GraphHistory::loadPersisted() {
+    return; // NOWEB_DIAG: временно отключено
     // Ищем самую свежую страницу. Свежесть определяется baseHourIdx, а не
     // порядком типов записей: страницы пишутся по кругу, и «последняя
     // записанная» не обязана быть самой новой по часам.
@@ -330,33 +355,19 @@ void GraphHistory::loadPersisted() {
         return;
     }
 
-    // Читаем ВСЕ страницы, а не только самую свежую: номер типа записи не
-    // говорит о времени, страницы пишутся по кругу.
-    //
-    // ПОРЯДОК КРИТИЧЕН. Кольцо выдачи (pushOut) трактует out_[head] как
-    // самую свежую запись, поэтому элементы должны попадать в него
-    // ОТ СТАРЫХ К НОВЫМ. Обход best, best-1, best-2 ... дал бы обратный
-    // порядок, и график шёл бы справа налево: подписи «N ч назад» и
-    // «сейчас» оказались бы перепутаны местами.
-    for (int k = (int)TH_GRAPH_PAGE_COUNT - 1; k >= 0; k--) {
-        const uint8_t p = (uint8_t)(((int)best - k + TH_GRAPH_PAGE_COUNT)
-                                    % TH_GRAPH_PAGE_COUNT);
+    // Считаем, сколько агрегатов доступно, и находим самую свежую страницу.
+    // Сами агрегаты в ОЗУ НЕ копируются — они читаются из Flash по запросу
+    // (persistedGet), иначе 144 * 10 байт съедали бы стек (см. history.h).
+    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
         GraphPage pg;
         memset(&pg, 0, sizeof(pg));
         if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
         if (pg.structureVersion != 1) continue;
         if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
-
-        // Страница может оказаться «дырявой»: если ESP перезагрузился
-        // посреди заполнения, часть агрегатов не записана. Такую страницу
-        // пропускаем целиком, иначе в середине временной шкалы появился бы
-        // разрыв на сутки.
-        if (pg.count < TH_GRAPH_PAGE_HOURS) {
-            const bool isNewest = (k == 0);
-            if (!isNewest) continue;
-        }
-
-        for (uint8_t i = 0; i < pg.count; i++) pushOut(pg.h[i]);
+        outCount_ = (uint16_t)(outCount_ + pg.count);
+    }
+    if (outCount_ > (uint16_t)TH_GRAPH_PERSIST_HOURS) {
+        outCount_ = (uint16_t)TH_GRAPH_PERSIST_HOURS;
     }
 
     // Следующая запись пойдёт в самую старую страницу, hourIdx продолжится
@@ -365,19 +376,35 @@ void GraphHistory::loadPersisted() {
     baseHourIdx_ = (uint16_t)(bestBase + TH_GRAPH_PAGE_HOURS);
     haveBase_    = true;
 
-    logPrint(tlog::LVL_INFO, "Graph: %u persisted hours loaded, next page %u",
+    logPrint(tlog::LVL_INFO, "Graph: %u persisted hours in flash, next page %u",
              (unsigned)outCount_, (unsigned)writePage_);
 }
 
+void GraphHistory::recountFromFlash() {
+    outCount_ = 0;
+    lastHourValid_ = false;
+    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
+        GraphPage pg;
+        memset(&pg, 0, sizeof(pg));
+        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
+        if (pg.structureVersion != 1) continue;
+        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
+        outCount_ = (uint16_t)(outCount_ + pg.count);
+    }
+    if (outCount_ > (uint16_t)TH_GRAPH_PERSIST_HOURS) {
+        outCount_ = (uint16_t)TH_GRAPH_PERSIST_HOURS;
+    }
+}
+
 void GraphHistory::clearPersisted() {
-    outCount_     = 0;
-    outHead_      = 0;
-    pageFill_     = 0;
-    page_.count   = 0;
-    writePage_    = 0;
-    baseHourIdx_  = 0;
-    hourSaves_    = 0;
-    haveBase_     = false;
+    outCount_        = 0;
+    lastHourValid_   = false;
+    pageFill_        = 0;
+    page_.count      = 0;
+    writePage_       = 0;
+    baseHourIdx_     = 0;
+    hourSaves_       = 0;
+    haveBase_        = false;
 
     // Помечаем страницы пустыми (structureVersion = 0). Без этого старая
     // история вернулась бы при следующей перезагрузке.

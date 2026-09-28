@@ -183,7 +183,10 @@ bool Storage::scanSlot(uint32_t slot, SlotInfo& info) {
         info.endOffset = off + recSize;
 
         // Обновляем кэш значений, если эта запись новее уже известной.
-        if (rh.length && rh.type <= REC_TYPE_MAX) {
+        // Страницы графика (REC_GRAPH_P0..) НЕ кэшируются: на 8 типов
+        // это ещё 1.6 КБ ОЗУ, которых не хватает стеку. Их значения
+        // читаются из Flash напрямую в Storage::read().
+        if (rh.length && rh.type <= REC_TYPE_MAX && cacheable(rh.type)) {
             Cache& cache = cache_[rh.type];
             if (!cache.valid || rh.sequence > cache.seq) {
                 if (!flashRead(slotAddr(slot) + off + sizeof(RecordHeader), cache.data, rh.length)) break;
@@ -268,7 +271,9 @@ bool Storage::appendRecord(uint16_t type, const void* data, size_t len) {
     slots_[active_].recordCount++;
     if (nextSeq_ > slots_[active_].maxSeq) slots_[active_].maxSeq = nextSeq_;
 
-    if (type <= REC_TYPE_MAX) {
+    // В кэш попадают только базовые типы: страницы графика (REC_GRAPH_P0..)
+    // не кэшируются, иначе на 8 типах ушло бы лишних ~1.6 КБ ОЗУ.
+    if (type <= REC_TYPE_MAX && cacheable(type)) {
         Cache& cache = cache_[type];
         if (len <= STORAGE_MAX_PAYLOAD) {
             memcpy(cache.data, data, len);
@@ -318,10 +323,28 @@ bool Storage::rotate(uint16_t skipType) {
     // --- 3) перенос последних значений всех типов ------------------------
     // Новый слот становится самодостаточным, поэтому в будущем его
     // можно стереть в любой момент.
+    //
+    // Базовые типы берём из кэша, страницы графика — читаем из старого
+    // слота напрямую: в кэше их нет ради экономии ОЗУ (см. cacheable()).
     for (uint16_t t = REC_SETTINGS; t <= REC_TYPE_MAX; t++) {
         if (t == skipType) continue;
-        if (!cache_[t].valid) continue;
-        if (!appendRecord(t, cache_[t].data, cache_[t].len)) {
+
+        if (cacheable(t)) {
+            if (!cache_[t].valid) continue;
+            if (!appendRecord(t, cache_[t].data, cache_[t].len)) {
+                active_   = prevActive;
+                nextSeq_  = prevNextSeq;
+                lastError_ = ERR_NO_SPACE;
+                return false;
+            }
+            continue;
+        }
+
+        // Страница графика: вычитываем из слота-источника до смены active_.
+        uint8_t pg[STORAGE_MAX_PAYLOAD];
+        const uint16_t wantLen = (uint16_t)sizeof(GraphPage);
+        if (!readUncached(t, pg, wantLen)) continue;   // страницы может не быть
+        if (!appendRecord(t, pg, wantLen)) {
             active_   = prevActive;
             nextSeq_  = prevNextSeq;
             lastError_ = ERR_NO_SPACE;
@@ -389,8 +412,75 @@ bool Storage::begin() {
     return true;
 }
 
+bool Storage::exists(uint16_t type) const {
+    if (type == REC_INVALID || type > REC_TYPE_MAX) return false;
+    if (cacheable(type)) return cache_[type].valid;
+    // Страница графика: проверяем наличие в Flash полным чтением.
+    // read() неконстантный (он работает с состоянием), поэтому страница
+    // читается напрямую, без изменения семантики exists().
+    GraphPage pg;
+    memset(&pg, 0, sizeof(pg));
+    if (!const_cast<Storage*>(this)->read(type, &pg, sizeof(pg))) return false;
+    return pg.structureVersion == 1 && pg.count > 0;
+}
+
+// Страница графика не кэшируется, поэтому её приходится искать в Flash
+// каждый раз. Ищем с активного слота (там запись лежит последней) и,
+// если не нашли, по всем остальным подряд.
+bool Storage::readUncached(uint16_t type, void* out, size_t len) {
+    const RecordType firstPage = REC_GRAPH_P0;
+    const RecordType lastPage  = (RecordType)(REC_GRAPH_P0 + TH_GRAPH_PAGE_COUNT - 1);
+    if (type < firstPage || type > lastPage) return false;
+
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
+            uint32_t slot;
+            if (pass == 0) {
+                // Первый проход: только активный слот.
+                if (active_ < 0) return false;
+                slot = (uint32_t)active_;
+            } else {
+                slot = i;
+                if (active_ >= 0 && slot == (uint32_t)active_) continue;
+            }
+            if (!slots_[slot].headerValid) continue;
+
+            uint32_t off = STORAGE_SLOT_HDR_SIZE;
+            while (off + sizeof(RecordHeader) <= TH_NVS_SECTOR_SIZE) {
+                RecordHeader rh;
+                if (!flashRead(slotAddr(slot) + off, &rh, sizeof(rh))) break;
+                if (rh.magic != REC_MAGIC) break;
+                if (rh.type == REC_INVALID || rh.type > REC_TYPE_MAX) break;
+                if (rh.commit != (COMMIT_MARK ^ rh.sequence)) break;
+                if (rh.length > STORAGE_MAX_PAYLOAD) break;
+
+                const uint32_t recSize = sizeof(RecordHeader) + align4(rh.length);
+                if (off + recSize > TH_NVS_SECTOR_SIZE) break;
+
+                if (rh.type == type && rh.length == len) {
+                    // Проверяем CRC, чтобы не отдать повреждённые данные.
+                    uint32_t cc = crcBegin();
+                    cc = crcFeed(cc, &rh.type, 2);
+                    cc = crcFeed(cc, &rh.length, 2);
+                    if (!flashRead(slotAddr(slot) + off + sizeof(RecordHeader), out, len)) break;
+                    cc = crcFeed(cc, out, len);
+                    if (crcEnd(cc) != rh.crc) break;
+                    return true;
+                }
+                off += recSize;
+            }
+            if (pass == 0) continue;   // активный слот проверен, идём дальше
+        }
+    }
+    return false;
+}
+
 bool Storage::read(uint16_t type, void* out, size_t len) {
-    if (!ready_ || type == REC_INVALID || type > REC_TYPE_MAX || !out) return false;
+    if (!ready_ || !out) return false;
+    if (type == REC_INVALID || type > REC_TYPE_MAX) return false;
+
+    if (!cacheable(type)) return readUncached(type, out, len);
+
     const Cache& c = cache_[type];
     if (!c.valid) return false;
     if (c.len != len) return false;   // структура изменилась — данные непригодны

@@ -224,10 +224,14 @@ public:
     bool begin();
 
     /** Читает последнее валидное значение типа type в out.
+     *
+     *  Базовые типы берутся из кэша в ОЗУ. Типы страниц графика
+     *  (REC_GRAPH_P0..P7) кэша не имеют и читаются из Flash напрямую:
+     *  это экономит ~1.6 КБ ОЗУ, необходимых стеку.
      *  @return true, если запись найдена, CRC валиден и скопирована. */
     bool read(uint16_t type, void* out, size_t len);
 
-    bool exists(uint16_t type) const { return type <= REC_TYPE_MAX && cache_[type].valid; }
+    bool exists(uint16_t type) const;
 
     /** Добавляет запись в журнал. При необходимости переносит данные
      *  на следующий слот (единственный момент со стиранием). */
@@ -247,6 +251,18 @@ public:
     uint32_t activeSlot() const { return active_; }
 
 private:
+    // Кэш последней записи каждого БАЗОВОГО типа.
+    //
+    // ОЗУ на ESP8266 крайне ограничено: массив Cache на все 14 типов
+    // по 200 байт давал 2800 Б. Вместе с кольцом агрегатов графика это
+    // оставляло на стек ~1.5 КБ, и ESP уходил в WDT (rst cause:2) ещё до
+    // первого вывода в порт.
+    //
+    // Поэтому восемь страниц графика (REC_GRAPH_P0..P7) в кэш НЕ входят:
+    // они читаются из Flash напрямую через readUncached(). Выигрыш
+    // ~1.6 КБ ОЗУ возвращает стек к рабочему объёму.
+    static bool cacheable(uint16_t type) { return type < REC_GRAPH_P0; }
+
     struct Cache {
         uint8_t  data[STORAGE_MAX_PAYLOAD];
         uint16_t len;
@@ -263,6 +279,16 @@ private:
         uint32_t recordCount;
     };
 
+    // --- журнал ---
+    bool     scanSlot(uint32_t slot, SlotInfo& info);
+    bool     validateRange() const;
+    bool     appendRecord(uint16_t type, const void* data, size_t len);
+    bool     rotate(uint16_t skipType);
+    bool     writeSlotHeader(uint32_t slot, uint32_t baseSeq);
+    bool     tailIsErased(uint32_t slot, uint32_t fromOffset) const;
+    /** Прямое чтение типа из Flash без кэша (страницы графика). */
+    bool     readUncached(uint16_t type, void* out, size_t len);
+
     // --- низкий уровень ---
     bool     flashRead(uint32_t addr, void* dst, size_t len) const;
     bool     flashWrite(uint32_t addr, const void* src, size_t len);
@@ -275,23 +301,22 @@ private:
         return (base_ - TH_FLASH_MAP_BASE) + slot * TH_NVS_SECTOR_SIZE;
     }
 
-    // --- журнал ---
-    bool     scanSlot(uint32_t slot, SlotInfo& info);
-    bool     validateRange() const;
-    bool     appendRecord(uint16_t type, const void* data, size_t len);
-    bool     rotate(uint16_t skipType);
-    bool     writeSlotHeader(uint32_t slot, uint32_t baseSeq);
-    bool     tailIsErased(uint32_t slot, uint32_t fromOffset) const;
-
     static uint32_t crc32(const void* data, size_t len);
 
     // --- состояние ---
+    // Кэш только для БАЗОВЫХ типов (REC_SETTINGS..REC_RUNTIME).
+    // Страницы графика (REC_GRAPH_P0..P7) сюда не входят: они читаются
+    // из Flash напрямую, см. cacheable().
+    //
+    // Массив занимает REC_GRAPH_P0 * sizeof(Cache) ~= 1200 Б вместо
+    // 2800 Б при кэше на все 14 типов. Именно эта разница возвращает
+    // стек к рабочему объёму и выводит ESP из бесконечного WDT.
     bool     ready_ = false;
     uint32_t base_ = 0;      // MAPPED-адрес начала области NVS
     uint32_t nextSeq_ = 1;
     int16_t  active_ = -1;
     SlotInfo slots_[TH_NVS_SLOT_COUNT];
-    Cache    cache_[REC_TYPE_MAX + 1];
+    Cache    cache_[REC_GRAPH_P0];   // типы 0..5, страницы графика не хранятся
 
     uint32_t statWrites_ = 0;
     uint32_t statErases_ = 0;
@@ -303,5 +328,14 @@ private:
 Storage& storage();
 
 } // namespace th
+
+// ВАЖНО: закрываем УРОВЕНЬ упаковки, открытый выше для RecordHeader и
+// SlotHeader. Без этого #pragma pack(1) протекает во все заголовки,
+// которые включают storage.h (settings.h, history.h, thermostat.h), и
+// далее в классы, объявленные после них, — например WebSocketServer.
+// Упакованные классы получают другие sizeof и смещения, что приводит к
+// порче памяти и перезагрузке ESP ещё до первого вывода в порт
+// (симптом: rst cause:2, отсутствие баннера THERMOSTAT START).
+#pragma pack(pop)
 
 #endif // TH_STORAGE_H

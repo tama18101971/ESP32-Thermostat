@@ -176,9 +176,10 @@ public:
     /** Закрывает час и, если страница заполнена, пишет её в NVS. */
     void tick(uint32_t nowMs);
 
-    /** Число агрегатов, доступных для чтения (из ОЗУ + из NVS). */
+    /** Число агрегатов, доступных для чтения (из Flash + текущая страница). */
     uint16_t persistedCount() const { return outCount_; }
-    /** Агрегат по индексу, 0 = самый старый. false = индекса нет. */
+    /** Агрегат по индексу, 0 = самый старый. false = индекса нет.
+     *  Читает из NVS; в ОЗУ держится только последний агрегат. */
     bool     persistedGet(uint16_t idx, GraphHour& out) const;
 
     uint32_t persistCount()   const { return hourSaves_; }
@@ -190,8 +191,10 @@ private:
     void loadPersisted();
     /** Пишет накопленную страницу в NVS и начинает новую. */
     bool flushPage();
-    /** Сдвигает кольцо выдачи на один агрегат. */
-    void pushOut(const GraphHour& h);
+    /** Пересчитывает outCount_ по страницам в Flash. */
+    void recountFromFlash();
+    /** Запоминает последний закрытый агрегат (единственный, что лежит в ОЗУ). */
+    void setLastHour(const GraphHour& h);
 
     GraphPoint ring_[TH_GRAPH_RING_SIZE];
     // ВАЖНО: head_/count_ — uint16_t, а не uint8_t. Ёмкость кольца 288
@@ -216,10 +219,26 @@ private:
     uint16_t   baseHourIdx_  = 0;   // hourIdx, с которого пишем дальше
     bool       haveBase_     = false;
 
-    // --- кольцо для выдачи в web (ОЗУ + дочитанное из NVS) ---
-    GraphHour  out_[TH_GRAPH_PERSIST_HOURS];
+    // ВНИМАНИЕ, ОЗУ: отдельного кольца агрегатов в памяти НЕТ.
+    //
+    // Первая версия держала out_[TH_GRAPH_PERSIST_HOURS] (144 * 10 = 1440 Б)
+    // копию прочитанного из Flash — и это переполнило DRAM: вместе с ростом
+    // storage-журнала на стек оставалось ~1.5 КБ, чего не хватает даже для
+    // main() Arduino, и ESP уходил в WDT (rst cause:2) ДО первого вывода.
+    //
+    // Агрегаты теперь читаются из NVS напрямую в момент запроса
+    // (persistedGetFromFlash), а в ОЗУ лежит только текущая страница.
+    // Источник истины — Flash, дубликата нет.
+    //
+    // Кэш из 1-2 последних агрегатов держим лишь затем, чтобы /api/graph/history
+    // не читал Flash на каждый запрос браузера (раз в 30 с — не критично,
+    // но лишнее чтение Flash нежелательно).
+    GraphHour  lastHour_{};        // последний закрытый агрегат
+    bool       lastHourValid_ = false;
+
+    // Сколько агрегатов доступно для чтения. Значение пересчитывается из
+    // страниц в Flash (recountFromFlash), в ОЗУ сами агрегаты не лежат.
     uint16_t   outCount_     = 0;
-    uint16_t   outHead_      = 0;
 
     uint32_t   baseEpochHour_= 0;   // Unix-час, соответствующий hourIdx = 0
     bool       timeKnown_    = false;
