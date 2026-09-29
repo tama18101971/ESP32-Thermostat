@@ -65,8 +65,16 @@ static char      g_ssid[33]  = {0};
 static char      g_pass[65]  = {0};
 static char      g_host[33]  = {0};
 static char      g_ip[16]    = {0};
-static bool      g_ledState  = false;
-static uint32_t  g_ledMs     = 0;
+// Состояние светодиода: режим мигания и фаза мигания.
+enum : uint8_t {
+    TH_LED_MODE_OFF    = 0,   // не горит
+    TH_LED_MODE_AP     = 1,   // поднята точка доступа
+    TH_LED_MODE_STA    = 2,   // есть подключение к сети
+    TH_LED_MODE_LOCKED = 3,   // регулирования нет: блокировка или SAFE
+};
+static uint8_t  g_ledMode = TH_LED_MODE_OFF;
+static bool     g_ledOn   = false;
+static uint32_t g_ledMs   = 0;
 
 // --- Резервная точка доступа ---
 static bool      g_apActive  = false;
@@ -287,26 +295,60 @@ static void fmtRom(char* out, size_t outLen, const uint8_t* rom) {
 // ===========================================================================
 //  Wi-Fi: неблокирующий автомат
 // ===========================================================================
+// Светодиод статуса. Приоритет состояний сверху вниз:
+//   регулирования нет      -> горит постоянно
+//   поднята точка доступа  -> вспышка раз в 2 с (0.5 Гц)
+//   есть подключение к сети-> вспышка раз в 5 с
+//   ничего из перечисленного -> не горит
+//
+// «Регулирования нет» — это блокировка безопасности (watchdog, OTA) ИЛИ
+// режим SAFE, где регулятор не получает температур и реле держится
+// выключенным. Второе важно отдельно: safety::locked() про SAFE ничего не
+// знает, поэтому при отвалившихся DS18B20 прибор выглядел бы исправным —
+// спокойно мигал раз в 5 секунд, хотя отопление не идёт. Для отопления
+// это самая частая поломка, и заметить её по светодиоду важнее, чем
+// отличить одну блокировку от другой.
 static void ledTick(uint32_t nowMs) {
 #if TH_STATUS_LED_USE
-    if ((uint32_t)(nowMs - g_ledMs) < 200UL) return;
-    g_ledMs = nowMs;
-    // Светодиод статуса (активный низ, как на плате):
-    //   быстро  ~5 Гц  — идёт подключение
-    //   редко  ~0.5 Гц — подключено, всё хорошо
-    //   не горит      — нет сети, но точка доступа поднята
-    const uint16_t period = (g_wifiState == WST_CONNECTED) ? 1000
-                          : (g_wifiState == WST_CONNECTING) ? 100 : 0;
-    bool on = false;
-    if (period == 0) {
-        on = false;
-    } else {
-        if ((uint32_t)(nowMs - g_ledMs) < period) return;
-        g_ledMs = nowMs;
-        g_ledState = !g_ledState;
-        on = g_ledState;
+    uint8_t mode = TH_LED_MODE_OFF;
+    if (safety::locked() || thermostat().mode() == THERMOSTAT_MODE_SAFE) {
+        mode = TH_LED_MODE_LOCKED;
+    } else if (g_apActive) {
+        mode = TH_LED_MODE_AP;
+    } else if (g_wifiState == WST_CONNECTED) {
+        mode = TH_LED_MODE_STA;
     }
-    digitalWrite(TH_STATUS_LED_PIN, on ? LOW : HIGH);   // активный низ на плате
+
+    // Смена режима гасит светодиод и обнуляет отсчёт: иначе вспышка
+    // «переезжает» из одного состояния в другое и выглядит случайной.
+    if (mode != g_ledMode) {
+        g_ledMode = mode;
+        g_ledOn   = (mode == TH_LED_MODE_LOCKED);
+        g_ledMs   = nowMs;
+        digitalWrite(TH_STATUS_LED_PIN, g_ledOn ? LOW : HIGH);
+    }
+
+    if (mode == TH_LED_MODE_OFF || mode == TH_LED_MODE_LOCKED) return;
+
+    const uint32_t period = (mode == TH_LED_MODE_AP) ? TH_LED_AP_PERIOD_MS
+                                                     : TH_LED_STA_PERIOD_MS;
+    const uint32_t since  = (uint32_t)(nowMs - g_ledMs);
+
+    if (g_ledOn) {
+        // Длительность вспышки: горим TH_LED_FLASH_MS, потом гасим.
+        if (since >= TH_LED_FLASH_MS) {
+            g_ledOn = false;
+            g_ledMs = nowMs;
+            digitalWrite(TH_STATUS_LED_PIN, HIGH);
+        }
+    } else {
+        // Пауза до следующей вспышки.
+        if (since >= period) {
+            g_ledOn = true;
+            g_ledMs = nowMs;
+            digitalWrite(TH_STATUS_LED_PIN, LOW);
+        }
+    }
 #else
     (void)nowMs;
 #endif
