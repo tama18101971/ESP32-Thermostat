@@ -1293,18 +1293,44 @@ static void handleUpdatePage() {
 
     // Статус готовим вручную: собственный экран нужен, чтобы показать
     // русский текст и предупреждение об отключении реле.
+    // Палитра страницы повторяет тему основного UI и переключается вместе с
+    // ней. Раньше цвета были зашиты тёмными, что работало только пока
+    // модальное окно тоже было всегда тёмным: в светлой теме получался
+    // тёмный текст на тёмных блоках, то есть ничего не читалось.
+    //
+    // Переменные на :root здесь использовать нельзя: страницу открывают
+    // через innerHTML, её <style> попадает в общий документ и перебил бы
+    // тему всего приложения. Поэтому палитра задаётся на собственном
+    // классе .ota, а не на корне документа.
     String page;
-    page.reserve(1400);
+    page.reserve(1900);
     page += F("<!doctype html><html lang=ru><meta charset=utf-8>"
               "<meta name=viewport content='width=device-width,initial-scale=1'>"
               "<title>Обновление прошивки</title><style>"
-              "body{font:16px system-ui;margin:1.2rem;background:#111;color:#eee;max-width:34rem}"
-              "h1{font-size:1.2rem}.box{background:#1b2028;border:1px solid #2a323d;"
+              "body{font:16px system-ui;margin:1.2rem;max-width:34rem;"
+              "background:#0e1116;color:#e6edf3}"
+              ".ota{background:#0e1116;color:#e6edf3;padding:1rem;border-radius:12px}"
+              ".ota h1{font-size:1.2rem;margin:0 0 .8rem}"
+              ".ota .box{background:#161b22;border:1px solid #2a323d;color:#e6edf3;"
               "border-radius:10px;padding:1rem;margin:1rem 0}"
-              ".warn{border-left:4px solid #e0a33e}input,button{font:inherit;padding:.5rem;"
-              "width:100%;box-sizing:border-box;margin-top:.5rem}"
-              "button{background:#2b6cb0;color:#fff;border:0;border-radius:8px;cursor:pointer}"
-              "a{color:#6cf}</style><body><h1>Обновление прошивки</h1>");
+              ".ota .warn{border-left:4px solid #d29922}"
+              ".ota input,.ota button{font:inherit;padding:.5rem;width:100%;"
+              "box-sizing:border-box;margin-top:.5rem}"
+              ".ota input{background:#0e1116;color:#e6edf3;border:1px solid #2a323d;"
+              "border-radius:8px}"
+              ".ota button{background:#2b6cb0;color:#fff;border:0;border-radius:8px;"
+              "cursor:pointer}"
+              ".ota a{color:#6cf}"
+              "@media(prefers-color-scheme:light){"
+              "body{background:#f4f6f9;color:#1b1f24}"
+              ".ota{background:#f4f6f9;color:#1b1f24}"
+              ".ota .box{background:#fff;border-color:#d8dee6;color:#1b1f24}"
+              ".ota .warn{border-left-color:#b8860b}"
+              ".ota input{background:#fff;color:#1b1f24;border-color:#d8dee6}"
+              ".ota button{background:#1f5fbf}"
+              ".ota a{color:#1f5fbf}}"
+              "</style><body><div class=ota><h1>Обновление прошивки</h1>");
+
     page += F("<div class='box warn'><b>Внимание.</b> Во время прошивки отопление "
               "<b>будет выключено</b>: реле отключается принудительно, чтобы "
               "устройство не осталось с включённым нагретелем без контроля. "
@@ -1319,7 +1345,8 @@ static void handleUpdatePage() {
               "<b>Файл прошивки</b> (.bin из .pio/build/esp8266/firmware.bin)"
               "<input type='file' name='firmware' accept='.bin,.bin.gz' required>"
               "<button type='submit'>Установить и перезагрузить</button></form></div>");
-    page += F("<div class='box'><a href='/'>Вернуться к термостату</a></div></body></html>");
+    page += F("<div class='box'><a href='/'>Вернуться к термостату</a></div>"
+              "</div></body></html>");
 
     g_server.send(200, "text/html; charset=utf-8", page);
 }

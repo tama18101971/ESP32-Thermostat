@@ -145,8 +145,23 @@ function authHeaders(extra) {
  * Здесь обычный <input> с отключёнными автоправками, длиной 16 символов
  * (два блока по 8, разделитель ставится сам) и нормализация регистра.
  */
+// Диалог ввода токена.
+//
+// Ввод разбит на два поля по 8 символов — как при активации Windows.
+// Токен — строка из 16 hex-символов, и в одном поле он нечитаем: глаз
+// теряет место, а опечатку не видно. Разделитель (дефис) вводить не нужно,
+// он печатается в Serial для наглядности и отбрасывается на устройстве.
+//
+// Окно открывается ОДИН раз на все параллельные запросы: /api/settings
+// вызывается и при движении слайдера, и при сохранении Wi-Fi, и оба могут
+// получить 401 одновременно. Без этого на два диалога открывалось два окна
+// друг над другом, и после нажатия ОК проявлялось второе.
+let tokenAskPending = null;
+
 function askToken() {
-  return new Promise((resolve) => {
+  if (tokenAskPending) return tokenAskPending;
+
+  tokenAskPending = new Promise((resolve) => {
     const back = document.createElement('div');
     back.className = 'modal-back';
 
@@ -154,74 +169,140 @@ function askToken() {
     box.className = 'modal';
 
     const h = document.createElement('h3');
-    h.textContent = 'Токен доступа';
+    h.textContent = 'Ключ доступа';
 
     const p = document.createElement('p');
-    p.className = 'small';
-    p.textContent = 'Токен напечатан в Serial-порту при первом запуске и при подъёме точки доступа Wi-Fi. Введите 16 символов — можно с пробелом посередине или без него.';
+    p.className = 'modal-hint';
+    p.textContent = 'Введите токен, напечатанный в Serial-порту при первом запуске '
+      + 'или при подъёме точки доступа Wi-Fi. Два блока по 8 символов, '
+      + 'разделитель вводить не нужно.';
 
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'token';
-    input.inputMode = 'text';
-    input.maxLength = 17;   // 16 символов + пробел-разделитель
-    input.placeholder = 'напр. c2218a00 1a2b3c4d';
-    // Без этих трёх атрибутов мобильная клавиатура капитализирует ввод и
-    // «исправляет» его по словарю — верный hex-токен перестаёт совпадать.
-    input.autocapitalize = 'off';
-    input.autocomplete = 'off';
-    input.autocorrect = 'off';
-    input.spellcheck = false;
-    input.setAttribute('autocapitalize', 'off');
-    input.setAttribute('autocorrect', 'off');
-    input.setAttribute('spellcheck', 'false');
-
-    const row = document.createElement('div');
-    row.className = 'row';
-
-    const ok = document.createElement('button');
-    ok.className = 'btn';
-    ok.textContent = 'ОК';
-
-    const cancel = document.createElement('button');
-    cancel.className = 'btn ghost';
-    cancel.textContent = 'Отмена';
-
+    const fields = [makeTokenField(), makeTokenField()];
     const err = document.createElement('div');
     err.className = 'ota-status';
 
-    // Пробел ставим сами — так разделитель нельзя потерять или поставить
-    // не там. В отправку уходит строка без него (устройство тоже допускает
-    // оба варианта, см. normalizeIncoming в auth.cpp).
-    const readInput = () => input.value.replace(/\s+/g, '').toLowerCase();
+    const row = document.createElement('div');
+    row.className = 'row';
+    const ok = document.createElement('button');
+    ok.className = 'btn';
+    ok.textContent = 'ОК';
+    const cancel = document.createElement('button');
+    cancel.className = 'btn ghost';
+    cancel.textContent = 'Отмена';
+    row.append(ok, cancel);
 
-    const finish = (v) => {
-      back.remove();
-      resolve(v);
+    const joined = () => fields[0].input.value + fields[1].input.value;
+
+    // Диалог не считается закрытым, пока обе половины не введены: иначе
+    // неполный токен ушёл бы на устройство и получил бы 401.
+    const accept = () => {
+      const v = joined();
+      if (v.length !== 16) {
+        err.textContent = `Введено ${v.length} из 16 символов`;
+        (v.length < 8 ? fields[0].input : fields[1].input).focus();
+        return;
+      }
+      finish(v);
     };
 
-    ok.addEventListener('click', () => finish(readInput()));
+    function finish(v) {
+      back.remove();
+      tokenAskPending = null;
+      resolve(v);
+    }
+
+    ok.addEventListener('click', accept);
     cancel.addEventListener('click', () => finish(null));
-    input.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') { ev.preventDefault(); finish(readInput()); }
-      if (ev.key === 'Escape') { ev.preventDefault(); finish(null); }
-    });
-    // Ввод по маске: остаются только hex-символы, пробел ставится после
-    // восьмого. Опечатка не превращается в вечный цикл запросов.
-    input.addEventListener('input', () => {
-      const hex = input.value.toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 16);
-      const grouped = hex.length > 8 ? hex.slice(0, 8) + ' ' + hex.slice(8) : hex;
-      if (grouped !== input.value) input.value = grouped;
+    back.addEventListener('click', (ev) => { if (ev.target === back) finish(null); });
+
+    fields.forEach((f, i) => {
+      const el = f.input;
+
+      // Вставка вида «XXXXXXXX-XXXXXXXX» раскладывается по полям целиком.
+      el.addEventListener('paste', (ev) => {
+        ev.preventDefault();
+        const text = (ev.clipboardData || window.clipboardData).getData('text') || '';
+        const hex = text.toLowerCase().replace(/[^0-9a-f]/g, '');
+        if (!hex) return;
+        el.value = hex.slice(i * 8, i * 8 + 8);
+        f.sanitize();
+        if (hex.length > (i + 1) * 8 && i === 0) {
+          fields[1].input.value = hex.slice(8, 16);
+          fields[1].sanitize();
+          fields[1].input.focus();
+          fields[1].input.select();
+        }
+      });
+
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); accept(); return; }
+        if (ev.key === 'Escape') { ev.preventDefault(); finish(null); return; }
+        // Заполнено 8 — переходим во второе поле сами.
+        if (ev.key === 'Backspace' && !el.value && i === 1) {
+          ev.preventDefault();
+          fields[0].input.focus();
+        }
+        if (ev.key === 'ArrowLeft' && i === 1 && el.selectionStart === 0) {
+          ev.preventDefault();
+          fields[0].input.focus();
+        }
+        if (ev.key === 'ArrowRight' && i === 0 && el.selectionStart === el.value.length) {
+          ev.preventDefault();
+          fields[1].input.focus();
+        }
+      });
+
+      el.addEventListener('input', () => {
+        f.sanitize();
+        if (el.value.length === 8 && i === 0) {
+          fields[1].input.focus();
+          fields[1].input.select();
+        }
+      });
     });
 
-    row.append(ok, cancel);
-    box.append(h, p, input, row, err);
+    const sep = document.createElement('span');
+    sep.className = 'token-sep';
+    sep.textContent = '—';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'token-fields';
+    wrap.append(fields[0].input, sep, fields[1].input);
+
+    box.append(h, p, wrap, err, row);
     back.appendChild(box);
-    back.addEventListener('click', (ev) => { if (ev.target === back) finish(null); });
     document.body.appendChild(back);
 
-    try { input.focus(); } catch (e) { /* не все браузеры фокусируют сразу */ }
+    try { fields[0].input.focus(); } catch (e) { /* не все браузеры фокусируют сразу */ }
   });
+
+  return tokenAskPending;
+}
+
+// Одно поле на 8 hex-символов. Автоправки выключены обязательно: мобильная
+// клавиатура капитализирует ввод и «исправляет» его по словарю, после чего
+// верный токен перестаёт совпадать.
+function makeTokenField() {
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'token';
+  input.inputMode = 'text';
+  input.maxLength = 8;
+  input.placeholder = '••••••••';
+  input.autocapitalize = 'off';
+  input.autocomplete = 'off';
+  input.autocorrect = 'off';
+  input.spellcheck = false;
+  input.setAttribute('autocapitalize', 'off');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('spellcheck', 'false');
+
+  const sanitize = () => {
+    const v = input.value.toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 8);
+    if (v !== input.value) input.value = v;
+  };
+
+  return { input, sanitize };
 }
 
 /**
@@ -246,6 +327,10 @@ async function authError(r, url) {
  * Форма внутри страницы прошивки — обычный multipart <form>, который
  * браузер отправит сам и без заголовка X-Auth-Token. Поэтому перехватываем
  * отправку и шлём файл через fetch с заголовком.
+ *
+ * Если title пустой, собственный заголовок не рисуется: у страницы /update
+ * есть собственный <h1>, и вместе с заголовком модалки он давал удвоение
+ * «Обновление прошивки» крупным шрифтом.
  */
 function openHtmlModal(title, html) {
   const back = document.createElement('div');
@@ -253,8 +338,6 @@ function openHtmlModal(title, html) {
   const box = document.createElement('div');
   box.className = 'modal';
 
-  const h = document.createElement('h3');
-  h.textContent = title;
   const body = document.createElement('div');
   body.innerHTML = html;
 
@@ -294,7 +377,8 @@ function openHtmlModal(title, html) {
   close.textContent = 'Закрыть';
   close.addEventListener('click', () => back.remove());
 
-  box.append(h, body, close);
+  if (title) box.appendChild(Object.assign(document.createElement('h3'), { textContent: title }));
+  box.append(body, close);
   back.appendChild(box);
   back.addEventListener('click', (e) => { if (e.target === back) back.remove(); });
   document.body.appendChild(back);
@@ -1148,7 +1232,7 @@ function init() {
     try {
       const r = await fetch('/update', { headers: authHeaders(), cache: 'no-store' });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      openHtmlModal('Обновление прошивки', await r.text());
+      openHtmlModal('', await r.text());
     } catch (e) {
       toast('Ошибка: ' + e.message, 'error');
     }

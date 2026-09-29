@@ -356,18 +356,36 @@ input[type=number]:focus, input[type=range]:focus-visible {
   z-index: 100;
 }
 
+/* --- модальное окно ---
+   Фон берём из темы (--bg-card), а не из несуществующего --panel: иначе
+   окно всегда оставалось тёмным, в том числе в светлой теме. */
 .modal {
-  background: var(--panel, #171b21);
-  border: 1px solid var(--line, #2a323d);
-  border-radius: 12px;
-  padding: 1rem 1.15rem;
-  max-width: 40rem;
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1.1rem 1.15rem;
+  max-width: 34rem;
   width: 100%;
   max-height: 90vh;
   overflow-y: auto;
+  color: var(--fg);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .45);
 }
 
-.modal h3 { margin: 0 0 .75rem; font-size: 1.05rem; }
+.modal h3 {
+  margin: 0 0 .4rem;
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: var(--fg);
+  letter-spacing: .01em;
+}
+
+.modal .modal-hint {
+  margin: 0 0 .2rem;
+  font-size: .86rem;
+  line-height: 1.5;
+  color: var(--fg-dim);
+}
 
 .modal .box {
   border: 1px solid var(--line, #2a323d);
@@ -382,30 +400,98 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .modal .btn { margin-top: .35rem; }
 
 /* --- модальное окно: ввод токена доступа ---
-   Моноширинный шрифт и разрядка — hex-токен длиной 8 символов иначе
-   легко читается неверно (b/8, 0/O). */
+   Два блока по 8 символов, как при активации Windows: в одном поле
+   16-символьный hex нечитаем, опечатку не видно. Моноширинный шрифт
+   обязателен — иначе b/8 и 0/O не различимы. */
+.token-fields {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  margin: 1rem 0 .1rem;
+  flex-wrap: nowrap;
+}
+
+.token-sep {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: 1.1rem;
+  line-height: 1;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .modal input.token {
-  width: 100%;
-  box-sizing: border-box;
-  margin: .6rem 0 .1rem;
-  padding: .7rem .8rem;
+  /* 8 моноширинных символов + разрядка + поля — ширину задаём в ch,
+     чтобы блок не «схлопывался» и текст не обрезался. */
+  width: 10.5ch;
+  min-width: 0;
+  padding: .7rem .25rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 1.15rem;
-  letter-spacing: .28em;
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: .08em;
   text-align: center;
   text-transform: lowercase;
   color: var(--fg);
   background: var(--bg-inner);
   border: 1px solid var(--line);
   border-radius: 10px;
+  transition: border-color .12s, box-shadow .12s;
+}
+
+.modal input.token::placeholder {
+  color: var(--fg-dim);
+  opacity: .45;
+  letter-spacing: .1em;
 }
 
 .modal input.token:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
-.btn.ghost { background: transparent; color: var(--fg-dim); }
+/* Ошибка ввода (введено не 16 символов) — под полями, отдельным цветом. */
+.modal .ota-status {
+  margin-top: .6rem;
+  font-size: .84rem;
+  min-height: 1.2em;
+  text-align: center;
+  color: var(--fg-dim);
+}
+.modal .ota-status:not(:empty) { color: var(--bad); }
+
+/* .row внутри модалки — flex: .btn имеет flex: 1 1 150px, но вне flex-контейнера
+   это свойство игнорировалось и кнопки липлали друг к другу. */
+.modal .row {
+  display: flex;
+  gap: .6rem;
+  margin-top: 1rem;
+}
+
+.modal .row .btn {
+  flex: 1 1 0;
+  min-width: 0;
+  margin-top: 0;
+  padding: .7rem 1rem;
+}
+
+/* Кнопка «Закрыть» в окне OTA лежит вне .row — растягиваем её, чтобы она не
+   выглядела полосой во всю ширину с текстом у края. */
+.modal > .btn {
+  display: block;
+  width: 100%;
+  margin-top: 1rem;
+  padding: .7rem 1rem;
+}
+
+.btn.ghost {
+  background: transparent;
+  color: var(--fg-dim);
+  border-color: var(--line);
+}
+.btn.ghost:hover { color: var(--fg); border-color: var(--fg-dim); }
 
 .ota-status {
   margin-top: .6rem;

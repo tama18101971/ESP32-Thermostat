@@ -84,14 +84,15 @@ static void printAuthToken() {
     char tok[TH_AUTH_TOKEN_LEN];
     th::auth::token(tok, sizeof(tok));
 
-    // Печатаем двумя блоками по 8 символов: длинный hex на глаз не
-    // сверяется, а блоки можно прочитать вслух и сверить при вводе.
-    // В заголовок уходит слитная строка (см. auth::normalizeIncoming).
+    // Печатаем двумя блоками по 8 символов через дефис: длинный hex на глаз
+    // не сверяется, а блоки можно прочитать вслух и сверить при вводе.
+    // Дефис — только разделитель для читаемости, в заголовок уходит слитная
+    // строка (см. auth::normalizeIncoming).
     char grouped[TH_AUTH_TOKEN_LEN + 1];
     const size_t n = strlen(tok);
     const size_t split = (n / 2);
     memcpy(grouped, tok, split);
-    grouped[split] = ' ';
+    grouped[split] = '-';
     memcpy(grouped + split + 1, tok + split, n - split);
     grouped[n + 1] = '\0';
 
