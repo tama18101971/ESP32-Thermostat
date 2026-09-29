@@ -42,8 +42,14 @@ static bool     g_fsMounted   = false;
 // прошивки занимает секунды. Обычный watchdog safety при этом сработал бы
 // через 15 с и погасил реле — но это означало бы, что отопление молча
 // выключается ПОСЛЕ установки новой прошивки. Поэтому перед началом
-// обновления реле выключается явно и блокируется: heating не
-// возобновляется, пока пользователь не подтвердит, что всё в порядке.
+// обновления реле выключается явно и блокируется через safety::otaLock().
+//
+// Раньше здесь было написано «heating не возобновляется, пока пользователь
+// не подтвердит, что всё в порядке». Это описание старого поведения, которое
+// упразднено: блокировка снимается при закрытии окна обновления, при отказе
+// записи и при перезагрузке после успешной прошивки. Действующий порядок
+// описан в safety::otaLock() и в разделе 4.5 OPEN_ISSUES.md.
+//
 // Маршруты OTA собраны вручную (см. ниже), а не готовой формой
 // ESP8266HTTPUpdateServer: нужен русский интерфейс и обязательное
 // принудительное отключение реле ДО записи во Flash.
@@ -70,6 +76,17 @@ static char      g_apSsid[36] = {0};
 static char      g_apPassword[16] = {0};
 static uint32_t  g_staFirstFailMs = 0;   // когда начались неудачные попытки
 static uint32_t  g_staFailCount   = 0;   // счётчик неудачных попыток
+
+// Гистерезис точки доступа. Без него при слабом сигнале роутера устройство
+// дёргалось бы между режимами, а каждое переключение пересоздаёт серверы.
+static uint32_t  g_apOnSinceMs    = 0;   // когда точка доступа поднялась
+static uint32_t  g_connectedSinceMs = 0; // когда подключились к роутеру
+
+// Пользователь нажал «Изменить сеть»: точку доступа нужно держать, даже
+// если STA жив. Иначе скрытие карточки «Сеть Wi-Fi» оставило бы его без
+// способа перенастроить сеть — точку доступа уже погасили, а добраться
+// до настроек можно только через неё.
+static bool      g_apForced       = false;
 
 // Канал выбранной сети. Нужен для важной особенности ESP8266:
 // в режиме AP_STA точка доступа держит СВОЙ канал, а STA переключается
@@ -296,9 +313,11 @@ static void ledTick(uint32_t nowMs) {
 }
 
 static void onWifiDisconnected();
-
-// Выравнивание канала точки доступа по фактическому каналу STA.
-static void syncApChannelToSta();
+// Определение — рядом с ensureServers(), где сервер поднимается заново.
+static void collectRequestHeaders();
+// Точка доступа определяется ниже, а нужна здесь: при смене канала роутера
+// удерживаемую пользователем точку приходится пересоздать.
+static void startApFallback(const __FlashStringHelper* reason);
 
 static void onWifiConnected() {
     g_wifiState = WST_CONNECTED;
@@ -334,13 +353,26 @@ static void onWifiConnected() {
     }
     logPrint(tlog::LVL_INFO, "WiFi connected, IP: %s", g_ip);
 
-    // Теперь известен РЕАЛЬНЫЙ канал роутера. Если он отличается от
-    // канала точки доступа, пересоздаём AP на нужном канале: в AP_STA
-    // ESP8266 обязан держать оба интерфейса на одном канале, иначе чип
-    // прыгает между ними и рвёт связь. Это надёжнее, чем угадывать канал
-    // по сохранённому значению.
+    // Теперь известен РЕАЛЬНЫЙ канал роутера.
     g_staChannel = (uint8_t)WiFi.channel();
-    syncApChannelToSta();
+
+    // Точка доступа гасится через TH_WIFI_AP_OFF_AFTER_MS, поэтому
+    // пересоздавать её ради смены канала незачем — впустую рвём серверы.
+    // Достаточно запомнить канал, чтобы при подъёме точка сразу создалась
+    // на нужном.
+    //
+    // Исключение — случай, когда точку удерживает пользователь («Изменить
+    // сеть»): тогда она живёт долго, и в AP_STA ESP8266 обязан держать оба
+    // интерфейса на одном канале, иначе чип прыгает между ними и рвёт STA.
+    if (g_apActive && g_apForced && g_apChannel != g_staChannel) {
+        logPrint(tlog::LVL_INFO, "AP channel %u -> %u (match router)",
+                 (unsigned)g_apChannel, (unsigned)g_staChannel);
+        g_apChannel = g_staChannel;
+        g_apActive  = false;   // разрешаем startApFallback() создать AP заново
+        startApFallback(F("channel synced with router"));
+    } else {
+        g_apChannel = g_staChannel;
+    }
 }
 
 static void onWifiDisconnected() {
@@ -475,6 +507,7 @@ static void startApFallback(const __FlashStringHelper* reason) {
     }
 
     g_apActive = true;
+    g_apOnSinceMs = millis();
     logPrint(tlog::LVL_WARN, "AP fallback ON: ssid=\"%s\" ip=192.168.4.1 (%s)",
              g_apSsid, reason ? reason : F(""));
     // [BUG-004] Пароль печатается в Serial: он уникален для
@@ -500,26 +533,32 @@ static void startApFallback(const __FlashStringHelper* reason) {
 }
 
 // ---------------------------------------------------------------------------
-//  Синхронизация канала точки доступа с каналом роутера
+//  Выключение точки доступа
 //
-//  Вызывается сразу после успешного подключения, когда WiFi.channel()
-//  отдаёт достоверное значение. Если точка доступа уже поднята на
-//  другом канале, её нужно пересоздать: в AP_STA ESP8266 держит оба
-//  интерфейса на одном канале, и расхождение заставляет чип прыгать
-//  между ними, обрывая и STA, и AP.
+//  Обратная операция к startApFallback(). Вызывается, когда термостат
+//  устойчиво подключен к роутеру: держать точку доступа без надобности
+//  незачем — она только маячит в списке сетей телефона.
 //
-//  Пересоздание здесь безопасно: клиент к этому моменту уже отдал
-//  HTTP-запрос и ждёт следующий, а AP поднимается заново быстро.
+//  softAPdisconnect(true) гасит точку, не трогая STA. Явный WiFi.mode(WIFI_STA)
+//  нужен, чтобы WiFi.getMode() вернул реальное значение и ensureServers()
+//  заметил смену режима. Порядок тот же, что при подъёме: сначала режим,
+//  потом пересоздание серверов, потому что смена режима рвёт сетевой стек
+//  и поднятые ранее сокеты перестают принимать соединения.
 // ---------------------------------------------------------------------------
-static void syncApChannelToSta() {
+static void stopApFallback() {
     if (!g_apActive) return;
-    if (g_apChannel == g_staChannel) return;
+    g_apActive = false;
 
-    logPrint(tlog::LVL_INFO, "AP channel %u -> %u (match router)",
-             (unsigned)g_apChannel, (unsigned)g_staChannel);
-    g_apChannel = g_staChannel;
-    g_apActive  = false;      // разрешаем startApFallback() создать AP заново
-    startApFallback(F("channel synced with router"));
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    logWarn(F("AP fallback OFF (connected to STA network)"));
+
+    g_server.stop();
+    g_server.begin();
+    collectRequestHeaders();
+    g_ws.stop();
+    g_ws.begin(WebSocketServer::WS_PORT);
+    g_serverMode = (uint8_t)WiFi.getMode();
 }
 
 // ---------------------------------------------------------------------------
@@ -527,26 +566,43 @@ static void wifiTick(uint32_t nowMs) {
     const wl_status_t st = WiFi.status();
 
     if (st == WL_CONNECTED) {
-        if (g_wifiState != WST_CONNECTED) onWifiConnected();
+        if (g_wifiState != WST_CONNECTED) {
+            onWifiConnected();
+            g_connectedSinceMs = nowMs;
+        }
         // Успешное подключение сбрасывает счётчик неудач.
         g_staFirstFailMs = 0;
         g_staFailCount   = 0;
         g_lastStatus    = WL_CONNECTED;
         ledTick(nowMs);
+
+        // Точку доступа гасим только если её не удерживает пользователь и
+        // соединение успело устояться. Задержка обязательна: при слабом
+        // сигнале роутера без неё устройство переключало бы режим туда-сюда,
+        // а каждое переключение пересоздаёт HTTP- и WebSocket-серверы.
+        if (!g_apForced && g_apActive &&
+            (uint32_t)(nowMs - g_connectedSinceMs) >= TH_WIFI_AP_OFF_AFTER_MS) {
+            stopApFallback();
+        }
         return;
     }
 
     if (g_wifiState == WST_CONNECTED) onWifiDisconnected();
 
-    // Точка доступа поднимается ВСЕГДА, пока устройство не подключено
-    // к сети. Это и есть смысл аварийного входа: если SSID не задан или
-    // роутер недоступен, устройство обязано оставаться настраиваемым.
+    // Точка доступа поднимается, пока устройство не подключено к сети и
+    // пользователь явно не попросил её для настройки. Это и есть смысл
+    // аварийного входа: если SSID не задан или роутер недоступен, устройство
+    // обязано оставаться настраиваемым.
     //
-    // Раньше AP появлялся только через TH_WIFI_AP_FAIL_AFTER_MS (200 с)
-    // после загрузки, и всё это время термостат был «невидим» — найти
-    // его на телефоне было невозможно. Пользователю это выглядело как
-    // «устройство пропало».
-    startApFallback(F("not connected to STA network"));
+    // Задержки на подъёме нет намеренно: TH_WIFI_AP_FAIL_AFTER_MS (200 с) уже
+    // удаляли, потому что устройство на это время «пропадало».
+    // Если точки ещё нет, поднимаем её немедленно — пауза на подъёме и есть
+    // то «пропадание», которое уже удаляли. Задержка действует только на
+    // ПЕРЕподъём: точка остаётся живой через кратковременный обрыв сети.
+    if (g_apForced || !g_apActive ||
+        (uint32_t)(nowMs - g_apOnSinceMs) >= TH_WIFI_AP_ON_GRACE_MS) {
+        startApFallback(F("not connected to STA network"));
+    }
 
     // Пустой SSID -> устройство намеренно работает без сети.
     if (g_ssid[0] == '\0') {
@@ -1568,6 +1624,39 @@ static void handleReboot() {
     g_server.send(202, "application/json", "{\"ok\":true,\"action\":\"reboot\",\"pending\":true}");
 }
 
+// --- POST /api/ap/enable ---
+//
+// Кнопка «Изменить сеть». Поднимает точку доступа даже при живом
+// подключении к роутеру.
+//
+// Зачем: карточка «Сеть Wi-Fi» скрыта, когда пользователь зашёл через
+// роутер, а точка доступа в этом случае погашена. Без этого маршрута
+// настроить сеть было бы нечем — простая перезагрузка не помогает, потому
+// что устройство успешно подключается при старте и гасит точку снова.
+static void handleApEnable() {
+    if (!requireAuth()) return;
+    logRequest(g_server.uri().c_str());
+
+    g_apForced = true;
+    startApFallback(F("requested by user to change network"));
+
+    // Показываем адрес и пароль: без них к точке доступа не подключиться.
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"ok\":true,\"apActive\":");
+    j.raw(g_apActive ? "true" : "false");
+    j.add(",\"apSsid\":\"");
+
+    // SSID и пароль печатаются в Serial. Здесь отдаём то же самое: к этому
+    // моменту клиент уже предъявил токен, то есть это его собственное
+    // устройство, а посторонний клиент токен не предъявил бы.
+    j.add(g_apSsid);
+    j.add("\",\"apIp\":\"192.168.4.1\",\"apPassword\":\"");
+    j.add(g_apPassword);
+    j.add("\"}");
+    sendJson(j.c_str());
+}
+
 // --- POST /api/factory-reset ---
 static void handleFactoryReset() {
     // [BUG-003] Стирает NVS вместе с ром-адресами
@@ -1728,6 +1817,7 @@ bool begin() {
     g_server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
     g_server.on("/api/wifi/scan", HTTP_POST, handleWifiScan);
     g_server.on("/api/reboot",        HTTP_POST, handleReboot);
+    g_server.on("/api/ap/enable",     HTTP_POST, handleApEnable);
     g_server.on("/api/factory-reset", HTTP_POST, handleFactoryReset);
 
     // --- OTA [SPEC §25] ---
