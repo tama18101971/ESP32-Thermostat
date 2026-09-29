@@ -36,6 +36,9 @@
 // Правила приведения настроек к границам — тоже чистые, тоже из
 // прошивки, тоже проверяются здесь (см. комментарий в clamp.h).
 #include "settings/clamp.h"
+// Правило контроля расхождения датчиков — тоже чистое и тоже из прошивки
+// (A-H1). Именно в нём была ошибка, стоившая всей проверки.
+#include "thermostat/divergence.h"
 
 #include <string.h>
 
@@ -550,6 +553,99 @@ static void test_settings_clamp_infinity(void) {
     TEST_ASSERT_TRUE(th::sclamp::finite(3.0e38f));
 }
 
+// [A-H1] Контроль расхождения двух датчиков.
+//
+// Проверка существует не для «галочки»: в исходной реализации был дефект,
+// из-за которого канал исключался ровно на один тик из десяти минут. После
+// срабатывания обнулялся таймер эпизода, следующий тик попадал в ветку
+// «эпизод не начат» и снимал исключение. Расхождение в 2–3 °C — самый частый
+// случай — при этом не влияло ни на что, то есть проверка молча ничего не
+// делала. Тест ниже фиксирует именно это поведение.
+static void test_sensor_divergence(void) {
+    const float    MAXC   = 2.0f;    // порог расхождения
+    const float    CLEARC = 1.0f;    // порог снятия
+    const uint32_t TRIP   = 600000UL;  // 10 минут
+    const uint32_t T0     = 500000UL;  // произвольное начало отсчёта
+
+    th::dvg::State s;
+    th::dvg::step(s, true, 20.00f, 20.00f, T0, MAXC, CLEARC, TRIP);
+    TEST_ASSERT_FALSE(s.excluded);
+    TEST_ASSERT_EQUAL_UINT8(0xFF, th::dvg::channelOf(s));
+    TEST_ASSERT_EQUAL_UINT32(0, th::dvg::secondsOf(s, T0));
+
+    // Расхождение в гистерезисной зоне (1..2 °C) эпизода не открывает:
+    // разные зоны установки датчиков столько дают штатно.
+    th::dvg::step(s, true, 21.50f, 20.00f, T0 + 60000, MAXC, CLEARC, TRIP);
+    TEST_ASSERT_FALSE(s.excluded);
+    TEST_ASSERT_EQUAL_UINT32(0, th::dvg::secondsOf(s, T0 + 60000));
+
+    // Выше порога — эпизод открыт, но канал ещё в усреднении.
+    th::dvg::step(s, true, 22.50f, 20.00f, T0 + 120000, MAXC, CLEARC, TRIP);
+    TEST_ASSERT_TRUE(s.sinceMs != 0);
+    TEST_ASSERT_FALSE(s.excluded);
+    TEST_ASSERT_EQUAL_UINT8(0xFF, th::dvg::channelOf(s));
+    TEST_ASSERT_EQUAL_UINT32(0, th::dvg::secondsOf(s, T0 + 120000));
+
+    // Держим расхождение. Канал 1 застыл, канал 0 ползёт вверх.
+    // Срабатывание происходит на тике ровно через TRIP от начала эпизода,
+    // поэтому граница цикла включительная.
+    for (uint32_t t = T0 + 180000; t <= T0 + 120000 + TRIP; t += 1000) {
+        const float t0 = 22.50f + (float)(t - (T0 + 120000)) * 0.0001f;
+        th::dvg::step(s, true, t0, 20.00f, t, MAXC, CLEARC, TRIP);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(s.excluded, "divergence must trip after the delay");
+    TEST_ASSERT_EQUAL_UINT8(1, th::dvg::channelOf(s));   // застыл канал 1
+
+    // ГЛАВНОЕ. Исключение обязано ДЕРЖАТЬСЯ, а не сниматься на следующем тике.
+    // Прежняя реализация здесь обнуляла таймер, и канал возвращался в
+    // усреднение на одну секунду, затем на десять минут снова.
+    for (uint32_t t = T0 + 120000 + TRIP + 1000; t < T0 + 120000 + TRIP + 60000;
+         t += 1000) {
+        const float t0 = 23.50f + (float)(t - (T0 + 120000)) * 0.0001f;
+        th::dvg::step(s, true, t0, 20.00f, t, MAXC, CLEARC, TRIP);
+        TEST_ASSERT_TRUE_MESSAGE(s.excluded, "exclusion must survive every tick");
+        TEST_ASSERT_EQUAL_UINT8(1, th::dvg::channelOf(s));
+    }
+
+    // Длительность эпизода растёт и НЕ обнуляется при срабатывании:
+    // иначе интерфейс сообщил бы «расхождения нет» в тот самый момент,
+    // когда канал как раз исключён.
+    TEST_ASSERT_TRUE(th::dvg::secondsOf(s, T0 + 120000 + TRIP) >= TRIP / 1000UL);
+
+    // Сошлось до порога снятия — оба канала снова в усреднении.
+    th::dvg::step(s, true, 20.30f, 20.00f, T0 + 120000 + TRIP + 61000,
+                  MAXC, CLEARC, TRIP);
+    TEST_ASSERT_FALSE(s.excluded);
+    TEST_ASSERT_EQUAL_UINT8(0xFF, th::dvg::channelOf(s));
+    TEST_ASSERT_EQUAL_UINT32(0, th::dvg::secondsOf(s, T0 + 120000 + TRIP + 61000));
+
+    // Уход в другой режим (третий аргумент trackable) сбрасывает состояние.
+    th::dvg::step(s, true, 22.50f, 20.00f, T0 + 900000, MAXC, CLEARC, TRIP);
+    TEST_ASSERT_TRUE(s.sinceMs != 0);
+    th::dvg::step(s, false, 22.50f, 20.00f, T0 + 901000, MAXC, CLEARC, TRIP);
+    TEST_ASSERT_FALSE(s.excluded);
+    TEST_ASSERT_EQUAL_UINT32(0, th::dvg::secondsOf(s, T0 + 901000));
+}
+
+// [A-H1] Выбор залипшего канала: исключается тот, кто почти не двигался.
+static void test_divergence_picks_stuck_channel(void) {
+    const float    MAXC   = 2.0f;
+    const float    CLEARC = 1.0f;
+    const uint32_t TRIP   = 600000UL;
+    const uint32_t T0     = 500000UL;
+
+    // Залип канал 0 (он же при заниженном показании опасен перегревом).
+    th::dvg::State s;
+    th::dvg::step(s, true, 18.00f, 22.00f, T0, MAXC, CLEARC, TRIP);
+    for (uint32_t t = T0 + 1000; t <= T0 + TRIP; t += 1000) {
+        const float t1 = 22.00f + (float)(t - T0) * 0.0001f;
+        th::dvg::step(s, true, 18.00f, t1, t, MAXC, CLEARC, TRIP);
+    }
+    TEST_ASSERT_TRUE(s.excluded);
+    TEST_ASSERT_EQUAL_UINT8(0, th::dvg::channelOf(s));
+    TEST_ASSERT_TRUE_MESSAGE(s.base0 == 18.00f, "stuck channel must not drift");
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -578,5 +674,7 @@ int main(int, char**) {
     RUN_TEST(test_graph_hour_due);
     RUN_TEST(test_graph_sort_by_hour_idx);
     RUN_TEST(test_settings_clamp_infinity);
+    RUN_TEST(test_sensor_divergence);
+    RUN_TEST(test_divergence_picks_stuck_channel);
     return UNITY_END();
 }

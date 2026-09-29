@@ -185,10 +185,10 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // вариант A1: при расхождении продолжаем работу на исправном датчике,
     // а не переходим в SAFE. Для отопления это безопасное направление в
     // ОБОИХ случаях: заниженный «залипший» датчик исключается (иначе перегрев),
-    // завышенный — тоже (иначе реле не включится никогда).
-    outlierChannel_ = checkDivergence(nowMs, ok0, t0, ok1, t1);
-    const bool use0 = ok0 && (outlierChannel_ != 0);
-    const bool use1 = ok1 && (outlierChannel_ != 1);
+    // Завышенный — тоже (иначе реле не включится никогда).
+    const uint8_t outlier = checkDivergence(nowMs, ok0, t0, ok1, t1);
+    const bool use0 = ok0 && (outlier != 0);
+    const bool use1 = ok1 && (outlier != 1);
 
     float measured = 0.0f;
     // Флаг нужны и для агрегата графика: накапливать нужно только реальные
@@ -676,70 +676,44 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
 // Ложные срабатывания отсекаются конструкцией: 2 °C должны ДЕРЖАТЬСЯ 10 минут
 // (при разных зонах установки датчиков разброс меньше), а снимаются уже при
 // 1 °C — иначе событие мигало бы на границе.
+
+uint32_t Thermostat::divergenceSeconds() const {
+    return dvg::secondsOf(divergence_, millis());
+}
+
 uint8_t Thermostat::checkDivergence(uint32_t nowMs, bool ok0, float t0,
                                     bool ok1, float t1) {
-    // Проверка живёт только в NORMAL и только когда оба канала достоверны:
-    // расхождение с отвалившимся датчиком — это уже штатный отказ, который
-    // обрабатывают режимы BACKUP/SAFE.
-    if (mode_ != THERMOSTAT_MODE_NORMAL || !ok0 || !ok1) {
-        if (outlierChannel_ != 0xFF) {
+    // Правило вынесено в divergence.h: в нём уже была ошибка, из-за которой
+    // исключение канала жило один тик из десяти минут, а нативный тест —
+    // единственный способ не повторить её. Здесь остаются только чтение
+    // показаний, журнал переходов и передача состояния в усреднение.
+    const bool trackable = (mode_ == THERMOSTAT_MODE_NORMAL) && ok0 && ok1;
+    const bool wasExcluded = divergence_.excluded;
+
+    dvg::step(divergence_, trackable, t0, t1, nowMs,
+              TH_SENSOR_MAX_DIVERGENCE_C, TH_SENSOR_DIVERGENCE_CLEAR_C,
+              TH_SENSOR_DIVERGENCE_TRIP_MS);
+
+    if (!trackable || !divergence_.excluded) {
+        // Расхождение кончилось: сообщаем, если канал был исключён.
+        if (wasExcluded) {
             logInfo(F("Sensors agree again, both channels in averaging"));
         }
-        divergenceSinceMs_ = 0;
-        divergenceMaxMove_ = 0.0f;
-        outlierChannel_    = 0xFF;
         return 0xFF;
     }
 
-    const float dt = fabsf(t0 - t1);
-
-    // Гистерезис снятия: расхождение ушло ниже 1 °C — каналы снова в работе.
-    if (dt <= TH_SENSOR_DIVERGENCE_CLEAR_C) {
-        if (outlierChannel_ != 0xFF) {
-            logPrint(tlog::LVL_INFO,
-                     "Sensors agree again (%.2f C apart), both channels in averaging",
-                     (double)dt);
-        }
-        divergenceSinceMs_ = 0;
-        divergenceMaxMove_ = 0.0f;
-        outlierChannel_    = 0xFF;
-        return 0xFF;
+    if (!wasExcluded) {
+        const float move0 = fabsf(t0 - divergence_.base0);
+        const float move1 = fabsf(t1 - divergence_.base1);
+        logPrint(tlog::LVL_WARN,
+                 "Sensors diverged for %u min: ch0 %.2f C (moved %.2f C), "
+                 "ch1 %.2f C (moved %.2f C) - channel %u excluded from averaging",
+                 (unsigned)(TH_SENSOR_DIVERGENCE_TRIP_MS / 60000UL),
+                 (double)t0, (double)move0, (double)t1, (double)move1,
+                 (unsigned)divergence_.channel);
     }
 
-    // Ниже порога снятия, но выше порога тревоги — просто ждём. Возврат в
-    // усреднение на этом участке мигал бы (событие то есть, то нет).
-    if (dt <= TH_SENSOR_MAX_DIVERGENCE_C) return outlierChannel_;
-
-    if (divergenceSinceMs_ == 0) {
-        divergenceSinceMs_ = nowMs;
-        divergenceBaseC_[0] = t0;
-        divergenceBaseC_[1] = t1;
-        divergenceMaxMove_  = 0.0f;
-        return 0xFF;   // до истечения срока усреднение ещё обычное
-    }
-
-    if (dt > divergenceMaxMove_) divergenceMaxMove_ = dt;
-
-    if ((uint32_t)(nowMs - divergenceSinceMs_) < TH_SENSOR_DIVERGENCE_TRIP_MS) {
-        return 0xFF;
-    }
-
-    // Срок вышел. Отклонившийся — тот, чьё значение за это время почти не
-    // двигалось: у живого датчика в системе с нагревом разброс всегда есть.
-    const float move0 = fabsf(t0 - divergenceBaseC_[0]);
-    const float move1 = fabsf(t1 - divergenceBaseC_[1]);
-    const uint8_t outlier = (move0 <= move1) ? 0 : 1;
-
-    logPrint(tlog::LVL_WARN,
-             "Sensors diverged for %u min: ch0 %.2f C (moved %.2f C), "
-             "ch1 %.2f C (moved %.2f C) - channel %u excluded from averaging",
-             (unsigned)(TH_SENSOR_DIVERGENCE_TRIP_MS / 60000UL),
-             (double)t0, (double)move0, (double)t1, (double)move1, (unsigned)outlier);
-
-    outlierChannel_ = outlier;
-    divergenceSinceMs_ = 0;   // следующий эпизод отсчитывается заново
-    divergenceMaxMove_  = 0.0f;
-    return outlier;
+    return divergence_.channel;
 }
 
 // ===========================================================================

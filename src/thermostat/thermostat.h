@@ -50,6 +50,7 @@
 
 #include <Arduino.h>
 #include "config.h"
+#include "divergence.h"
 
 namespace th {
 
@@ -211,10 +212,12 @@ public:
     bool     measuredFresh()   const { return measuredFresh_; }
 
     // --- расхождение двух датчиков [A-H1] ---
-    /** Сколько секунд расхождение держится выше порога. 0 = расхождения нет. */
-    uint32_t divergenceSeconds() const { return divergenceSinceMs_; }
+    /** Сколько секунд длится эпизод расхождения. 0 = расхождения нет.
+     *  Считается от начала эпизода и НЕ обнуляется при срабатывании:
+     *  исключение канала введено, расхождение как раз в силе. */
+    uint32_t divergenceSeconds() const;
     /** Номер исключённого канала: 0, 1 или 0xFF, если оба работают. */
-    uint8_t  outlierChannel()   const { return outlierChannel_; }
+    uint8_t  outlierChannel()   const { return dvg::channelOf(divergence_); }
 
 private:
     void enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelper* reason);
@@ -278,12 +281,10 @@ private:
     uint32_t stuckTrips_      = 0;        // счётчик срабатываний
 
     // --- расхождение датчиков [A-H1] ---
-    uint32_t divergenceSinceMs_ = 0;      // с какого момента расходятся
-    uint8_t  outlierChannel_  = 0xFF;     // исключённый канал, 0xFF = нет
-    float    divergenceBaseC_[2] = {0.0f, 0.0f};  // значения на момент старта
-    float    divergenceMaxMove_ = 0.0f;   // наибольшее расхождение за эпизод
+    // Правило и состояние эпизода живут в divergence.h, где их
+    // проверяет нативный тест. Здесь — только хранение состояния.
+    dvg::State divergence_;
 };
-
 Thermostat& thermostat();
 
 } // namespace th
