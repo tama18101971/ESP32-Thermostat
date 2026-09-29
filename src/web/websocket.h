@@ -58,8 +58,16 @@ public:
 
     uint16_t clientCount() const { return count_; }
 
-    /** Рассылка текстового кадра всем подключённым клиентам. */
-    void broadcastText(const char* text);
+    /** [5.1] Запрошен ли полный снимок. Флаг ставится при завершении
+     *  рукопожатия. Читается БЕЗ сброса: сбрасывает его вызывающий, и
+     *  только после успешной отправки — иначе кадр, не поместившийся в окно
+     *  отправки, терялся бы навсегда. */
+    bool snapshotPending() const { return snapshotPending_; }
+    void clearSnapshotRequest()  { snapshotPending_ = false; }
+
+    /** Рассылка текстового кадра всем подключённым клиентам.
+     *  @return true, если кадр ушёл хотя бы одному клиенту. */
+    bool broadcastText(const char* text);
 
 private:
     // Сколько ждём завершения заголовков рукопожатия, мс. Клиент, который
@@ -140,6 +148,7 @@ private:
     WiFiServer server_;
     Client     clients_[MAX_CLIENTS];
     uint8_t    count_ = 0;
+    bool       snapshotPending_ = false;   // [5.1] ждёт полный снимок
 };
 
 } // namespace th

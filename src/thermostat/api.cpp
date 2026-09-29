@@ -65,6 +65,8 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.recoverySamples    = t.recoverySamples();
     o.recovering         = t.recoveryInProgress();
     o.skipFilters        = sensors().skipFilters();
+    o.divergenceSeconds  = t.divergenceSeconds();
+    o.outlierChannel     = t.outlierChannel();
 
     o.temperatureValid    = (i0.online && i0.lastReadValid) || (i1.online && i1.lastReadValid);
     o.temperature         = t.measured();
@@ -103,6 +105,7 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.settingsSaveCount = settings().saveCount();
     o.cycleSaveCount    = h.saveCount();
     o.crcErrors         = sensors().crcErrors();
+    o.busErrors         = sensors().busErrors();
     o.interruptedCycleSeconds = t.interruptedSeconds();
 }
 

@@ -33,6 +33,9 @@
 // Чистая логика часового агрегата графика: тест вызывает тот же код,
 // что работает в прошивке (см. graph_agg.h).
 #include "history/graph_agg.h"
+// Правила приведения настроек к границам — тоже чистые, тоже из
+// прошивки, тоже проверяются здесь (см. комментарий в clamp.h).
+#include "settings/clamp.h"
 
 #include <string.h>
 
@@ -423,6 +426,130 @@ static void test_graph_hour_idx_across_pages(void) {
     TEST_ASSERT_EQUAL(144, total);
 }
 
+// [A-M1] Граница часа.
+//
+// Условие «прошёл ли час» раньше жило вперемешку с отсчётом dt для
+// накопления, в одном поле lastHourMs_: accumulateHour() обновляла его
+// каждую секунду, а isHourDue() требовала дельты в час. Разница никогда не
+// набиралась, tick() не срабатывал НИКОГДА, и шесть суток истории графика
+// были структурно недостижимы. Тест фиксирует границу как самостоятельное
+// правило, чтобы смешивание нельзя было повторить незаметно.
+static void test_graph_hour_due(void) {
+    const uint32_t H = 3600000UL;
+    const uint32_t start = 1000000UL;   // произвольное ненулевое начало
+
+    // Час ещё не задан (begin() оставляет 0) — закрывать нечего.
+    TEST_ASSERT_FALSE(th::gagg::hourDue(0, start + 10 * H, H));
+
+    // Начало часа: ровно 0 секунд прошло.
+    TEST_ASSERT_FALSE(th::gagg::hourDue(start, start, H));
+    TEST_ASSERT_FALSE(th::gagg::hourDue(start, start + 1, H));
+    TEST_ASSERT_FALSE(th::gagg::hourDue(start, start + H - 1, H));
+
+    // Ровно час — граница пришла.
+    TEST_ASSERT_TRUE(th::gagg::hourDue(start, start + H, H));
+    TEST_ASSERT_TRUE(th::gagg::hourDue(start, start + H + 1, H));
+    // Просрочка: закрываем один час, а не накапливаем долг.
+    TEST_ASSERT_TRUE(th::gagg::hourDue(start, start + 5 * H + 17, H));
+
+    // [A-M1] Переполнение millis() каждые 49,7 суток. Беззнаковая разность
+    // обязана работать и через переход 0xFFFFFFFF -> 0, поэтому начало часа
+    // берём РОВНО за час до переполнения: и «ровно час», и «на миллисекунду
+    // раньше» приходятся на переход через ноль.
+    const uint32_t wrapStart = (uint32_t)(0UL - H);   // ровно за час до 0
+    TEST_ASSERT_TRUE_MESSAGE(th::gagg::hourDue(wrapStart, 0UL, H),
+                              "hour must be detected across millis() wrap");
+    TEST_ASSERT_FALSE(th::gagg::hourDue(wrapStart, 0xFFFFFFFFUL, H));
+    TEST_ASSERT_TRUE(th::gagg::hourDue(wrapStart, 0x00000100UL, H));
+}
+
+// [A-M2] Сортировка часовых агрегатов по времени.
+//
+// Кольцевые страницы (8 штук по 18 часов) читаются в порядке номеров типов
+// записей, а не по времени. После первого оборота массив выдавался не по
+// времени, и график рисовал зигзаг через всю историю.
+static void test_graph_sort_by_hour_idx(void) {
+    // Порядок «как в NVS»: страницы 0..2, причём страница 0 уже перезаписана
+    // более поздними часами — так и выглядит кольцо после перезагрузки.
+    const uint16_t n = 7;
+    uint16_t key[7] = { 40, 46, 24, 0, 62, 18, 36 };
+    uint16_t idx[7] = {  0,  1,  2, 3,  4,  5,  6 };
+    const uint16_t src[7] = { 40, 46, 24, 0, 62, 18, 36 };
+
+    th::gagg::sortByKey(idx, key, n);
+
+    // После вызова key[i] — ключ i-й записи в новом порядке.
+    for (uint16_t i = 1; i < n; i++) {
+        TEST_ASSERT_TRUE_MESSAGE(key[i - 1] <= key[i],
+                                 "hourIdx must be non-decreasing after sort");
+    }
+    // 0 (индекс 3), 18 (5), 24 (2), 36 (6), 40 (0), 46 (1), 62 (4)
+    TEST_ASSERT_EQUAL(3, idx[0]);
+    TEST_ASSERT_EQUAL(5, idx[1]);
+    TEST_ASSERT_EQUAL(2, idx[2]);
+    TEST_ASSERT_EQUAL(6, idx[3]);
+    TEST_ASSERT_EQUAL(0, idx[4]);
+    TEST_ASSERT_EQUAL(1, idx[5]);
+    TEST_ASSERT_EQUAL(4, idx[6]);
+    // Индекс обязан указывать на запись со своим ключом — иначе сортировка
+    // переставила ключи, а данные остались на месте, и график был бы хуже.
+    for (uint16_t i = 0; i < n; i++) {
+        TEST_ASSERT_EQUAL_UINT16(src[idx[i]], key[i]);
+    }
+
+    // Устойчивость: одинаковые ключи сохраняют исходный порядок.
+    uint16_t key2[4] = { 5, 5, 1, 5 };
+    uint16_t idx2[4] = { 0, 1, 2, 3 };
+    th::gagg::sortByKey(idx2, key2, 4);
+    TEST_ASSERT_EQUAL(2, idx2[0]);
+    TEST_ASSERT_EQUAL(0, idx2[1]);
+    TEST_ASSERT_EQUAL(1, idx2[2]);
+    TEST_ASSERT_EQUAL(3, idx2[3]);
+
+    // n = 1 — ничего не делаем (иначе читаем за границей).
+    uint16_t key3[1] = { 7 };
+    uint16_t idx3[1] = { 0 };
+    th::gagg::sortByKey(idx3, key3, 1);
+    TEST_ASSERT_EQUAL(0, idx3[0]);
+}
+
+// [A-L9] Границы настроек и бесконечность.
+//
+// Раньше и NaN, и ±INF отбрасывались на ЗАВОДСКОЕ значение, то есть клиент,
+// приславший 1e40, получал тихую подмену 25.00 вместо границы 30.00.
+static void test_settings_clamp_infinity(void) {
+    // Настоящая бесконечность: попадает в ветку «больше FLT_MAX».
+    const float infVal = 1.0f / 0.0f;
+    const float negInf = -1.0f / 0.0f;
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MAX,   th::sclamp::setpoint(infVal));
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MIN,   th::sclamp::setpoint(negInf));
+    TEST_ASSERT_EQUAL_FLOAT(TH_HYSTERESIS_MAX, th::sclamp::hysteresis(infVal));
+    TEST_ASSERT_EQUAL_FLOAT(TH_HYSTERESIS_MIN, th::sclamp::hysteresis(negInf));
+    TEST_ASSERT_EQUAL_FLOAT(TH_K_MAX,          th::sclamp::k(infVal));
+    TEST_ASSERT_EQUAL_FLOAT(TH_K_MIN,          th::sclamp::k(negInf));
+
+    // Большое, но всё ещё конечное значение. Литерал 1e40f компилятор
+    // обрезает в бесконечность с предупреждением, поэтому берём 3.4e38 —
+    // он меньше FLT_MAX (3.40282e38), то есть действительно конечен.
+    const float tooBig = 3.4e38f;
+    TEST_ASSERT_TRUE_MESSAGE(th::sclamp::finite(tooBig), "3.4e38 must be finite");
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MAX, th::sclamp::setpoint(tooBig));
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MIN, th::sclamp::setpoint(-tooBig));
+
+    // NaN -> заводское значение: «не число» заменять границей нельзя.
+    const float nanVal = infVal - infVal;
+    TEST_ASSERT_EQUAL_FLOAT(TH_DEFAULT_SETPOINT, th::sclamp::setpoint(nanVal));
+    TEST_ASSERT_EQUAL_FLOAT(TH_DEFAULT_HYSTERESIS, th::sclamp::hysteresis(nanVal));
+    TEST_ASSERT_EQUAL_FLOAT(TH_DEFAULT_K, th::sclamp::k(nanVal));
+
+    // Обычные значения и границы не изменились.
+    TEST_ASSERT_EQUAL_FLOAT(23.5f, th::sclamp::setpoint(23.5f));
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MAX, th::sclamp::setpoint(TH_SETPOINT_MAX));
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MIN, th::sclamp::setpoint(TH_SETPOINT_MIN - 1.0f));
+    // [BUG-021] Значения чуть ниже FLT_MAX остаются конечными.
+    TEST_ASSERT_TRUE(th::sclamp::finite(3.0e38f));
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -448,5 +575,8 @@ int main(int, char**) {
     RUN_TEST(test_graph_hour_relay_time_accumulates);
     RUN_TEST(test_graph_hour_idx_is_monotonic);
     RUN_TEST(test_graph_hour_idx_across_pages);
+    RUN_TEST(test_graph_hour_due);
+    RUN_TEST(test_graph_sort_by_hour_idx);
+    RUN_TEST(test_settings_clamp_infinity);
     return UNITY_END();
 }

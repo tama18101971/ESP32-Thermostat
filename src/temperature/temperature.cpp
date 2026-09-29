@@ -66,30 +66,7 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
 
     // Первичное назначение: если адреса не сохранены (первый запуск) либо
     // в сохранённом адресе больше нет на шине — берём свободное устройство.
-    bool changed = false;
-    bool assigned[8] = {false};
-    // Помечаем адреса, уже занятые сохранёнными/назначенными каналами.
-    for (uint8_t i = 0; i < 2; i++) {
-        if (!ch_[i].info.hasAddress) continue;
-        for (uint8_t f = 0; f < foundCount && f < 8; f++) {
-            DeviceAddress addr;
-            if (!sensors_.getAddress(addr, f)) continue;
-            if (romEqual(addr, ch_[i].info.rom)) assigned[f] = true;
-        }
-    }
-    for (uint8_t i = 0; i < 2; i++) {
-        if (ch_[i].info.hasAddress) continue;
-        for (uint8_t f = 0; f < foundCount && f < 8; f++) {
-            if (assigned[f]) continue;
-            DeviceAddress addr;
-            if (!sensors_.getAddress(addr, f)) continue;
-            memcpy(ch_[i].info.rom, addr, 8);
-            ch_[i].info.hasAddress = true;
-            assigned[f] = true;
-            changed = true;
-            break;
-        }
-    }
+    const bool changed = assignAddresses(foundCount);
 
     for (uint8_t i = 0; i < 2; i++) {
         if (ch_[i].info.hasAddress) {
@@ -123,6 +100,64 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
     return foundCount > 0;
 }
 
+// ---------------------------------------------------------------------------
+//  Назначение адресов  [A-M4]
+// ---------------------------------------------------------------------------
+//
+// Логика вынесена из begin() без изменения, потому что вызывается теперь из
+// ДВУХ мест.
+//
+// [A-M4] Проблема, которую это чинит: hasAddress ставился ТОЛЬКО в begin(),
+// а rescan() каналы с !hasAddress пропускал («их обработает begin()», но begin
+// больше никогда не вызывается). Сценарий «стенд запустили без датчиков, потом
+// их воткнули» — ровно то, что описано в SPEC для стенда — приводил к тому,
+// что датчики не назначались НИКОГДА: устройство оставалось в SAFE до
+// перезагрузки питания. Тот же путь и для второго датчика, добавленного к
+// уже работающему.
+//
+// Возвращает true, если назначение изменилось (нужна запись в NVS).
+bool TemperatureSensors::assignAddresses(uint8_t foundCount) {
+    bool changed = false;
+    bool assigned[8] = {false};
+    // Помечаем адреса, уже занятые сохранёнными/назначенными каналами.
+    for (uint8_t i = 0; i < 2; i++) {
+        if (!ch_[i].info.hasAddress) continue;
+        for (uint8_t f = 0; f < foundCount && f < 8; f++) {
+            DeviceAddress addr;
+            if (!sensors_.getAddress(addr, f)) continue;
+            if (romEqual(addr, ch_[i].info.rom)) assigned[f] = true;
+        }
+    }
+    for (uint8_t i = 0; i < 2; i++) {
+        if (ch_[i].info.hasAddress) continue;
+        for (uint8_t f = 0; f < foundCount && f < 8; f++) {
+            if (assigned[f]) continue;
+            DeviceAddress addr;
+            if (!sensors_.getAddress(addr, f)) continue;
+            memcpy(ch_[i].info.rom, addr, 8);
+            ch_[i].info.hasAddress = true;
+            assigned[f] = true;
+            changed = true;
+
+            // Новый канал должен начать читаться немедленно: иначе тик
+            // чтения пропустит его по online == false, и выход в NORMAL
+            // задержится ещё на цикл восстановления.
+            ch_[i].info.online    = true;
+            ch_[i].info.state     = SENSOR_ONLINE;
+            ch_[i].info.failCount = 0;
+            ch_[i].info.lastReadValid = false;
+            ch_[i].successStreak_ = 0;
+            applyResolution(i);
+            char rom[20];
+            romToString(i, rom, sizeof(rom));
+            logPrint(tlog::LVL_INFO, "Sensor assigned to channel %u: %s",
+                     (unsigned)i, rom);
+            break;
+        }
+    }
+    return changed;
+}
+
 void TemperatureSensors::applyResolution(uint8_t idx) {
     if (!ch_[idx].info.hasAddress) return;
     sensors_.setResolution(ch_[idx].info.rom, TH_DS18B20_RESOLUTION);
@@ -143,8 +178,45 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     // при обрыве шины, отсутствии ответа и ошибке CRC.
     float rawC = sensors_.getTempC(c.info.rom);
 
+    // [A-M3] Стартовое значение DS18B20.
+    //
+    // При подаче питания датчик отдаёт 85 °C, пока не выполнено первое
+    // преобразование. 85 °C — честое значение ВНУТРИ диапазона [-55..125],
+    // поэтому проверка «в диапазоне» ниже его не отбрасывает: первый замер
+    // проходил как настоящий.
+    //
+    // Последствия были измеримыми: первая точка кольца графика равнялась
+    // 8500 (шкала уезжала на сотни градусов на сутки), а максимум часового
+    // агрегата уходил в Flash со значением 85. Защита «проверкой
+    // measuredValid» из [BUG-032] не помогала — 85 °C валидно.
+    //
+    // Отбраковка действует ТОЛЬКО в первые TH_DS18B20_REJECT_POWER_ON_MS
+    // (750 мс конверсии в 12 бит плюс запас) и только для входа в память
+    // датчика. Это НЕ отказ датчика: failCount не трогаем, иначе устройство
+    // на старте объявило бы датчик потерянным и ушло бы в SAFE.
+    //
+    // Первое чтение идёт ДО запроса преобразования (см. tick(), шаг 1 перед
+    // шагом 3), поэтому для самого первого тика conversionStartMs_ == 0 —
+    // этот случай закрывает первое условие.
+    const bool conversionUnproven =
+        (conversionStartMs_ == 0) ||
+        ((uint32_t)(nowMs - conversionStartMs_) < TH_DS18B20_REJECT_POWER_ON_MS);
+    if (conversionUnproven && rawC == TH_DS18B20_POWER_ON_C) {
+        c.info.lastReadValid = false;
+        c.hasValue_          = false;
+        logPrint(tlog::LVL_DEBUG,
+                 "Sensor %u: power-on value %.0f C discarded (conversion unproven)",
+                 (unsigned)idx, (double)rawC);
+        return;
+    }
+
     if (rawC == static_cast<float>(TH_DS18B20_DISCONNECTED_C)) {
-        crcErrors_++;
+        // [A-L12] Обрыв шины и повреждение данных — РАЗНЫЕ вещи, а счётчик
+        // был один. DallasTemperature отдаёт -127 и при обрыве/отсутствии
+        // ответа, и при ошибке CRC, и при «нет данных»: по одному числу
+        // нельзя было понять, что именно сломалось. Проверка диапазона ниже
+        // тоже попадала в тот же счётчик, хотя это вовсе не «повреждение».
+        busErrors_++;
         handleFailure(idx, nowMs);
         return;
     }
@@ -212,10 +284,24 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
     uint8_t foundCount = sensors_.getDeviceCount();
     logPrint(tlog::LVL_DEBUG, "DS18B20: rescan, %u device(s)", (unsigned)foundCount);
 
+    // [A-M4] Назначение адресов — ДО проверки присутствия. Раньше каналы с
+    // !hasAddress просто пропускались с комментарием «обработает begin()»,
+    // но begin() больше не вызывается: датчик, подключённый после старта,
+    // не получал канала никогда.
+    if (assignAddresses(foundCount)) {
+        SensorAddrsPayload out;
+        memset(&out, 0, sizeof(out));
+        for (uint8_t i = 0; i < 2; i++) {
+            memcpy(out.rom[i], ch_[i].info.rom, 8);
+            out.valid[i] = ch_[i].info.hasAddress ? 1 : 0;
+        }
+        settings().setSensorAddrs(out);
+    }
+
     for (uint8_t i = 0; i < 2; i++) {
         Channel& c = ch_[i];
 
-        if (!c.info.hasAddress) continue;   // адрес ещё не назначен — обработает begin()
+        if (!c.info.hasAddress) continue;   // устройств на шине нет
 
         // Ищем сохранённый адрес среди найденных.
         bool present = false;

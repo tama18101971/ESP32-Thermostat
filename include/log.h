@@ -28,6 +28,10 @@ void begin();
 void setLevel(Level lvl);
 Level level();
 
+/** [A-L15] Отметить начало нового прохода петли: открывает окно, в котором
+ *  суммарное время вывода ограничено. Вызывается из loop() перед работой. */
+void loopBegin();
+
 /** Печатает строку с переводом строки, если lvl <= текущего уровня. */
 void println(Level lvl, const __FlashStringHelper* msg);
 

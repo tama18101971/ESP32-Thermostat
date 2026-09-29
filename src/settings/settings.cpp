@@ -2,6 +2,7 @@
  * settings.cpp — настройки термостата.
  */
 #include "settings.h"
+#include "clamp.h"
 #include "log.h"
 #include <string.h>
 // [BUG-021] FLT_MAX — точная верхняя граница float, см. isFinite().
@@ -12,33 +13,18 @@ namespace th {
 // ---------------------------------------------------------------------------
 //  Валидация
 // ---------------------------------------------------------------------------
+//
+// [A-L9] Правила приведения к границам вынесены в clamp.h: они нативно
+// тестируются, а SettingsStore живёт в Arduino-коде. Расхождение между
+// копией правил в тесте и реальным кодом — как раз тот случай, который
+// нативный тест не способен поймать.
 bool SettingsStore::isFinite(float v) {
-    // [BUG-021] Граница 3.0e38f была чуть ниже FLT_MAX (~3.4028e38f), то
-    // есть диапазон конечных, но больших значений ошибочно отбрасывался.
-    // См. комментарий в filters.h:isFiniteValue().
-    return (v == v) && (v <= FLT_MAX) && (v >= -FLT_MAX);
+    return sclamp::finite(v);
 }
 
-float SettingsStore::clampSetpoint(float v) {
-    if (!isFinite(v)) return TH_DEFAULT_SETPOINT;
-    if (v < TH_SETPOINT_MIN) return TH_SETPOINT_MIN;
-    if (v > TH_SETPOINT_MAX) return TH_SETPOINT_MAX;
-    return v;
-}
-
-float SettingsStore::clampHysteresis(float v) {
-    if (!isFinite(v)) return TH_DEFAULT_HYSTERESIS;
-    if (v < TH_HYSTERESIS_MIN) return TH_HYSTERESIS_MIN;
-    if (v > TH_HYSTERESIS_MAX) return TH_HYSTERESIS_MAX;
-    return v;
-}
-
-float SettingsStore::clampK(float v) {
-    if (!isFinite(v)) return TH_DEFAULT_K;
-    if (v < TH_K_MIN) return TH_K_MIN;
-    if (v > TH_K_MAX) return TH_K_MAX;
-    return v;
-}
+float SettingsStore::clampSetpoint(float v)    { return sclamp::setpoint(v); }
+float SettingsStore::clampHysteresis(float v)  { return sclamp::hysteresis(v); }
+float SettingsStore::clampK(float v)           { return sclamp::k(v); }
 
 // ---------------------------------------------------------------------------
 //  Загрузка

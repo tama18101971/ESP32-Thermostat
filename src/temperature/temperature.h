@@ -105,13 +105,18 @@ public:
     void requestRescan() { rescanDueMs_ = 0; }
 
     uint32_t lastRescanMs() const { return lastRescanMs_; }
-    uint32_t crcErrors() const { return crcErrors_; }
+    // [A-L12] Два счётчика вместо одного: повреждение данных (CRC, значение
+    // вне диапазона) и обрыв/отсутствие ответа — разные неисправности.
+    uint32_t crcErrors()  const { return crcErrors_; }
+    uint32_t busErrors()  const { return busErrors_; }
 
 private:
     void readChannel(uint8_t idx, uint32_t nowMs);
     void handleFailure(uint8_t idx, uint32_t nowMs);
     void rescan(uint32_t nowMs);
     void applyResolution(uint8_t idx);
+    /** [A-M4] Назначить свободным каналам свободные устройства с шины. */
+    bool assignAddresses(uint8_t foundCount);
     static bool romEqual(const uint8_t* a, const uint8_t* b);
     static void printRomHex(const uint8_t* rom, char* out, size_t outLen);
 
@@ -132,6 +137,7 @@ private:
     uint32_t  rescanDueMs_ = 0;
     uint32_t  lastRescanMs_ = 0;
     uint32_t  crcErrors_   = 0;
+    uint32_t  busErrors_   = 0;   // [A-L12] обрыв шины / нет ответа
     bool      conversionPending_ = false;
     uint32_t  conversionStartMs_ = 0;
 };

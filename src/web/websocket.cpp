@@ -187,6 +187,13 @@ bool WebSocketServer::handshake(uint8_t i) {
     c.handshaked = true;
     c.lastMs = millis();
 
+    // [5.1] Просим web::loop() отдать новому клиенту полный снимок.
+    // Раньше клиент после рукопожатия получал только живые кадры, которых
+    // ждал либо refreshAll() (гонка с открытием сокета), либо первый
+    // 30-секундный опрос. Снимок снимает гонку: reconnect становится
+    // самодостаточным, а интерфейс не показывает пустое состояние.
+    snapshotPending_ = true;
+
     logPrint(tlog::LVL_DEBUG, "WebSocket: client %u connected", (unsigned)i);
     return true;
 }
@@ -309,14 +316,28 @@ void WebSocketServer::service(uint8_t i) {
                         uint8_t pong[125];
                         const size_t n = (payLen < sizeof(pong)) ? payLen : sizeof(pong);
                         memcpy(pong, c.rx + hdrLen, n);
+                        // [A-L10] Клиент обязан маскировать payload
+                        // (RFC 6455), поэтому ответ должен содержать
+                        // РАСКОДИРОВАННЫЕ данные. Раньше маска копировалась
+                        // в pong как есть, и любой клиент, проверяющий
+                        // содержимое ping/pong, получал мусор вместо своих
+                        // же байт. Ключ — последние 4 байта заголовка кадра,
+                        // то есть начинается за 4 байта до конца hdrLen.
+                        if (masked) {
+                            const uint8_t* key = c.rx + hdrLen - 4;
+                            for (size_t k = 0; k < n; k++) pong[k] ^= key[k & 3];
+                        }
                         sendFrame(i, OP_PONG, pong, n);
                     }
                 }
             }
         }
+        // [A-L10] Ограничение «один входящий кадр на проход» сохранено
+        // намеренно: браузер шлёт только ping/close, а читать кадр целиком
+        // на этом размере выигрыша не даёт — зато остаётся предсказуемая
+        // сложность обслуживания сокета в петле.
         c.rxLen = 0;   // содержимое входящих сообщений нам не нужно
     }
-
     // --- контроль мёртвого соединения ---
     c.lastMs = millis();
 }
@@ -344,17 +365,19 @@ void WebSocketServer::loop() {
     }
 }
 
-void WebSocketServer::broadcastText(const char* text) {
-    if (!text || count_ == 0) return;
+bool WebSocketServer::broadcastText(const char* text) {
+    if (!text || count_ == 0) return false;
     const size_t len = strlen(text);
-    if (len == 0 || len >= 65536) return;
+    if (len == 0 || len >= 65536) return false;
 
     const uint32_t now = millis();
+    bool sent = false;
     for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
         if (!clients_[i].handshaked) continue;
 
         if (sendFrame(i, OP_TEXT, reinterpret_cast<const uint8_t*>(text), len)) {
             clients_[i].stallMs = 0;
+            sent = true;
             continue;
         }
 
@@ -362,15 +385,23 @@ void WebSocketServer::broadcastText(const char* text) {
         // короткий провал буфера отправки бывает у любого браузера,
         // особенно в фоновой вкладке. Считаем, сколько клиент не
         // забирает данные, и отключаем только при настоящем зависании.
+        //
+        // [5.1] Первая неудача печатается: по ней видно реальный размер окна
+        // отправки, то есть сколько байт кадр обязан укладывать в принципе.
         Client& c = clients_[i];
-        if (c.stallMs == 0) c.stallMs = now;
-        else if ((uint32_t)(now - c.stallMs) >= WS_DROP_AFTER_MS) {
+        if (c.stallMs == 0) {
+            c.stallMs = now;
+            logPrint(tlog::LVL_INFO,
+                     "WebSocket: frame of %u bytes does not fit %u B of send window",
+                     (unsigned)(len + 10), (unsigned)c.sock.availableForWrite());
+        } else if ((uint32_t)(now - c.stallMs) >= WS_DROP_AFTER_MS) {
             logPrint(tlog::LVL_WARN,
                      "WebSocket: client %u not draining for %u s, dropping",
                      (unsigned)i, (unsigned)(WS_DROP_AFTER_MS / 1000));
             drop(i);
         }
     }
+    return sent;
 }
 
 } // namespace th

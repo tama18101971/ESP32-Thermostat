@@ -132,6 +132,11 @@ void Thermostat::update(uint32_t nowMs) {
         // [ORIGINAL] seconds++ — счётчик длительности текущего состояния реле.
         if (seconds_ < 0xFFFFFFFFUL) seconds_++;
 
+        // [A-L11] Накопительный uptime, растущий на том же тике. Раньше он
+        // считался как (millis() - bootMs_) / 1000, то есть обнулялся при
+        // переполнении millis() — на 49,7 сутках непрерывной работы.
+        if (uptimeSeconds_ < 0xFFFFFFFFUL) uptimeSeconds_++;
+
         // [BUG-023] Периодически сохраняем состояние незавершённого цикла.
         // Раньше REC_RUNTIME писался только в POST /api/reboot, поэтому при
         // потере питания или сбое сообщение «нагрев прерван на N секунд»
@@ -174,10 +179,21 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     //   if (dallas0) meassured += tempC0;
     //   if (dallas1) meassured += tempC1;
     //   if (dallas0 && dallas1) meassured = meassured / 2;
+    //
+    // [A-H1] Расхождение проверяется ДО усреднения: отклонённый канал не
+    // должен попасть в averageSensors(). Решение владельца от 29.09.2026 —
+    // вариант A1: при расхождении продолжаем работу на исправном датчике,
+    // а не переходим в SAFE. Для отопления это безопасное направление в
+    // ОБОИХ случаях: заниженный «залипший» датчик исключается (иначе перегрев),
+    // завышенный — тоже (иначе реле не включится никогда).
+    outlierChannel_ = checkDivergence(nowMs, ok0, t0, ok1, t1);
+    const bool use0 = ok0 && (outlierChannel_ != 0);
+    const bool use1 = ok1 && (outlierChannel_ != 1);
+
     float measured = 0.0f;
     // Флаг нужны и для агрегата графика: накапливать нужно только реальные
     // измерения, а не последнее удержанное значение при отвале датчика.
-    const bool measuredValid = flt::averageSensors(ok0, t0, ok1, t1, &measured);
+    const bool measuredValid = flt::averageSensors(use0, t0, use1, t1, &measured);
     if (measuredValid) {
         meassured_ = measured;
         // [BUG-016] Помечаем значение как достоверное ТОЛЬКО на этом тике.
@@ -194,8 +210,8 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
 
     // Отфильтрованное значение для отображения — по тем же правилам.
     float fAvg = 0.0f;
-    const bool haveFiltered = flt::averageSensors(ok0, sensors().info(0).filtered,
-                                                   ok1, sensors().info(1).filtered, &fAvg);
+    const bool haveFiltered = flt::averageSensors(use0, sensors().info(0).filtered,
+                                                   use1, sensors().info(1).filtered, &fAvg);
     if (haveFiltered) {
         filteredAvg_ = fAvg;
     }
@@ -244,6 +260,13 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // вернуть 0.00, и haveFilters при этом истинно. Ориентироваться надо
     // на skipFilters — он прямо означает «пока сырые значения».
     if (graphHistory().isDue(nowMs) && measuredValid) {
+        // [A-M3] Отдельной страховки «не писать 85 °C в первые 3 с» здесь
+        // сознательно нет. Значение 85 °C отбрасывается на входе, в
+        // readChannel(): при недоказанном преобразовании канал помечается
+        // недостоверным, поэтому measuredValid и так false и sample() не
+        // вызывается. Дублирующая проверка означала бы второе место, где
+        // живёт то же правило, и риск ложного пропуска точки при реальном
+        // показании ровно 85.00 °C.
         const float filtForGraph = sensors().skipFilters() ? TH_DS18B20_DISCONNECTED_C
                                                           : filteredAvg_;
         graphHistory().sample(nowMs / 1000UL,
@@ -623,6 +646,100 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
     // НЕ вызываем safety::relayOff(): это watchdog-блокировка, которая
     // снимается живым циклом. Здесь нужен именно аварийный режим, который
     // держится до появления нормальных измерений.
+}
+
+// ===========================================================================
+//  Расхождение двух датчиков  [A-H1]
+// ===========================================================================
+//
+// Проблема: flt::averageSensors() усредняет два канала, не сверяя их между
+// собой. Один датчик, «залипший» в пределах диапазона [-55..125], при этом
+// опасен в обе стороны:
+//   * заниженный — среднее систематически ниже уставки, реле не выключается,
+//     а детектор зависшего датчика [BUG-009] сравнивает СРЕДНЕЕ и молчит:
+//     перегрев без единого признака;
+//   * завышенный — реле не включается никогда, то есть тихий холостой ход
+//     всей зимы.
+//
+// Проверка «в диапазоне» от залипания не спасает: 5 °C — честное значение
+// для DS18B20.
+//
+// РЕШЕНИЕ ВЛАДЕЛЬЦА (29.09.2026) — вариант A1: расхождение не является
+// поводом останавливать отопление. Из усреднения исключается канал, который
+// за episode НЕ МЕНЯЛСЯ, и работа продолжается на втором. Это безопасно в обоих
+// направлениях (см. комментарий в handleSensorTick) и не оставляет систему без
+// управления.
+//
+// Чего проверка НЕ делает: не переводит термостат в SAFE. Переход в SAFE по
+// этой причине владельцем отклонён — отопление важнее идеально чистых данных.
+//
+// Ложные срабатывания отсекаются конструкцией: 2 °C должны ДЕРЖАТЬСЯ 10 минут
+// (при разных зонах установки датчиков разброс меньше), а снимаются уже при
+// 1 °C — иначе событие мигало бы на границе.
+uint8_t Thermostat::checkDivergence(uint32_t nowMs, bool ok0, float t0,
+                                    bool ok1, float t1) {
+    // Проверка живёт только в NORMAL и только когда оба канала достоверны:
+    // расхождение с отвалившимся датчиком — это уже штатный отказ, который
+    // обрабатывают режимы BACKUP/SAFE.
+    if (mode_ != THERMOSTAT_MODE_NORMAL || !ok0 || !ok1) {
+        if (outlierChannel_ != 0xFF) {
+            logInfo(F("Sensors agree again, both channels in averaging"));
+        }
+        divergenceSinceMs_ = 0;
+        divergenceMaxMove_ = 0.0f;
+        outlierChannel_    = 0xFF;
+        return 0xFF;
+    }
+
+    const float dt = fabsf(t0 - t1);
+
+    // Гистерезис снятия: расхождение ушло ниже 1 °C — каналы снова в работе.
+    if (dt <= TH_SENSOR_DIVERGENCE_CLEAR_C) {
+        if (outlierChannel_ != 0xFF) {
+            logPrint(tlog::LVL_INFO,
+                     "Sensors agree again (%.2f C apart), both channels in averaging",
+                     (double)dt);
+        }
+        divergenceSinceMs_ = 0;
+        divergenceMaxMove_ = 0.0f;
+        outlierChannel_    = 0xFF;
+        return 0xFF;
+    }
+
+    // Ниже порога снятия, но выше порога тревоги — просто ждём. Возврат в
+    // усреднение на этом участке мигал бы (событие то есть, то нет).
+    if (dt <= TH_SENSOR_MAX_DIVERGENCE_C) return outlierChannel_;
+
+    if (divergenceSinceMs_ == 0) {
+        divergenceSinceMs_ = nowMs;
+        divergenceBaseC_[0] = t0;
+        divergenceBaseC_[1] = t1;
+        divergenceMaxMove_  = 0.0f;
+        return 0xFF;   // до истечения срока усреднение ещё обычное
+    }
+
+    if (dt > divergenceMaxMove_) divergenceMaxMove_ = dt;
+
+    if ((uint32_t)(nowMs - divergenceSinceMs_) < TH_SENSOR_DIVERGENCE_TRIP_MS) {
+        return 0xFF;
+    }
+
+    // Срок вышел. Отклонившийся — тот, чьё значение за это время почти не
+    // двигалось: у живого датчика в системе с нагревом разброс всегда есть.
+    const float move0 = fabsf(t0 - divergenceBaseC_[0]);
+    const float move1 = fabsf(t1 - divergenceBaseC_[1]);
+    const uint8_t outlier = (move0 <= move1) ? 0 : 1;
+
+    logPrint(tlog::LVL_WARN,
+             "Sensors diverged for %u min: ch0 %.2f C (moved %.2f C), "
+             "ch1 %.2f C (moved %.2f C) - channel %u excluded from averaging",
+             (unsigned)(TH_SENSOR_DIVERGENCE_TRIP_MS / 60000UL),
+             (double)t0, (double)move0, (double)t1, (double)move1, (unsigned)outlier);
+
+    outlierChannel_ = outlier;
+    divergenceSinceMs_ = 0;   // следующий эпизод отсчитывается заново
+    divergenceMaxMove_  = 0.0f;
+    return outlier;
 }
 
 // ===========================================================================

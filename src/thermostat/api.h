@@ -59,6 +59,10 @@ struct StatusSnapshot {
     uint8_t     recoverySamples = 0;
     bool        recovering     = false;
     bool        skipFilters    = true;
+    // [A-H1] Расхождение датчиков: сколько секунд держится и какой канал
+    // исключён из усреднения (0xFF = оба в работе).
+    uint32_t    divergenceSeconds = 0;
+    uint8_t     outlierChannel    = 0xFF;
 
     // --- циклы ---
     uint32_t    currentCycleSeconds     = 0;
@@ -94,6 +98,8 @@ struct StatusSnapshot {
     uint32_t    settingsSaveCount= 0;
     uint32_t    cycleSaveCount   = 0;
     uint32_t    crcErrors        = 0;
+    // [A-L12] Обрыв шины / отсутствие ответа отдельно от повреждения данных.
+    uint32_t    busErrors        = 0;
 };
 
 // ---------------------------------------------------------------------------

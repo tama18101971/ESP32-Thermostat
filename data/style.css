@@ -163,6 +163,8 @@ main {
 }
 .pill.ok   { background: color-mix(in srgb, var(--ok) 20%, transparent);   color: var(--ok); }
 .pill.lost { background: color-mix(in srgb, var(--bad) 20%, transparent);  color: var(--bad); }
+/* [A-H1] Расхождение датчиков: работа продолжается, но один канал исключён. */
+.pill.warn { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
 
 /* ---------------- Controls ---------------- */
 .ctrl { margin-bottom: 14px; }

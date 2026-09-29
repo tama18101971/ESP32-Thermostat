@@ -29,6 +29,41 @@ namespace tlog {
 // тиков датчика из-за журнала исключён.
 static const uint32_t TH_LOG_TX_BUDGET_MS = 40;
 
+// [A-L15] Бюджет НА ПРОХОД ПЕТЛИ.
+//
+// Ограничение выше действует на одну строку, а суммарного ограничения не
+// было: обработчик, напечатавший двадцать строк подряд (неудачный запрос,
+// отказы NVS, смена режима), держал порт по 40 мс каждую — то есть секунду
+// и больше внутри одного прохода loop(). Тики датчиков при этом
+// пропускаются, а запись в NVS успевает затянуться.
+//
+// Теперь сумма за проход ограничена. Окно «прохода» определяется временем:
+// loopBegin() зовётся в начале каждого прохода, и если с начала окна
+// прошло больше самого бюджета, значит предыдущий проход завершился и окно
+// можно открыть заново. Отдельный счётчик вызовов не нужен и стоил бы
+// изменений во всех местах вывода.
+static const uint32_t TH_LOG_LOOP_BUDGET_MS = 80;
+static uint32_t s_winStartMs = 0;   // начало текущего окна-прохода
+static uint32_t s_winSpentMs = 0;   // израсходовано на строки в нём
+
+/** Отметить начало нового прохода петли. */
+void loopBegin() {
+    const uint32_t now = millis();
+    if (s_winStartMs == 0 ||
+        (uint32_t)(now - s_winStartMs) > TH_LOG_LOOP_BUDGET_MS) {
+        s_winStartMs = now;
+        s_winSpentMs = 0;
+    }
+}
+
+/** Исчерпан ли бюджет прохода. */
+static bool budgetLeft() { return s_winSpentMs < TH_LOG_LOOP_BUDGET_MS; }
+
+/** Зачесть потраченное на строку время. */
+static void noteSpent(uint32_t startMs) {
+    s_winSpentMs += (uint32_t)(millis() - startMs);
+}
+
 /** Готов ли порт принять данные, с ограничением по времени. */
 static bool portReady(uint32_t budgetMs) {
     if (Serial.availableForWrite() >= 32) return true;      // буфер свободен
@@ -49,23 +84,30 @@ static bool portReady(uint32_t budgetMs) {
 // можно только через перегрузки Print, которые сами используют *_P-обмен.
 static void writeGuarded_P(const __FlashStringHelper* text) {
     if (!text) return;
-    if (portReady(TH_LOG_TX_BUDGET_MS)) {
+    if (budgetLeft() && portReady(TH_LOG_TX_BUDGET_MS)) {
+        const uint32_t start = millis();
         Serial.println(text);
+        noteSpent(start);
         return;
     }
-    // Порт занят дольше бюджета: сообщаем о потере и НЕ ждём дальше.
-    // Префикс короче 32 символов, поэтому помещается в освободившийся буфер.
-    Serial.println(F("[tlog] line dropped: port busy"));
+    // Порт занят дольше бюджета или исчерпан бюджет прохода: сообщаем о
+    // потере и НЕ ждём дальше. Префиксы короче 32 символов, поэтому
+    // помещаются в освободившийся буфер.
+    Serial.println(budgetLeft() ? F("[tlog] line dropped: port busy")
+                                : F("[tlog] line dropped (loop budget)"));
 }
 
 /** Печать строки из ОЗУ (результат vsnprintf) с ограничением по времени. */
 static void writeGuarded(const char* text) {
     if (!text) return;
-    if (portReady(TH_LOG_TX_BUDGET_MS)) {
+    if (budgetLeft() && portReady(TH_LOG_TX_BUDGET_MS)) {
+        const uint32_t start = millis();
         Serial.println(text);
+        noteSpent(start);
         return;
     }
-    Serial.println(F("[tlog] line dropped: port busy"));
+    Serial.println(budgetLeft() ? F("[tlog] line dropped: port busy")
+                                : F("[tlog] line dropped (loop budget)"));
 }
 
 static Level g_level = LVL_INFO;

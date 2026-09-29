@@ -204,15 +204,19 @@ bool GraphHistory::isDue(uint32_t nowMs) {
 // ===========================================================================
 //  Часовые агрегаты [SPEC §13]
 // ===========================================================================
-
-static const uint32_t HOUR_MS = 3600000UL;
+//
+// [A-M1] Длина часа берётся из TH_GRAPH_PERSIST_MS — единственного
+// источника истины. Раньше здесь стоял свой литерал HOUR_MS, равный тому
+// же 3600000: две константы означают, что правка одной из них тихо
+// ломает часовой агрегат.
 
 void GraphHistory::begin() {
     clear();
     lastSampleMs_ = 0;
 
     accum_       = gagg::Accum();
-    lastHourMs_  = 0;
+    lastAccumMs_ = 0;
+    hourStartMs_ = 0;
 
     pageFill_     = 0;
     haveBase_     = false;
@@ -237,20 +241,37 @@ void GraphHistory::begin() {
 }
 
 void GraphHistory::accumulateHour(bool tempValid, float tempC, bool relay, uint32_t nowMs) {
-    if (lastHourMs_ == 0) {          // первый вызов задаёт начало часа
-        lastHourMs_ = nowMs;
+    // [A-M1] dt считается от lastAccumMs_, а не от hourStartMs_: вызовов
+    // за час около 3600, и привязка к границе часа теряла бы точность
+    // на стыке часов.
+    if (lastAccumMs_ == 0) {        // первый вызов задаёт отсчёт
+        lastAccumMs_ = nowMs;
         return;
     }
     // Время реле считается по реальному dt между вызовами, а не по их
-    // количеству: вызовов за час ~3600, и округление накапливало бы ошибку.
-    const uint32_t dtSec = (uint32_t)(nowMs - lastHourMs_) / 1000UL;
+    // количеству: округление накапливало бы ошибку.
+    const uint32_t dtSec = (uint32_t)(nowMs - lastAccumMs_) / 1000UL;
     gagg::accumulate(accum_, tempValid, tempC, relay, dtSec);
-    lastHourMs_ = nowMs;
+    lastAccumMs_ = nowMs;
 }
 
 bool GraphHistory::isHourDue(uint32_t nowMs) {
-    if (lastHourMs_ == 0) return false;
-    return (uint32_t)(nowMs - lastHourMs_) >= HOUR_MS;
+    // [A-M1] Граница часа отсчитывается по ОТДЕЛЬНОМУ таймеру. Первым
+    // вызовом он инициализируется: закрывать нечего, пока час не начат.
+    //
+    // Известный и принятый крайний случай: 0 служит признаком «час не начат»,
+    // а millis() ровно один раз за 49,7 суток бывает равен нулю при
+    // переполнении. В этот момент граница сдвинется на миллисекунду и один
+    // агрегат придётся закрыть чуть позже. Считать это дефектом из-за
+    // одной миллисекунды раз в 50 суток не разумно: альтернатива —
+    // хранить отдельный флаг «инициализировано», то есть ещё 1 байт и ещё
+    // одно место, где можно ошибиться. Такое смещение было и до разделения
+    // таймеров.
+    if (hourStartMs_ == 0) {
+        hourStartMs_ = nowMs;
+        return false;
+    }
+    return gagg::hourDue(hourStartMs_, nowMs, TH_GRAPH_PERSIST_MS);
 }
 
 // Последний закрытый агрегат хранится в ОЗУ (одна запись), чтобы
@@ -319,7 +340,11 @@ void GraphHistory::tick(uint32_t nowMs) {
 
     // --- начало нового часа ---
     accum_ = gagg::Accum();
-    lastHourMs_ = nowMs;
+    // [A-M1] Сбрасываем ОБА отсчёта: границу часа и dt накопления. Иначе
+    // первый accumulateHour() после закрытия посчитал бы время реле за
+    // весь только что закрытый час и записал его повторно в следующий агрегат.
+    hourStartMs_   = nowMs;
+    lastAccumMs_   = nowMs;
 
     if (pageFill_ < (uint16_t)TH_GRAPH_PAGE_HOURS) {
         page_.h[pageFill_] = h;

@@ -24,6 +24,16 @@
 
 <main>
 
+  <!-- ================= БЛОКИРОВКА РЕЛЕ ПРИ ПРОШИВКЕ [A-H2] =================
+       Поле otaLocked есть в /api/status, но интерфейс его не читал: реле
+       молча выключено, а причина не показана. Баннер постоянный, пока
+       блокировка стоит, и снимает её кнопкой. -->
+  <div class="row small warn" id="otaLockBanner" hidden>
+    <span>Реле заблокировано: открыто обновление прошивки. Отопление выключено
+      принудительно и вернётся автоматически не позднее чем через 5 минут.</span>
+    <button id="btnOtaUnlock" class="btn">Снять блокировку</button>
+  </div>
+
   <!-- ================= ОСНОВНОЙ БЛОК ================= -->
   <section class="card hero" id="cardHero">
     <div class="hero-temp">
@@ -57,6 +67,9 @@
     </div>
     <div class="row small" id="recoveryLine" hidden>
       Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
+    </div>
+    <div class="row small">
+      <span class="pill warn" id="sensorDivergence" hidden>расхождение датчиков</span>
     </div>
   </section>
 

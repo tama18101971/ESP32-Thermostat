@@ -173,7 +173,12 @@ public:
     float    measured()        const { return meassured_; }
     float    filtered()        const { return filteredAvg_; }
     uint32_t currentCycleSeconds() const { return seconds_; }
-    uint32_t uptimeSeconds()   const { return (millis() - bootMs_) / 1000UL; }
+    // [A-L11] Накопительный счётчик, а не (millis() - bootMs_)/1000.
+    // millis() переполняется каждые 49,7 суток, и на переходе через
+    // переполнение uptime уезжал в ноль: ось X графика ломалась, а в
+    // интерфейсе прыгало «время работы». Накопитель через переполнение
+    // проходит незаметно — насыщается только на очень долгой работе.
+    uint32_t uptimeSeconds()   const { return uptimeSeconds_; }
     uint32_t lastHeatingSeconds() const;
     uint32_t lastCoolingSeconds()  const;
     /** Длительность незавершённого цикла, прерванного перезагрузкой.
@@ -205,6 +210,12 @@ public:
     // [BUG-016] Достоверна ли текущая meassured_.
     bool     measuredFresh()   const { return measuredFresh_; }
 
+    // --- расхождение двух датчиков [A-H1] ---
+    /** Сколько секунд расхождение держится выше порога. 0 = расхождения нет. */
+    uint32_t divergenceSeconds() const { return divergenceSinceMs_; }
+    /** Номер исключённого канала: 0, 1 или 0xFF, если оба работают. */
+    uint8_t  outlierChannel()   const { return outlierChannel_; }
+
 private:
     void enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelper* reason);
     void onRelayChanged(uint32_t nowMs);
@@ -218,6 +229,10 @@ private:
 
     /** Детекция зависшего датчика  [BUG-009]. */
     void checkStuckSensor(uint32_t nowMs, bool measuredValid);
+
+    /** Расхождение двух датчинов  [A-H1].
+     *  Возвращает, какой канал надо исключить из усреднения (0, 1 или 0xFF). */
+    uint8_t checkDivergence(uint32_t nowMs, bool ok0, float t0, bool ok1, float t1);
 
     GyverRelayPort regulator_;   // [ORIGINAL] GyverRelay regulator(REVERSE);
 
@@ -242,6 +257,7 @@ private:
     uint32_t bootMs_           = 0;
     uint32_t bootReadyMs_      = 0;       // до этого момента реле принудительно OFF
     uint32_t relayChanges_     = 0;
+    uint32_t uptimeSeconds_    = 0;       // [A-L11] накопительный uptime
 
     // --- резервный режим ---
     bool     backupHeating_   = false;
@@ -260,6 +276,12 @@ private:
     uint32_t stuckSinceMs_    = 0;        // момент включения реле
     float    stuckBaseC_      = 0.0f;     // температура в этот момент
     uint32_t stuckTrips_      = 0;        // счётчик срабатываний
+
+    // --- расхождение датчиков [A-H1] ---
+    uint32_t divergenceSinceMs_ = 0;      // с какого момента расходятся
+    uint8_t  outlierChannel_  = 0xFF;     // исключённый канал, 0xFF = нет
+    float    divergenceBaseC_[2] = {0.0f, 0.0f};  // значения на момент старта
+    float    divergenceMaxMove_ = 0.0f;   // наибольшее расхождение за эпизод
 };
 
 Thermostat& thermostat();

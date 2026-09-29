@@ -12,6 +12,8 @@ static uint32_t s_lastFeedMs   = 0;
 static bool     s_armed        = false;
 static bool     s_forcedOff    = false;   // блокировка по watchdog
 static bool     s_otaLock      = false;   // блокировка на время прошивки [BUG-002]
+// [A-H2] Момент, когда блокировка прошивки истекает сама. 0 = блокировки нет.
+static uint32_t s_otaLockUntil = 0;
 static uint32_t s_forcedCount  = 0;
 static bool     s_nvsHealthy   = true;
 
@@ -49,6 +51,7 @@ bool begin() {
     s_armed       = true;
     s_forcedOff   = false;
     s_otaLock     = false;
+    s_otaLockUntil = 0;
     s_forcedCount = 0;
     logInfo(F("Safety: relay forced OFF at boot (GPIO16)"));
     return true;
@@ -74,10 +77,23 @@ void rearm() {
 }
 
 void otaLock(bool on) {
+    // [A-H2] Ставим срок ДО проверки на неизменность: повторный вызов
+    // otaLock(true) (например, второе открытие /update) должен продлить
+    // блокировку, а не молча проигнорироваться.
+    if (on) s_otaLockUntil = millis() + TH_OTA_LOCK_TIMEOUT_MS;
     if (s_otaLock == on) return;
     s_otaLock = on;
+    if (!on) s_otaLockUntil = 0;
     logPrint(tlog::LVL_WARN, "Safety: OTA relay lock %s",
              on ? "ENGAGED" : "released");
+}
+
+void otaTouch() {
+    // [A-H2] Идёт загрузка прошивки — блокировку продлеваем. Иначе долгая
+    // передача (медленный канал) упёрлась бы в таймаут и вернула управление
+    // реле ровно в тот момент, когда идёт запись во Flash.
+    if (!s_otaLock) return;
+    s_otaLockUntil = millis() + TH_OTA_LOCK_TIMEOUT_MS;
 }
 
 void feed() {
@@ -95,6 +111,16 @@ void tick() {
         // rearm(), который вызовет живой цикл с достоверной температурой.
         relayOff();
         s_lastFeedMs = now;   // чтобы не срабатывать каждый проход
+    }
+
+    // [A-H2] Истечение срока OTA-блокировки. Проверка через знаковую разность
+    // (int32_t), а не «now >= until»: millis() переполняется каждые 49,7
+    // суток, и простое сравнение перестало бы работать после переполнения.
+    // Событие не повторяется: срок обнуляется вместе с флагом.
+    if (s_otaLock && (int32_t)(now - s_otaLockUntil) >= 0) {
+        s_otaLock      = false;
+        s_otaLockUntil = 0;
+        logWarn(F("Safety: OTA lock released (timeout)"));
     }
 }
 

@@ -95,6 +95,8 @@ static uint32_t  g_connectedSinceMs = 0; // когда подключились 
 // способа перенастроить сеть — точку доступа уже погасили, а добраться
 // до настроек можно только через неё.
 static bool      g_apForced       = false;
+// [A-L8] Момент, когда точка была поднята по просьбе пользователя.
+static uint32_t  g_apForcedSinceMs = 0;
 
 // Канал выбранной сети. Нужен для важной особенности ESP8266:
 // в режиме AP_STA точка доступа держит СВОЙ канал, а STA переключается
@@ -230,11 +232,13 @@ public:
         g_server.send(200, "application/json; charset=utf-8", head);
         len_ = 0;
         ovf_ = false;
+        stalled_ = false;
+        stallMs_ = 0;
     }
 
     /** Добавить один элемент. Форматная строка рассчитана на одну порцию. */
     void add(const char* fmt, ...) {
-        if (ovf_) return;
+        if (ovf_ || stalled_) return;
 
         char line[96];              // одна точка/агрегат всегда влезают
         va_list ap;
@@ -255,20 +259,51 @@ public:
 
     void flush() {
         if (!len_) return;
+        // [A-M7] Клиент, который перестал забирать данные, держит запись в
+        // сокете до таймаута клиента на каждой порции. Порог — «не забирает
+        // НИЧЕГО»: см. подробный комментарий в serveFile(), где та же ошибка
+        // с окном 778 байт против порции 1400 байт обрывала весь UI.
+        if (g_server.client().availableForWrite() <= 0) {
+            if (stallMs_ == 0) stallMs_ = millis();
+            if ((uint32_t)(millis() - stallMs_) >= TH_HTTP_STALL_MS) {
+                logWarn(F("HTTP: client stalled, response aborted"));
+                stalled_ = true;
+                len_ = 0;
+                return;
+            }
+        } else {
+            stallMs_ = 0;
+        }
         g_server.sendContent_P(buf_, len_);
         len_ = 0;
     }
 
     /** Завершить chunked-ответ. */
-    void end() { flush(); g_server.sendContent_P("", 0); }
+    void end() {
+        if (stalled_) { g_server.client().stop(); return; }
+        flush();
+        g_server.sendContent_P("", 0);
+    }
 
     bool overflow() const { return ovf_; }
+    /** [A-M7] Клиент перестал забирать ответ, поток прерван. */
+    bool stalled()   const { return stalled_; }
 
 private:
-    char   buf_[512] = {0};
+    // [A-M9] Буфер в статической памяти, а не на стеке. Бюджет стека здесь
+    // около 1.5 КБ (см. storage.h), а 512 байт в самом глубоком месте
+    // вызова (loop -> handleClient -> обработчик) — треть этого бюджета.
+    // Потоковые ответы не пересекаются: HTTP-сервер обрабатывает запросы
+    // последовательно, по одному за раз, поэтому один общий буфер безопасен.
+    // Прецедент g_serveBuf[1400] уже обоснован в serveFile().
+    static char   buf_[512];
     size_t len_ = 0;
     bool   ovf_ = false;
+    bool   stalled_ = false;
+    uint32_t stallMs_ = 0;   // [A-M7] с какого момента окно пустое
 };
+
+char ChunkedJson::buf_[512] = {0};
 
 
 // Вспомогательное: ЧЧ:ММ:СС из секунд.
@@ -450,7 +485,14 @@ static uint32_t  g_selfTestStartMs = 0;
 static void startSelfTest() {
     g_selfTestDone  = false;
     g_selfTestStartMs = millis();
-    // connect() без таймаута возвращает сразу, результат проверяем в tick.
+    // [A-L16] Таймаут задаётся явно. Раньше здесь стоял комментарий
+    // «connect() без таймаута возвращает сразу, результат проверяем в tick»,
+    // но это неверно для ядра 3.1.2: WiFiClient::connect() вызывает
+    // esp_delay(_timeout_ms, ...) и БЛОКИРУЕТСЯ до таймаута, а значение по
+    // умолчанию — 5000 мс (WiFiClient.cpp, конструктор). То есть самотест
+    // мог намертво встать на 5 секунд: это и TH_LOOP_GAP_REPORT_MS (3 с),
+    // и вчетверо больше бюджета на проход петли.
+    g_selfClient.setTimeout(100);
     g_selfClient.connect(WiFi.localIP(), 80);
 }
 
@@ -618,6 +660,21 @@ static void wifiTick(uint32_t nowMs) {
         g_lastStatus    = WL_CONNECTED;
         ledTick(nowMs);
 
+        // [A-L8] Удержание точки доступа по кнопке «Изменить сеть» снимается
+        // само. Раньше g_apForced не сбрасывался НИКОГДА: нажали кнопку один
+        // раз — точка горела до перезагрузки питания, то есть была лишней
+        // точкой доступа в радиусе дома зимой.
+        //
+        // Срок (TH_WIFI_AP_FORCED_MAX_MS) даёт пользователю добраться до
+        // устройства через точку и сменить сеть, а помеха не остаётся
+        // навсегда. Проверка стоит ДО гашения точки, иначе гореть она
+        // перестала бы на следующем же проходе.
+        if (g_apForced &&
+            (uint32_t)(nowMs - g_apForcedSinceMs) >= TH_WIFI_AP_FORCED_MAX_MS) {
+            g_apForced = false;
+            logWarn(F("AP: user-held access point released"));
+        }
+
         // Точку доступа гасим только если её не удерживает пользователь и
         // соединение успело устояться. Задержка обязательна: при слабом
         // сигнале роутера без неё устройство переключало бы режим туда-сюда,
@@ -694,14 +751,29 @@ static void wifiTick(uint32_t nowMs) {
 // ===========================================================================
 static uint32_t g_wsLastPushMs = 0;
 static char     g_wsBuf[320];
+// [5.2] Счётчик отправленных кадров. Позволяет в DevTools отличить «устройство
+// не прислало кадр» от «браузер потерял кадр в сети»: без номера кадра по
+// времени последнего сообщения это неразличимо.
+static uint32_t g_wsSeq = 0;
+// [5.1] Кадр-указание «обнови снимок», который устройство шлёт сразу после
+// рукопожатия. 24 байта помещаются в окно отправки любого размера.
+//
+// Без F() и без PROGMEM сознательно: broadcastText() читает строку через
+// strlen(), а __FlashStringHelper* нельзя читать обычной инструкцией
+// загрузки — это Exception 3 (LoadStoreError). Константа в .rodata
+// доступна как обычные байты и стоит 24 байта ОЗУ.
+static const char kWsRefreshHint[] = "{\"snap\":1,\"refetch\":1}";
 
-static void buildWsMessage(char* buf, size_t cap) {
+// Возвращает false, если сообщение не поместилось в буфер: клиент получил бы
+// молча обрезанный JSON (или вовсе ничего) и не смог бы разобрать кадр.
+static bool buildWsMessage(char* buf, size_t cap) {
     StatusSnapshot s;
     api().snapshot(s);
 
     Json j;
     j.begin(buf, cap);
-    j.add("{\"t\":");    j.addF(s.temperature, 2);
+    j.add("{\"seq\":%u", (unsigned)(++g_wsSeq));   // [5.2] номер кадра
+    j.add(",\"t\":");    j.addF(s.temperature, 2);
     j.add(",\"tf\":");   j.addF(s.filteredTemperature, 2);
     j.add(",\"sp\":");   j.addF(s.setpoint, 2);
     j.add(",\"hy\":");   j.addF(s.hysteresis, 2);
@@ -737,11 +809,40 @@ static void buildWsMessage(char* buf, size_t cap) {
     // 25.75/25.56 на устройстве).
     j.add(",\"s0t\":");  j.addF(s.sensor0Temperature, 2);
     j.add(",\"s1t\":");  j.addF(s.sensor1Temperature, 2);
+    // [A-L3] Различаем «канал в сети» (s0o/s1o) и «на этом тике есть
+    // достоверное значение» (s0/s1). Раньше JS выводил online из valid, то
+    // есть состояние «нет данных» было недостижимо, а счётчик отказов
+    // застывал до 30-секундного снимка.
+    j.add(",\"s0o\":");  j.raw(s.sensor0Online ? "true" : "false");
+    j.add(",\"s1o\":");  j.raw(s.sensor1Online ? "true" : "false");
+    j.add(",\"s0f\":%u", (unsigned)s.sensor0Failures);
+    j.add(",\"s1f\":%u", (unsigned)s.sensor1Failures);
+    // [A-L5] Причины принудительного выключения реле приходят в живом кадре.
+    // Раньше forcedOff/otaLocked жили только в 30-секундном снимке, и при живом
+    // WebSocket интерфейс до 30 секунд показывал «реле выключено» без причины
+    // — а это ровно то состояние, в котором пользователь ищет ответ.
+    j.add(",\"fo\":");    j.raw(s.forcedOff ? "true" : "false");
+    j.add(",\"ol\":");    j.raw(safety::otaLocked() ? "true" : "false");
+    // [A-H1] Расхождение датчиков в живом кадре.
+    j.add(",\"dv\":%u",  (unsigned)s.divergenceSeconds);
+    j.add(",\"do\":%d",  (int)((int8_t)s.outlierChannel));
     j.add("}");
+
+    // [A-L17] Переполнение g_wsBuf[320] раньше не обнаруживалось: обрезанный
+    // кадр уходил клиенту целиком и просто молча игнорировался в браузере —
+    // выглядело бы как «устройство перестало обновлять интерфейс».
+    // Теперь такой кадр не отправляется, а причина печатается в журнал.
+    if (j.overflow()) {
+        logError(F("WS: message overflow, frame skipped"));
+        return false;
+    }
+    return true;
 }
 
-static void wsBroadcast(const char* msg) {
-    g_ws.broadcastText(msg);
+// Вызывающий обязан смотреть результат: окно отправки сокета может быть
+// меньше кадра, и «отправили» в этом смысле означает «не отправилось».
+static bool wsBroadcast(const char* msg) {
+    return g_ws.broadcastText(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -962,8 +1063,17 @@ static void handlePing() {
     sendJson(j.c_str());
 }
 
-// --- GET /api/status ---
-static void handleStatus() {
+// Сборка полного снимка состояния для GET /api/status.
+//
+// Раньше тот же документ планировалось отдавать и по WebSocket сразу после
+// рукопожатия, но кадр в 1675 байт не проходит через окно отправки сокета
+// ESP8266 (измерено: 778..1072 байта) — см. комментарий у kWsRefreshHint.
+// Теперь устройство просит клиента обновиться, и снимок приходит обычным
+// GET, который потоковая отдача разбивает на порции.
+//
+// Возвращает false при переполнении буфера — молча отдавать обрезанный
+// JSON нельзя, клиент его просто не разберёт.
+static bool buildStatusJson(char* out, size_t cap) {
     StatusSnapshot s;
     api().snapshot(s);
 
@@ -982,7 +1092,7 @@ static void handleStatus() {
     fmtDuration(dur, sizeof(dur), s.interruptedCycleSeconds);
 
     Json j;
-    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.begin(out, cap);
     j.add("{\"mode\":");            j.str(s.modeName);
     j.add(",\"modeCode\":%u", (unsigned)s.mode);
     j.add(",\"temperature\":");     j.addF(s.temperature, 2);
@@ -1003,6 +1113,17 @@ static void handleStatus() {
     j.add(",\"currentCycleSeconds\":%u", (unsigned)s.currentCycleSeconds);
     j.add(",\"lastHeatingSeconds\":%u",  (unsigned)s.lastHeatingSeconds);
     j.add(",\"lastCoolingSeconds\":%u",   (unsigned)s.lastCoolingSeconds);
+    // [A-L2] recoverySamples и recovering продублированы на верхнем уровне.
+    // Раньше значения жили только внутри sensors{}, а интерфейс читал именно
+    // верхний уровень, из-за чего строка восстановления не появлялась ни при
+    // живом WebSocket, ни при загрузке страницы из кэша. Внутри sensors{}
+    // оставлены: там они часть описания датчиков.
+    j.add(",\"recoverySamples\":%u", (unsigned)s.recoverySamples);
+    j.add(",\"recovering\":");  j.raw(s.recovering ? "true" : "false");
+    // [A-H1] Расхождение датчиков. outlierChannel — номер исключённого канала,
+    // -1 означает, что усредняются оба.
+    j.add(",\"divergenceSeconds\":%u", (unsigned)s.divergenceSeconds);
+    j.add(",\"outlierChannel\":%d", (int)((int8_t)s.outlierChannel));
 
     // --- расширенная часть ---
     j.add(",\"currentCycle\":");    j.str(cs);
@@ -1029,6 +1150,8 @@ static void handleStatus() {
     j.kvB("recovering", s.recovering);
     j.kvB("skipFilters", s.skipFilters);
     j.kvU("crcErrors", s.crcErrors);
+    // [A-L12] Обрыв шины отделён от повреждения данных.
+    j.kvU("busErrors", s.busErrors);
     j.add("}");
 
     // --- резервный режим ---
@@ -1085,24 +1208,41 @@ static void handleStatus() {
     j.kvB("apActive", g_apActive);
     j.kvS("apSsid", g_apSsid);
     j.kvS("apIp", "192.168.4.1");
-    // [BUG-004] Пароль точки доступа отдаётся в интерфейс, иначе он
-    // остаётся в разметке страницы константой и показывается неверно:
-    // после перехода на производную от chip ID в UI так и осталась строка
-    // «thermostat» из репозитория. Пользователь, читавший пароль на
-    // экране, не мог войти в аварийную точку доступа — ровно тогда, когда
-    // она нужна.
+    // [A-L13] Пароля точки доступа здесь больше нет. Раньше он отдавался
+    // открытым GET при включённой AP, то есть ЛЮБОЙ клиент в сети мог его
+    // прочитать и подключиться к аварийной точке. Раньше это считалось
+    // допустимым («если точки нет, пароля и не существует»), но сама точка
+    // существует постоянно: сначала поднимается как аварийный вход, а потом
+    // может удерживаться кнопкой «Изменить сеть».
     //
-    // Отдаём ТОЛЬКО при работающей точке доступа: если её нет, пароля,
-    // который можно было бы узнать, не существует. Секрет аутентификации
-    // при этом по-прежнему не отдаётся открытым GET — там цена утечки
-    // выше, чем у пароля точки доступа.
-    if (g_apActive) j.kvS("apPassword", g_apPassword);
+    // Пароль остаётся там, где клиент уже доказал право им распоряжаться:
+    // POST /api/ap/enable (с токеном) и Serial при подъёме точки.
     j.kvS("wlStatus", wlStatusName(g_lastStatus));
     j.kvU("fails", g_staFailCount);
     j.add("}");
 
     j.add("}");
-    sendJson(j.c_str());
+
+    // [A-L18] Переполнение буфера раньше проглатывалось молча: клиент
+    // получал обрезанный JSON, не мог его разобрать и решал, что устройство
+    // «сломалось». Возвращаем false — вызывающий отдаст явную ошибку, и по
+    // журналу сразу видно, что документ не помещается.
+    if (j.overflow()) {
+        logPrint(tlog::LVL_ERROR, "status: JSON overflow (%u of %u bytes)",
+                 (unsigned)j.size(), (unsigned)j.capacity());
+        return false;
+    }
+    return true;
+}
+
+// --- GET /api/status ---
+static void handleStatus() {
+    if (!buildStatusJson(g_jsonBuf, sizeof(g_jsonBuf))) {
+        g_server.send(503, "application/json",
+                      "{\"ok\":false,\"error\":\"buffer\"}");
+        return;
+    }
+    sendJson(g_jsonBuf);
 }
 
 // --- GET /api/settings ---
@@ -1127,6 +1267,34 @@ static void handleGetSettings() {
 }
 
 // --- PUT /api/settings ---
+//
+// [A-M8] ТЕЛО БУФЕРИЗУЕТСЯ ЯДРОМ ДО ВЫЗОВА ОБРАБОТЧИКА.
+//
+// Проверено по исходникам ядра 3.1.2 (ESP8266WebServer/src/Parsing-impl.h,
+// _parseRequest): для POST/PUT тело целиком читается в кучевую String
+// (readBytesWithTimeout -> sendSize) ВНУТРИ разбора запроса, а обработчик
+// маршрута вызывается после. Значит проверка «длина > 1024 -> 413» ниже
+// срабатывает после того, как память уже израсходована, и не защищает heap.
+//
+// Ранний отказ по Content-Length средствами этого модуля НЕВОЗМОЖЕН:
+//   * хук addHook() вызывается ДО разбора заголовков, поэтому длину тела он
+//     не видит вовсе;
+//   * переопределить разбор запроса нельзя, не патча ядро;
+//   * собственный обработчик тоже бесполезен — тело к нему уже пришло.
+//
+// Что всё же сделано в доступных границах:
+//   * объявленный Content-Length читается (добавлен в collectRequestHeaders())
+//     и попадает в журнал вместе с реально принятым размером — то есть
+//     факт попытки крупной выгрузки виден сразу;
+//   * при превышении лимита клиент получает 413, а тело не разбирается;
+//   * HTTP_MAX_POST_WAIT ядра (5000 мс) ограничивает время чтения тела, то
+//     есть клиент не может держать петлю дольше этого времени.
+//
+// Остаточный риск: тело до 1 МБ (предел _maxUriLength/памяти) может исчерпать
+// heap. Устранение требует правки ядра ESP8266WebServer, то есть патча
+// платформы. Способ проверки на стенде: curl -X PUT --data-binary @10mb.bin
+// http://<ip>/api/settings — ожидаемый результат теперь «устройство перезагружается
+// (abort при нехватке памяти)», а не «устройство отвечает 413».
 static void handlePutSettings() {
     // [BUG-003] Авторизация ДО logRequest и разбора тела:
     // неауторизованный запрос не должен ни доходить
@@ -1143,8 +1311,18 @@ static void handlePutSettings() {
         return;
     }
 
-    const String body = g_server.arg("plain");
+    // [A-L14] Ссылка, а не копия. arg() возвращает const String&, но
+    // `const String body` создавал ПОЛНУЮ копию тела в куче на каждый PUT —
+    // то есть до 1 КБ временной памяти, которой на ESP8266 и так мало.
+    // Тело разбирается ниже синхронно, аргумент живёт до конца обработчика.
+    const String& body = g_server.arg("plain");
+    logPrint(tlog::LVL_DEBUG, "PUT /api/settings: declared %d, received %u bytes",
+             g_server.hasHeader("Content-Length")
+                 ? g_server.header("Content-Length").toInt() : -1,
+             (unsigned)body.length());
     if (body.length() > TH_HTTP_MAX_BODY) {
+        logPrint(tlog::LVL_WARN, "PUT /api/settings: body %u bytes > %u, rejected",
+                 (unsigned)body.length(), (unsigned)TH_HTTP_MAX_BODY);
         g_server.send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
         return;
     }
@@ -1252,6 +1430,8 @@ static void handleSensors() {
     j.kvB("recovering", thermostat().recoveryInProgress());
     j.kvB("skipFilters", sensors().skipFilters());
     j.kvU("crcErrors", sensors().crcErrors());
+    // [A-L12] Обрыв шины отделён от повреждения данных.
+    j.kvU("busErrors", sensors().busErrors());
     j.add("}");
     sendJson(j.c_str());
 }
@@ -1354,9 +1534,8 @@ static void handleWifi() {
     j.kvB("apActive", g_apActive);
     j.kvS("apSsid", g_apSsid);
     j.kvS("apIp", "192.168.4.1");
-    // См. пояснение в /api/status: пароль отдаётся только при включённой
-    // точке доступа, иначе в UI остаётся недостоверная константа.
-    if (g_apActive) j.kvS("apPassword", g_apPassword);
+    // [A-L13] Пароль не отдаётся — см. пояснение в /api/status. Здесь маршрут
+    // тоже открытый (GET), поэтому истина та же.
     j.kvS("wlStatus", wlStatusName(g_lastStatus));
     j.kv("wlStatusCode", (int)g_lastStatus);
     j.kvB("hasPassword", settings().networkHasPassword());
@@ -1384,14 +1563,50 @@ static void handleGraphHistory() {
           (unsigned)g.persistCount());
     j.add("\"hours\":[");
 
+    // [A-M2] Порядок ответа перестал совпадать со временем.
+    //
+    // Страницы пишутся кольцом (writePage_ = (p+1) % 8), а persistedGet()
+    // обходит типы записей REC_GRAPH_P0..P7. После первого оборота
+    // (8 * 18 ч ≈ 6 суток) и после любой перезагрузки массив выдавался НЕ по
+    // времени, а интерфейс соединяет точки линией в порядке массива — то
+    // есть рисовал зигзаг через всю историю.
+    //
+    // Сортируем ИНДЕКСЫ, а не данные: самих агрегатов в ОЗУ нет (они читаются
+    // из Flash по запросу), и копия 144 * 10 байт здесь означала бы 1.4 КБ
+    // DRAM при бюджете стека ~1.5 КБ. Два статических массива по 288 байт
+    // — это всё, что нужно.
+    //
+    // Агрегат, лежащий в ОЗУ (последний закрытый час), попадает в общий
+    // порядок сам: его hourIdx считывается тем же persistedGet().
+    static uint16_t s_hourIdx[TH_GRAPH_PERSIST_HOURS];
+    static uint16_t s_order[TH_GRAPH_PERSIST_HOURS];
+
+    uint16_t n = g.persistedCount();
+    if (n > (uint16_t)TH_GRAPH_PERSIST_HOURS) n = (uint16_t)TH_GRAPH_PERSIST_HOURS;
+
+    bool complete = true;
+    uint16_t got  = 0;
+    for (; got < n; got++) {
+        GraphHour h;
+        if (!g.persistedGet(got, h)) { complete = false; break; }
+        s_hourIdx[got] = h.hourIdx;
+        s_order[got]   = got;
+    }
+    if (complete) got = n;
+    n = got;
+
+    // Сортировка вставками: 144 элемента ≈ 10 тыс. операций, дешевле любого
+    // выделения памяти. Устойчивая, порядок одинаковых hourIdx сохраняется.
+    gagg::sortByKey(s_order, s_hourIdx, n);
+
     // [BUG-015] Массив агрегатов (~5.2 КБ на 144 штуки) не помещается
     // в g_jsonBuf[2048], поэтому отдаётся потоком, как уже сделано
     // в handleExport(). Заголовок документа к этому моменту собран в j.
     ChunkedJson out;
     out.begin(j.c_str());
-    for (uint16_t i = 0; i < g.persistedCount(); i++) {
+    for (uint16_t i = 0; i < n; i++) {
         GraphHour h;
-        if (!g.persistedGet(i, h)) break;
+        if (!g.persistedGet(s_order[i], h)) break;
         const bool noData = (h.avgCenti == INT16_MIN);
         out.add(i ? ",[%u,%d,%d,%d,%u,%u]" : "[%u,%d,%d,%d,%u,%u]",
                 (unsigned)h.hourIdx,
@@ -1423,7 +1638,11 @@ static void handleGraphHistory() {
 // без контроля. Поэтому на время OTA реле принудительно OFF, а флаг
 // снимается только явным действием пользователя.
 static void otaPrepare() {
-    if (g_otaRelayOff) return;
+    // [A-H2] Сверяемся с safety, а не только со своим флагом. Блокировка
+    // могла быть уже снята по таймауту, и прежняя проверка `if
+    // (g_otaRelayOff) return;` навсегда оставила бы второе открытие
+    // /update без блокировки: страница открыта, а реле управляется.
+    if (g_otaRelayOff && safety::otaLocked()) return;
     g_otaRelayOff = true;
 
     // [BUG-002] Ставим блокировку OTA в safety, а не только «гасим реле».
@@ -1435,10 +1654,22 @@ static void otaPrepare() {
     // Flash, несмотря на все обещания в комментариях ниже.
     //
     // safety::otaLock() держится, пока её явно не снимут через
-    // POST /api/update/confirm. Тогда же снимается и реле — уже ядром.
+    // POST /api/update/confirm, не истечёт TH_OTA_LOCK_TIMEOUT_MS
+    // и не будет успешно прошита прошивка.
     safety::otaLock(true);
     settings().flush();          // не потерять правки, ждущие debounce
     logWarn(F("OTA: relay LOCKED until user confirms (firmware update)"));
+}
+
+// [A-H2] Продление срока OTA-блокировки во время загрузки файла.
+//
+// Вызывается из обработчика потока загрузки на каждой порции. Пока файл
+// идёт, снять блокировку нельзя: loop() на устройстве занят записью во
+// Flash, и возврат управления нагревателем пришёлся бы именно на этот
+// момент. Если связь оборвётся, port upload прекратится, продление
+// прекратится тоже, и блокировка снимется по таймауту.
+void otaUploadProgress() {
+    safety::otaTouch();
 }
 
 static void handleUpdatePage() {
@@ -1535,12 +1766,19 @@ static void handleUpdatePost() {
         g_server.sendHeader("Connection", "close");
         g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
         g_server.send(200, "text/html; charset=utf-8", "");
-        g_server.sendContent(F("<meta http-equiv=refresh content=8;url=/>"
-                               "<h3>Прошивка установлена. Перезагрузка...</h3>"
-                               "<p>Устройство перезагружается. Блокировка реле "
-                               "снимется при старте, отопление вернётся в "
-                               "обычный режим.</p>"));
-        g_server.sendContent_P("", 0);
+        // [A-M7] Клиент мог перестать забирать предыдущие данные. Ждать
+        // отправки бессмысленно: устройство всё равно перезагружается, и
+        // браузер получит ответ самой страницы. Порог — «не забирает ничего».
+        if (g_server.client().availableForWrite() > 0) {
+            g_server.sendContent(F("<meta http-equiv=refresh content=8;url=/>"
+                                   "<h3>Прошивка установлена. Перезагрузка...</h3>"
+                                   "<p>Устройство перезагружается. Блокировка реле "
+                                   "снимется при старте, отопление вернётся в "
+                                   "обычный режим.</p>"));
+            g_server.sendContent_P("", 0);
+        } else {
+            logWarn(F("OTA: client stalled on result page"));
+        }
         // Отключаем клиент и перезагружаемся. delay(100) — единственное
         // исключение из правила «без delay»: без него ответ не успевает
         // уйти в сеть, и браузер покажет ошибку при успешной прошивке.
@@ -1616,13 +1854,35 @@ static void handleExport() {
     g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     g_server.send(200, "application/json; charset=utf-8", "");
 
-    char buf[600];
+    // [A-M9] Буфер в статической памяти: 600 байт на стеке в самом глубоком
+    // месте вызова (loop -> handleClient -> обработчик) съедали бы почти
+    // половину документированного бюджета стека ~1.5 КБ. Обработчики
+    // выполняются последовательно, поэтому общий буфер безопасен.
+    static char buf[600];
+    bool stalled = false;
+    uint32_t stallMs = 0;
     auto emit = [&](const char* fmt, ...) {
+        if (stalled) return;
         va_list ap;
         va_start(ap, fmt);
         int n = vsnprintf(buf, sizeof(buf), fmt, ap);
         va_end(ap);
-        if (n > 0 && (size_t)n < sizeof(buf)) g_server.sendContent_P(buf, (size_t)n);
+        if (n <= 0 || (size_t)n >= sizeof(buf)) return;
+        // [A-M7] То же правило, что в serveFile(): обрываем выгрузку, когда
+        // клиент перестал забирать что бы то ни было, а не когда порция
+        // не помещается в окно.
+        if (g_server.client().availableForWrite() <= 0) {
+            if (stallMs == 0) stallMs = millis();
+            if ((uint32_t)(millis() - stallMs) >= TH_HTTP_STALL_MS) {
+                logWarn(F("HTTP: export stalled, response aborted"));
+                stalled = true;
+                g_server.client().stop();
+                return;
+            }
+        } else {
+            stallMs = 0;
+        }
+        g_server.sendContent_P(buf, (size_t)n);
     };
 
     emit("{\"firmware\":\"%s\",\"device\":\"%s\",\"uptimeSeconds\":%u,",
@@ -1670,15 +1930,25 @@ static void handleExport() {
     // --- система: счётчики износа Flash ---
     emit("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
          "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
-         "\"crcErrors\":%u,\"freeHeap\":%u},",
+         "\"crcErrors\":%u,\"busErrors\":%u,\"freeHeap\":%u},",
          (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
          (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
          (unsigned)graphHistory().persistCount(), (unsigned)s.crcErrors,
-         (unsigned)s.freeHeap);
+         (unsigned)s.busErrors, (unsigned)s.freeHeap);
+    // [5.3] Состояние, которого в выгрузке не было: расхождение датчиков
+    // ([A-H1]) и признак OTA-блокировки ([A-H2]). Обе вещи объясняют, почему
+    // реле выключено, а выгрузка — это ровно то, что смотрят при разборе.
+    // Запятая в конце обязательна: следующий блок начинается с `"mode"`.
+    // Впереди запятой НЕ ставится — предыдущий блок `system` уже заканчивается
+    // ею, и лишняя даёт `,,`, из-за чего документ перестаёт быть JSON.
+    emit("\"sensorsDiverged\":{\"seconds\":%u,\"outlierChannel\":%d},"
+         "\"otaLocked\":%s,",
+         (unsigned)s.divergenceSeconds, (int)((int8_t)s.outlierChannel),
+         safety::otaLocked() ? "true" : "false");
     emit("\"mode\":\"%s\",\"relay\":%s}\n",
          s.modeName, s.relay ? "true" : "false");
 
-    g_server.sendContent_P("", 0);
+    if (!stalled) g_server.sendContent_P("", 0);
 }
 
 // --- POST /api/reboot ---
@@ -1707,22 +1977,28 @@ static void handleApEnable() {
     logRequest(g_server.uri().c_str());
 
     g_apForced = true;
+    g_apForcedSinceMs = millis();
     startApFallback(F("requested by user to change network"));
 
     // Показываем адрес и пароль: без них к точке доступа не подключиться.
+    // [A-L6] Раньше здесь стояло j.add(g_apSsid) — значение передавалось
+    // ФОРМАТНОЙ СТРОКОЙ, то есть любой «%» в значении исказил ответ, а
+    // кавычки и обратные слэши не экранировались. Собираем через str(),
+    // который экранирует всё корректно.
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"ok\":true,\"apActive\":");
     j.raw(g_apActive ? "true" : "false");
-    j.add(",\"apSsid\":\"");
-
+    j.add(",\"apSsid\":");
+    j.str(g_apSsid);
+    j.add(",\"apIp\":");
+    j.str("192.168.4.1");
     // SSID и пароль печатаются в Serial. Здесь отдаём то же самое: к этому
     // моменту клиент уже предъявил токен, то есть это его собственное
     // устройство, а посторонний клиент токен не предъявил бы.
-    j.add(g_apSsid);
-    j.add("\",\"apIp\":\"192.168.4.1\",\"apPassword\":\"");
-    j.add(g_apPassword);
-    j.add("\"}");
+    j.add(",\"apPassword\":");
+    j.str(g_apPassword);
+    j.add("}");
     sendJson(j.c_str());
 }
 
@@ -1770,11 +2046,38 @@ static void serveFile(const char* path, const char* contentType) {
     g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     g_server.send(200, contentType, "");
 
+    // [A-M7] Защита от клиента, который перестал забирать ответ.
+    //
+    // sendContent_P() ждёт готовности сокета, и при полном окне это ожидание
+    // упирается в таймаут клиента — 5 с на порцию. /app.js отдаётся примерно
+    // 43 порциями, так что петля могла встать надолго, а петля обслуживает
+    // тики регулятора и watchdog.
+    //
+    // ПОРОГ — «не забирает НИЧЕГО», а не «в порцию не влезает». Первая
+    // редакция сравнивала окно отправки с размером порции и обрывала ответ;
+    // на стенде это сломало загрузку интерфейса целиком. Окно свежего сокета
+    // измерено: 778..1072 байта, а порция g_serveBuf — 1400 байт, то есть
+    // первая же порция не помещалась НИКОГДА, и /app.js отдавался как
+    // «HTTP 200 с нулём байт». Окно пустеет только когда клиент перестал
+    // читать, и вот это уже означает настоящее зависание.
     size_t n;
+    bool   stalled = false;
+    uint32_t stallMs = 0;
     while ((n = f.read(g_serveBuf, sizeof(g_serveBuf))) > 0) {
+        if (g_server.client().availableForWrite() <= 0) {
+            if (stallMs == 0) stallMs = millis();
+            if ((uint32_t)(millis() - stallMs) >= TH_HTTP_STALL_MS) {
+                logPrint(tlog::LVL_WARN, "HTTP: %s stalled, response aborted", path);
+                stalled = true;
+                break;
+            }
+        } else {
+            stallMs = 0;
+        }
         g_server.sendContent_P((const char*)g_serveBuf, n);
     }
     f.close();
+    if (stalled) { g_server.client().stop(); return; }
     g_server.sendContent_P("", 0);   // завершение chunked-ответа
 }
 
@@ -1792,7 +2095,9 @@ static void serveFile(const char* path, const char* contentType) {
 //
 // Вызывается из collectRequestHeaders() при каждом пересоздании сервера.
 static void collectRequestHeaders() {
-    static const char* keys[] = {TH_AUTH_HEADER, "Origin", "Host"};
+    // Content-Length добавлен для [A-M8]: без него объявленный размер тела
+    // неизвестен, и в журнале видно только фактически принятый объём.
+    static const char* keys[] = {TH_AUTH_HEADER, "Origin", "Host", "Content-Length"};
     g_server.collectHeaders(keys, sizeof(keys) / sizeof(keys[0]));
 }
 
@@ -1860,7 +2165,7 @@ bool begin() {
                       "<p>Web UI не загружен. Выполните <code>pio run -t uploadfs</code>.</p>");
             page += "<div class=box><b>Подключение к сети</b><br>"
                     "1. Откройте настройки Wi-Fi и подключитесь к точке доступа<br>"
-                    "2. Пароль точки доступа: <code>thermostat</code><br>"
+                    "2. Пароль точки доступа напечатан в Serial при запуске<br>"
                     "3. Откройте <a href=http://192.168.4.1>192.168.4.1</a> и укажите SSID "
                     "и пароль роутера</div>";
             page += F("<p>REST API доступен: <a href=/api/status>/api/status</a>, "
@@ -1893,6 +2198,13 @@ bool begin() {
     // GET /update открывает форму и СРАЗУ гасит реле: пока пользователь
     // выбирает файл, отопление уже выключено, а не во время самой записи.
     g_server.on("/update", HTTP_GET, []() {
+        // [A-H2] Сначала токен, потом блокировка. Обратный порядок позволял
+        // отключить отопление без токена: requireAuth() отвечал 401, но
+        // otaPrepare() уже успевал заблокировать реле. Появление срока
+        // TH_OTA_LOCK_TIMEOUT_MS ограничило ущерб пятью минутами, но идти
+        // по сети без пароля не должно быть достаточно для блокировки
+        // нагревателя.
+        if (!requireAuth()) return;
         otaPrepare();
         handleUpdatePage();
     });
@@ -1939,6 +2251,7 @@ bool begin() {
 
                 otaPrepare();
                 g_otaActive = true;
+                otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
 
                 if (!Update.begin((size_t)up.totalSize)) {
                     // [BUG-005] Раньше здесь был только logError без return.
@@ -1953,6 +2266,9 @@ bool begin() {
                 logPrint(tlog::LVL_WARN, "OTA: receiving %s (%u bytes)",
                          up.name.c_str(), (unsigned)up.totalSize);
             } else if (up.status == UPLOAD_FILE_WRITE) {
+                // [A-H2] Продлеваем срок блокировки: идёт загрузка, значит
+                // пользователь на месте и снимать её рано.
+                otaUploadProgress();
                 // Запись только если begin() прошёл и клиент авторизован.
                 if (!g_otaActive) return;
                 if (Update.write(up.buf, up.currentSize) != up.currentSize) {
@@ -2061,11 +2377,35 @@ void loop() {
     g_server.handleClient();
     g_ws.loop();
 
+    // [5.1] После рукопожатия клиент получает указание обновить снимок.
+    //
+    // Раньше новый клиент получал только живые кадры, а полный снимок ждал
+    // либо refreshAll() (гонка: сокет мог открыться раньше или позже
+    // запроса), либо первого 30-секундного опроса. То есть до двух секунд
+    // интерфейс показывал пустое состояние, а при обрыве и переподключении
+    // повторял это снова.
+    //
+    // Планировалось отдать снимок ОДНИМ кадром, но это невозможно:
+    // измерено на стенде — окно отправки только что принятого сокета
+    // 778..1072 байта, а снимок вместе с заголовком кадра занимает 1675.
+    // Окно не растёт: клиент забирает живые кадры по 290 байт, а полезная
+    // нагрузка сокета на ESP8266 столько не вмещает в принципе, сколько ни
+    // жди. Сборка снимка по 384-байтным кадрам с последующей склейкой на
+    // клиенте потребовала бы ещё и второго 2-КБ буфера на ESP, то есть
+    // 13 % свободной кучи, ради сообщения размером 24 байта.
+    //
+    // Поэтому устройство просит, а не отдаёт. Гонки не остаётся: запрос
+    // уходит строго после рукопожатия, и любой живой кадр, пришедший до
+    // ответа, будет перезаписан свежим полным документом.
+    if (g_ws.snapshotPending() && g_ws.clientCount() > 0) {
+        wsBroadcast(kWsRefreshHint);
+        g_ws.clearSnapshotRequest();
+    }
+
     // Live-обновление по WebSocket: не чаще TH_WS_PUSH_INTERVAL_MS [SPEC §12]
     if (g_ws.clientCount() > 0 && (uint32_t)(now - g_wsLastPushMs) >= TH_WS_PUSH_INTERVAL_MS) {
         g_wsLastPushMs = now;
-        buildWsMessage(g_wsBuf, sizeof(g_wsBuf));
-        wsBroadcast(g_wsBuf);
+        if (buildWsMessage(g_wsBuf, sizeof(g_wsBuf))) wsBroadcast(g_wsBuf);
     }
 }
 
