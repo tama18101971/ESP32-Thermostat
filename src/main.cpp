@@ -50,6 +50,15 @@ static void printBanner() {
     Serial.println(F("================================================="));
 }
 
+// Этап петли, на котором она выполнялась на последнем проходе. Только для
+// диагностики зависаний, см. [BUG-026] в heartbeat().
+static const char* s_loopStage = "старт";
+
+// Разрыв между проходами петли и этап, на котором петля стояла.
+static uint32_t    s_loopLastMs    = 0;
+static uint32_t    s_loopMaxGapMs  = 0;
+static const char* s_loopGapStage  = "старт";
+
 static void heartbeat(uint32_t nowMs) {
     if (TH_SERIAL_HEARTBEAT_MS == 0) return;
     if ((uint32_t)(nowMs - s_heartbeatMs) < TH_SERIAL_HEARTBEAT_MS) return;
@@ -65,6 +74,25 @@ static void heartbeat(uint32_t nowMs) {
              (unsigned)ESP.getFreeHeap(),
              th::web::wifiConnected() ? "up" : "down",
              th::safety::locked() ? " LOCKED" : "");
+
+    // [BUG-026] Диагностика зависаний петли.
+    //
+    // По журналу разборов: реле гасло по watchdog, но в логе не было НИЧЕГО,
+    // что указывало бы на причину — только обрыв между двумя строками
+    // heartbeat. watchdog по симптому неотличим от зависания, зависания
+    // самого по симптому неотличимы друг от друга.
+    //
+    // Поэтому запоминаем САМЫЙ длинный разрыв между проходами петли и этап,
+    // на котором петля стояла (этап прошлого прохода). Теперь любое
+    // повторение опознаётся по одной строке, а не требует археологии.
+    if (s_loopMaxGapMs >= TH_LOOP_GAP_REPORT_MS) {
+        logPrint(tlog::LVL_WARN,
+                 "[HB] loop stalled: longest gap %u ms while running \"%s\""
+                 " (watchdog limit %u ms)",
+                 (unsigned)s_loopMaxGapMs, s_loopGapStage,
+                 (unsigned)TH_SAFETY_LOOP_TIMEOUT_MS);
+    }
+    s_loopMaxGapMs = 0;   // сообщаем один раз на провал, дальше тишина
 }
 
 /**
@@ -171,17 +199,32 @@ void setup() {
 void loop() {
     const uint32_t now = millis();
 
+    // [BUG-026] Замер разрыва между проходами. Если петля встала, значит
+    // s_loopStage содержит этап, на котором она стояла — см. heartbeat().
+    if (s_loopLastMs != 0) {
+        const uint32_t gap = now - s_loopLastMs;
+        if (gap > s_loopMaxGapMs) {
+            s_loopMaxGapMs = gap;
+            s_loopGapStage = s_loopStage;
+        }
+    }
+    s_loopLastMs = now;
+
     // 0) Контроль живости ПЕРЕД всем, что может заблокировать петлю.
+    s_loopStage = "безопасность";
     th::safety::tick();
     th::safety::feed();
 
     // 0.1) Применить аварийную блокировку к реле немедленно [BUG-001].
+    s_loopStage = "аварийная блокировка";
     th::thermostat().applyLatch(now);
 
     // 1) LEVEL 1 — ЯДРО. Всегда первым, всегда без блокировок.
+    s_loopStage = "ядро регулятора";
     th::thermostat().update(now);
 
     // 2) Отложенные записи в Flash (debounce 5 с, циклы — по факту).
+    s_loopStage = "запись Flash";
     th::settings().tick(now);
     th::cycleHistory().tick(now);
     // Закрытие часа и запись страницы агрегатов графика: 1 запись в Flash
@@ -189,14 +232,18 @@ void loop() {
     th::graphHistory().tick(now);
 
     // 3) Отложенные опасные операции (reboot / factory reset).
+    s_loopStage = "отложенные операции";
     th::api().service();
 
     // 4) LEVEL 2 — интерфейс. Может блокировать, поэтому watchdog уже
     //    отработал выше.
+    s_loopStage = "веб-интерфейс";
     th::web::loop();
 
     // 5) Диагностика.
+    s_loopStage = "диагностика";
     heartbeat(now);
 
+    s_loopStage = "yield";
     yield();
 }

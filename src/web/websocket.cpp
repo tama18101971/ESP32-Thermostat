@@ -188,9 +188,28 @@ bool WebSocketServer::handshake(uint8_t i) {
 // ---------------------------------------------------------------------------
 //  Отправка кадра
 // ---------------------------------------------------------------------------
+
+// [BUG-026] Запись в сокет ограничена по готовности принять данные.
+//
+// Наблюдение: при живом WebSocket петля вставала на десятки секунд,
+// watchdog срабатывал и гасил реле. Причина здесь. send() у ESP8266
+// БЛОКИРУЮЩИЙ: если клиент не читает (вкладка браузера в фоне, телефон с
+// выключенным экраном, ноутбук уснул), окно TCP заполняется, и write()
+// ждёт — столько, сколько клиент молчит. Раньше это не проявлялось
+// только потому, что кадры не отправлялись вовсе: до починки рукопожатия
+// клиент не подключался, и ветка broadcastText не выполнялась ни разу.
+//
+// Решение: не писать в сокет, который не готов принять кадр. Клиент,
+// не читающий данные, отключается вместо того, чтобы держать петлю.
 bool WebSocketServer::sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payload, size_t len) {
     Client& c = clients_[i];
     if (!c.handshaked || !c.sock.connected()) return false;
+
+    const size_t total = len + 10;   // заголовок кадра + полезная нагрузка
+    const int writable = c.sock.availableForWrite();
+    if (writable < 0 || (size_t)writable < total) {
+        return false;   // клиент не забирает — писать нельзя, это и есть зависание
+    }
 
     uint8_t hdr[10];
     uint8_t n = 0;
@@ -208,7 +227,8 @@ bool WebSocketServer::sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payloa
 
     if (c.sock.write(hdr, n) != n) return false;
     if (len && c.sock.write(payload, len) != len) return false;
-    c.sock.flush();
+    // flush() НЕ вызываем: он ждёт полной отправки буфера, то есть ровно то
+    // же блокирование. Данные lwip отправит сам в фоне петли.
     return true;
 }
 
@@ -306,8 +326,15 @@ void WebSocketServer::broadcastText(const char* text) {
     const size_t len = strlen(text);
     if (len == 0 || len >= 65536) return;
     for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
-        if (clients_[i].handshaked) {
-            sendFrame(i, OP_TEXT, reinterpret_cast<const uint8_t*>(text), len);
+        if (!clients_[i].handshaked) continue;
+        // [BUG-026] Неотправленный кадр означает, что клиент перестал
+        // забирать данные: сокет забит и держит петлю. Такого клиента
+        // отключаем — иначе он будет висеть вечно, молча теряя кадры, и
+        // интерфейс у него не обновится.
+        if (!sendFrame(i, OP_TEXT, reinterpret_cast<const uint8_t*>(text), len)) {
+            logPrint(tlog::LVL_DEBUG,
+                     "WebSocket: client %u not draining, dropping", (unsigned)i);
+            drop(i);
         }
     }
 }
