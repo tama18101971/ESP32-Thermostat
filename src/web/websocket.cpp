@@ -71,7 +71,13 @@ void WebSocketServer::acceptNew() {
         if (!clients_[i].sock) { slot = i; break; }
     }
     if (slot == 0xFF) {
-        // Все слоты заняты — вежливо закрываем.
+        // [BUG-034] Отказ логируем. Раньше здесь не было ни строки, и
+        // причина «устройство живо, но вкладка показывает offline»
+        // была невидима: для браузера отказ в рукопожатии неотличим от
+        // обрыва сети, а в журнале не появлялось ничего.
+        logPrint(tlog::LVL_WARN,
+                 "WebSocket: no free slot (limit %u), rejecting client",
+                 (unsigned)MAX_CLIENTS);
         incoming.print(F("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"));
         incoming.stop();
         return;
@@ -251,6 +257,21 @@ void WebSocketServer::service(uint8_t i) {
         // Теперь отключаем по ТАЙМАУТУ, а не по факту неполноты.
         if (!handshake(i)) {
             if ((uint32_t)(millis() - c.lastMs) > HANDSHAKE_TIMEOUT_MS) {
+                // [BUG-035] Логируем ПРИЧИНУ. Раньше здесь был безмолвный
+                // drop(), и клиент, чьи заголовки не поместились в буфер,
+                // выглядел снаружи так же, как клиент с обрывом сети:
+                // браузер молча уходил в опрос, в журнале не было ничего.
+                // По счётчику видно, что клиент подключался и сразу отвалился.
+                if (c.hsLen >= sizeof(c.rx)) {
+                    logPrint(tlog::LVL_WARN,
+                             "WebSocket: client %u sent %u+ B of headers, buffer is %u B"
+                             " - increase rx[] in websocket.h",
+                             (unsigned)i, (unsigned)c.hsLen, (unsigned)sizeof(c.rx));
+                } else {
+                    logPrint(tlog::LVL_DEBUG,
+                             "WebSocket: client %u handshake incomplete (%u B), dropping",
+                             (unsigned)i, (unsigned)c.hsLen);
+                }
                 drop(i);
             }
             return;

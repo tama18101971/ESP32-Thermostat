@@ -1034,6 +1034,11 @@ static void handleStatus() {
     j.kvS("mdns", g_host);
     j.kvU("uptimeSeconds", s.uptimeSeconds);
     j.kvU("freeHeap", s.freeHeap);
+    // [BUG-034] Занятость слотов WebSocket. При нехватке вкладка молча
+    // уходит в опрос, и по одному индикатору «polling» нельзя понять:
+    // устройство занято или с ним что-то не так. Число снимает вопрос.
+    j.kvU("wsClients", g_ws.clientCount());
+    j.kvU("wsSlots", WebSocketServer::MAX_CLIENTS);
     j.kvU("relayChanges", s.relayChanges);
     j.kvB("nvsHealthy", s.nvsHealthy);
     j.kvU("nvsDropped", s.nvsDropped);
