@@ -956,9 +956,18 @@ static void handleStatus() {
     j.kvB("apActive", g_apActive);
     j.kvS("apSsid", g_apSsid);
     j.kvS("apIp", "192.168.4.1");
-    // Причину неудачи показываем и в общем статусе, а не только в /api/wifi:
-    // карточка сети рисует его при каждом опросе, и без этих полей
-    // пользователь видел бы просто «не подключено» без объяснения.
+    // [BUG-004] Пароль точки доступа отдаётся в интерфейс, иначе он
+    // остаётся в разметке страницы константой и показывается неверно:
+    // после перехода на производную от chip ID в UI так и осталась строка
+    // «thermostat» из репозитория. Пользователь, читавший пароль на
+    // экране, не мог войти в аварийную точку доступа — ровно тогда, когда
+    // она нужна.
+    //
+    // Отдаём ТОЛЬКО при работающей точке доступа: если её нет, пароля,
+    // который можно было бы узнать, не существует. Секрет аутентификации
+    // при этом по-прежнему не отдаётся открытым GET — там цена утечки
+    // выше, чем у пароля точки доступа.
+    if (g_apActive) j.kvS("apPassword", g_apPassword);
     j.kvS("wlStatus", wlStatusName(g_lastStatus));
     j.kvU("fails", g_staFailCount);
     j.add("}");
@@ -1205,6 +1214,9 @@ static void handleWifi() {
     j.kvB("apActive", g_apActive);
     j.kvS("apSsid", g_apSsid);
     j.kvS("apIp", "192.168.4.1");
+    // См. пояснение в /api/status: пароль отдаётся только при включённой
+    // точке доступа, иначе в UI остаётся недостоверная константа.
+    if (g_apActive) j.kvS("apPassword", g_apPassword);
     j.kvS("wlStatus", wlStatusName(g_lastStatus));
     j.kv("wlStatusCode", (int)g_lastStatus);
     j.kvB("hasPassword", settings().networkHasPassword());
