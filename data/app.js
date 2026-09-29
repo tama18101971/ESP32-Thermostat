@@ -1123,9 +1123,17 @@ function applyLive(d) {
   };
 
   // Показания датчиков обновляем, когда их нет в полном снимке.
+  // [BUG-037] Раньше отсюда брались только признаки достоверности, а сами
+  // температуры датчиков оставались в кэшированном снимке /api/status и не
+  // менялись при живом WebSocket — блоки «Датчик 1/2» показывали число на
+  // момент загрузки страницы. Теперь s0t/s1t приходят в каждом кадре.
   if (merged.sensors) {
     merged.sensors.valid0 = !!d.s0;
     merged.sensors.valid1 = !!d.s1;
+    merged.sensors.raw0 = d.s0t;
+    merged.sensors.raw1 = d.s1t;
+    merged.sensors.online0 = !!d.s0;
+    merged.sensors.online1 = !!d.s1;
   }
   // ВАЖНО: обновляем и верхнеуровневые sensor0/sensor1. Раньше они брались
   // только из /api/status, то есть в режиме WebSocket (раз в секунду) не
