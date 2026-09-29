@@ -1048,8 +1048,29 @@ static void handlePutSettings() {
                       p.hostname, p.staChannel);
     }
 
+    // [BUG-004] Ответ отправляем ДО переподключения. Раньше WiFi.disconnect()
+    // стоял выше по тексту, то есть соединение рвалось раньше, чем уходил
+    // ответ: клиент получал сетевую ошибку (таймаут), хотя настройки уже
+    // были применены. В UI это выглядело как «Ошибка сохранения» при
+    // фактически успешном сохранении.
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"ok\":true,\"settings\":{");
+    j.kv("setpoint", settings().setpoint(), 2);
+    j.kv("hysteresis", settings().hysteresis(), 2);
+    j.kv("k", settings().k(), 2);
+    j.kvB("autoMode", settings().autoMode());
+    j.add("},\"note\":\"saved to flash after 5 s of idle\"}");
+    sendJson(j.c_str());
+
     // Если изменились сетевые настройки — перечитать и переподключиться.
     if (p.hasWifi) {
+        // Даём ответу уйти в сеть до разрыва. Тот же приём, что в коде
+        // успешной прошивки: без паузы браузер показывает ошибку при заведомо
+        // успешной операции. Здесь пауза меньше, потому что ответ уже мал.
+        g_server.client().flush();
+        delay(50);
+
         settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass), g_host, sizeof(g_host));
         g_wifiState      = WST_IDLE;
         g_wifiAttemptMs  = 0;
@@ -1074,16 +1095,6 @@ static void handlePutSettings() {
 
         WiFi.disconnect();
     }
-
-    Json j;
-    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"ok\":true,\"settings\":{");
-    j.kv("setpoint", settings().setpoint(), 2);
-    j.kv("hysteresis", settings().hysteresis(), 2);
-    j.kv("k", settings().k(), 2);
-    j.kvB("autoMode", settings().autoMode());
-    j.add("},\"note\":\"saved to flash after 5 s of idle\"}");
-    sendJson(j.c_str());
 }
 
 // --- GET /api/sensors ---
