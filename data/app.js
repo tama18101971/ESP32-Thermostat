@@ -1005,6 +1005,25 @@ async function loadSettings() {
 }
 
 // ================================================================ WEBSOCKET
+// [BUG-034] Состояние связи выводится из ДВУХ независимых признаков:
+// открыт ли живой канал (WebSocket) и отвечает ли устройство по HTTP.
+//
+// Раньше «offline» ставился по любому из них, и это давало ложь в обе
+// стороны. Наблюдалось: устройство живо, данные передаются, ползунок
+// меняется на всех вкладках — а индикатор писал «offline». Причина была
+// в том, что устройство не могло выдать все 4 слота WebSocket и отвечало
+// новым клиентам «503», что браузер выглядит так же, как обрыв сети.
+//
+// Теперь «offline» означает ровно «устройство не отвечает», а «polling» —
+// «отвечает, но живого канала нет». Второе и было у вас на телефоне.
+let httpAlive = false;
+
+function applyLink() {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) setLink('ws');
+  else if (httpAlive) setLink('poll');
+  else setLink('offline');
+}
+
 function setLink(stateName) {
   const d = $('linkDot'), t = $('connText');
   if (stateName === 'ws') { d.className = 'dot on'; t.textContent = 'live'; }
@@ -1017,7 +1036,7 @@ function connectWS() {
   try {
     ws = new WebSocket(`ws://${location.hostname}:81/`);
   } catch (e) {
-    setLink('offline');
+    applyLink();          // [BUG-034] решение принимает applyLink()
     scheduleReconnect();
     return;
   }
@@ -1025,7 +1044,7 @@ function connectWS() {
 
   ws.onopen = () => {
     state.wsRetry = 1000;
-    setLink('ws');
+    applyLink();
     stopPolling();
     refreshAll();
   };
@@ -1036,7 +1055,7 @@ function connectWS() {
     applyLive(d);
   };
 
-  ws.onclose = () => { setLink('offline'); scheduleReconnect(); };
+  ws.onclose = () => { applyLink(); scheduleReconnect(); };
   ws.onerror = () => { try { ws.close(); } catch (e) { /* ignore */ } };
 }
 
@@ -1109,20 +1128,19 @@ function stopPolling() {
 async function refreshAll() {
   try {
     const [s, g] = await Promise.all([getJSON('/api/status'), getJSON('/api/graph')]);
+    httpAlive = true;   // [BUG-034] устройство отвечает
     state.graphInterval = g.intervalSec || 300;
     state.graph = g.points || [];
     renderStatus(s);
     loadHistory();
+    applyLink();       // [BUG-034] признак «отвечает» обновлён выше
   } catch (e) {
-    // [BUG-033] Неудачный опрос не означает «устройство недоступно».
-    // Если WebSocket открыт и присылает живые данные, связь есть, и
-    // индикатор не должен этому противоречить: раньше здесь безусловно
-    // ставился «offline», и при живой связи с задержавшимся ответом
-    // пользователь видел «offline» при только что обновлённых данных.
-    // «offline» теперь означает ровно одно: живого канала нет.
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      setLink('offline');
-    }
+    // [BUG-034] Признак «устройство отвечает» обновляется здесь же, и
+    // индикатор считается из обоих сигналов целиком. Раньше при ошибке
+    // запроса безусловно ставился «offline», даже когда WebSocket был
+    // открыт и только что прислал живые данные.
+    httpAlive = false;
+    applyLink();
   }
 }
 
@@ -1370,11 +1388,12 @@ function init() {
   connectWS();
 
   // Если WebSocket так и не поднялся — переходим на редкий опрос,
-  // чтобы интерфейс оставался живым.
+  // чтобы интерфейс оставался живым. Состояние показываем через
+  // applyLink(): устройство-то отвечает, значит «offline» здесь неправда.
   setTimeout(() => {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      setLink('poll');
       startPolling();
+      applyLink();
     }
   }, 6000);
 
