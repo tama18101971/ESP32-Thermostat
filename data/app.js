@@ -13,6 +13,11 @@
 // ---------------------------------------------------------------- утилиты
 const $ = (id) => document.getElementById(id);
 
+// [DEBUG] Версия интерфейса. Менять при каждой правке app.js — в паре с
+// параметром v= в теге <script>, который сбивает кеш. Убрать после отладки
+// вместе с подвалом #buildInfo.
+const UI_VERSION = '1.0.5';
+
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
   const h = Math.floor(sec / 3600);
@@ -569,6 +574,14 @@ function renderStatus(s) {
     : 'NVS недоступна';
 
   $('wifiState').textContent = wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено';
+
+  // [DEBUG] Метка сборки, см. TH_BUILD_TIME в config.h. Убрать после отладки.
+  // Показывает, какая прошивка стоит и какая версия интерфейса загружена:
+  // вкладка, открытая до прошивки, держит в памяти прежний код.
+  const bi = $('buildInfo');
+  if (bi) {
+    bi.textContent = `UI v${UI_VERSION} · прошивка ${sy.firmware || '—'} · собрана ${sy.buildTime || '—'} · на устройстве ${fmtUptime(sy.uptimeSeconds || 0)}`;
+  }
   // Имя mDNS берём из того же ответа, но подстраховываемся: при отсутствии
   // значения показываем просто адрес. Раньше здесь печаталось
   // «http://undefined.local», потому что имя бралось из /api/wifi, а поле
@@ -1099,7 +1112,11 @@ function applyLive(d) {
       phaseElapsed: fmtDur(d.pe),
       phaseRemaining: fmtDur(d.pr),
     },
-    system: last ? last.system : undefined,
+    // [DEBUG] uptimeSeconds берём из кадра (bt), а не из кэша снимка:
+    // при живом WebSocket снимок /api/status не обновляется, и без этого
+    // метка сборки в подвале показывала бы время на момент загрузки
+    // страницы — то есть выглядела бы «зависшей».
+    system: last ? { ...last.system, uptimeSeconds: d.bt } : undefined,
     wifi: last ? last.wifi : undefined,
     sensors: last ? last.sensors : undefined,
     interruptedCycleSeconds: last ? last.interruptedCycleSeconds : 0,

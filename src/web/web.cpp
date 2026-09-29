@@ -1038,6 +1038,11 @@ static void handleStatus() {
     // --- система ---
     j.add(",\"system\":{");
     j.kvS("firmware", TH_FIRMWARE_VERSION);
+    // [DEBUG] Время компиляции прошивки. Нужно на время отладки, чтобы
+    // по интерфейсу было видно, какая прошивка реально стоит: вкладка,
+    // открытая до прошивки, продолжает работать со старым интерфейсом и
+    // выглядит как «правка не помогла».
+    j.kvS("buildTime", TH_BUILD_TIME);
     j.kvS("device", TH_DEVICE_MODEL);
     j.kvS("mdns", g_host);
     j.kvU("uptimeSeconds", s.uptimeSeconds);
