@@ -307,6 +307,8 @@ void WebSocketServer::drop(uint8_t i) {
     }
     clients_[i].handshaked = false;
     clients_[i].rxLen = 0;
+    clients_[i].hsLen = 0;
+    clients_[i].stallMs = 0;   // [BUG-033] клиент отключён — счётчик простоя не нужен
     if (count_) count_--;
     logPrint(tlog::LVL_DEBUG, "WebSocket: client %u disconnected", (unsigned)i);
 }
@@ -325,15 +327,26 @@ void WebSocketServer::broadcastText(const char* text) {
     if (!text || count_ == 0) return;
     const size_t len = strlen(text);
     if (len == 0 || len >= 65536) return;
+
+    const uint32_t now = millis();
     for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
         if (!clients_[i].handshaked) continue;
-        // [BUG-026] Неотправленный кадр означает, что клиент перестал
-        // забирать данные: сокет забит и держит петлю. Такого клиента
-        // отключаем — иначе он будет висеть вечно, молча теряя кадры, и
-        // интерфейс у него не обновится.
-        if (!sendFrame(i, OP_TEXT, reinterpret_cast<const uint8_t*>(text), len)) {
-            logPrint(tlog::LVL_DEBUG,
-                     "WebSocket: client %u not draining, dropping", (unsigned)i);
+
+        if (sendFrame(i, OP_TEXT, reinterpret_cast<const uint8_t*>(text), len)) {
+            clients_[i].stallMs = 0;
+            continue;
+        }
+
+        // [BUG-033] Кадр не поместился. Это НЕ повод рвать соединение:
+        // короткий провал буфера отправки бывает у любого браузера,
+        // особенно в фоновой вкладке. Считаем, сколько клиент не
+        // забирает данные, и отключаем только при настоящем зависании.
+        Client& c = clients_[i];
+        if (c.stallMs == 0) c.stallMs = now;
+        else if ((uint32_t)(now - c.stallMs) >= WS_DROP_AFTER_MS) {
+            logPrint(tlog::LVL_WARN,
+                     "WebSocket: client %u not draining for %u s, dropping",
+                     (unsigned)i, (unsigned)(WS_DROP_AFTER_MS / 1000));
             drop(i);
         }
     }
