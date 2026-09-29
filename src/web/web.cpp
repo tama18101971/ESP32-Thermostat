@@ -422,6 +422,10 @@ static void selfTestTick(uint32_t nowMs) {
 //  Работает ОДНОВРЕМЕННО с STA: если роутер вернётся, термостат
 //  подключится к нему, а AP останется доступен как аварийный вход.
 // ---------------------------------------------------------------------------
+// Определение — рядом с ensureServers(), где сервер поднимается заново.
+static void collectRequestHeaders();
+
+// ---------------------------------------------------------------------------
 static void startApFallback(const __FlashStringHelper* reason) {
     if (g_apActive) return;
 
@@ -486,6 +490,7 @@ static void startApFallback(const __FlashStringHelper* reason) {
     // сетевой стек, поэтому серверы должны быть подняты заново.
     g_server.stop();
     g_server.begin();
+    collectRequestHeaders();
     g_ws.stop();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
@@ -1526,6 +1531,23 @@ static void serveFile(const char* path, const char* contentType) {
 }
 
 
+// Разрешённые к сбору заголовки запроса.
+//
+// ВАЖНО: ESP8266WebServer разбирает ТОЛЬКО те заголовки, которые перечислены
+// здесь. Без collectHeaders() счётчик _headerKeysCount остаётся 0, и
+// hasHeader() всегда возвращает false. Последствия были тяжёлыми:
+//   * X-Auth-Token не доходил до авторизации, поэтому ЛЮБОЙ токен
+//     отвергался с HTTP 401 — включить отопление через интерфейс было
+//     невозможно;
+//   * Origin и Host тоже не читались, csrfOk() получал два nullptr и
+//     возвращал true, то есть CSRF-защита молча не работала.
+//
+// Вызывается из collectRequestHeaders() при каждом пересоздании сервера.
+static void collectRequestHeaders() {
+    static const char* keys[] = {TH_AUTH_HEADER, "Origin", "Host"};
+    g_server.collectHeaders(keys, sizeof(keys) / sizeof(keys[0]));
+}
+
 static void ensureServers() {
     const uint8_t mode = (uint8_t)WiFi.getMode();
     if (mode == g_serverMode) return;
@@ -1533,6 +1555,7 @@ static void ensureServers() {
     g_server.stop();
     g_ws.stop();
     g_server.begin();
+    collectRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = mode;
 
@@ -1755,6 +1778,7 @@ bool begin() {
     }
 
     g_server.begin();
+    collectRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
 

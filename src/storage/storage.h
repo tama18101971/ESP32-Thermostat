@@ -190,7 +190,7 @@ struct RuntimePayload {     // 16 байт
     uint32_t reserved2;
 };
 
-// Секрет аутентификации REST API [BUG-003]. 36 байт.
+// Секрет аутентификации REST API [BUG-003]. 21 байт.
 struct AuthTokenPayload {
     char     token[TH_AUTH_TOKEN_LEN];  // завершающий '\0' входит в размер
     uint32_t structureVersion;

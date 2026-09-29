@@ -132,19 +132,112 @@ function authHeaders(extra) {
   return h;
 }
 
-/** Разбор ошибки авторизации: показать пользователю, что нужен токен. */
+/**
+ * Диалог ввода токена.
+ *
+ * Раньше здесь стоял prompt(). У него две беды на телефоне:
+ *   * prompt() не позволяет задать autocapitalize/autocorrect/spellcheck,
+ *     поэтому клавиатура подставляет заглавные буквы и «исправляет» hex —
+ *     верный токен превращался в неверный, и ввод приходилось повторять;
+ *   * вернуться из диалога нельзя было без «Отмены», а retry зацикливал
+ *     повторный вызов, из-за чего окно открывалось снова и снова.
+ *
+ * Здесь обычный <input> с отключёнными автоправками, длиной 16 символов
+ * (два блока по 8, разделитель ставится сам) и нормализация регистра.
+ */
+function askToken() {
+  return new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+
+    const box = document.createElement('div');
+    box.className = 'modal';
+
+    const h = document.createElement('h3');
+    h.textContent = 'Токен доступа';
+
+    const p = document.createElement('p');
+    p.className = 'small';
+    p.textContent = 'Токен напечатан в Serial-порту при первом запуске и при подъёме точки доступа Wi-Fi. Введите 16 символов — можно с пробелом посередине или без него.';
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'token';
+    input.inputMode = 'text';
+    input.maxLength = 17;   // 16 символов + пробел-разделитель
+    input.placeholder = 'напр. c2218a00 1a2b3c4d';
+    // Без этих трёх атрибутов мобильная клавиатура капитализирует ввод и
+    // «исправляет» его по словарю — верный hex-токен перестаёт совпадать.
+    input.autocapitalize = 'off';
+    input.autocomplete = 'off';
+    input.autocorrect = 'off';
+    input.spellcheck = false;
+    input.setAttribute('autocapitalize', 'off');
+    input.setAttribute('autocorrect', 'off');
+    input.setAttribute('spellcheck', 'false');
+
+    const row = document.createElement('div');
+    row.className = 'row';
+
+    const ok = document.createElement('button');
+    ok.className = 'btn';
+    ok.textContent = 'ОК';
+
+    const cancel = document.createElement('button');
+    cancel.className = 'btn ghost';
+    cancel.textContent = 'Отмена';
+
+    const err = document.createElement('div');
+    err.className = 'ota-status';
+
+    // Пробел ставим сами — так разделитель нельзя потерять или поставить
+    // не там. В отправку уходит строка без него (устройство тоже допускает
+    // оба варианта, см. normalizeIncoming в auth.cpp).
+    const readInput = () => input.value.replace(/\s+/g, '').toLowerCase();
+
+    const finish = (v) => {
+      back.remove();
+      resolve(v);
+    };
+
+    ok.addEventListener('click', () => finish(readInput()));
+    cancel.addEventListener('click', () => finish(null));
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); finish(readInput()); }
+      if (ev.key === 'Escape') { ev.preventDefault(); finish(null); }
+    });
+    // Ввод по маске: остаются только hex-символы, пробел ставится после
+    // восьмого. Опечатка не превращается в вечный цикл запросов.
+    input.addEventListener('input', () => {
+      const hex = input.value.toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 16);
+      const grouped = hex.length > 8 ? hex.slice(0, 8) + ' ' + hex.slice(8) : hex;
+      if (grouped !== input.value) input.value = grouped;
+    });
+
+    row.append(ok, cancel);
+    box.append(h, p, input, row, err);
+    back.appendChild(box);
+    back.addEventListener('click', (ev) => { if (ev.target === back) finish(null); });
+    document.body.appendChild(back);
+
+    try { input.focus(); } catch (e) { /* не все браузеры фокусируют сразу */ }
+  });
+}
+
+/**
+ * Разбор ошибки авторизации: спросить токен и повторить запрос один раз.
+ *
+ * Повтор ровно один: при неверном токене сервер продолжит отвечать 401, и
+ * прежний код открывал окно заново бесконечно — выйти из цикла было
+ * невозможно. Теперь при второй неудаче вызывающий получит понятную ошибку.
+ */
 async function authError(r, url) {
   if (r.status !== 401) return null;
-  const v = prompt(
-    'Устройство требует токен доступа для изменений.\n\n' +
-    'Токен напечатан в Serial-порту при первом запуске\n' +
-    'и при подъёме точки доступа Wi-Fi.\n\n' +
-    'Вставьте токен (32 символа):');
+  const v = await askToken();
   if (v === null) return new Error(`${url} — HTTP 401, токен не введён`);
-  const t = (v || '').trim();
-  if (!t) return new Error(`${url} — HTTP 401, токен пуст`);
-  setToken(t);
-  return 'retry';   // вызывающий повторит запрос
+  if (!v) return new Error(`${url} — HTTP 401, токен пуст`);
+  setToken(v);
+  return 'retry';   // вызывающий повторит запрос один раз
 }
 
 /**
@@ -213,7 +306,9 @@ async function getJSON(url) {
   return r.json();
 }
 
-async function putJSON(url, body) {
+// `prompted` — уже спрашивали токен для этого запроса. Без этого флага
+// неверный токен вызывал бесконечный цикл «401 -> окно -> 401 -> окно».
+async function putJSON(url, body, prompted) {
   const r = await fetch(url, {
     method: 'PUT',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -221,25 +316,33 @@ async function putJSON(url, body) {
     cache: 'no-store',
   });
   if (!r.ok) {
-    const e = await authError(r, url);
-    if (e === 'retry') return putJSON(url, body);
-    if (e) throw e;
-    throw new Error(`${url} — HTTP ${r.status}`);
+    if (r.status === 401 && !prompted) {
+      const e = await authError(r, url);
+      if (e === 'retry') return putJSON(url, body, true);
+      if (e) throw e;
+    }
+    throw new Error(r.status === 401
+      ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
+      : `${url} — HTTP ${r.status}`);
   }
   return r.json();
 }
 
-async function post(url) {
+async function post(url, prompted) {
   const r = await fetch(url, {
     method: 'POST',
     headers: authHeaders(),
     cache: 'no-store',
   });
   if (!r.ok) {
-    const e = await authError(r, url);
-    if (e === 'retry') return post(url);
-    if (e) throw e;
-    throw new Error(`${url} — HTTP ${r.status}`);
+    if (r.status === 401 && !prompted) {
+      const e = await authError(r, url);
+      if (e === 'retry') return post(url, true);
+      if (e) throw e;
+    }
+    throw new Error(r.status === 401
+      ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
+      : `${url} — HTTP ${r.status}`);
   }
   return r.json();
 }
@@ -1037,15 +1140,10 @@ function init() {
   $('btnUpdate').addEventListener('click', async (ev) => {
     ev.preventDefault();
     if (!getToken()) {
-      const v = prompt(
-        'Для обновления прошивки нужен токен доступа.\n\n' +
-        'Токен напечатан в Serial-порту при первом запуске\n' +
-        'и при подъёме точки доступа Wi-Fi.\n\n' +
-        'Вставьте токен (32 символа):');
+      const v = await askToken();
       if (v === null) return;
-      const t = (v || '').trim();
-      if (!t) return;
-      setToken(t);
+      if (!v) return;
+      setToken(v);
     }
     try {
       const r = await fetch('/update', { headers: authHeaders(), cache: 'no-store' });

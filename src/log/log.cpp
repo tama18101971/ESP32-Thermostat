@@ -40,15 +40,31 @@ static bool portReady(uint32_t budgetMs) {
     return true;
 }
 
-/** Печать строки с ограничением по времени. */
-static void writeGuarded(const char* text) {
-    if (!text || !text[0]) return;
+// Печать PROGMEM-строки с ограничением по времени.
+//
+// ВАЖНО: __FlashStringHelper* НЕЛЬЗЯ приводить к const char* и читать
+// напрямую. Строка лежит в .irom0.text (адрес вида 0x4025xxxx), и обращение
+// к ней как к обычному байту вызывает LoadStoreError (Exception 3) — ядро
+// ESP8266 не даёт читать PROGMEM обычной инструкцией загрузки. Работать
+// можно только через перегрузки Print, которые сами используют *_P-обмен.
+static void writeGuarded_P(const __FlashStringHelper* text) {
+    if (!text) return;
     if (portReady(TH_LOG_TX_BUDGET_MS)) {
         Serial.println(text);
         return;
     }
     // Порт занят дольше бюджета: сообщаем о потере и НЕ ждём дальше.
     // Префикс короче 32 символов, поэтому помещается в освободившийся буфер.
+    Serial.println(F("[tlog] line dropped: port busy"));
+}
+
+/** Печать строки из ОЗУ (результат vsnprintf) с ограничением по времени. */
+static void writeGuarded(const char* text) {
+    if (!text) return;
+    if (portReady(TH_LOG_TX_BUDGET_MS)) {
+        Serial.println(text);
+        return;
+    }
     Serial.println(F("[tlog] line dropped: port busy"));
 }
 
@@ -72,15 +88,16 @@ Level level()            { return g_level; }
 void println(Level lvl, const __FlashStringHelper* msg) {
     if (lvl > g_level) return;
     if (!msg) return;
-    // [BUG-020] Пишем с ограничением по времени, см. writeGuarded().
-    // FlashStringHelper приводится к const char*, чтобы не было String.
-    writeGuarded(reinterpret_cast<const char*>(msg));
+    // [BUG-020] Пишем с ограничением по времени, см. writeGuarded_P().
+    // Тип __FlashStringHelper* сохраняется: приведение к const char* здесь
+    // означало бы чтение PROGMEM обычной инструкцией и Exception (3).
+    writeGuarded_P(msg);
 }
 
 void raw(const __FlashStringHelper* msg) {
     if (LVL_INFO > g_level) return;
     if (!msg) return;
-    writeGuarded(reinterpret_cast<const char*>(msg));
+    writeGuarded_P(msg);
 }
 
 void printf(Level lvl, const char* fmt, ...) {
@@ -88,6 +105,7 @@ void printf(Level lvl, const char* fmt, ...) {
 
     // [BUG-020] Формируем строку в буфере, как раньше, но отправляем её
     // через writeGuarded(), то есть с ограничением по времени.
+    // Здесь буфер в ОЗУ, поэтому writeGuarded() (не _P) уместен.
     char buf[192];
     va_list ap;
     va_start(ap, fmt);

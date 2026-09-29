@@ -84,11 +84,22 @@ static void printAuthToken() {
     char tok[TH_AUTH_TOKEN_LEN];
     th::auth::token(tok, sizeof(tok));
 
+    // Печатаем двумя блоками по 8 символов: длинный hex на глаз не
+    // сверяется, а блоки можно прочитать вслух и сверить при вводе.
+    // В заголовок уходит слитная строка (см. auth::normalizeIncoming).
+    char grouped[TH_AUTH_TOKEN_LEN + 1];
+    const size_t n = strlen(tok);
+    const size_t split = (n / 2);
+    memcpy(grouped, tok, split);
+    grouped[split] = ' ';
+    memcpy(grouped + split + 1, tok + split, n - split);
+    grouped[n + 1] = '\0';
+
     Serial.println();
     Serial.println(F("================================================="));
     Serial.println(F("AUTH TOKEN (required for write operations)"));
     Serial.print  (F("  "));
-    Serial.println(tok);
+    Serial.println(grouped);
     Serial.println(F("  Send as HTTP header:  X-Auth-Token: <token>"));
     Serial.println(F("  GET requests stay open; PUT/POST need the token."));
     Serial.println(F("================================================="));
