@@ -57,6 +57,8 @@ public:
 
     bool dirty() const { return dirty_; }
     bool loaded() const { return loaded_; }
+    /** Сколько записей NVS отвергнуто как устаревшие (формат не тот). */
+    uint8_t dropped() const { return dropped_; }
     uint32_t saveCount() const { return saveCount_; }
     uint32_t lastSaveMs() const { return lastSaveMs_; }
 
@@ -92,9 +94,16 @@ private:
     Settings s_;
     bool     dirty_       = false;
     bool     loaded_      = false;
+    uint8_t  dropped_     = 0;
     uint32_t dirtySinceMs_ = 0;
     uint32_t lastSaveMs_  = 0;
     uint32_t saveCount_   = 0;
+
+    // [BUG-013] Интервал до следующей попытки записи и время последней
+    // сообщения об отказе. Нужны, чтобы неисправное хранилище не портило
+    // Flash тысячами попыток в секунду и не забивало порт строками ERROR.
+    uint32_t saveRetryMs_ = SETTINGS_SAVE_DELAY;
+    uint32_t lastFailLogMs_ = 0;
 
     NetworkPayload     net_{};
     SensorAddrsPayload addrs_{};

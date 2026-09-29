@@ -76,6 +76,25 @@ bool Thermostat::begin(uint32_t nowMs) {
     return true;
 }
 
+// [BUG-023] Как часто переживать незавершённый цикл при нагреве, мс.
+// Пять минут — компромисс: ошибка в показанной длительности прерванного
+// нагрева не больше интервала, а записей в Flash в десятки раз меньше,
+// чем при сохранении на каждом переключении реле.
+static const uint32_t RUNTIME_SAVE_INTERVAL_MS = 300000UL;
+
+// Сохранить состояние реле и длительность текущего цикла в NVS, чтобы при
+// аварийном пропадании питания интерфейс мог показать «нагрев прерван на N
+// секунд». Молчащая потеря этой записи и была исходным дефектом.
+void Thermostat::saveRuntimeState(uint32_t nowMs) {
+    RuntimePayload rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.relayOn          = relay_ ? 1 : 0;
+    rp.cycleSeconds     = seconds_;
+    rp.structureVersion = 1;
+    storage().write(REC_RUNTIME, &rp, sizeof(rp));
+    lastRuntimeSaveMs_ = nowMs;
+}
+
 void Thermostat::loadRuntimeState() {
     RuntimePayload rp;
     memset(&rp, 0, sizeof(rp));
@@ -112,6 +131,20 @@ void Thermostat::update(uint32_t nowMs) {
 
         // [ORIGINAL] seconds++ — счётчик длительности текущего состояния реле.
         if (seconds_ < 0xFFFFFFFFUL) seconds_++;
+
+        // [BUG-023] Периодически сохраняем состояние незавершённого цикла.
+        // Раньше REC_RUNTIME писался только в POST /api/reboot, поэтому при
+        // потере питания или сбое сообщение «нагрев прерван на N секунд»
+        // просто пропадало. Писать на КАЖДОМ переключении реле нельзя —
+        // это десятки записей в час при 736 записей на цикл ротации.
+        //
+        // Поэтому пишем на смене направления (факт начала нагрева виден
+        // сразу) и далее раз в RUNTIME_SAVE_INTERVAL_MS, пока идёт нагрев.
+        // Ошибка в длительности ограничена интервалом, а износ Flash
+        // падает примерно в 50 раз.
+        if (relay_ && (uint32_t)(nowMs - lastRuntimeSaveMs_) >= RUNTIME_SAVE_INTERVAL_MS) {
+            saveRuntimeState(nowMs);
+        }
 
         handleSensorTick(nowMs);
     }
@@ -339,6 +372,11 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
 
     // [ORIGINAL] seconds = 0 при смене состояния реле.
     seconds_ = 0;
+
+    // [BUG-023] Смена направления — тоже повод сохранить состояние: если
+    // питание пропадёт сразу после включения нагрева, в NVS уже будет
+    // отметка о начавшемся нагреве, а не пустое значение.
+    saveRuntimeState(nowMs);
 
     if (on) {
         logPrint(tlog::LVL_INFO, "!RELAY ON! Measured: %.2f, Setpoint: %.2f, Hysteresis: %.2f, k: %.2f",

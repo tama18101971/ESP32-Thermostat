@@ -83,6 +83,10 @@ struct StatusSnapshot {
     uint32_t    uptimeSeconds    = 0;
     uint32_t    freeHeap         = 0;
     bool        nvsHealthy       = true;
+    // [BUG-003] Сколько записей NVS отвергнуто как устаревшие. Ненулевое
+    // значение означает, что настройки или сеть были потеряны из-за смены
+    // формата записи, и это видно из интерфейса, а не только из порта.
+    uint8_t     nvsDropped       = 0;
     uint32_t    nvsWrites        = 0;
     uint32_t    nvsErases        = 0;
     uint32_t    nvsRotations     = 0;

@@ -66,8 +66,24 @@ void SettingsStore::begin() {
         loaded_ = true;
         logInfo(F("Settings: loaded from NVS"));
     } else {
+        // [BUG-003] Отличаем «записи не было» от «запись есть, но её формат
+        // устарел». Второе — это потеря настроек пользователя, и молчать
+        // об этом нельзя: снаружи это выглядит как «настройки сбросились
+        // сами». Именно так выглядел переход на новую версию структуры:
+        // в журнале было «no SSID configured» без единого объяснения.
+        SettingsPayload probe;
+        memset(&probe, 0, sizeof(probe));
+        if (storage().read(REC_SETTINGS, &probe, sizeof(probe)) &&
+            probe.structureVersion != 1) {
+            dropped_++;
+            logPrint(tlog::LVL_WARN,
+                     "Settings: NVS record REJECTED (structureVersion=%u expected 1)"
+                     " - настройки сброшены к заводским",
+                     (unsigned)probe.structureVersion);
+        } else {
+            logWarn(F("Settings: not found in NVS, using defaults"));
+        }
         s_ = Settings();
-        logWarn(F("Settings: not found in NVS, using defaults"));
     }
 
     // Значения из прошивки (SSID/пароль по умолчанию) — только если в NVS пусто.
@@ -75,6 +91,19 @@ void SettingsStore::begin() {
     // [BUG-018] Версия проверяется наравне с длиной, см. REC_SETTINGS выше.
     if (!storage().read(REC_NETWORK, &net_, sizeof(net_)) ||
         net_.structureVersion != 1) {
+        // [BUG-003] Как и для настроек: потерянные настройки сети должны
+        // быть сказаны прямо. Раньше этот случай не оставлял в журнале
+        // ничего, и владелец видел только пустую форму сети.
+        NetworkPayload probe;
+        memset(&probe, 0, sizeof(probe));
+        if (storage().read(REC_NETWORK, &probe, sizeof(probe)) &&
+            probe.structureVersion != 1) {
+            dropped_++;
+            logPrint(tlog::LVL_WARN,
+                     "Network: NVS record REJECTED (structureVersion=%u expected 1)"
+                     " - настройки Wi-Fi сброшены к прошивке",
+                     (unsigned)probe.structureVersion);
+        }
         memset(&net_, 0, sizeof(net_));
         strncpy(net_.ssid, TH_WIFI_SSID, sizeof(net_.ssid) - 1);
         strncpy(net_.password, TH_WIFI_PASS, sizeof(net_.password) - 1);
@@ -102,9 +131,12 @@ void SettingsStore::begin() {
 //  Сеттеры: только ОЗУ
 // ---------------------------------------------------------------------------
 void SettingsStore::markDirty(uint32_t nowMs) {
+    // [BUG-013] Новое изменение сбрасывает и отложенную попытку, и интервал
+    // повтора: после отказа пользователь ждёт минуту, но если он осознанно
+    // меняет настройку снова, ждать незачем — пробуем с обычной задержкой.
     if (!dirty_) dirtySinceMs_ = nowMs;
     dirty_ = true;
-    (void)nowMs;
+    saveRetryMs_ = SETTINGS_SAVE_DELAY;
 }
 
 void SettingsStore::setSetpoint(float v) {
@@ -139,7 +171,7 @@ void SettingsStore::setAutoMode(bool on) {
 // ---------------------------------------------------------------------------
 void SettingsStore::tick(uint32_t nowMs) {
     if (!dirty_) return;
-    if ((uint32_t)(nowMs - dirtySinceMs_) < SETTINGS_SAVE_DELAY) return;
+    if ((uint32_t)(nowMs - dirtySinceMs_) < saveRetryMs_) return;
     persist();
 }
 
@@ -153,13 +185,33 @@ bool SettingsStore::persist() {
     p.structureVersion = 1;
 
     if (!storage().write(REC_SETTINGS, &p, sizeof(p))) {
-        logPrint(tlog::LVL_ERROR, "Settings: NVS write failed (err=%u)", (unsigned)storage().lastError());
+        // [BUG-013] Раньше при отказе dirty_ оставалось поднятым, а
+        // dirtySinceMs_ не обновлялось — значит tick() вызывал persist()
+        // НА КАЖДОМ проходе петли, то есть до тысячи попыток записи в
+        // секунду, плюс строка ERROR в журнал на каждой попытке. При
+        // гарантированно неработающем хранилище это износ Flash и забитый
+        // порт без всякой пользы.
+        //
+        // Теперь после отказа ждём saveRetryMs_ и повторяем, а журналируем
+        // не чаще раза в минуту.
+        const uint32_t now = millis();
+        saveRetryMs_ = SETTINGS_SAVE_RETRY_MS;
+        dirtySinceMs_ = now;
+        if ((uint32_t)(now - lastFailLogMs_) >= 60000UL) {
+            lastFailLogMs_ = now;
+            logPrint(tlog::LVL_ERROR,
+                     "Settings: NVS write failed (err=%u), повтор через %u с",
+                     (unsigned)storage().lastError(),
+                     (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
+        }
         return false;
     }
 
     dirty_      = false;
+    dirtySinceMs_ = 0;
     lastSaveMs_ = millis();
     saveCount_++;
+    saveRetryMs_ = SETTINGS_SAVE_DELAY;
 
     logPrint(tlog::LVL_INFO, "Settings saved: setpoint=%.2f hysteresis=%.2f k=%.2f auto=%d",
              (double)s_.setpoint, (double)s_.hysteresis, (double)s_.k, (int)s_.autoMode);

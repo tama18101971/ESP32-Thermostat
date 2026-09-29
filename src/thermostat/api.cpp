@@ -95,6 +95,7 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.uptimeSeconds  = t.uptimeSeconds();
     o.freeHeap       = ESP.getFreeHeap();
     o.nvsHealthy     = storage().ready();
+    o.nvsDropped     = settings().dropped();
     o.nvsWrites      = storage().writes();
     o.nvsErases      = storage().erases();
     o.nvsRotations   = storage().rotations();

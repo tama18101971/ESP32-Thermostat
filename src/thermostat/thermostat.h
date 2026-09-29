@@ -213,6 +213,8 @@ private:
     void handleBackupTick(uint32_t nowMs);
     void handleRecovery(uint32_t nowMs);
     void loadRuntimeState();
+    /** Сохранить состояние незавершённого цикла в NVS [BUG-023]. */
+    void saveRuntimeState(uint32_t nowMs);
 
     /** Детекция зависшего датчика  [BUG-009]. */
     void checkStuckSensor(uint32_t nowMs, bool measuredValid);
@@ -228,6 +230,7 @@ private:
     // снят, управлять реле по этому значению нельзя: оно устарело.
     bool     measuredFresh_   = false;
     uint32_t seconds_         = 0;        // [ORIGINAL] uint32_t seconds
+    uint32_t lastRuntimeSaveMs_ = 0;      // [BUG-023] когда последний раз писали REC_RUNTIME
     uint32_t lastHeating_     = 0;
     uint32_t lastCooling_     = 0;
     uint32_t interrupted_     = 0;        // незавершённый цикл до перезагрузки

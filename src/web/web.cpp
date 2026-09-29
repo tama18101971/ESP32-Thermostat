@@ -938,6 +938,7 @@ static void handleStatus() {
     j.kvU("freeHeap", s.freeHeap);
     j.kvU("relayChanges", s.relayChanges);
     j.kvB("nvsHealthy", s.nvsHealthy);
+    j.kvU("nvsDropped", s.nvsDropped);
     j.kvU("nvsWrites", s.nvsWrites);
     j.kvU("nvsErases", s.nvsErases);
     j.kvU("nvsRotations", s.nvsRotations);
@@ -1552,6 +1553,19 @@ static void handleFactoryReset() {
 }
 
 // --- Отдача файла из LittleFS блоками (без полного чтения в ОЗУ) ---
+
+// [BUG-013] Буфер чтения держим в статической памяти, а не на стеке.
+//
+// Раньше здесь стояло uint8_t buf[1400] внутри функции. При документированном
+// в самом проекте бюджете стека ~1.5 КБ (storage.h) это почти весь стек
+// в самом глубоком месте вызова: loop() -> handleClient() -> handleRequest()
+// -> обработчик маршрута -> serveFile(). Тот же класс дефекта в 70ea6c3 уже
+// правили для GraphPage (192 байта) — и здесь оставили.
+//
+// serveFile() не реентерабельна: HTTP-сервер обрабатывает запросы
+// последовательно, один за раз, поэтому общий статический буфер безопасен.
+static uint8_t g_serveBuf[1400];
+
 static void serveFile(const char* path, const char* contentType) {
     File f = LittleFS.open(path, "r");
     if (!f || f.size() == 0) {
@@ -1571,10 +1585,9 @@ static void serveFile(const char* path, const char* contentType) {
     g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     g_server.send(200, contentType, "");
 
-    uint8_t buf[1400];
-    size_t  n;
-    while ((n = f.read(buf, sizeof(buf))) > 0) {
-        g_server.sendContent_P((const char*)buf, n);
+    size_t n;
+    while ((n = f.read(g_serveBuf, sizeof(g_serveBuf))) > 0) {
+        g_server.sendContent_P((const char*)g_serveBuf, n);
     }
     f.close();
     g_server.sendContent_P("", 0);   // завершение chunked-ответа
