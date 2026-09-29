@@ -176,6 +176,76 @@ private:
     bool    ovf_ = false;
 };
 
+// ---------------------------------------------------------------------------
+//  Потоковая отправка больших JSON-массивов  [BUG-015]
+// ---------------------------------------------------------------------------
+//
+// /api/graph и /api/graph/history возвращают массивы, которые НЕ помещаются
+// в g_jsonBuf[2048]: 288 точек графика — это около 7.9 КБ, 144 часовых
+// агрегатов — около 5.2 КБ. Раньше оба обработчика собирали документ целиком
+// в этом буфере, а переполнение молча проглатывалось: клиент получал
+// обрезанный и потому нечитаемый JSON. Иными словами, график ломался ровно
+// тогда, когда данных становилось достаточно много.
+//
+// Решение то же, что уже применено в handleExport(): chunked-transfer,
+// при котором размер ответа не ограничен размером буфера. Формируем
+// небольшими порциями и отдаём через sendContent_P().
+//
+// Формат данных прежний, компактный:
+//   точки  [uptime, raw*100, filt*100, setp*100, relay, mode]
+//   часы   [hourIdx, avg*100, min*100, max*100, relaySec, hasData]
+// Целочисленные сотые градуса экономят около 40% трафика по сравнению с
+// числами с плавающей точкой.
+class ChunkedJson {
+public:
+    /** Начать поток: отправить заголовок ответа с уже собранным началом. */
+    void begin(const char* head) {
+        g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+        g_server.send(200, "application/json; charset=utf-8", head);
+        len_ = 0;
+        ovf_ = false;
+    }
+
+    /** Добавить один элемент. Форматная строка рассчитана на одну порцию. */
+    void add(const char* fmt, ...) {
+        if (ovf_) return;
+
+        char line[96];              // одна точка/агрегат всегда влезают
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = vsnprintf(line, sizeof(line), fmt, ap);
+        va_end(ap);
+
+        if (n < 0 || (size_t)n >= sizeof(line)) { ovf_ = true; return; }
+
+        if (len_ + (size_t)n > sizeof(buf_) - 1) {
+            flush();
+            if ((size_t)n >= sizeof(buf_)) { ovf_ = true; return; }
+        }
+        memcpy(buf_ + len_, line, (size_t)n);
+        len_ += (size_t)n;
+        buf_[len_] = '\0';
+    }
+
+    void flush() {
+        if (!len_) return;
+        g_server.sendContent_P(buf_, len_);
+        len_ = 0;
+    }
+
+    /** Завершить chunked-ответ. */
+    void end() { flush(); g_server.sendContent_P("", 0); }
+
+    bool overflow() const { return ovf_; }
+
+private:
+    char   buf_[512] = {0};
+    size_t len_ = 0;
+    bool   ovf_ = false;
+};
+
+
 // Вспомогательное: ЧЧ:ММ:СС из секунд.
 // Буфер должен вмещать 6-значные часы (при аномально большом uptime),
 // поэтому минимальная длина — 20 байт.
@@ -238,8 +308,26 @@ static void onWifiConnected() {
     api().setNetworkInfo(true, WiFi.RSSI(), g_ip, WiFi.macAddress().c_str());
 
     // mDNS [SPEC §20]
+    //
+    // [BUG-024] Раньше здесь стоял просто MDNS.begin(g_host) на каждом
+    // подключении, а объявленная g_mdnsStarted не читалась НИГДЕ и
+    // компилятор справедливо ругался на неё (-Wunused-variable).
+    //
+    // Проблема была не в лишней переменной, а в отсутствии остановки:
+    // после обрыва и повторного подключения MDNS.begin() вызывался снова
+    // поверх уже запущенного сервера mDNS. В зависимости от версии ядра это
+    // либо молча не перерегистрировало имя (тогда thermostat.local переставал
+    // резолвиться до перезагрузки), либо оставляло дублирующую запись.
+    //
+    // Теперь состояние отслеживается явно: перед повторным запуском
+    // сервер mDNS останавливается, затем регистрируется заново.
+    if (g_mdnsStarted) {
+        MDNS.end();
+        g_mdnsStarted = false;
+    }
     if (MDNS.begin(g_host)) {
         MDNS.addService("http", "tcp", TH_MDNS_DEFAULT_PORT);
+        g_mdnsStarted = true;
         logPrint(tlog::LVL_INFO, "mDNS: http://%s.local", g_host);
     } else {
         logWarn(F("mDNS: begin failed"));
@@ -257,6 +345,13 @@ static void onWifiConnected() {
 
 static void onWifiDisconnected() {
     g_wifiState = WST_IDLE;
+    // [BUG-024] Останавливаем mDNS при обрыве, чтобы состояние флага
+    // g_mdnsStarted соответствовало реальности и следующий onWifiConnected()
+    // корректно перерегистрировал имя (thermostat.local) заново.
+    if (g_mdnsStarted) {
+        MDNS.end();
+        g_mdnsStarted = false;
+    }
     api().setNetworkInfo(false, 0, "", "");
     logWarn(F("WiFi disconnected, thermostat keeps working"));
 }
@@ -1060,15 +1155,22 @@ static void handleGraph() {
           (unsigned)(TH_GRAPH_SAMPLE_MS / 1000UL), (unsigned)g.count(), (unsigned)g.capacity());
     // ВАЖНО: счётчик uint16_t, а не uint8_t. Ёмкость кольца 288 > 255,
     // и при uint8_t индекс переполнялся бы на 256 и цикл не закончился бы.
+    //
+    // [BUG-015] Массив точек отдаётся ПОТОКОМ: на 288 точках документ
+    // составляет около 7.9 КБ, что вдвое больше g_jsonBuf[2048]. Раньше
+    // переполнение проглатывалось молча и клиент получал обрезанный JSON.
+    ChunkedJson out;
+    out.begin(j.c_str());
     for (uint16_t i = 0; i < g.count(); i++) {
         GraphPoint p;
         if (!g.get(i, p)) break;
-        if (i) j.ch(',');
-        j.add("[%u,%d,%d,%d,%u,%u]", (unsigned)p.ts, (int)p.raw, (int)p.filt,
-              (int)p.setp, (unsigned)p.relay, (unsigned)p.mode);
+        out.add(i ? ",[%u,%d,%d,%d,%u,%u]" : "[%u,%d,%d,%d,%u,%u]",
+                (unsigned)p.ts, (int)p.raw, (int)p.filt,
+                (int)p.setp, (unsigned)p.relay, (unsigned)p.mode);
     }
-    j.add("]}");
-    sendJson(j.c_str());
+    out.add("]}");
+    if (out.overflow()) logError(F("graph: point stream overflow"));
+    out.end();          // завершает chunked-ответ
 }
 
 // --- GET /api/wifi ---
@@ -1119,22 +1221,27 @@ static void handleGraphHistory() {
           (unsigned)g.persistedCount(), (unsigned)TH_GRAPH_PERSIST_HOURS,
           (unsigned)g.persistCount());
     j.add("\"hours\":[");
+
+    // [BUG-015] Массив агрегатов (~5.2 КБ на 144 штуки) не помещается
+    // в g_jsonBuf[2048], поэтому отдаётся потоком, как уже сделано
+    // в handleExport(). Заголовок документа к этому моменту собран в j.
+    ChunkedJson out;
+    out.begin(j.c_str());
     for (uint16_t i = 0; i < g.persistedCount(); i++) {
         GraphHour h;
         if (!g.persistedGet(i, h)) break;
-        if (i) j.ch(',');
-        // INT16_MIN = «за весь час не было ни одного валидного измерения».
         const bool noData = (h.avgCenti == INT16_MIN);
-        j.add("[%u,%d,%d,%d,%u,%u]",
-              (unsigned)h.hourIdx,
-              (int)(noData ? 0    : h.avgCenti),
-              (int)(noData ? 0    : h.minCenti),
-              (int)(noData ? 0    : h.maxCenti),
-              (unsigned)h.relaySec,
-              noData ? 0u : 1u);
+        out.add(i ? ",[%u,%d,%d,%d,%u,%u]" : "[%u,%d,%d,%d,%u,%u]",
+                (unsigned)h.hourIdx,
+                (int)(noData ? 0    : h.avgCenti),
+                (int)(noData ? 0    : h.minCenti),
+                (int)(noData ? 0    : h.maxCenti),
+                (unsigned)h.relaySec,
+                noData ? 0u : 1u);
     }
-    j.add("]}");
-    sendJson(j.c_str());
+    out.add("]}");
+    if (out.overflow()) logError(F("graph/history: point stream overflow"));
+    out.end();
 }
 
 // ===========================================================================

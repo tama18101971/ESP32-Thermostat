@@ -81,7 +81,10 @@ void Thermostat::loadRuntimeState() {
     memset(&rp, 0, sizeof(rp));
     rp.structureVersion = 1;
 
-    if (storage().read(REC_RUNTIME, &rp, sizeof(rp))) {
+    // [BUG-018] Без проверки версии изменение RuntimePayloadinterpretировалось
+    // бы как прежние байты. Незавершённый цикл — справочная величина, так что
+    // при несовпадении просто начинаем с нуля.
+    if (storage().read(REC_RUNTIME, &rp, sizeof(rp)) && rp.structureVersion == 1) {
         interrupted_ = rp.cycleSeconds;
         if (rp.relayOn) {
             // [SPEC §4] Незавершённый цикл НЕ учитывается в истории.

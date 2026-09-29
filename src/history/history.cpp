@@ -30,7 +30,9 @@ void CycleHistory::begin() {
     memset(&p, 0, sizeof(p));
     p.structureVersion = 1;
 
-    if (storage().read(REC_CYCLE_HISTORY, &p, sizeof(p))) {
+    // [BUG-018] Версия проверяется наравне с длиной, иначе изменение
+    // разметки CycleHistoryPayload прошло бы незаметно.
+    if (storage().read(REC_CYCLE_HISTORY, &p, sizeof(p)) && p.structureVersion == 1) {
         // [SPEC §18] историю циклов НЕ сбрасываем при перезагрузке.
         heatingCount_ = p.heatingCount;
         coolingCount_  = p.coolingCount;
@@ -428,25 +430,14 @@ void GraphHistory::recountFromFlash() {
     }
 }
 
-void GraphHistory::clearPersisted() {
-    outCount_        = 0;
-    lastHourValid_   = false;
-    pageFill_        = 0;
-    page_.count      = 0;
-    writePage_       = 0;
-    baseHourIdx_     = 0;
-    hourSaves_       = 0;
-    haveBase_        = false;
-
-    // Помечаем страницы пустыми (structureVersion = 0). Без этого старая
-    // история вернулась бы при следующей перезагрузке.
-    GraphPage empty;
-    memset(&empty, 0, sizeof(empty));
-    empty.structureVersion = 0;
-    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
-        storage().write(graphPageType(p), &empty, sizeof(empty));
-    }
-    logWarn(F("Graph: persisted history cleared"));
-}
+// [BUG-026] clearPersisted() была написана, но не вызывалась ниоткуда:
+// фабричный сброс и так стирает весь журнал вызовом storage().eraseAll(),
+// а отдельного маршрута «очистить только график» в интерфейсе нет.
+//
+// Функция удалена как мёртвый код. Если очистка графика понадобится
+// отдельно, её правильно реализовать через eraseGraphPages(): стирать
+// нужно не записью пустой страницы (это лишняя запись в Flash на каждую
+// из восьми страниц, то есть восемь циклов стирания ради очистки), а
+// пометкой слотов недействительными на уровне Storage.
 
 } // namespace th

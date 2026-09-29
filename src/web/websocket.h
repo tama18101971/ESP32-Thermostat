@@ -26,6 +26,8 @@ class WebSocketServer {
 public:
     static const uint8_t MAX_CLIENTS = 4;
     static const uint16_t WS_PORT    = 81;
+    // Максимальная длина Sec-WebSocket-Key по RFC 6455 (база64 от 16 байт).
+    static const int      WS_MAX_KEY_LEN = 32;
 
     WebSocketServer() : server_(WS_PORT) {}
 
@@ -46,17 +48,31 @@ public:
     void broadcastText(const char* text);
 
 private:
+    // Сколько ждём завершения заголовков рукопожатия, мс. Клиент, который
+    // не дослал запрос за это время, отключается (см. service()).
+    static const uint32_t HANDSHAKE_TIMEOUT_MS = 300;
+
     struct Client {
         WiFiClient sock;
         bool       handshaked = false;
         uint32_t   lastMs     = 0;
         uint8_t    rxLen      = 0;
         uint8_t    rx[128];
+
+        // [BUG-014] Накопление заголовков рукопожатия между проходами
+        // loop(). Раньше handshake() крутил delay(1) до 300 мс прямо в
+        // петле; теперь функция возвращает управление сразу и продолжает
+        // на следующем проходе. Счётчик хранится здесь, а не отдельно,
+        // чтобы состояние клиента оставалось в одном месте.
+        uint8_t    hsLen      = 0;
     };
 
     void acceptNew();
     void service(uint8_t i);
+    /** Возвращает true, когда рукопожатие завершено (в этом же вызове). */
     bool handshake(uint8_t i);
+    /** true, если в буфере накопился конец заголовков «\r\n\r\n». */
+    static bool hsComplete(const uint8_t* buf, uint8_t len);
     bool sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payload, size_t len);
     void drop(uint8_t i);
 

@@ -341,7 +341,15 @@ bool Storage::rotate(uint16_t skipType) {
         }
 
         // Страница графика: вычитываем из слота-источника до смены active_.
-        uint8_t pg[STORAGE_MAX_PAYLOAD];
+        //
+        // [BUG-013] Буфер раньше объявлялся здесь, то есть на СТЕКЕ:
+        // 192 байта при документированном бюджете ~1.5 КБ на весь стек.
+        // Проект уже переживал WDT (rst:2) именно из-за нехватки стека.
+        //
+        // Буфер вынесен в файловую статическую память: rotate() не
+        // реентерабелен и не вызывается из обработчика прерывания, поэтому
+        // это безопасный scratch-буфер, которому не нужно переживать вызов.
+        static uint8_t pg[STORAGE_MAX_PAYLOAD];
         const uint16_t wantLen = (uint16_t)sizeof(GraphPage);
         if (!readUncached(t, pg, wantLen)) continue;   // страницы может не быть
         if (!appendRecord(t, pg, wantLen)) {

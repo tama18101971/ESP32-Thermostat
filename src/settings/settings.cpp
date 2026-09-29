@@ -4,6 +4,8 @@
 #include "settings.h"
 #include "log.h"
 #include <string.h>
+// [BUG-021] FLT_MAX — точная верхняя граница float, см. isFinite().
+#include <float.h>
 
 namespace th {
 
@@ -11,7 +13,10 @@ namespace th {
 //  Валидация
 // ---------------------------------------------------------------------------
 bool SettingsStore::isFinite(float v) {
-    return (v == v) && (v <= 3.0e38f) && (v >= -3.0e38f);
+    // [BUG-021] Граница 3.0e38f была чуть ниже FLT_MAX (~3.4028e38f), то
+    // есть диапазон конечных, но больших значений ошибочно отбрасывался.
+    // См. комментарий в filters.h:isFiniteValue().
+    return (v == v) && (v <= FLT_MAX) && (v >= -FLT_MAX);
 }
 
 float SettingsStore::clampSetpoint(float v) {
@@ -46,7 +51,12 @@ void SettingsStore::begin() {
     memset(&p, 0, sizeof(p));
     p.structureVersion = 1;
 
-    if (storage().read(REC_SETTINGS, &p, sizeof(p))) {
+    // [BUG-018] structureVersion записывалась в каждую полезную нагрузку, но
+    // при чтении не проверялась нигде (кроме GraphPage). Storage::read()
+    // сверяет только длину, поэтому изменение разметки структуры той же
+    // длины прошло бы незаметно, и старые байты были бы истолкованы как
+    // новая структура.
+    if (storage().read(REC_SETTINGS, &p, sizeof(p)) && p.structureVersion == 1) {
         // Повреждённые данные в Flash не должны ломать термостат:
         // каждое поле нормализуется независимо.
         s_.setpoint   = clampSetpoint(p.setpoint);
@@ -62,12 +72,15 @@ void SettingsStore::begin() {
 
     // Значения из прошивки (SSID/пароль по умолчанию) — только если в NVS пусто.
     memset(&net_, 0, sizeof(net_));
-    if (!storage().read(REC_NETWORK, &net_, sizeof(net_))) {
+    // [BUG-018] Версия проверяется наравне с длиной, см. REC_SETTINGS выше.
+    if (!storage().read(REC_NETWORK, &net_, sizeof(net_)) ||
+        net_.structureVersion != 1) {
         memset(&net_, 0, sizeof(net_));
         strncpy(net_.ssid, TH_WIFI_SSID, sizeof(net_.ssid) - 1);
         strncpy(net_.password, TH_WIFI_PASS, sizeof(net_.password) - 1);
         strncpy(net_.hostname, TH_MDNS_HOSTNAME, sizeof(net_.hostname) - 1);
         net_.staChannel = 1;
+        net_.structureVersion = 1;      // [BUG-018]
         if (net_.ssid[0] != '\0') {
             storage().write(REC_NETWORK, &net_, sizeof(net_));
         }
@@ -167,6 +180,7 @@ void SettingsStore::factoryReset() {
     strncpy(net_.password, TH_WIFI_PASS, sizeof(net_.password) - 1);
     strncpy(net_.hostname, TH_MDNS_HOSTNAME, sizeof(net_.hostname) - 1);
     net_.staChannel = 1;
+    net_.structureVersion = 1;          // [BUG-018]
     storage().write(REC_NETWORK, &net_, sizeof(net_));
 
     logWarn(F("Settings: factory reset applied"));
@@ -191,6 +205,7 @@ void SettingsStore::setNetwork(const char* ssid, const char* pass, const char* h
     if (hostname) strncpy(net_.hostname, hostname, sizeof(net_.hostname) - 1);
     if (net_.hostname[0] == '\0') strncpy(net_.hostname, TH_MDNS_HOSTNAME, sizeof(net_.hostname) - 1);
     net_.staChannel = (staChannel >= 1 && staChannel <= 13) ? staChannel : 0;
+    net_.structureVersion = 1;          // [BUG-018]
     storage().write(REC_NETWORK, &net_, sizeof(net_));
     logPrint(tlog::LVL_INFO, "Settings: network updated, channel=%u, pass=%s",
              (unsigned)net_.staChannel, keepPassword ? "kept" : "set");

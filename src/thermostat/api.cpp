@@ -132,10 +132,16 @@ void ThermostatApi::service() {
     if (factoryResetRequested_) {
         factoryResetRequested_ = false;
         logWarn(F("Factory reset requested"));
+        // [BUG-019] Сначала стираем журнал, ПОТОМ пишем заводские значения.
+        //
+        // Раньше было наоборот: settings().factoryReset() и
+        // cycleHistory().factoryReset() писали записи в NVS, после чего
+        // storage().eraseAll() стирал все сектора — то есть только что
+        // записанное затиралось, а счётчики износа (statErases_) и лимит
+        // циклов стирания Flash расходовались впустую.
+        storage().eraseAll();
         settings().factoryReset();
         cycleHistory().factoryReset();
-        // Сбрасываем и NVS, включая адреса датчиков.
-        storage().eraseAll();
         logWarn(F("Factory reset complete, restarting"));
         delay(100);
         ESP.restart();

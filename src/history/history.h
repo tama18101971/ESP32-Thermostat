@@ -185,7 +185,9 @@ public:
     uint32_t persistCount()   const { return hourSaves_; }
     uint32_t baseEpochHour()  const { return baseEpochHour_; }
     bool     timeKnown()      const { return timeKnown_; }
-    void     clearPersisted();
+    // [BUG-026] clearPersisted() удалён как мёртвый код: он нигде не
+    // вызывался, поскольку factory reset стирает журнал целиком через
+    // Storage::eraseAll().
 
 private:
     void loadPersisted();

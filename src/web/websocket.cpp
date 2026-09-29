@@ -12,7 +12,13 @@
 namespace th {
 
 // "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-static const char* WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+//
+// [BUG-014] Объявлен МАССИВОМ, а не указателем. Раньше это был const char*,
+// из-за чего sizeof(WS_GUID) давал размер указателя (4 байта на ESP8266)
+// вместо длины строки — компилятор ловил это как -Wsizeof-pointer-memaccess.
+// С массивом sizeof корректен по определению.
+static const char WS_GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+static const size_t WS_GUID_LEN = sizeof(WS_GUID) - 1;   // без '\0'
 
 enum WsOpcode : uint8_t {
     OP_CONT   = 0x0,
@@ -72,35 +78,78 @@ void WebSocketServer::acceptNew() {
     if (count_ < MAX_CLIENTS) count_++;
 }
 
+bool WebSocketServer::hsComplete(const uint8_t* buf, uint8_t len) {
+    // Ищем терминатор заголовков в буфере произвольного размера.
+    if (len < 4) return false;
+    for (uint8_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n') return true;
+    }
+    return false;
+}
+
 bool WebSocketServer::handshake(uint8_t i) {
     Client& c = clients_[i];
     if (!c.sock.connected()) return false;
 
-    // Ждём заголовки запроса (не дольше 200 мс — задано setTimeout).
-    uint32_t start = millis();
-    String   req;
-    while (!req.endsWith(F("\r\n\r\n")) && (millis() - start) < 300) {
-        if (!c.sock.available()) { delay(1); continue; }
-        req += c.sock.readStringUntil('\n');
+    // [BUG-014] Раньше здесь был цикл с delay(1) на 300 мс, то есть
+    // обработчик соединения блокировал ВЕСЬ основной цикл: до 300 мс на
+    // клиента и до 1.2 с на четырёх клиентов. Для термостата это значило
+    // пропущенные тики датчиков и регулятора.
+    //
+    // Теперь функция забирает доступные байты, накапливает их в c.rx и
+    // СРАЗУ возвращает управление. Продолжение — на следующем проходе
+    // loop(). Таймаут отслеживается в service() через lastMs.
+    if (c.hsLen == 0) c.lastMs = millis();
+
+    const int avail = c.sock.available();
+    for (int k = 0; k < avail && c.hsLen < sizeof(c.rx); k++) {
+        c.rx[c.hsLen++] = (uint8_t)c.sock.read();
     }
-    if (!req.endsWith(F("\r\n\r\n"))) return false;
 
-    // Извлекаем Sec-WebSocket-Key
-    int  kp = req.indexOf(F("Sec-WebSocket-Key:"));
+    // Заголовки целиком не поместились (или клиент прислал мусор) — сбрасываем.
+    if (c.hsLen >= sizeof(c.rx)) return false;
+    if (!hsComplete(c.rx, c.hsLen)) return false;
+
+    // Заголовки получены: разбираем ключ без String, чтобы не фрагментировать
+    // кучу на каждом соединении.
+    static const char kKeyHeader[] = "Sec-WebSocket-Key:";
+    const int kHeaderLen = (int)(sizeof(kKeyHeader) - 1);
+
+    int kp = -1;
+    for (uint8_t p = 0; p + kHeaderLen < c.hsLen; p++) {
+        bool match = true;
+        for (int q = 0; q < kHeaderLen; q++) {
+            // Регистронезависимое сравнение: браузеры присылают
+            // «Sec-WebSocket-Key», но регистр заголовка не гарантирован.
+            char a = c.rx[p + q];
+            char b = kKeyHeader[q];
+            if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+            if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+            if (a != b) { match = false; break; }
+        }
+        if (match) { kp = p + kHeaderLen; break; }
+    }
     if (kp < 0) return false;
-    kp += 18;
-    while (kp < (int)req.length() && req[kp] == ' ') kp++;
-    int ke = req.indexOf('\r', kp);
-    if (ke < 0) ke = req.length();
 
-    String key = req.substring(kp, ke);
-    key.trim();
-    if (key.length() == 0) return false;
+    while (kp < c.hsLen && c.rx[kp] == ' ') kp++;
+    int ke = kp;
+    while (ke < c.hsLen && c.rx[ke] != '\r' && c.rx[ke] != '\n') ke++;
+
+    const int keyLen = ke - kp;
+    if (keyLen <= 0 || keyLen > WS_MAX_KEY_LEN) return false;
 
     // Sec-WebSocket-Accept = base64(SHA1(key + GUID))
-    String concat = key + WS_GUID;
+    //
+    // WS_GUID — массив, поэтому sizeof(WS_GUID_LEN) корректно и означает
+    // длину строки без завершающего нуля.
+    char concat[WS_MAX_KEY_LEN + WS_GUID_LEN + 1];
+    if ((size_t)keyLen + WS_GUID_LEN > sizeof(concat)) return false;
+    memcpy(concat, c.rx + kp, (size_t)keyLen);
+    memcpy(concat + keyLen, WS_GUID, WS_GUID_LEN);
+
     uint8_t digest[20];
-    sha1(reinterpret_cast<const uint8_t*>(concat.c_str()), concat.length(), digest);
+    sha1(reinterpret_cast<const uint8_t*>(concat), (size_t)keyLen + WS_GUID_LEN, digest);
     const String accept = base64::encode(digest, 20, false);
 
     String resp;
@@ -158,7 +207,20 @@ void WebSocketServer::service(uint8_t i) {
     if (!c.sock.connected()) { drop(i); return; }
 
     if (!c.handshaked) {
-        if (!handshake(i)) drop(i);
+        // [BUG-014] handshake() больше не блокирует: он накапливает
+        // заголовки между проходами и возвращает false, пока они не
+        // пришли полностью. Раньше «не завершилось за один вызов» означало
+        // «отключить клиента», что с блочирующей версией работало только
+        // потому, что та успевала дочитать всё за один раз.
+        //
+        // Теперь отключаем по ТАЙМАУТУ, а не по факту неполноты.
+        if (!handshake(i)) {
+            if ((uint32_t)(millis() - c.lastMs) > HANDSHAKE_TIMEOUT_MS) {
+                drop(i);
+            }
+            return;
+        }
+        // Рукопожатие завершено в этом же вызове.
         return;
     }
 

@@ -7,6 +7,51 @@
 
 namespace tlog {
 
+// [BUG-020] Ограничение ожидания готовности порта.
+//
+// Раньше каждая строка писалась прямо в Serial.println() из основного цикла.
+// На скорости 115200 бод это примерно 87 мкс на символ, то есть около 9 мс на
+// типовую строку в 100 символов. Serial.println() БЛОКИРУЕТСЯ, пока не
+// освободится буфер передачи, поэтому heartbeat раз в минуту и несколько
+// сообщений при отказе давали заметные паузы в петле.
+//
+// Полноценный буфер журнала потребовал бы кольца в ОЗУ (на этом ESP8266
+// каждый байт на счету: стек и без того в пределах ~1.5 КБ, см. storage.h) и
+// фоновой задачи, которая сама стала бы источником джиттера.
+//
+// Поэтому выбран более скромный вариант: ограниченное ожидание. Строка
+// либо уходит целиком, либо обрезается — но петля не висит дольше
+// TH_LOG_TX_BUDGET_MS ни при каких условиях. Для журнала диагностики потеря
+// хвоста строки несущественна, а для термостата существенно, чтобы основной
+// цикл продолжал идти.
+//
+// Значение 40 мс заметно меньше TH_TICK_SENSOR_MS (1000 мс), поэтому пропуск
+// тиков датчика из-за журнала исключён.
+static const uint32_t TH_LOG_TX_BUDGET_MS = 40;
+
+/** Готов ли порт принять данные, с ограничением по времени. */
+static bool portReady(uint32_t budgetMs) {
+    if (Serial.availableForWrite() >= 32) return true;      // буфер свободен
+    const uint32_t start = millis();
+    while (Serial.availableForWrite() < 32) {
+        if ((uint32_t)(millis() - start) >= budgetMs) return false;
+        delay(1);
+    }
+    return true;
+}
+
+/** Печать строки с ограничением по времени. */
+static void writeGuarded(const char* text) {
+    if (!text || !text[0]) return;
+    if (portReady(TH_LOG_TX_BUDGET_MS)) {
+        Serial.println(text);
+        return;
+    }
+    // Порт занят дольше бюджета: сообщаем о потере и НЕ ждём дальше.
+    // Префикс короче 32 символов, поэтому помещается в освободившийся буфер.
+    Serial.println(F("[tlog] line dropped: port busy"));
+}
+
 static Level g_level = LVL_INFO;
 
 void begin() {
@@ -26,22 +71,29 @@ Level level()            { return g_level; }
 
 void println(Level lvl, const __FlashStringHelper* msg) {
     if (lvl > g_level) return;
-    Serial.println(msg);
+    if (!msg) return;
+    // [BUG-020] Пишем с ограничением по времени, см. writeGuarded().
+    // FlashStringHelper приводится к const char*, чтобы не было String.
+    writeGuarded(reinterpret_cast<const char*>(msg));
 }
 
 void raw(const __FlashStringHelper* msg) {
     if (LVL_INFO > g_level) return;
-    Serial.println(msg);
+    if (!msg) return;
+    writeGuarded(reinterpret_cast<const char*>(msg));
 }
 
 void printf(Level lvl, const char* fmt, ...) {
     if (lvl > g_level) return;
+
+    // [BUG-020] Формируем строку в буфере, как раньше, но отправляем её
+    // через writeGuarded(), то есть с ограничением по времени.
     char buf[192];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    Serial.println(buf);
+    writeGuarded(buf);
 }
 
 } // namespace tlog

@@ -84,7 +84,12 @@ bool begin() {
     memset(&p, 0, sizeof(p));
     p.structureVersion = 1;
 
-    if (storage().read(REC_AUTH_TOKEN, &p, sizeof(p)) && tokenLooksValid(p.token)) {
+    // [BUG-018] Версия проверяется наравне с длиной. При несовпадении
+    // секрет не принимается и генерируется заново — это безопасная
+    // реакция: старый секрет всё равно неизвестен пользователю, если
+    // формат менялся вместе с прошивкой.
+    if (storage().read(REC_AUTH_TOKEN, &p, sizeof(p)) &&
+        p.structureVersion == 1 && tokenLooksValid(p.token)) {
         memcpy(s_token, p.token, sizeof(s_token));
         s_token[sizeof(s_token) - 1] = '\0';
         s_ready = true;
