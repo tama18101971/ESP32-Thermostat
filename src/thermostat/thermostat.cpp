@@ -144,6 +144,16 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     const bool measuredValid = flt::averageSensors(ok0, t0, ok1, t1, &measured);
     if (measuredValid) {
         meassured_ = measured;
+        // [BUG-016] Помечаем значение как достоверное ТОЛЬКО на этом тике.
+        // Раньше при отвале датчиков meassured_ молча удерживал последнее
+        // значение, а режим ещё ~3 секунды оставался NORMAL, потому что
+        // online переключается только после TH_SENSOR_FAIL_THRESHOLD
+        // неудачных чтений. Регулятор в это время управлял реле по
+        // устаревшей температуре. Теперь флаг проверяется ниже и режим
+        // уходит в BACKUP/SAFE сразу, как только измерений нет.
+        measuredFresh_ = true;
+    } else {
+        measuredFresh_ = false;
     }
 
     // Отфильтрованное значение для отображения — по тем же правилам.
@@ -154,13 +164,28 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         filteredAvg_ = fAvg;
     }
 
+    // [BUG-001] Приводим реле в соответствие с блокировкой ДО любых других
+    // действий. Если внешний код (watchdog или OTA) поставил блокировку,
+    // реле должно быть физически выключено немедленно, а не когда
+    // «следующий тик регулятора дойдёт до setRelay» — а он может и не
+    // дойти, если петля заблокирована.
+    applyLatch(nowMs);
+
     // [SAFETY] Снимаем аварийную блокировку реле только когда достоверная
     // температура действительно есть. Основание для rearm() — не «цикл идёт»,
     // а наличие валидного измерения: иначе блокировка слетела бы при
     // потерянных датчиках, и реле включилось бы без данных.
+    //
+    // Блокировку OTA rearm() не снимает — её снимает только явное
+    // подтверждение пользователя [BUG-002].
     if (safety::relayForcedOff() && haveFiltered && flt::isFiniteValue(fAvg)) {
         safety::rearm();
     }
+
+    // [BUG-009] Детекция зависшего датчика: реле включено, идёт нагрев,
+    // прошло достаточно времени, а температура не выросла. При физически
+    // работающем нагревателе так быть не может.
+    checkStuckSensor(nowMs, measuredValid);
 
     // --- график: 5 минут, кольцо в ОЗУ (24 ч) ---
     if (graphHistory().isDue(nowMs)) {
@@ -192,17 +217,25 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     }
 
     // --- потеря/возврат датчиков ---
+    //
+    // [BUG-016] Условие — «есть ДОСТОВЕРНОЕ измерение», а не «датчики
+    // числятся в сети». Раньше здесь стояло sensors().onlineCount() == 0,
+    // а флаг online уходит в false только после TH_SENSOR_FAIL_THRESHOLD
+    // (3) неудачных чтений. Между первым провалом и третьим — около трёх
+    // секунд — режим оставался NORMAL, и регулятор управлял реле по
+    // устаревшей meassured_. Теперь достаточно одного тика без измерения.
     if (mode_ == THERMOSTAT_MODE_NORMAL) {
-        if (sensors().onlineCount() == 0) {
+        if (!measuredFresh_) {
             if (cycleHistory().hasEnoughForBackup()) {
-                enterMode(THERMOSTAT_MODE_SENSOR_BACKUP, nowMs, F("both sensors lost"));
+                enterMode(THERMOSTAT_MODE_SENSOR_BACKUP, nowMs, F("temperature readings lost"));
             } else {
-                enterMode(THERMOSTAT_MODE_SAFE, nowMs, F("both sensors lost, history insufficient"));
+                enterMode(THERMOSTAT_MODE_SAFE, nowMs, F("temperature readings lost, history insufficient"));
             }
             return;
         }
     } else {
-        if (sensors().onlineCount() > 0) {
+        // Восстановление начинаем только по реальным измерениям.
+        if (measuredFresh_) {
             handleRecovery(nowMs);
             return;
         }
@@ -248,12 +281,37 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
 // ===========================================================================
 //  Управление реле
 // ===========================================================================
+//
+// [BUG-001] ЕДИНСТВЕННЫЙ ИСТОЧНИК ИСТИНЫ
+//
+// Именно здесь пин и поле relay_ изменяются ВМЕСТЕ, и больше нигде.
+// Раньше safety::relayOff() писал в пин напрямую, не трогая relay_. Из-за
+// этого после блокировки (watchdog или OTA) и последующего rearm() пин был
+// LOW, а relay_ == true. Дальше setRelay(true) выходил по
+// «if (relay_ == on) return;», не записав пин, — прошивка считала реле
+// включённым, а нагрев не работал. Восстановление наступало только при
+// следующем переходе OFF->ON регулятора, то есть через неопределённо
+// долгое время.
+//
+// Теперь внешний код может только ПОСТАВИТЬ БЛОКИРОВКУ (safety::relayOff,
+// safety::otaLock), а применить её обязан applyLatch() — он вызывает
+// setRelay(false) и тем самым проходит через общий путь обновления.
+void Thermostat::applyLatch(uint32_t nowMs) {
+    // Ничего делать не надо, если реле уже согласовано с блокировкой.
+    if (!safety::locked() || !relay_) return;
+
+    // Идём через setRelay(false): он обновит и relay_, и пин, и запишет
+    // завершённый цикл нагрева в историю. Прямой digitalWrite здесь
+    // повторил бы исходный баг.
+    setRelay(false, nowMs);
+}
+
 void Thermostat::setRelay(bool on, uint32_t nowMs) {
-    // [SAFETY] Реле, выключенное watchdog'ом, нельзя включить обратно из
-    // живого цикла: иначе аварийное выключение длилось бы меньше одного
-    // тика регулятора (10 с) и теряло смысл. Снимает блокировку только
-    // rearm() — из handleSensorTick(), когда температура снова достоверна.
-    if (on && safety::relayForcedOff()) return;
+    // [SAFETY] Пока стоит блокировка (watchdog или OTA), реле включать нельзя
+    // НИКАК. Проверка идёт до сравнения relay_ == on, иначе блокировка не
+    // имела бы смысла: состояние «уже включено» пропустило бы запрос.
+    if (on && safety::locked()) return;
+
     if (relay_ == on) return;
 
     const bool wasOn = relay_;
@@ -264,7 +322,9 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     // [SPEC §4] Записываем ТОЛЬКО завершённые циклы, измеренные в NORMAL.
     // Оценочные фазы SENSOR_BACKUP в статистику не попадают, иначе
     // история постепенно засорилась бы оценками вместо измерений.
-    if (cycleTrackingArmed_ && mode_ == THERMOSTAT_MODE_NORMAL) {
+    // Цикл, прерванный блокировкой, тоже не идёт в статистику: это не
+    // завершённый нагрев, а его аварийное прерывание.
+    if (cycleTrackingArmed_ && mode_ == THERMOSTAT_MODE_NORMAL && !safety::locked()) {
         if (wasOn) {
             lastHeating_ = seconds_;
             cycleHistory().addHeating(seconds_, nowMs);
@@ -317,15 +377,34 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
         }
 
         case THERMOSTAT_MODE_SENSOR_BACKUP: {
-            logError(F("WARNING: BOTH SENSORS LOST"));
+            logError(F("WARNING: NO TEMPERATURE READINGS"));
             logPrint(tlog::LVL_WARN, "Entering SENSOR_BACKUP (%s)", reason ? reason : F(""));
 
-            const uint32_t estHeat = estimatedHeating();
-            const uint32_t estCool = estimatedCooling();
-            logPrint(tlog::LVL_INFO, "Estimated heating time: %u min %u s",
-                     (unsigned)(estHeat / 60), (unsigned)(estHeat % 60));
-            logPrint(tlog::LVL_INFO, "Estimated cooling time: %u min %u s",
-                     (unsigned)(estCool / 60), (unsigned)(estCool % 60));
+            // [BUG-008] Потолок фазы.
+            //
+            // В SENSOR_BACKUP реле управляется ТОЛЬКО счётчиком времени —
+            // ни одного измерения температуры не происходит. Оценка берётся
+            // из взвешенного среднего истории циклов, а isPlausible()
+            // принимает цикл вплоть до TH_MAX_CYCLE_SECONDS (7 суток).
+            // Одна такая запись давала estimatedHeating() до 56 ЧАСОВ, то
+            // есть реле могло держаться включённым более двух суток без
+            // какой-либо обратной связи.
+            //
+            // Потолок применяется к ОЦЕНКЕ, а не к самой истории: реальные
+            // зафиксированные циклы сохраняются (иначе устройство перестало
+            // бы видеть собственную историю и потеряло точность оценки),
+            // но автоматика никогда не включит реле дольше предела.
+            const uint32_t estHeat = (estimatedHeating() < TH_BACKUP_MAX_HEAT_SECONDS)
+                                   ? estimatedHeating() : TH_BACKUP_MAX_HEAT_SECONDS;
+            const uint32_t estCool = (estimatedCooling() < TH_BACKUP_MAX_COOL_SECONDS)
+                                   ? estimatedCooling() : TH_BACKUP_MAX_COOL_SECONDS;
+
+            logPrint(tlog::LVL_INFO, "Estimated heating time: %u min %u s%s",
+                     (unsigned)(estHeat / 60), (unsigned)(estHeat % 60),
+                     (estimatedHeating() > TH_BACKUP_MAX_HEAT_SECONDS) ? " (CAPPED)" : "");
+            logPrint(tlog::LVL_INFO, "Estimated cooling time: %u min %u s%s",
+                     (unsigned)(estCool / 60), (unsigned)(estCool % 60),
+                     (estimatedCooling() > TH_BACKUP_MAX_COOL_SECONDS) ? " (CAPPED)" : "");
 
             // Фаза, в которой мы находимся, определяется текущим состоянием
             // реле: если нагрев шёл — продолжаем нагрев, и наоборот.
@@ -368,15 +447,120 @@ void Thermostat::handleBackupTick(uint32_t nowMs) {
 
     // Фаза завершена -> переключение.
     backupHeating_ = !backupHeating_;
-    phaseDuration_ = backupHeating_ ? estimatedHeating() : estimatedCooling();
+
+    // [BUG-008] Тот же потолок, что и при входе в режим: смена фазы не
+    // должна была стать путём обхода ограничения.
+    const uint32_t rawEst = backupHeating_ ? estimatedHeating() : estimatedCooling();
+    const uint32_t cap    = backupHeating_ ? TH_BACKUP_MAX_HEAT_SECONDS
+                                           : TH_BACKUP_MAX_COOL_SECONDS;
+    const bool capped = (rawEst > cap);
+    phaseDuration_ = capped ? cap : rawEst;
     phaseElapsed_  = 0;
     backupCycles_++;
 
-    logPrint(tlog::LVL_INFO, "SENSOR_BACKUP: phase switch -> %s, estimated duration %u min %u s",
+    logPrint(tlog::LVL_INFO, "SENSOR_BACKUP: phase switch -> %s, estimated duration %u min %u s%s",
              backupHeating_ ? F("HEATING") : F("COOLING"),
-             (unsigned)(phaseDuration_ / 60), (unsigned)(phaseDuration_ % 60));
+             (unsigned)(phaseDuration_ / 60), (unsigned)(phaseDuration_ % 60),
+             capped ? " (CAPPED)" : "");
 
     setRelay(backupHeating_, nowMs);
+}
+
+// ===========================================================================
+//  Детекция зависшего датчика  [BUG-009]
+// ===========================================================================
+//
+// Проблема: DS18B20 может исправно отвечать (CRC сходится, значение в
+// диапазоне [-55..125]), при этом температура не меняется. Причины —
+// обрыв или окисление контактов при сохранившейся электрической связи,
+// неисправный датчик, залипание преобразователя. При такой температуре
+// регулятор ведёт себя предельно уверенно: если она ниже уставки, реле
+// включается и НИКОГДА не выключается.
+//
+// Почему это нельзя считать багом «само по себе»: постоянная температура
+// в комнате — нормальное явление, термостат её и поддерживает. Отличить
+// «замерло» от «ровно» одним измерением невозможно в принципе.
+//
+// Но есть признак, который физически невозможен при живом датчике: реле
+// включено, то есть идёт нагрев, прошло 15 минут, а температура не
+// выросла НИ НА СКОЛЬКО. Нагреватель, работающий 15 минут, поднимает
+// температуру в своей зоне выше любых 0.05 градуса.
+//
+// Ложные срабатывания, которые проверяются конструкцией:
+//   * дельта считается от момента включения реле, а не «за всё время»,
+//     поэтому спокойное состояние сутрами сутки проверку не запускает;
+//   * сравнивается ОТФИЛЬТРОВАННОЕ значение, поэтому шум конкретного
+//     датчика (разрешение 12 бит = 0.0625 градуса) накопляться не может;
+//   * порог 0.05 градуса за 15 минут — втрое ниже минимального роста,
+//     который даёт любой реальный нагреватель;
+//   * проверка идёт только в NORMAL, то есть только при живых датчиках.
+void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
+    if (!measuredValid) {
+        // Измерений нет — это уже обрабатывается переходом в BACKUP/SAFE.
+        // Счётчик сбрасываем, чтобы не копить время без данных.
+        stuckSinceMs_ = 0;
+        stuckBaseC_   = 0.0f;
+        stuckActive_  = false;
+        return;
+    }
+
+    if (!relay_) {
+        // Нагрев не идёт — накапливать нечего.
+        if (stuckActive_) {
+            logInfo(F("Stuck-sensor check cancelled: heating stopped, sensor responds"));
+        }
+        stuckSinceMs_ = 0;
+        stuckBaseC_   = 0.0f;
+        stuckActive_  = false;
+        return;
+    }
+
+    // Момент включения реле: фиксируем отправную температуру.
+    if (!stuckActive_) {
+        stuckActive_  = true;
+        stuckSinceMs_ = nowMs;
+        stuckBaseC_   = filteredAvg_;
+        return;
+    }
+
+    if ((uint32_t)(nowMs - stuckSinceMs_) < TH_STUCK_CHECK_MS) return;
+
+    const float rise = filteredAvg_ - stuckBaseC_;
+
+    // Рост есть — датчик живой. Продлеваем наблюдение: точка отсчёта
+    // сдвигается на текущее значение, иначе при медленном, но реальном
+    // нагреве общий рост за всё время накапливался бы в одну дельту и
+    // сравнение теряло бы смысл.
+    if (rise >= TH_STUCK_MIN_RISE_C) {
+        stuckBaseC_   = filteredAvg_;
+        stuckSinceMs_ = nowMs;
+        return;
+    }
+
+    // Проверка сработала: за 15 минут непрерывного нагрева температура
+    // не выросла ни на 0.05 градуса. Сбрасываем счётчик, чтобы не
+    // срабатывать каждый тик, и переводим термостат в аварийный режим —
+    // там реле гарантированно OFF.
+    stuckActive_ = false;
+    stuckSinceMs_ = 0;
+
+    logError(F("STUCK SENSOR: heating ON, temperature did not rise"));
+    logPrint(tlog::LVL_ERROR,
+             "Stuck check: %.2f C -> %.2f C (rise %.3f C) over %u min while relay was ON",
+             (double)stuckBaseC_, (double)filteredAvg_, (double)rise,
+             (unsigned)(TH_STUCK_CHECK_MS / 60000UL));
+
+    ++stuckTrips_;
+
+    // Через обычный путь режимов: SAFE выключает реле и запрещает его
+    // включение до появления достоверных измерений. Именно датчик и
+    // является недостоверным источником, но безопаснее остановить отопление,
+    // чем рисковать перегревом.
+    enterMode(THERMOSTAT_MODE_SAFE, nowMs, F("sensor stuck: no rise during heating"));
+
+    // НЕ вызываем safety::relayOff(): это watchdog-блокировка, которая
+    // снимается живым циклом. Здесь нужен именно аварийный режим, который
+    // держится до появления нормальных измерений.
 }
 
 // ===========================================================================

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * web.cpp — Уровень 2: Wi-Fi + mDNS + REST API + WebSocket + Web UI.
  */
 #include "web.h"
@@ -17,6 +17,7 @@
 #include <Updater.h>
 #include <LittleFS.h>
 
+#include "auth/auth.h"
 #include "websocket.h"
 
 #include <stdarg.h>
@@ -64,6 +65,9 @@ static uint32_t  g_ledMs     = 0;
 // --- Резервная точка доступа ---
 static bool      g_apActive  = false;
 static char      g_apSsid[36] = {0};
+// [BUG-004] Пароль AP больше не константа из репозитория, а производная
+// от chip ID. Заполняется в startApFallback().
+static char      g_apPassword[16] = {0};
 static uint32_t  g_staFirstFailMs = 0;   // когда начались неудачные попытки
 static uint32_t  g_staFailCount   = 0;   // счётчик неудачных попыток
 
@@ -343,13 +347,28 @@ static void startApFallback(const __FlashStringHelper* reason) {
     snprintf(g_apSsid, sizeof(g_apSsid), "%s%s", TH_WIFI_AP_SSID_PREFIX,
              o ? digits : "SETUP");
 
+    // [BUG-004] Пароль точки доступа — производная от ESP8266
+    // chip ID.
+    //
+    // Раньше здесь стояла константа TH_WIFI_AP_PASSWORD = "thermostat"
+    // из репозитория. В сочетании с тем, что SSID выводился
+    // из MAC-адреса, который публикуется в открытом GET
+    // /api/status, получалось так: точку доступа мог подключить
+    // кубо в радиусе, зная данные из общедоступного
+    // репозитория, и сразу получал неаутентифицированный
+    // доступ к управлению отоплением.
+    //
+    // Теперь пароль уникален для каждой микросхемы,
+    // не извлекается из прошивки и печатается в Serial.
+    auth::apPassword(g_apPassword, sizeof(g_apPassword));
+
     // ВАЖЕН ПОРЯДОК: softAPConfig() ДО softAP(). При обратном порядке
     // точка доступа поднимается со старым IP, а адрес меняется уже после,
     // из-за чего часть соединений (в т.ч. TCP) может не доходить.
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAPConfig(IPAddress(TH_WIFI_AP_IP), IPAddress(TH_WIFI_AP_IP),
                       IPAddress(TH_WIFI_AP_MASK));
-    const bool ok = WiFi.softAP(g_apSsid, TH_WIFI_AP_PASSWORD, g_apChannel);
+    const bool ok = WiFi.softAP(g_apSsid, g_apPassword, g_apChannel);
     if (!ok) {
         logError(F("AP fallback: softAP failed"));
         WiFi.mode(WIFI_STA);        // возвращаемся в исходный режим
@@ -359,6 +378,11 @@ static void startApFallback(const __FlashStringHelper* reason) {
     g_apActive = true;
     logPrint(tlog::LVL_WARN, "AP fallback ON: ssid=\"%s\" ip=192.168.4.1 (%s)",
              g_apSsid, reason ? reason : F(""));
+    // [BUG-004] Пароль печатается в Serial: он уникален для
+    // микросхемы, иначе пользователь не смог
+    // подключиться к своему AP.
+    logPrint(tlog::LVL_WARN, "AP password: %s", g_apPassword);
+    logPrint(tlog::LVL_WARN, "API token REQUIRED for write ops (PUT/POST)");
 
     // ВАЖНО: пересоздаём серверы ПОСЛЕ подъёма точки доступа.
     // У ESP8266 listening-сокет, созданный до полной инициализации AP,
@@ -598,6 +622,49 @@ static void sendJson(const char* json) {
 
 static void logRequest(const char* uri);
 
+// ===========================================================================
+//  Авторизация изменяющих запросов  [BUG-003, BUG-011]
+// ===========================================================================
+//
+// Ставится ПЕРЕД телом обработчика. Возвращает false, если запрос не
+// прошёл проверку — в этом случае ответ уже отправлен и обработчик
+// обязан выйти немедленно.
+//
+// Что проверяется:
+//   1. Заголовок X-Auth-Token (общий секрет из NVS).
+//   2. Origin: должен указывать на это же устройство.
+//
+// Открытыми остаются только GET-маршруты: ни один из них не меняет
+// состояние термостата, поэтому они безопасны и нужны для аварийной
+// диагностики (в том числе когда пользователь ещё не знает токен).
+// ===========================================================================
+static bool requireAuth() {
+    const bool ok = auth::authorized(g_server.hasHeader(TH_AUTH_HEADER)
+                                         ? g_server.header(TH_AUTH_HEADER).c_str()
+                                         : nullptr,
+                                     g_server.uri().c_str());
+    if (!ok) {
+        g_server.sendHeader("WWW-Authenticate", "Token realm=\"Thermostat\"");
+        g_server.send(401, "application/json",
+                      "{\"ok\":false,\"error\":\"unauthorized\","
+                      "\"hint\":\"send X-Auth-Token header, see Serial log\"}");
+        return false;
+    }
+
+    if (!auth::csrfOk(g_server.hasHeader("Origin")
+                          ? g_server.header("Origin").c_str() : nullptr,
+                      g_server.hasHeader("Host")
+                          ? g_server.header("Host").c_str() : nullptr)) {
+        logPrint(tlog::LVL_WARN, "CSRF: rejected %s from Origin=%s",
+                 g_server.uri().c_str(),
+                 g_server.hasHeader("Origin") ? g_server.header("Origin").c_str() : "");
+        g_server.send(403, "application/json",
+                      "{\"ok\":false,\"error\":\"forbidden origin\"}");
+        return false;
+    }
+    return true;
+}
+
 static void handleWifiScan() {
     logRequest(g_server.uri().c_str());
 
@@ -818,10 +885,18 @@ static void handleGetSettings() {
 
 // --- PUT /api/settings ---
 static void handlePutSettings() {
+    // [BUG-003] Авторизация ДО logRequest и разбора тела:
+    // неауторизованный запрос не должен ни доходить
+    // до парсера, ни попадать в лог как обычный.
+    if (!requireAuth()) return;
     logRequest(g_server.uri().c_str());
     if (!g_server.hasArg("plain")) {
-        sendJson("{\"ok\":false,\"error\":\"empty body\"}");
-        g_server.send(400, "application/json", "{\"ok\":false,\"error\":\"empty body\"}");
+        // [BUG-012] Раньше здесь стояли ДВА ответа: sendJson() уже
+        // отправил 200 с телом, а следом g_server.send(400, ...) сал
+        // второй статус и второе тело: клиент получал
+        // испорченный HTTP-ответ. Теперь ответ ровно один.
+        g_server.send(400, "application/json",
+                      "{\"ok\":false,\"error\":\"empty body\"}");
         return;
     }
 
@@ -1081,15 +1156,28 @@ static void handleGraphHistory() {
 static void otaPrepare() {
     if (g_otaRelayOff) return;
     g_otaRelayOff = true;
-    // Гасим реле и «запираем» его: Thermostat::setRelay() уважает
-    // safety::relayForcedOff(), поэтому регулятор не включит его снова.
-    safety::relayOff();
+
+    // [BUG-002] Ставим блокировку OTA в safety, а не только «гасим реле».
+    //
+    // Раньше здесь был только safety::relayOff(), то есть watchdog-
+    // блокировка. Её снимает rearm(), а он вызывался из handleSensorTick
+    // КАЖДУЮ секунду при наличии достоверной температуры — то есть
+    // практически сразу. Нагрев возобновлялся прямо во время записи во
+    // Flash, несмотря на все обещания в комментариях ниже.
+    //
+    // safety::otaLock() держится, пока её явно не снимут через
+    // POST /api/update/confirm. Тогда же снимается и реле — уже ядром.
+    safety::otaLock(true);
     settings().flush();          // не потерять правки, ждущие debounce
-    logWarn(F("OTA: relay forced OFF for firmware update"));
+    logWarn(F("OTA: relay LOCKED until user confirms (firmware update)"));
 }
 
 static void handleUpdatePage() {
     logRequest(g_server.uri().c_str());
+
+    // [BUG-003] Даже открытие страницы обновления требует токена:
+    // страница ставит блокировку реле, то есть влияет на отопление.
+    if (!requireAuth()) return;
 
     // Статус готовим вручную: собственный экран нужен, чтобы показать
     // русский текст и предупреждение об отключении реле.
@@ -1127,12 +1215,16 @@ static void handleUpdatePage() {
 static void handleUpdatePost() {
     logRequest(g_server.uri().c_str());
 
-    // Страховка: реле должно быть уже выключено (otaPrepare вызван на GET
-    // и на confirm), но если пользователь пришёл сюда напрямую — гасим.
-    otaPrepare();
-
-    bool ok = !Update.hasError();
-    const String err = Update.getErrorString();
+    // [BUG-005] Условие успеха — результат Update.end(), а не отсутствие
+    // ошибок в обработчике загрузки. Раньше здесь стояло
+    // «bool ok = !Update.hasError();», что проверяло не то: обработчик
+    // загрузки мог завершиться успешно, ничего не записав (например,
+    // из-за отклонённого размера), и устройство всё равно перезагружалось
+    // с сообщением «прошивка установлена».
+    //
+    // Теперь единственный источник истины — Update.getError()/isFinished(),
+    // доступные после завершения записи.
+    const bool ok = g_otaActive && !Update.hasError() && Update.isFinished();
 
     if (ok) {
         logWarn(F("OTA: update finished, restarting"));
@@ -1155,21 +1247,37 @@ static void handleUpdatePost() {
     }
 
     logError(F("OTA: update failed"));
+    const String err = Update.getErrorString();
     g_server.send(200, "text/html; charset=utf-8",
                   String(F("<h3>Ошибка обновления</h3><p>"))
-                  + err + F("</p><p><a href='/update'>Повторить</a></p>"));
+                  + (err.length() ? err : F("загрузка отклонена или прервана"))
+                  + F("</p><p><a href='/update'>Повторить</a></p>"));
 }
 
 // POST /api/update/confirm — снять блокировку реле после прошивки.
 // Отдельный маршрут: перезагрузка стирает состояние, и пользователь
 // должен явно подтвердить, что готов возобновить отопление.
 static void handleUpdateConfirm() {
+    if (!requireAuth()) return;          // [BUG-003] снимает защиту реле
     logRequest(g_server.uri().c_str());
+
     g_otaRelayOff = false;
     g_otaActive   = false;
-    // Снимаем аварийную блокировку; фактическое включение реле произойдёт
-    // на ближайшем тике регулятора, если температура ниже уставки.
-    safety::rearm();
+
+    // [BUG-002] Снимаем ИМЕННО блокировку OTA в safety.
+    //
+    // Раньше здесь стоял только safety::rearm(), который снимает
+    // watchdog-блокировку, но НЕ OTA-блокировку — той просто не
+    // существовало. А rearm() в handleSensorTick и так вызывался каждые
+    // 1 секунду при наличии достоверной температуры, то есть блокировка
+    // «на время прошивки» слетала сама, и нагрев возобновлялся прямо во
+    // время записи во Flash.
+    //
+    // Теперь снять блокировку OTA может только это явное действие
+    // пользователя — точно так же, как её ставит только явное открытие
+    // страницы обновления.
+    safety::otaLock(false);
+
     logWarn(F("OTA: relay control restored by user"));
     sendJson("{\"ok\":true,\"relayRestored\":true}");
 }
@@ -1260,6 +1368,11 @@ static void handleExport() {
 
 // --- POST /api/reboot ---
 static void handleReboot() {
+    // [BUG-003] Перезапуск унаследованся в сети вовсе
+    // из любого клиента лани. Без токена удаление
+    // отопленным серийом в радиусы, который до этого
+    // мог идти по локальной сети.
+    if (!requireAuth()) return;
     logRequest(g_server.uri().c_str());
     api().requestReboot();
     g_server.send(202, "application/json", "{\"ok\":true,\"action\":\"reboot\",\"pending\":true}");
@@ -1267,6 +1380,10 @@ static void handleReboot() {
 
 // --- POST /api/factory-reset ---
 static void handleFactoryReset() {
+    // [BUG-003] Стирает NVS вместе с ром-адресами
+    // датчиков и токеном аутентификации, поэтому
+    // запрос требует и сам токен.
+    if (!requireAuth()) return;
     logRequest(g_server.uri().c_str());
     api().requestFactoryReset();
     g_server.send(202, "application/json", "{\"ok\":true,\"action\":\"factory-reset\",\"pending\":true}");
@@ -1406,22 +1523,77 @@ bool begin() {
     g_server.on("/api/update", HTTP_POST,
         []() {
             HTTPUpload& up = g_server.upload();
+
+            // [BUG-005] Приём файла разрешён только после проверки токена.
+            // Проверка стоит на первой же ветке: поток загрузки вызывается
+            // обработчиком по мере поступления данных, и без проверки
+            // злоумышленник успевает начать запись в Flash до того, как
+            // основной обработчик что-то проверит.
             if (up.status == UPLOAD_FILE_START) {
+                if (!auth::authorized(g_server.hasHeader(TH_AUTH_HEADER)
+                                         ? g_server.header(TH_AUTH_HEADER).c_str()
+                                         : nullptr,
+                                     g_server.uri().c_str())) {
+                    logError(F("OTA: unauthorized upload attempt"));
+                    // Ничего не начинаем: Update.begin() не вызывается,
+                    // значит ни один байт не будет записан.
+                    return;
+                }
+
+                // [BUG-005] Проверка размера ДО стирания Flash.
+                //
+                // Раньше Update.begin() проверялся, но результат только
+                // логировался, а запись продолжалась. В сочетании с
+                // Update.end(true) (evenIfRemaining = true обходит штатную
+                // проверку свободного места) это позволяло записать в
+                // sketch-раздел обрывок файла и получить не загружающееся
+                // устройство — кирпич без возможности восстановления по
+                // сети.
+                if (up.totalSize < TH_OTA_MIN_SIZE || up.totalSize > TH_OTA_MAX_SIZE) {
+                    logPrint(tlog::LVL_ERROR,
+                             "OTA: rejected size %u bytes (expected %u..%u)",
+                             (unsigned)up.totalSize,
+                             (unsigned)TH_OTA_MIN_SIZE,
+                             (unsigned)TH_OTA_MAX_SIZE);
+                    return;
+                }
+
                 otaPrepare();
                 g_otaActive = true;
+
+                if (!Update.begin((size_t)up.totalSize)) {
+                    // [BUG-005] Раньше здесь был только logError без return.
+                    // Запись при неудачном begin() идёт «в никуда», а
+                    // Update.end(true) рапортует об успехе.
+                    logPrint(tlog::LVL_ERROR, "OTA: Update.begin failed: %s",
+                             Update.getErrorString().c_str());
+                    g_otaActive = false;
+                    return;
+                }
+
                 logPrint(tlog::LVL_WARN, "OTA: receiving %s (%u bytes)",
                          up.name.c_str(), (unsigned)up.totalSize);
-                if (!Update.begin((size_t)up.totalSize)) {
-                    logError(F("OTA: Update.begin failed"));
-                }
             } else if (up.status == UPLOAD_FILE_WRITE) {
-                Update.write(up.buf, up.currentSize);
+                // Запись только если begin() прошёл и клиент авторизован.
+                if (!g_otaActive) return;
+                if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+                    logPrint(tlog::LVL_ERROR, "OTA: write failed: %s",
+                             Update.getErrorString().c_str());
+                    Update.end();
+                    g_otaActive = false;
+                }
             } else if (up.status == UPLOAD_FILE_END) {
-                if (Update.end(true)) {
+                if (!g_otaActive) return;
+                // [BUG-005] evenIfRemaining = false: не даём завершить
+                // запись, если файл пришёл не полностью. Именно этот флаг
+                // раньше превращал обрыв загрузки в «успешную» прошивку.
+                if (Update.end(false)) {
                     logPrint(tlog::LVL_WARN, "OTA: %u bytes written",
                              (unsigned)Update.size());
                 } else {
-                    logError(F("OTA: Update.end failed"));
+                    logPrint(tlog::LVL_ERROR, "OTA: Update.end failed: %s",
+                             Update.getErrorString().c_str());
+                    g_otaActive = false;
                 }
             }
         },
@@ -1517,3 +1689,4 @@ uint16_t    wsClients()       { return g_ws.clientCount(); }
 
 } // namespace web
 } // namespace th
+

@@ -153,6 +153,20 @@ public:
     /** Единственная точка управления реле для остального кода. */
     void setRelay(bool on, uint32_t nowMs);
 
+    /**
+     * Привести реле в соответствие с аварийной блокировкой  [BUG-001]
+     *
+     * Вызывается каждый тик датчиков ДО любых других действий. Если стоит
+     * блокировка (watchdog или OTA) и реле ещё включено — выключает его
+     * через общий путь setRelay(false).
+     *
+     * Существует именно потому, что раньше внешний код писал в пин
+     * напрямую, не трогая поле relay_. Из-за этого возникал рассинхрон:
+     * прошивка считала реле включённым, а пин был LOW, и нагрев молча не
+     * работал до следующего перехода OFF->ON регулятора.
+     */
+    void applyLatch(uint32_t nowMs);
+
     // --- состояние ---
     uint8_t  mode()            const { return mode_; }
     bool     relayState()      const { return relay_; }
@@ -186,6 +200,11 @@ public:
     uint32_t lastRegulatorMs() const { return lastRelayTickMs_; }
     uint32_t sensorTickMs()    const { return lastSensorTickMs_; }
 
+    // [BUG-009] Сработала ли детекция зависшего датчика и сколько раз.
+    uint32_t stuckTrips()      const { return stuckTrips_; }
+    // [BUG-016] Достоверна ли текущая meassured_.
+    bool     measuredFresh()   const { return measuredFresh_; }
+
 private:
     void enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelper* reason);
     void onRelayChanged(uint32_t nowMs);
@@ -195,6 +214,9 @@ private:
     void handleRecovery(uint32_t nowMs);
     void loadRuntimeState();
 
+    /** Детекция зависшего датчика  [BUG-009]. */
+    void checkStuckSensor(uint32_t nowMs, bool measuredValid);
+
     GyverRelayPort regulator_;   // [ORIGINAL] GyverRelay regulator(REVERSE);
 
     uint8_t  mode_            = THERMOSTAT_MODE_BOOT;
@@ -202,6 +224,9 @@ private:
 
     float    meassured_       = 0.0f;     // [ORIGINAL] float meassured
     float    filteredAvg_     = 0.0f;
+    // [BUG-016] Было ли meassured_ получено на текущем тике. Пока флаг
+    // снят, управлять реле по этому значению нельзя: оно устарело.
+    bool     measuredFresh_   = false;
     uint32_t seconds_         = 0;        // [ORIGINAL] uint32_t seconds
     uint32_t lastHeating_     = 0;
     uint32_t lastCooling_     = 0;
@@ -226,6 +251,12 @@ private:
     uint8_t  recoverySamples_ = 0;
     float    recoveryFirst_   = 0.0f;
     bool     recoveryHasFirst_= false;
+
+    // --- детекция зависшего датчика [BUG-009] ---
+    bool     stuckActive_     = false;    // идёт проверка (реле включено)
+    uint32_t stuckSinceMs_    = 0;        // момент включения реле
+    float    stuckBaseC_      = 0.0f;     // температура в этот момент
+    uint32_t stuckTrips_      = 0;        // счётчик срабатываний
 };
 
 Thermostat& thermostat();

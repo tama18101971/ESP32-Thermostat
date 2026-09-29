@@ -226,6 +226,12 @@ void GraphHistory::begin() {
     baseHourIdx_   = 0;
 
     loadPersisted();
+
+    // [BUG-006] recountFromFlash() был написан, но не вызывался нигде:
+    // outCount_ рос только на один записанный агрегат в ОЗУ (через
+    // setLastHour()). Поэтому /api/graph/history показывал count = 1 вместо
+    // всех накопленных в Flash.
+    recountFromFlash();
 }
 
 void GraphHistory::accumulateHour(bool tempValid, float tempC, bool relay, uint32_t nowMs) {
@@ -268,17 +274,32 @@ bool GraphHistory::persistedGet(uint16_t idx, GraphHour& out) const {
     //
     // Страницы обходятся от самой свежей к самой старой, поэтому сначала
     // находим номер страницы, содержащей нужный hourIdx.
+    // [BUG-007] Раньше здесь сравнивались два разных системы координат.
+    //
+    // idx — ПОРЯДКОВЫЙ номер агрегата (0..outCount_-1), а пг.baseHourIdx —
+    // ЧАС от базового часа (накапливается как
+    // baseHourIdx_ + pageFill_). Сравнивать их между собой было нельзя.
+    // Это было замаскито отключённым BUG-006: при outCount_ == 0
+    // страницы не читались, поэтому ошибка была невидимой.
+    // Сейчас по исправлению: idx — порядковый номер, поэтому
+    // ищем какой-новый идекс, а сравнение идёт по hourIdx.
+    //
+    // Решение не основывается на обходе всех восьми
+    // страниц: инератор просто идёт от самой свежей
+    // страницы к времени начала, а затем сканирует все
+    // оставшиеся. Страницы идут в порядке вовремени.
+    uint16_t wanted = idx;
     for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
         GraphPage pg;
         memset(&pg, 0, sizeof(pg));
         if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
         if (pg.structureVersion != 1) continue;
         if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
-        // Внутри страницы hourIdx возрастает начиная с baseHourIdx.
-        if (idx >= pg.baseHourIdx && idx < pg.baseHourIdx + pg.count) {
-            out = pg.h[idx - pg.baseHourIdx];
+        if (wanted < pg.count) {
+            out = pg.h[wanted];
             return true;
         }
+        wanted = (uint16_t)(wanted - pg.count);
     }
     return false;
 }
@@ -332,7 +353,18 @@ bool GraphHistory::flushPage() {
 }
 
 void GraphHistory::loadPersisted() {
-    return; // NOWEB_DIAG: временно отключено
+    // [BUG-006] РАНЬШЕ ЗДЕСЬ БЫЛО `return;` (пометка
+    // «NOWEB_DIAG»). Из-за этого при каждой перезагрузке:
+    //   * outCount_ = 0  -> /api/graph/history всегда отдавал count:0,
+    //     сохранённая история была не видна;
+    //   * baseHourIdx_ = 0 -> новые страницы перезаписывали старые;
+    //   * writePage_ = 0 -> реально шла страница 0 из восьми.
+    // Четыре суток изшанной истории и заявляли ней определяет.
+    //
+    // Свежесть страницы определяется по baseHourIdx, а НЕ по
+    // порядку типов записей: страницы пишутся по кругу, и
+    // «последняя записанная» не обязана быть самой
+    // новой по часам.
     // Ищем самую свежую страницу. Свежесть определяется baseHourIdx, а не
     // порядком типов записей: страницы пишутся по кругу, и «последняя
     // записанная» не обязана быть самой новой по часам.

@@ -33,6 +33,7 @@
 #include "temperature/temperature.h"
 #include "thermostat/thermostat.h"
 #include "thermostat/api.h"
+#include "auth/auth.h"
 #include "web/web.h"
 
 // ---------------------------------------------------------------------------
@@ -55,13 +56,43 @@ static void heartbeat(uint32_t nowMs) {
     s_heartbeatMs = nowMs;
 
     const th::Thermostat& t = th::thermostat();
-    logPrint(tlog::LVL_INFO, "[HB] mode=%s relay=%s temp=%.2f filtered=%.2f cycle=%us heap=%u wifi=%s",
+    logPrint(tlog::LVL_INFO, "[HB] mode=%s relay=%s temp=%.2f filtered=%.2f fresh=%d cycle=%us heap=%u wifi=%s%s",
              th::thermostatModeName(t.mode()),
              t.relayState() ? "ON" : "OFF",
              (double)t.measured(), (double)t.filtered(),
+             (int)t.measuredFresh(),
              (unsigned)t.currentCycleSeconds(),
              (unsigned)ESP.getFreeHeap(),
-             th::web::wifiConnected() ? "up" : "down");
+             th::web::wifiConnected() ? "up" : "down",
+             th::safety::locked() ? " LOCKED" : "");
+}
+
+/**
+ * Печать токена аутентификации  [BUG-003]
+ *
+ * Секрет генерируется из chip ID и НЕ хранится в прошивке, поэтому
+ * единственный способ узнать его — этот лог. Пользователь подключает
+ * устройство к USB и читает токен один раз при первом запуске, после
+ * чего настраивает Web UI или интеграцию.
+ */
+static void printAuthToken() {
+    if (!TH_AUTH_REQUIRED) {
+        logWarn(F("Auth: DISABLED by TH_AUTH_REQUIRED=0 - REST API is OPEN"));
+        return;
+    }
+
+    char tok[TH_AUTH_TOKEN_LEN];
+    th::auth::token(tok, sizeof(tok));
+
+    Serial.println();
+    Serial.println(F("================================================="));
+    Serial.println(F("AUTH TOKEN (required for write operations)"));
+    Serial.print  (F("  "));
+    Serial.println(tok);
+    Serial.println(F("  Send as HTTP header:  X-Auth-Token: <token>"));
+    Serial.println(F("  GET requests stay open; PUT/POST need the token."));
+    Serial.println(F("================================================="));
+    Serial.println();
 }
 
 // ---------------------------------------------------------------------------
@@ -77,6 +108,12 @@ void setup() {
 
     // --- LEVEL 1: ядро ---
     th::storage().begin();
+
+    // [BUG-003] Токен аутентификации живёт в том же NVS, поэтому инициализация
+    // идёт сразу после хранилища. Если он не сгенерировался — все изменяющие
+    // запросы будут отклонены (fail-closed), а не пройдут без проверки.
+    th::auth::begin();
+
     th::settings().begin();
     th::cycleHistory().begin();
     th::graphHistory().begin();
@@ -90,6 +127,8 @@ void setup() {
     logPrint(tlog::LVL_INFO, "K: %.2f", (double)th::settings().k());
     logPrint(tlog::LVL_INFO, "Mode: %s", th::thermostatModeName(th::thermostat().mode()));
 
+    printAuthToken();
+
     // --- LEVEL 2: интерфейс (не блокирует, может не подняться) ---
     th::web::begin();
 
@@ -98,12 +137,34 @@ void setup() {
 
 // ---------------------------------------------------------------------------
 //  loop()
+//
+//  ПОРЯДОК ВЫЗОВОВ ЗАЧИМ ТАКОЙ  [BUG-010]
+//
+// safety::tick() стоит ДО web::loop() намеренно. Раньше он выполнялся
+// последним, и это полностью обесценивало watchdog: если петля
+// блокировалась (запись прошивки во Flash, стирание сектора, долгий
+// HTTP-запрос), tick() просто не вызывался — ровно в той ситуации,
+// ради которой он написан. Реле всё это время сохраняло последнее
+// состояние без всякого контроля.
+//
+// Теперь контроль живости стоит ПЕРЕД потенциально блокирующим кодом.
+// Простой порядок «проверить -> сделать» означает: если предыдущий проход
+// завис, авария обнаружится на первой же строке следующего.
+//
+// Thermostat::applyLatch() идёт следом и физически гасит реле, если
+// блокировка уже стоит: setRelay() внутри ядра тоже это делает, но на
+// тике регулятора, а он раз в 10 секунд. Для аварийного выключения это
+// слишком медленно.
 // ---------------------------------------------------------------------------
 void loop() {
     const uint32_t now = millis();
 
-    // 0) Отметка живости главного цикла.
+    // 0) Контроль живости ПЕРЕД всем, что может заблокировать петлю.
+    th::safety::tick();
     th::safety::feed();
+
+    // 0.1) Применить аварийную блокировку к реле немедленно [BUG-001].
+    th::thermostat().applyLatch(now);
 
     // 1) LEVEL 1 — ЯДРО. Всегда первым, всегда без блокировок.
     th::thermostat().update(now);
@@ -118,11 +179,11 @@ void loop() {
     // 3) Отложенные опасные операции (reboot / factory reset).
     th::api().service();
 
-    // 4) LEVEL 2 — интерфейс.
+    // 4) LEVEL 2 — интерфейс. Может блокировать, поэтому watchdog уже
+    //    отработал выше.
     th::web::loop();
 
-    // 5) Контроль живости и диагностика.
-    th::safety::tick();
+    // 5) Диагностика.
     heartbeat(now);
 
     yield();

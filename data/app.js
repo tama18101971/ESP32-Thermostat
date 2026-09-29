@@ -100,6 +100,113 @@ function toast(msg, level = 'info') {
   }
 }
 
+// ---------------------------------------------------------------- auth token
+//
+// [BUG-003] Устройство управляет отоплением, поэтому изменяющие запросы
+// (PUT /api/settings, POST /api/reboot, /api/factory-reset,
+// /api/update/confirm) требуют секрет в заголовке X-Auth-Token.
+//
+// Секрет НЕ выдаётся ни одним GET-маршрутом — иначе защита была бы
+// бессмысленной. Пользователь вводит его один раз, и он сохраняется в
+// localStorage этого браузера.
+//
+// Вводится вручную: значение напечатано в Serial-порту при первом
+// запуске и повторно при подъёме аварийной точки доступа. localStorage —
+// это удобство, а не средство защиты: секрет защищает не владельца
+// устройства, а от постороннего клиента в локальной сети.
+const TOKEN_KEY = 'th.auth.token';
+
+function getToken() {
+  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+}
+
+function setToken(v) {
+  try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); }
+  catch (e) { /* приватный режим: токен просто не запомнится */ }
+}
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const t = getToken();
+  if (t) h['X-Auth-Token'] = t;
+  return h;
+}
+
+/** Разбор ошибки авторизации: показать пользователю, что нужен токен. */
+async function authError(r, url) {
+  if (r.status !== 401) return null;
+  const v = prompt(
+    'Устройство требует токен доступа для изменений.\n\n' +
+    'Токен напечатан в Serial-порту при первом запуске\n' +
+    'и при подъёме точки доступа Wi-Fi.\n\n' +
+    'Вставьте токен (32 символа):');
+  if (v === null) return new Error(`${url} — HTTP 401, токен не введён`);
+  const t = (v || '').trim();
+  if (!t) return new Error(`${url} — HTTP 401, токен пуст`);
+  setToken(t);
+  return 'retry';   // вызывающий повторит запрос
+}
+
+/**
+ * Показать HTML-страницу в модальном окне (используется для /update).
+ *
+ * Форма внутри страницы прошивки — обычный multipart <form>, который
+ * браузер отправит сам и без заголовка X-Auth-Token. Поэтому перехватываем
+ * отправку и шлём файл через fetch с заголовком.
+ */
+function openHtmlModal(title, html) {
+  const back = document.createElement('div');
+  back.className = 'modal-back';
+  const box = document.createElement('div');
+  box.className = 'modal';
+
+  const h = document.createElement('h3');
+  h.textContent = title;
+  const body = document.createElement('div');
+  body.innerHTML = html;
+
+  // Отправка прошивки с токеном.
+  const form = body.querySelector('form');
+  if (form) {
+    const input = form.querySelector('input[type=file]');
+    const btn = form.querySelector('button[type=submit], button');
+    const status = document.createElement('div');
+    status.className = 'ota-status';
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!input || !input.files || !input.files[0]) {
+        status.textContent = 'Выберите файл прошивки (.bin)';
+        return;
+      }
+      const fd = new FormData();
+      fd.append('firmware', input.files[0]);
+      if (btn) btn.disabled = true;
+      status.textContent = 'Отправка… не закрывайте страницу';
+      try {
+        const r = await fetch('/api/update', { method: 'POST', headers: authHeaders(), body: fd });
+        const txt = await r.text();
+        status.innerHTML = r.ok
+          ? 'Прошивка принята, устройство перезагружается.'
+          : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
+      } catch (e) {
+        status.textContent = 'Ошибка сети: ' + e.message;
+        if (btn) btn.disabled = false;
+      }
+    });
+    form.appendChild(status);
+  }
+
+  const close = document.createElement('button');
+  close.className = 'btn';
+  close.textContent = 'Закрыть';
+  close.addEventListener('click', () => back.remove());
+
+  box.append(h, body, close);
+  back.appendChild(box);
+  back.addEventListener('click', (e) => { if (e.target === back) back.remove(); });
+  document.body.appendChild(back);
+}
+
 async function getJSON(url) {
   const r = await fetch(url, { cache: 'no-store' });
   if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
@@ -109,17 +216,31 @@ async function getJSON(url) {
 async function putJSON(url, body) {
   const r = await fetch(url, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
     cache: 'no-store',
   });
-  if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
+  if (!r.ok) {
+    const e = await authError(r, url);
+    if (e === 'retry') return putJSON(url, body);
+    if (e) throw e;
+    throw new Error(`${url} — HTTP ${r.status}`);
+  }
   return r.json();
 }
 
 async function post(url) {
-  const r = await fetch(url, { method: 'POST', cache: 'no-store' });
-  if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: authHeaders(),
+    cache: 'no-store',
+  });
+  if (!r.ok) {
+    const e = await authError(r, url);
+    if (e === 'retry') return post(url);
+    if (e) throw e;
+    throw new Error(`${url} — HTTP ${r.status}`);
+  }
   return r.json();
 }
 
@@ -908,6 +1029,33 @@ function init() {
   $('btnScan').addEventListener('click', scanWifi);
   $('btnWifiSave').addEventListener('click', saveWifi);
   $('btnShowPass').addEventListener('click', togglePassVisibility);
+
+  // [BUG-003] Ссылка «Обновить прошивку» ведёт на GET /update, который
+  // теперь тоже требует токена. Обычный переход <a href> не умеет слать
+  // заголовок, поэтому запрашиваем страницу через fetch и показываем
+  // в модальном окне: токен не попадает в URL и в историю браузера.
+  $('btnUpdate').addEventListener('click', async (ev) => {
+    ev.preventDefault();
+    if (!getToken()) {
+      const v = prompt(
+        'Для обновления прошивки нужен токен доступа.\n\n' +
+        'Токен напечатан в Serial-порту при первом запуске\n' +
+        'и при подъёме точки доступа Wi-Fi.\n\n' +
+        'Вставьте токен (32 символа):');
+      if (v === null) return;
+      const t = (v || '').trim();
+      if (!t) return;
+      setToken(t);
+    }
+    try {
+      const r = await fetch('/update', { headers: authHeaders(), cache: 'no-store' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      openHtmlModal('Обновление прошивки', await r.text());
+    } catch (e) {
+      toast('Ошибка: ' + e.message, 'error');
+    }
+  });
+
   loadWifiForm();
   connectWS();
 
