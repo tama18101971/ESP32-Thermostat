@@ -30,6 +30,14 @@ enum WsOpcode : uint8_t {
 };
 
 bool WebSocketServer::begin(uint16_t port) {
+    // [FIX] Повторный begin() без stop() терял listening-сокет предыдущего
+    // вызова: на ESP8266 server_.begin() создаёт новый сокет, старый
+    // остаётся висеть, и соединения распределялись между двумя
+    // экземплярами. В журнале это было видно как три строки
+    // «WebSocket: listening on port 81» подряд при одной загрузке.
+    // Остановка делает перезапуск идемпотентным.
+    server_.stop();
+
     if (port == WS_PORT) {
         server_.begin();          // порт уже задан конструктором
     } else {
@@ -74,14 +82,21 @@ void WebSocketServer::acceptNew() {
     clients_[slot].sock.setTimeout(200);
     clients_[slot].handshaked = false;
     clients_[slot].rxLen     = 0;
+    // [FIX] hsLen обязан обнуляться здесь. Раньше сбрасывались только
+    // handshaked и rxLen, а hsLen — нет, поэтому при повторном занятии
+    // слота новый клиент дописывал свои заголовки поверх заголовков
+    // предыдущего: hsComplete() находил чужой «\r\n\r\n», вычислялся
+    // accept по чужому ключу, и браузер отвергал рукопожатие. После
+    // первого же неудачного подключения ломались все последующие.
+    clients_[slot].hsLen     = 0;
     clients_[slot].lastMs    = millis();
     if (count_ < MAX_CLIENTS) count_++;
 }
 
-bool WebSocketServer::hsComplete(const uint8_t* buf, uint8_t len) {
+bool WebSocketServer::hsComplete(const uint8_t* buf, uint16_t len) {
     // Ищем терминатор заголовков в буфере произвольного размера.
     if (len < 4) return false;
-    for (uint8_t i = 0; i + 3 < len; i++) {
+    for (uint16_t i = 0; i + 3 < len; i++) {
         if (buf[i] == '\r' && buf[i + 1] == '\n' &&
             buf[i + 2] == '\r' && buf[i + 3] == '\n') return true;
     }
@@ -117,7 +132,7 @@ bool WebSocketServer::handshake(uint8_t i) {
     const int kHeaderLen = (int)(sizeof(kKeyHeader) - 1);
 
     int kp = -1;
-    for (uint8_t p = 0; p + kHeaderLen < c.hsLen; p++) {
+    for (uint16_t p = 0; p + (uint16_t)kHeaderLen < c.hsLen; p++) {
         bool match = true;
         for (int q = 0; q < kHeaderLen; q++) {
             // Регистронезависимое сравнение: браузеры присылают

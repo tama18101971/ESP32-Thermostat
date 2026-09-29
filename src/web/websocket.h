@@ -56,15 +56,32 @@ private:
         WiFiClient sock;
         bool       handshaked = false;
         uint32_t   lastMs     = 0;
-        uint8_t    rxLen      = 0;
-        uint8_t    rx[128];
+
+        // uint16_t, а не uint8_t: длина буфера 512 не представима в
+        // одном байте. При uint8_t счётчик физически не мог достигнуть
+        // размера буфера, и проверка «заголовки не поместились» становилась
+        // недостижимой — компилятор это показывал как
+        // «comparison is always true/false».
+        uint16_t   rxLen      = 0;
+
+        // Размер буфера задан реальным браузерным запросом, а не «на глаз».
+        // Chrome и Safari шлют User-Agent, Accept, Accept-Language,
+        // Accept-Encoding и Sec-WebSocket-* — вместе это 250..500 байт.
+        // При 128 байтах заголовки не помещались: handshake() доходил до
+        // «буфер полон» и возвращал false, пока клиент не отваливался по
+        // таймауту. Браузер видел разрыв соединения ДО ответа 101 и
+        // сообщал ERR_CONNECTION_RESET, повторяя попытку бесконечно.
+        //
+        // Тот же буфер используется для входящих кадров (ping/close), но
+        // они малы, а переполнение там обрабатывается сбросом rxLen.
+        uint8_t    rx[512];
 
         // [BUG-014] Накопление заголовков рукопожатия между проходами
         // loop(). Раньше handshake() крутил delay(1) до 300 мс прямо в
         // петле; теперь функция возвращает управление сразу и продолжает
         // на следующем проходе. Счётчик хранится здесь, а не отдельно,
         // чтобы состояние клиента оставалось в одном месте.
-        uint8_t    hsLen      = 0;
+        uint16_t   hsLen      = 0;
     };
 
     void acceptNew();
@@ -72,7 +89,7 @@ private:
     /** Возвращает true, когда рукопожатие завершено (в этом же вызове). */
     bool handshake(uint8_t i);
     /** true, если в буфере накопился конец заголовков «\r\n\r\n». */
-    static bool hsComplete(const uint8_t* buf, uint8_t len);
+    static bool hsComplete(const uint8_t* buf, uint16_t len);
     bool sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payload, size_t len);
     void drop(uint8_t i);
 
