@@ -224,9 +224,30 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     checkStuckSensor(nowMs, measuredValid);
 
     // --- график: 5 минут, кольцо в ОЗУ (24 ч) ---
-    if (graphHistory().isDue(nowMs)) {
+    //
+    // [BUG-032] Два артефакта на старте, из-за которых график выглядел
+    // сломанным, а шкала уезжала на сотни градусов:
+    //
+    // 1. DS18B20 при включении отдаёт 85 °C до первого преобразования. Точка
+    //    бралась без проверки и попадала в кольцо.
+    // 2. Пока фильтры не сошлись (skip_filters), filteredAvg_ ещё равен
+    //    0.00, и это значение рисовалось как настоящая температура: на
+    //    оси появлялся ноль, и нормальные показания не было видно.
+    //
+    // Первое лечится проверкой measuredValid. Второе — маркером «нет
+    // данных» (-127.00), который интерфейс уже умеет пропускать: кривая
+    // фильтра на время разгона просто не рисуется, а сырая и уставка
+    // остаются видны.
+    //
+    // Признак «фильтр ещё ничего не значимого не посчитал» — это
+    // skipFilters(), а не результат averageSensors(): цепочка успевает
+    // вернуть 0.00, и haveFilters при этом истинно. Ориентироваться надо
+    // на skipFilters — он прямо означает «пока сырые значения».
+    if (graphHistory().isDue(nowMs) && measuredValid) {
+        const float filtForGraph = sensors().skipFilters() ? TH_DS18B20_DISCONNECTED_C
+                                                          : filteredAvg_;
         graphHistory().sample(nowMs / 1000UL,
-                              meassured_, filteredAvg_, settings().setpoint(),
+                              meassured_, filtForGraph, settings().setpoint(),
                               relay_, mode_);
     }
 

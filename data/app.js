@@ -764,13 +764,22 @@ function drawChart() {
   const Y = (v) => padT + ih - ((v - tmin) / (tmax - tmin)) * ih;
 
   // --- сетка и подписи оси Y ---
+  // Точки приходят в СОТЫХ градуса (raw*100), и вся шкала выше считается
+  // в тех же единицах — так дешевле по трафику. Но подпись обязана делить на
+  // 100: без этого ось печатала «2575.0» вместо «25.8», и график выглядел
+  // сломанным, хотя построение линии было верным.
   g.strokeStyle = C('--line'); g.lineWidth = 1;
   g.fillStyle = C('--fg-dim'); g.font = '10px system-ui'; g.textAlign = 'right'; g.textBaseline = 'middle';
+  // Разрядность подписи — по шагу сетки. На узком диапазоне (например
+  // 25.0…25.3 °C) шаг меньше 0.1, и одна десятая давала повторы вида
+  // «25.1, 25.1, 25.1». Считаем от фактического шага, а не на глаз.
+  const stepC = ((tmax - tmin) / 4) / 100;
+  const dec = stepC >= 0.1 ? 1 : 2;
   for (let i = 0; i <= 4; i++) {
     const v = tmin + (tmax - tmin) * i / 4;
     const y = Y(v);
     g.beginPath(); g.moveTo(padL, y); g.lineTo(w - padR, y); g.stroke();
-    g.fillText(v.toFixed(1), padL - 5, y);
+    g.fillText((v / 100).toFixed(dec), padL - 5, y);
   }
   g.textAlign = 'center'; g.textBaseline = 'top';
   // В суточном режиме ось X — это часы от начала истории, поэтому
