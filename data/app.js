@@ -1081,6 +1081,15 @@ function applyLive(d) {
     autoMode: d.am,
     currentCycleSeconds: d.cs,
     currentCycle: fmtDur(d.cs),
+    // [BUG-036] Длительности последних циклов приходят живьём. Раньше они
+    // тянулись из кэшированного снимка /api/status, который при живом
+    // WebSocket не обновляется, — блок «Циклы» перерисовывался каждую
+    // секунду одним и тем же устаревшим числом и менялся только после
+    // перезагрузки страницы.
+    lastHeating: fmtDur(d.lhv),
+    lastHeatingSeconds: d.lhv,
+    lastCooling: fmtDur(d.lcv),
+    lastCoolingSeconds: d.lcv,
     recoverySamples: d.rs,
     recoveryInProgress: !!d.rc,
     backup: {

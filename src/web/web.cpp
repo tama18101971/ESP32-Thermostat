@@ -720,6 +720,14 @@ static void buildWsMessage(char* buf, size_t cap) {
     j.add(",\"pd\":%u",  (unsigned)s.phaseDurationSeconds);
     j.add(",\"pe\":%u",  (unsigned)s.phaseElapsedSeconds);
     j.add(",\"pr\":%u",  (unsigned)s.phaseRemainingSeconds);
+    // [BUG-036] Длительности последнего нагрева и охлаждения. Раньше их в
+    // живом сообщении не было, и карточка «Циклы» показывала значения из
+    // кэшированного снимка /api/status. При живом WebSocket refreshAll()
+    // не вызывается, то есть снимок не обновлялся: блок перерисовывался
+    // каждую секунду ОДНИМ И ТЕМ ЖЕ устаревшим числом. Наблюдалось так:
+    // «последний нагрев» показывал 0, а после перезагрузки страницы — 50.
+    j.add(",\"lhv\":%u", (unsigned)s.lastHeatingSeconds);
+    j.add(",\"lcv\":%u", (unsigned)s.lastCoolingSeconds);
     j.add("}");
 }
 
