@@ -1159,6 +1159,30 @@ function stopPolling() {
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
 }
 
+// [BUG-038] Раз в 30 секунд обновляем ПОЛНЫЙ снимок статуса даже при живом
+// WebSocket. Раньше он обновлялся только на загрузке страницы, а при живом
+// сокете refreshAll() не вызывается вовсе. Из-за этого поля, которых нет в
+// живом сообщении, молча тянулись из кэша и застывали, хотя блоки
+// перерисовывались каждый кадр: уже найдено так у «Циклов» [BUG-036] и
+// «Датчиков» [BUG-037], а по тому же пути идут relayForcedOff, счётчики
+// NVS, freeHeap, RSSI и состояние сети.
+//
+// Один запрос раз в 30 с вместо остановки обновлений вовсе: при живом
+// WebSocket он несёт ровно те поля, которых в кадре нет.
+async function refreshStatus() {
+  try {
+    const s = await getJSON('/api/status');
+    httpAlive = true;
+    state.last = s;          // чтобы applyLive() мержил от свежего снимка
+    renderStatus(s);
+    drawChart();             // живая точка графика считается от uptime
+    applyLink();
+  } catch (e) {
+    httpAlive = false;
+    applyLink();
+  }
+}
+
 async function refreshAll() {
   try {
     const [s, g] = await Promise.all([getJSON('/api/status'), getJSON('/api/graph')]);
@@ -1441,7 +1465,9 @@ function init() {
   }
 
   // Периодическое обновление редких блоков
-  setInterval(() => { loadHistory(); loadGraph(); }, 30000);
+  // [BUG-038] refreshStatus() добавлен сюда же, а не отдельным таймером:
+  // один такт в 30 с вместо трёх, и он совпадает с обновлением истории.
+  setInterval(() => { loadHistory(); loadGraph(); refreshStatus(); }, 30000);
 
   // Не даём странице «засыпать» на мобильных
   document.addEventListener('visibilitychange', () => {
