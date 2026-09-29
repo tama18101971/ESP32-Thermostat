@@ -878,6 +878,10 @@ static void handleStatus() {
     j.add(",\"k\":");               j.addF(s.k, 2);
     j.add(",\"relay\":");           j.raw(s.relay ? "true" : "false");
     j.add(",\"relayForcedOff\":");  j.raw(s.forcedOff ? "true" : "false");
+    // [BUG-016] Без этого поля интерфейс не видел причину выключенного
+    // реле при открытой странице обновления: safety::locked() включает и
+    // блокировку OTA, но наружу отдавался только forcedOff (watchdog).
+    j.add(",\"otaLocked\":");       j.raw(safety::otaLocked() ? "true" : "false");
     j.add(",\"autoMode\":");        j.raw(s.autoMode ? "true" : "false");
     j.add(",\"sensor0\":");         j.raw(s.sensor0Valid ? "true" : "false");
     j.add(",\"sensor1\":");         j.raw(s.sensor1Valid ? "true" : "false");
@@ -1331,10 +1335,12 @@ static void handleUpdatePage() {
               ".ota a{color:#1f5fbf}}"
               "</style><body><div class=ota><h1>Обновление прошивки</h1>");
 
-    page += F("<div class='box warn'><b>Внимание.</b> Во время прошивки отопление "
-              "<b>будет выключено</b>: реле отключается принудительно, чтобы "
-              "устройство не осталось с включённым нагретелем без контроля. "
-              "После установки прошивки включите реле вручную.</div>");
+    page += F("<div class='box warn'><b>Внимание.</b> Пока открыто это окно, "
+              "реле отключено принудительно, чтобы устройство не осталось "
+              "с включённым нагревателем без контроля. Закрытие окна "
+              "возвращает отопление в обычный режим. При успешной "
+              "установке прошивки устройство перезагрузится и управление "
+              "возобновится само.</div>");
     page += F("<div class='box'>Текущая прошивка: <b>");
     page += TH_FIRMWARE_VERSION;
     page += F("</b>, устройство: ");
@@ -1345,8 +1351,12 @@ static void handleUpdatePage() {
               "<b>Файл прошивки</b> (.bin из .pio/build/esp8266/firmware.bin)"
               "<input type='file' name='firmware' accept='.bin,.bin.gz' required>"
               "<button type='submit'>Установить и перезагрузить</button></form></div>");
-    page += F("<div class='box'><a href='/'>Вернуться к термостату</a></div>"
-              "</div></body></html>");
+    // [BUG-016] Ссылка «Вернуться к термостату» удалена. В модальном окне
+    // она делала обычную навигацию, то есть перезагружала всю страницу
+    // ради того же, что уже делает кнопка «Закрыть», и не снимала
+    // блокировку реле — то есть выглядела безопасным выходом, оставляя
+    // отопление выключенным. Закрыть окно теперь снимает блокировку.
+    page += F("</div></body></html>");
 
     g_server.send(200, "text/html; charset=utf-8", page);
 }
@@ -1374,8 +1384,9 @@ static void handleUpdatePost() {
         g_server.send(200, "text/html; charset=utf-8", "");
         g_server.sendContent(F("<meta http-equiv=refresh content=8;url=/>"
                                "<h3>Прошивка установлена. Перезагрузка...</h3>"
-                               "<p>Отопление останется выключенным: "
-                               "включите его в интерфейсе.</p>"));
+                               "<p>Устройство перезагружается. Блокировка реле "
+                               "снимется при старте, отопление вернётся в "
+                               "обычный режим.</p>"));
         g_server.sendContent_P("", 0);
         // Отключаем клиент и перезагружаемся. delay(100) — единственное
         // исключение из правила «без delay»: без него ответ не успевает
@@ -1385,12 +1396,24 @@ static void handleUpdatePost() {
         ESP.restart();
     }
 
+    // [BUG-016] При отказе устройство НЕ перезагружается, значит блокировка
+    // OTA оставалась бы до перезагрузки питания, а снять её из интерфейса
+    // было нечем: страница обновления так и не открылась повторно. Раньше
+    // это был прямой путь к «отопление выключено навсегда».
+    // При успехе снимать не нужно — ESP.restart() обнуляет флаг в
+    // safety::begin().
+    g_otaRelayOff = false;
+    g_otaActive   = false;
+    safety::otaLock(false);
+    logWarn(F("OTA: relay lock released after failed update"));
+
     logError(F("OTA: update failed"));
     const String err = Update.getErrorString();
     g_server.send(200, "text/html; charset=utf-8",
                   String(F("<h3>Ошибка обновления</h3><p>"))
                   + (err.length() ? err : F("загрузка отклонена или прервана"))
-                  + F("</p><p><a href='/update'>Повторить</a></p>"));
+                  + F("</p><p>Управление отоплением возвращено в обычный режим."
+                      " Прошивка не изменилась.</p>"));
 }
 
 // POST /api/update/confirm — снять блокировку реле после прошивки.

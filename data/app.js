@@ -341,6 +341,35 @@ function openHtmlModal(title, html) {
   const body = document.createElement('div');
   body.innerHTML = html;
 
+  // [BUG-016] Идёт ли сейчас запись прошивки. Пока идёт, блокировку реле
+  // снимать нельзя: loop() на устройстве занят стиранием и записью Flash,
+  // и снятие блокировки вернуло бы управление нагревателем именно в тот
+  // момент, ради которого она и ставится (BUG-002). Поэтому на время
+  // записи «Закрыть» и клик по фону отключаются.
+  let uploading = false;
+
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'btn';
+  closeBtn.textContent = 'Закрыть';
+
+  // Закрытие окна возвращает отопление в обычный режим. Раньше
+  // блокировку снимал только POST /api/update/confirm, кнопки для которого
+  // в интерфейсе не было: открыл страницу обновления, передумал, закрыл —
+  // и нагрев оставался выключенным до перезагрузки питания.
+  const closeModal = async () => {
+    if (uploading) return;                 // нельзя рвать запись Flash
+    back.remove();
+    try {
+      await fetch('/api/update/confirm', {
+        method: 'POST',
+        headers: authHeaders(),
+        cache: 'no-store',
+      });
+    } catch (e) { /* устройство недоступно — блокировку снимет перезагрузка */ }
+  };
+
+  closeBtn.addEventListener('click', closeModal);
+
   // Отправка прошивки с токеном.
   const form = body.querySelector('form');
   if (form) {
@@ -356,7 +385,9 @@ function openHtmlModal(title, html) {
       }
       const fd = new FormData();
       fd.append('firmware', input.files[0]);
+      uploading = true;
       if (btn) btn.disabled = true;
+      closeBtn.disabled = true;
       status.textContent = 'Отправка… не закрывайте страницу';
       try {
         const r = await fetch('/api/update', { method: 'POST', headers: authHeaders(), body: fd });
@@ -364,23 +395,26 @@ function openHtmlModal(title, html) {
         status.innerHTML = r.ok
           ? 'Прошивка принята, устройство перезагружается.'
           : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
+        // При отказе устройство блокировку снимает само, при успехе
+        // перезагружается. Возвращаем возможность закрыть окно.
+        uploading = false;
+        closeBtn.disabled = false;
+        if (btn) btn.disabled = false;
       } catch (e) {
         status.textContent = 'Ошибка сети: ' + e.message;
+        uploading = false;
+        closeBtn.disabled = false;
         if (btn) btn.disabled = false;
       }
     });
     form.appendChild(status);
   }
 
-  const close = document.createElement('button');
-  close.className = 'btn';
-  close.textContent = 'Закрыть';
-  close.addEventListener('click', () => back.remove());
-
   if (title) box.appendChild(Object.assign(document.createElement('h3'), { textContent: title }));
-  box.append(body, close);
+  box.append(body, closeBtn);
   back.appendChild(box);
-  back.addEventListener('click', (e) => { if (e.target === back) back.remove(); });
+  // Клик по фону закрывает окно, но во время записи — нет.
+  back.addEventListener('click', (e) => { if (e.target === back) closeModal(); });
   document.body.appendChild(back);
 }
 
