@@ -1910,9 +1910,18 @@ bool begin() {
         handleUpdatePost);
     g_server.on("/api/update/confirm", HTTP_POST, handleUpdateConfirm);
 
-    logPrint(tlog::LVL_INFO, "API routes registered: ping, status, settings(GET/PUT/POST), "
-             "sensors, history, graph, graph/history, export, wifi, wifi/scan(GET/POST), "
-             "reboot, factory-reset, update(OTA)");
+    // Перечень маршрутов — это диагностика при разборе лога, поэтому он
+    // должен совпадать с реально зарегистрированными: забытый здесь маршрут
+    // выглядит так, будто его нет вовсе.
+    //
+    // ВАЖНО: tlog::printf собирает строку в буфере 192 байта и обрезает по
+    // vsnprintf. Более длинный список молча упирался в «update(PO» — то
+    // есть диагностика врёт, а ошибки не видно. Отсюда короткая запись без
+    // методов у второстепенных маршрутов.
+    logPrint(tlog::LVL_INFO,
+             "API routes: ping, status, settings(GET/PUT/POST), sensors, history, "
+             "graph, graph/history, export, wifi, wifi/scan, reboot, "
+             "ap/enable, factory-reset, update, update/confirm");
 
     g_server.onNotFound([]() {
         // Очень полезно для диагностики: сразу видно, КАКОЙ именно запрос
