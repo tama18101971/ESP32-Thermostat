@@ -953,6 +953,10 @@ static void handleStatus() {
     j.kvS("ip", api().networkIp());
     j.kvS("mac", api().networkMac());
     j.kvS("ssid", g_ssid);
+    // [BUG-004] Имя mDNS нужно и здесь: карточка «Система» в интерфейсе
+    // заполняется из блока wifi ответа /api/status, а не из /api/wifi. Без
+    // этого поля UI рисовал «http://undefined.local».
+    j.kvS("mdns", g_host);
     j.kvB("apActive", g_apActive);
     j.kvS("apSsid", g_apSsid);
     j.kvS("apIp", "192.168.4.1");

@@ -569,7 +569,14 @@ function renderStatus(s) {
     : 'NVS недоступна';
 
   $('wifiState').textContent = wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено';
-  $('wifiNet').textContent = wf.connected ? `${wf.ip || '—'} · http://${wf.mdns}.local` : '—';
+  // Имя mDNS берём из того же ответа, но подстраховываемся: при отсутствии
+  // значения показываем просто адрес. Раньше здесь печаталось
+  // «http://undefined.local», потому что имя бралось из /api/wifi, а поле
+  // заполнялось из блока wifi ответа /api/status, где mdns не отдавался.
+  const mdns = wf.mdns || '';
+  $('wifiNet').textContent = wf.connected
+    ? `${wf.ip || '—'}${mdns ? ` · http://${mdns}.local` : ''}`
+    : '—';
 
   // Резервная точка доступа: аварийный вход, если роутер недоступен.
   const apRow = $('apRow');
