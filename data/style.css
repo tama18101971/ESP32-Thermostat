@@ -317,6 +317,15 @@ input[type=number]:focus, input[type=range]:focus-visible {
   flex: 1 1 150px; padding: 11px 14px; font: inherit; font-size: 14px; font-weight: 600;
   border-radius: 10px; cursor: pointer;
   background: var(--bg-inner); color: var(--fg); border: 1px solid var(--line);
+  /* Отступ снизу обнуляется ЯВНО, и это не косметика. Класс .warn — это
+     плашка-выноска (фон, рамка, padding, margin-bottom: 12px), и он же
+     служит цветовым вариантом кнопки. У .btn.warn специфичность выше, чем у
+     .warn, поэтому цвет и рамку он перебивает, а margin-bottom — нет: тот
+     остаётся от выноски. Итог был виден на стенде — «Перезагрузить ESP» и
+     «Заводские настройки» в Danger zone оказывались высотой 44 и 56 px.
+     Правило стоит после .warn, поэтому равная специфичность решает исход
+     в пользу кнопки. */
+  margin-bottom: 0;
 }
 .btn:active { transform: translateY(1px); }
 .btn.warn { border-color: var(--warn); color: var(--warn); }
