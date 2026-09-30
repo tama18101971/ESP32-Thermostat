@@ -124,24 +124,18 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs) {
 // же код, что работает в прошивке. Там же разбор [AUD-07]: без фильтра по
 // медиане один цикл длиной в сутки раздувал оценку в 25 часов, и
 // автоматика два часа подряд держала реле включённым вслепую. Здесь
-// остаются только вызов и журнал — сам отбрасываемый цикл пользователю
-// по-прежнему виден в истории и в интерфейсе.
+// остаётся чистый вызов: сам отбрасываемый цикл пользователю по-прежнему
+// виден в истории и в интерфейсе.
+//
+// Журнала здесь намеренно НЕТ. Первая версия писала «N s ignored as outlier»
+// на каждом вызове, а estimate() дёргается из снимка состояния, то есть
+// десятки раз в секунду: журнал забивался четырьмя строками вместо
+// полезных сообщений, и разбор на стенде стал невозможен. Решение
+// принимается из одних и тех же данных, значит повторять его вывод бессмысленно;
+// предупреждение о выбросе идёт один раз в addHeating()/addCooling(), где
+// цикл реально появляется.
 uint32_t CycleHistory::estimate(const uint32_t* arr, uint8_t count) {
-    const uint32_t est = cyc::cycleEstimate(arr, count);
-    if (est == 0) return 0;
-
-    // Отбрасывание выброса обязано быть видно в журнале: иначе оценка
-    // молча расходится с тем, что показывает интерфейс.
-    const uint32_t median = cyc::cycleMedian(arr, count);
-    for (uint8_t i = 0; i < count && i < CYCLE_HISTORY_SIZE; i++) {
-        if (cyc::cycleIsOutlier(arr[i], median)) {
-            logPrint(tlog::LVL_WARN,
-                     "Cycle estimate: %u s ignored as outlier (median %u s, limit %u s)",
-                     (unsigned)arr[i], (unsigned)median,
-                     (unsigned)(median * TH_ESTIMATE_MEDIAN_FACTOR));
-        }
-    }
-    return est;
+    return cyc::cycleEstimate(arr, count);
 }
 
 uint32_t CycleHistory::estimatedHeating() const { return estimate(heating_, heatingCount_); }
