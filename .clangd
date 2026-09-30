@@ -1,0 +1,46 @@
+# Shared clangd configuration. Check this in, keep it machine-independent.
+#
+# This file is read by clangd itself and by Serena's C++ backend (Serena's
+# `cpp` language server IS clangd), so a correct setup here fixes IntelliSense
+# and Serena's symbol tools at the same time.
+#
+# Do NOT put absolute paths, PlatformIO package locations or toolchain paths
+# here: every developer has a different home directory and OS. Anything
+# machine-specific belongs in the clangd *user* config, which is never
+# versioned:
+#   Windows: %LocalAppData%\clangd\config.yaml
+#   macOS:   ~/Library/Preferences/clangd/config.yaml
+#   Linux:   $XDG_CONFIG_HOME/clangd/config.yaml
+#
+# The compilation database this builds on comes from `pio run -t compiledb`
+# (compile_commands.json, git-ignored). Without it clangd does not even see
+# `-Iinclude`, and everything from config.h is reported as undeclared.
+
+CompileFlags:
+  # The firmware is built by xtensa-lx106-elf-g++. Naming the driver here keeps
+  # clangd in GCC argument-parsing mode; clang has no Xtensa target, so the
+  # parsing target itself still falls back to the host triple, which is
+  # harmless for navigation as long as the toolchain headers are on the include
+  # path (see the user config).
+  Compiler: xtensa-lx106-elf-g++
+  Remove:
+    # GCC-only flags that the clang driver does not understand. They are
+    # rejected while the command is parsed, and the noise buries the real
+    # diagnostics.
+    - -mlongcalls
+    - -mtext-section-literals
+    - -free
+    - -fipa-pta
+
+Diagnostics:
+  # The firmware includes headers whose symbols are guarded by build flags, so
+  # clangd's include-optimizer suggestions are noise here.
+  UnusedIncludes: None
+  MissingIncludes: None
+
+Index:
+  # Index lives in <workspace>/.cache/clangd (git-ignored). The background index
+  # is what makes find-all-references work across translation units: without it
+  # a header included by several .cpp files is analysed in isolation and its
+  # references come back empty.
+  Background: Build

@@ -78,6 +78,8 @@
  * Переполнение millis(): все сравнения времени — беззнаковые разности.
  */
 
+#include <stdint.h>
+
 namespace th {
 namespace stk {
 

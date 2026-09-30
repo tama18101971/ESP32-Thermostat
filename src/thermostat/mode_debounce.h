@@ -33,6 +33,8 @@
  * поэтому переход через 2^32 корректен автоматически.
  */
 
+#include <stdint.h>
+
 namespace th {
 namespace mdb {
 

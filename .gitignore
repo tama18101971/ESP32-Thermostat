@@ -1,3 +1,11 @@
+# PlatformIO compilation database for clangd (pio run -t compiledb).
+# Contains absolute paths of the machine that generated it (home directory,
+# PlatformIO packages dir), so it must never be committed.
+compile_commands.json
+
+# clangd background index and logs (default index dir: <workspace>/.cache).
+.cache
+
 # PlatformIO
 .pio/
 .pioenvs/
