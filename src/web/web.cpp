@@ -204,6 +204,40 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+//  [A-M7] Потоковая запись одной порции chunked-ответа с контролем РЕАЛЬНОГО
+//  прогресса.
+//
+//  Возвращает false, если сокет не принял порцию целиком за таймаут записи
+//  клиента (WiFiClient, 5 с по умолчанию — см. ClientContext._timeout_ms):
+//  это значит, что клиент за всё это время не забрал НИЧЕГО, соединение
+//  мертво, и ответ надо обрывать, чтобы петля не встала надолго.
+//
+//  Чем это лучше первой редакции A-M7 («availableForWrite() == 0 дольше
+//  TH_HTTP_STALL_MS»): окно отправки (778..1072 байта против порции 1400)
+//  пустеет СРАЗУ ПОСЛЕ каждой успешной блокирующей записи — это норма для
+//  медленного, но живого клиента (телефон на 2.4 ГГц в power-save), и такой
+//  клиент получал обрезанный ответ посреди потока: UI загружался «раза с
+//  двадцатого». Медленный клиент порцию дописывает (write возвращает len),
+//  мёртвый — нет, поэтому теперь различаем их по факту записи, а не по
+//  косвенному признаку «окно пустое в момент проверки».
+//
+//  Формирование кадра повторяет ESP8266WebServer::sendContent() для
+//  chunked-режима («%zx\r\n» + данные + «\r\n») — сделано вручную только
+//  ради кода возврата write(), который sendContent() отбрасывает.
+//  Финальный пустой кадр по-прежнему отправляется через sendContent_P("",0):
+//  именно он сбрасывает внутренний флаг _chunked сервера.
+// ---------------------------------------------------------------------------
+static bool writeChunked(const char* data, size_t len) {
+    WiFiClient& cl = g_server.client();
+    if (!cl.connected()) return false;
+    if (cl.printf("%zx\r\n", len) <= 0) return false;
+    // WiFiClient::write() сам крутится до полной записи или таймаута;
+    // неполный результат = клиент перестал забирать данные.
+    if (cl.write(reinterpret_cast<const uint8_t*>(data), len) != len) return false;
+    return cl.write("\r\n", 2) == 2;
+}
+
+// ---------------------------------------------------------------------------
 //  Потоковая отправка больших JSON-массивов  [BUG-015]
 // ---------------------------------------------------------------------------
 //
@@ -233,7 +267,6 @@ public:
         len_ = 0;
         ovf_ = false;
         stalled_ = false;
-        stallMs_ = 0;
     }
 
     /** Добавить один элемент. Форматная строка рассчитана на одну порцию. */
@@ -259,22 +292,17 @@ public:
 
     void flush() {
         if (!len_) return;
-        // [A-M7] Клиент, который перестал забирать данные, держит запись в
-        // сокете до таймаута клиента на каждой порции. Порог — «не забирает
-        // НИЧЕГО»: см. подробный комментарий в serveFile(), где та же ошибка
-        // с окном 778 байт против порции 1400 байт обрывала весь UI.
-        if (g_server.client().availableForWrite() <= 0) {
-            if (stallMs_ == 0) stallMs_ = millis();
-            if ((uint32_t)(millis() - stallMs_) >= TH_HTTP_STALL_MS) {
-                logWarn(F("HTTP: client stalled, response aborted"));
-                stalled_ = true;
-                len_ = 0;
-                return;
-            }
-        } else {
-            stallMs_ = 0;
+        // [A-M7] Критерий обрыва — факт записи, а не пустое окно: см.
+        // подробный комментарий у writeChunked(). Медленный клиент (телефон
+        // на 2.4 ГГц в power-save) порцию допишет и поток продолжится;
+        // обрывается только клиент, который за таймаут записи не забрал
+        // ничего.
+        if (!writeChunked(buf_, len_)) {
+            logWarn(F("HTTP: client not draining (write timeout), response aborted"));
+            stalled_ = true;
+            len_ = 0;
+            return;
         }
-        g_server.sendContent_P(buf_, len_);
         len_ = 0;
     }
 
@@ -300,7 +328,6 @@ private:
     size_t len_ = 0;
     bool   ovf_ = false;
     bool   stalled_ = false;
-    uint32_t stallMs_ = 0;   // [A-M7] с какого момента окно пустое
 };
 
 char ChunkedJson::buf_[512] = {0};
@@ -1918,7 +1945,6 @@ static void handleExport() {
     // выполняются последовательно, поэтому общий буфер безопасен.
     static char buf[600];
     bool stalled = false;
-    uint32_t stallMs = 0;
     auto emit = [&](const char* fmt, ...) {
         if (stalled) return;
         va_list ap;
@@ -1926,21 +1952,14 @@ static void handleExport() {
         int n = vsnprintf(buf, sizeof(buf), fmt, ap);
         va_end(ap);
         if (n <= 0 || (size_t)n >= sizeof(buf)) return;
-        // [A-M7] То же правило, что в serveFile(): обрываем выгрузку, когда
-        // клиент перестал забирать что бы то ни было, а не когда порция
-        // не помещается в окно.
-        if (g_server.client().availableForWrite() <= 0) {
-            if (stallMs == 0) stallMs = millis();
-            if ((uint32_t)(millis() - stallMs) >= TH_HTTP_STALL_MS) {
-                logWarn(F("HTTP: export stalled, response aborted"));
-                stalled = true;
-                g_server.client().stop();
-                return;
-            }
-        } else {
-            stallMs = 0;
+        // [A-M7] Обрыв по факту записи, а не по пустому окну — см.
+        // подробный комментарий у writeChunked().
+        if (!writeChunked(buf, (size_t)n)) {
+            logWarn(F("HTTP: export client not draining (write timeout), response aborted"));
+            stalled = true;
+            g_server.client().stop();
+            return;
         }
-        g_server.sendContent_P(buf, (size_t)n);
     };
 
     emit("{\"firmware\":\"%s\",\"device\":\"%s\",\"uptimeSeconds\":%u,",
@@ -2086,53 +2105,88 @@ static void handleFactoryReset() {
 static uint8_t g_serveBuf[1400];
 
 static void serveFile(const char* path, const char* contentType) {
-    File f = LittleFS.open(path, "r");
+    // --- gzip-вариант файла ---
+    //
+    // Pre-build скрипт scripts/gzip_data.py кладёт рядом с каждым файлом UI
+    // его сжатую копию (app.js.gz и т.п.). app.js — 97 КБ в обычном виде и
+    // ~26 КБ в gzip: на канале 2.4 ГГц с окном отправки ~1 КБ это разница
+    // между «страница грузится раза с двадцатого» и «грузится всегда».
+    // Отдаём сжатый вариант только клиенту, который объявил gzip в
+    // Accept-Encoding (заголовок собирается в collectRequestHeaders()).
+    char realPath[32];
+    strncpy(realPath, path, sizeof(realPath) - 1);
+    realPath[sizeof(realPath) - 1] = '\0';
+
+    bool gzip = false;
+    if (g_server.hasHeader("Accept-Encoding") &&
+        strstr(g_server.header("Accept-Encoding").c_str(), "gzip")) {
+        char gzPath[36];
+        snprintf(gzPath, sizeof(gzPath), "%s.gz", path);
+        if (LittleFS.exists(gzPath)) {
+            strncpy(realPath, gzPath, sizeof(realPath) - 1);
+            realPath[sizeof(realPath) - 1] = '\0';
+            gzip = true;
+        }
+    }
+
+    File f = LittleFS.open(realPath, "r");
     if (!f || f.size() == 0) {
         if (f) f.close();
         g_server.send(404, "text/plain", "not found");
         return;
     }
 
-    // Запрещаем кеширование. Иначе после обновления прошивки телефон или
-    // браузер продолжит отдавать старый app.js из своего кеша, и правки
-    // будут выглядеть как «ничего не изменилось». Файлы маленькие, а
-    // устройство обычно доступно напрямую — кеш тут только вредит.
-    g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-    g_server.sendHeader("Pragma", "no-cache");
-    g_server.sendHeader("Expires", "0");
+    // --- политика кэша ---
+    //
+    // index.html ссылается на статику по ВЕРСИОННЫМ URL (app.js?v=...,
+    // style.css?v=...). Для таких запросов отдаём долгий кэш: повторная
+    // загрузка страницы скачивает только сам index.html (~5 КБ в gzip),
+    // а не все ~134 КБ UI. Это снимает исходную проблему «интерфейс
+    // загружается с 20-го рефреша по 2.4 ГГц»: длинная передача через
+    // крошечное окно TCP ESP8266 была уязвима к каждой потере пакета.
+    //
+    // ИНВАРИАНТ: при ЛЮБОМ изменении файлов в data/ номер версии в ?v=
+    // в index.html ОБЯЗАТЕЛЬНО поднимается, иначе браузер продолжит
+    // отдавать старую копию из кэша, и правки будут выглядеть как
+    // «ничего не изменилось» (та самая ловушка, ради которой здесь
+    // когда-то стоял no-store).
+    //
+    // Запросы БЕЗ ?v= (прямой набор /app.js, старые закладки) по-прежнему
+    // получают no-store — кэшировать нельзя то, чья свежесть не контролируется.
+    if (g_server.hasArg("v")) {
+        g_server.sendHeader("Cache-Control", "public, max-age=31536000, immutable");
+    } else {
+        g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        g_server.sendHeader("Pragma", "no-cache");
+        g_server.sendHeader("Expires", "0");
+    }
+    if (gzip) {
+        g_server.sendHeader("Content-Encoding", "gzip");
+        // Иначе кэш браузера/прокси может выдать сжатый вариант клиенту,
+        // который gzip не просил, и наоборот.
+        g_server.sendHeader("Vary", "Accept-Encoding");
+    }
 
     g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     g_server.send(200, contentType, "");
 
     // [A-M7] Защита от клиента, который перестал забирать ответ.
     //
-    // sendContent_P() ждёт готовности сокета, и при полном окне это ожидание
-    // упирается в таймаут клиента — 5 с на порцию. /app.js отдаётся примерно
-    // 43 порциями, так что петля могла встать надолго, а петля обслуживает
-    // тики регулятора и watchdog.
-    //
-    // ПОРОГ — «не забирает НИЧЕГО», а не «в порцию не влезает». Первая
-    // редакция сравнивала окно отправки с размером порции и обрывала ответ;
-    // на стенде это сломало загрузку интерфейса целиком. Окно свежего сокета
-    // измерено: 778..1072 байта, а порция g_serveBuf — 1400 байт, то есть
-    // первая же порция не помещалась НИКОГДА, и /app.js отдавался как
-    // «HTTP 200 с нулём байт». Окно пустеет только когда клиент перестал
-    // читать, и вот это уже означает настоящее зависание.
+    // Запись порции ждёт готовности сокета до таймаута клиента — 5 с на
+    // порцию. /app.js отдаётся примерно 43 порциями (19 в gzip), так что без
+    // обрыва петля могла встать надолго, а петля обслуживает тики регулятора
+    // и watchdog. Мёртвый клиент обрывается на первой же недоставленной
+    // порции (writeChunked вернёт false), медленный — дописывает порции и
+    // получает ответ целиком. См. подробный комментарий у writeChunked().
     size_t n;
     bool   stalled = false;
-    uint32_t stallMs = 0;
     while ((n = f.read(g_serveBuf, sizeof(g_serveBuf))) > 0) {
-        if (g_server.client().availableForWrite() <= 0) {
-            if (stallMs == 0) stallMs = millis();
-            if ((uint32_t)(millis() - stallMs) >= TH_HTTP_STALL_MS) {
-                logPrint(tlog::LVL_WARN, "HTTP: %s stalled, response aborted", path);
-                stalled = true;
-                break;
-            }
-        } else {
-            stallMs = 0;
+        if (!writeChunked((const char*)g_serveBuf, n)) {
+            logPrint(tlog::LVL_WARN,
+                     "HTTP: %s client not draining (write timeout), response aborted", path);
+            stalled = true;
+            break;
         }
-        g_server.sendContent_P((const char*)g_serveBuf, n);
     }
     f.close();
     if (stalled) { g_server.client().stop(); return; }
@@ -2155,7 +2209,10 @@ static void serveFile(const char* path, const char* contentType) {
 static void collectRequestHeaders() {
     // Content-Length добавлен для [A-M8]: без него объявленный размер тела
     // неизвестен, и в журнале видно только фактически принятый объём.
-    static const char* keys[] = {TH_AUTH_HEADER, "Origin", "Host", "Content-Length"};
+    // Accept-Encoding нужен serveFile(): по нему решается, можно ли отдать
+    // gzip-вариант статики (app.js.gz и т.п.).
+    static const char* keys[] = {TH_AUTH_HEADER, "Origin", "Host", "Content-Length",
+                                 "Accept-Encoding"};
     g_server.collectHeaders(keys, sizeof(keys) / sizeof(keys[0]));
 }
 

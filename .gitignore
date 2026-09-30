@@ -27,3 +27,6 @@ spiffs.bin
 .vscode/
 .idea/
 *.swp
+
+# Генерируются scripts/gzip_data.py при каждой сборке
+data/*.gz
