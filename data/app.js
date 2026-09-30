@@ -17,7 +17,9 @@ const $ = (id) => document.getElementById(id);
 // параметром v= в теге <script>, который сбивает кеш. Убрать после отладки
 // вместе с подвалом #buildInfo.
 // 1.0.7 — [AUD-02]: признак «защёлка стоит, а данных нет» и его тост.
-const UI_VERSION = '1.0.7';
+// 1.0.8 — строка диагностики датчиков читала несуществующий s.diagnostics и
+//         всегда показывала нули.
+const UI_VERSION = '1.0.8';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -671,17 +673,42 @@ function renderStatus(s) {
   //   stuckTrips     — залипание подтверждено (датчик не реагирует ни на что)
   //   stuckFalseAlarms — проверка охлаждением сняла тревогу: датчик живой,
   //                      а пороги слишком тугие
-  const ds = s.diagnostics || {};
-  const diagParts = [
-    `CRC: ${ds.crcErrors ?? 0}`,
-    `обрыв: ${ds.busErrors ?? 0}`,
-    `перезапуск: ${ds.powerOnResets ?? 0}`,
-    `залипаний: ${ds.stuckTrips ?? 0}`,
-  ];
+  //
+  // ГДЕ ЛЕЖАТ ДАННЫЕ. Раньше здесь стояло `s.diagnostics`, и строка
+  // ВСЕГДА показывала нули — независимо от состояния датчиков. В снимке
+  // верхнего уровня ключа `diagnostics` нет вообще: эти поля лежат в
+  // `s.system.diagnostics`, а crcErrors/busErrors продублированы ещё и в
+  // `s.sensors`. Пустой объект + `?? 0` давали «всё хорошо» всегда, то есть
+  // строка диагностики показывала нули даже при неисправности. Ровно тот
+  // класс дефекта, что и с надписью «нет адреса» у датчиков: подстановка
+  // значения по умолчанию вместо признака «данных нет».
+  const ds = s.system?.diagnostics || s.diagnostics || {};
+  // Счётчики живут только в ОЗУ и обнуляются каждой перезагрузкой. Для
+  // разбора инцидента это существенно, поэтому подпись говорит об этом
+  // прямо, а не даёт считать нули «ошибок не было никогда».
+  const hasDiag = ds.crcErrors !== undefined || ds.busErrors !== undefined;
+  const diagParts = hasDiag
+    ? [
+        `CRC: ${ds.crcErrors ?? 0}`,
+        `обрыв: ${ds.busErrors ?? 0}`,
+        `перезапуск: ${ds.powerOnResets ?? 0}`,
+        `залипаний: ${ds.stuckTrips ?? 0}`,
+      ]
+    // Снимок не пришёл или пришёл битым. «0» здесь означало бы «ошибок не
+    // было» — то есть молчащее враньё. Показываем отсутствие данных.
+    : ['нет данных'];
   if ((ds.stuckFalseAlarms ?? 0) > 0) {
     diagParts.push(`ложных тревог: ${ds.stuckFalseAlarms}`);
   }
-  $('sensorDiag').textContent = diagParts.join(' · ');
+  const diagEl = $('sensorDiag');
+  diagEl.textContent = diagParts.join(' · ') + (hasDiag ? ' (с перезагрузки)' : '');
+  // Ненулевая неисправность должна бросаться в глаза, иначе строка из четырёх
+  // нулей просто не читается. Отсутствие данных — не «ошибка», но и не
+  // «всё в порядке», поэтому выделяется иначе.
+  const hasFault = hasDiag && ((ds.crcErrors ?? 0) + (ds.busErrors ?? 0) +
+                                 (ds.powerOnResets ?? 0) + (ds.stuckTrips ?? 0)) > 0;
+  diagEl.classList.toggle('diag-bad', hasFault);
+  diagEl.classList.toggle('diag-none', !hasDiag);
 
   $('wifiState').textContent = wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено';
 

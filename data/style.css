@@ -304,6 +304,12 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .kv span { color: var(--fg-dim); }
 .kv b { font-weight: 600; text-align: right; word-break: break-all; }
 
+/* Строка диагностики датчиков. Четыре нуля в обычном состоянии не читаются,
+   поэтому неисправность должна выделяться цветом, а отсутствие данных — тем
+   более: «0» и «нет данных» означают разное, и путать их нельзя. */
+.kv b.diag-bad  { color: var(--bad); }
+.kv b.diag-none { color: var(--warn); font-weight: 500; }
+
 /* ---------------- Buttons ---------------- */
 .danger { border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); }
 .btnrow { display: flex; flex-wrap: wrap; gap: 8px; }

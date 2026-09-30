@@ -1,4 +1,4 @@
-// Проверка целостности Web UI без браузера: ищет следы порчи кодировки
+﻿// Проверка целостности Web UI без браузера: ищет следы порчи кодировки
 // и проверяет, что ключевые элементы нового UI присутствуют.
 // Запуск:  node tools/check_ui.js
 const fs = require('fs');
@@ -105,7 +105,26 @@ const chunkedSites = (code.match(/setContentLength\(CONTENT_LENGTH_UNKNOWN\)/g) 
 check('core chunked mode used at most once (OTA result page)', chunkedSites <= 1);
 check('stream response declares Connection: close', /Connection: close/.test(code));
 
-// --- 9. [AUD-03] На сокете не блокируемся ----------------------------------
+// --- 9. Пути данных в снимке: подстановка нуля вместо «нет данных» --------
+// Найдено на стенде 30.09.2026: строка диагностики датчиков читала
+// `s.diagnostics`, которого в /api/status нет вообще (поля лежат в
+// `s.system.diagnostics`). Пустой объект + `?? 0` давали «всё хорошо» всегда:
+// строка показывала нули даже при неисправности. Тот же класс дефекта, что и
+// надпись «нет адреса» у датчиков.
+const diagIdx = js.indexOf("s.system?.diagnostics");
+check('sensor diagnostics read from system.diagnostics', diagIdx >= 0);
+check('missing diagnostics are shown, not defaulted to 0',
+      /нет данных/.test(js));
+check('sensor diag highlights faults', /diag-bad/.test(js) && /diag-bad/.test(css));
+check('sensor diag says counters are since reboot', /с перезагрузки/.test(js));
+// Ни один блок не должен молча подставлять 0 вместо отсутствующего снимка.
+// Запасной вариант чтения допустим, но настоящий источник должен быть первым:
+// иначе строка снова станет вечной нулевой.
+check('primary diagnostics source is system.diagnostics',
+      /s\.system\?\.diagnostics\s*\|\|\s*s\.diagnostics/.test(js));
+
+// --- 10. [AUD-03] На сокете не блокируемся ----------------------------------
+
 // 6d94f6c починил обрыв медленного клиента, и это работало. План AUDIT.md
 // предложил «сократить таймаут записи до 500 мс» — и на телефоне по 2.4 ГГц
 // симптом вернулся: у телефона в power-save окно приёмника мало, буфер
