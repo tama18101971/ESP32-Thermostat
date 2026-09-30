@@ -39,6 +39,11 @@
 // Правило контроля расхождения датчиков — тоже чистое и тоже из прошивки
 // (A-H1). Именно в нём была ошибка, стоившая всей проверки.
 #include "thermostat/divergence.h"
+// [8.3 п.2] Дебаунс потери измерений и [8.3 п.7] детекция зависшего датчика —
+// тоже чистые правила из прошивки, тоже покрыты нативным тестом. Стоимость
+// ошибки в них выше: ложный трип выключает отопление и обрывает цикл.
+#include "thermostat/mode_debounce.h"
+#include "thermostat/stuck.h"
 
 #include <string.h>
 
@@ -646,6 +651,190 @@ static void test_divergence_picks_stuck_channel(void) {
     TEST_ASSERT_TRUE_MESSAGE(s.base0 == 18.00f, "stuck channel must not drift");
 }
 
+// [8.3 п.2] Дебаунс потери измерений: одиночный сбой не должен менять режим.
+static void test_mode_debounce_single_drop_ignored(void) {
+    th::mdb::State s;
+    const uint8_t T = 4;
+
+    // Тик 1: пропало измерение. Режим НЕ меняем — ждём подтверждения.
+    TEST_ASSERT_FALSE_MESSAGE(th::mdb::step(s, false, T),
+                              "single lost tick must not change the mode");
+    TEST_ASSERT_EQUAL_UINT8(1, s.noReadingTicks);
+
+    // Тики 2-3: тоже пропали, но порог ещё не взят.
+    TEST_ASSERT_FALSE(th::mdb::step(s, false, T));
+    TEST_ASSERT_FALSE(th::mdb::step(s, false, T));
+    TEST_ASSERT_EQUAL_UINT8(3, s.noReadingTicks);
+
+    // Тик 4: серия из 4 подряд — порог взят, режим меняем.
+    TEST_ASSERT_TRUE_MESSAGE(th::mdb::step(s, false, T),
+                             "threshold must trip on the 4th consecutive tick");
+    TEST_ASSERT_EQUAL_UINT8(4, s.noReadingTicks);
+}
+
+// [8.3 п.2] Достоверное измерение прерывает серию — счётчик обязан обнулиться,
+// иначе три одиночных сбоя, разнесённых хорошими тиками, дали бы ложное
+// отключение (ровно тот дефект, который чинится).
+static void test_mode_debounce_resets_on_valid(void) {
+    th::mdb::State s;
+    const uint8_t T = 4;
+
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT_FALSE(th::mdb::step(s, false, T));
+        TEST_ASSERT_FALSE(th::mdb::step(s, true, T));   // данные вернулись
+        TEST_ASSERT_EQUAL_UINT8(0, s.noReadingTicks);
+    }
+
+    // Серия оборвалась трижды — до порога не доходим.
+    TEST_ASSERT_FALSE(th::mdb::step(s, false, T));
+    TEST_ASSERT_EQUAL_UINT8(1, s.noReadingTicks);
+}
+
+// [8.3 п.2] Насыщение вместо переполнения: uint8_t иначе завернулся бы к
+// нулю ровно на 256-м тике, и дебаунс молча исчез бы.
+static void test_mode_debounce_saturates(void) {
+    th::mdb::State s;
+    const uint8_t T = 4;
+    for (int i = 0; i < 300; i++) th::mdb::step(s, false, T);
+    TEST_ASSERT_EQUAL_UINT8(0xFF, s.noReadingTicks);
+    TEST_ASSERT_TRUE(th::mdb::step(s, false, T));
+}
+
+// [8.3 п.7] ГЛАВНЫЙ тест: живой канал НЕ должен давать трип, даже если второй
+// стоит. Раньше рост считался по среднему filteredAvg_, и стоящий канал
+// маскировался растущим — либо наоборот, еле ползущий канал в паре со стоящим
+// давал ложный трип при нормальном регулировании.
+static void test_stuck_one_moving_channel_blocks_trip(void) {
+    th::stk::State s;
+    const uint32_t T0 = 100000UL;
+
+    // Канал 0 застыл на 18.00, канал 1 честно ползёт вверх. Это НЕ залипание:
+    // отопление работает, температура в зоне канала 1 растёт.
+    th::stk::step(s, true, true, true, 18.00f, true, 20.00f, T0);
+    for (uint32_t t = T0 + 1000; t <= T0 + TH_STUCK_CHECK_MS + 60000; t += 1000) {
+        const float t1 = 20.00f + (float)(t - T0) * 0.00005f;
+        const th::stk::Action a =
+            th::stk::step(s, true, true, true, 18.00f, true, t1, t);
+        TEST_ASSERT_TRUE_MESSAGE(a == th::stk::ACT_NONE,
+                                 "a moving channel must keep the heater trusted");
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, s.trips);
+    TEST_ASSERT_EQUAL_UINT8(0xFF, (uint8_t)0xFF);   // no-op, читаемость
+}
+
+// [8.3 п.7] Оба канала стоят на нагреве -> переход в проверку охлаждением,
+// а НЕ в SAFE. Реле должно быть выключено принудительно.
+static void test_stuck_both_flat_enters_verify(void) {
+    th::stk::State s;
+    const uint32_t T0 = 200000UL;
+
+    th::stk::Action a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+
+    // За окно нагрева ничего не трипает.
+    a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f,
+                      T0 + TH_STUCK_CHECK_MS - 1000);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+
+    // Окно вышло, роста нет -> выключаем реле и ждём падения.
+    a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f,
+                      T0 + TH_STUCK_CHECK_MS);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_VERIFY_COOL, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(0, s.trips);
+    TEST_ASSERT_EQUAL_UINT32(0, s.falseAlarms);
+}
+
+// [8.3 п.7] Датчик живой: во время принудительного охлаждения температура
+// упала -> ложная тревога засчитана, SAFE не наступает.
+static void test_stuck_cooling_drop_clears_false_alarm(void) {
+    th::stk::State s;
+    const uint32_t T0 = 300000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_VERIFY_COOL, s.phase);
+
+    // Реле выключено, температура упала на 0.2 C — выше порога 0.05.
+    th::stk::Action a = th::stk::step(s, true, false, true, 19.80f, true, 19.80f,
+                                      Tcool + TH_STUCK_VERIFY_MS);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, s.trips,
+                                     "a falling temperature means the sensor is alive");
+}
+
+// [8.3 п.7] Настоящее залипание: ни нагрев, ни охлаждение не двигают показание.
+static void test_stuck_confirms_on_no_fall(void) {
+    th::stk::State s;
+    const uint32_t T0 = 400000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+
+    // Реле выключено 15 минут, температура не изменилась НИ НА СКОЛЬКО.
+    th::stk::Action a = th::stk::step(s, true, false, true, 20.00f, true, 20.00f,
+                                      Tcool + TH_STUCK_VERIFY_MS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_STUCK, a,
+                                    "frozen sensor must be reported");
+    TEST_ASSERT_EQUAL_UINT32(1, s.trips);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+}
+
+// [8.3 п.7] Падение на одном канале достаточно: второй может стоять.
+static void test_stuck_single_channel_fall_clears(void) {
+    th::stk::State s;
+    const uint32_t T0 = 500000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.10f, T0);
+    th::stk::step(s, true, true, true, 20.00f, true, 20.10f, Tcool);
+    // Упал только канал 1. Канал 0 стоит — но одного движения достаточно.
+    th::stk::Action a = th::stk::step(s, true, false, true, 20.00f, true, 19.90f,
+                                      Tcool + TH_STUCK_VERIFY_MS);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
+}
+
+// [8.3 п.7] Наблюдение ведётся ТОЛЬКО в NORMAL. В SENSOR_BACKUP реле
+// включается по таймеру, и рост/падение там ничего не значат.
+static void test_stuck_not_trackable_resets(void) {
+    th::stk::State s;
+    const uint32_t T0 = 600000UL;
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
+
+    // Тик вне NORMAL (например, резервный режим).
+    th::stk::Action a = th::stk::step(s, false, true, true, 20.00f, true, 20.00f,
+                                      T0 + 1000);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::PHASE_IDLE, s.phase,
+                                     "state must reset outside NORMAL");
+
+    // Возврат в NORMAL начинает наблюдение заново, а не продолжает старое.
+    a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0 + 2000);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(T0 + 2000, s.sinceMs);
+}
+
+// [8.3 п.7] Регулятор сам выключил нагрев — это не залипание.
+static void test_stuck_heater_stop_cancels(void) {
+    th::stk::State s;
+    const uint32_t T0 = 700000UL;
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::Action a = th::stk::step(s, true, false, true, 20.00f, true, 20.00f,
+                                      T0 + 1000);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(0, s.trips);
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -676,5 +865,15 @@ int main(int, char**) {
     RUN_TEST(test_settings_clamp_infinity);
     RUN_TEST(test_sensor_divergence);
     RUN_TEST(test_divergence_picks_stuck_channel);
+    RUN_TEST(test_mode_debounce_single_drop_ignored);
+    RUN_TEST(test_mode_debounce_resets_on_valid);
+    RUN_TEST(test_mode_debounce_saturates);
+    RUN_TEST(test_stuck_one_moving_channel_blocks_trip);
+    RUN_TEST(test_stuck_both_flat_enters_verify);
+    RUN_TEST(test_stuck_cooling_drop_clears_false_alarm);
+    RUN_TEST(test_stuck_confirms_on_no_fall);
+    RUN_TEST(test_stuck_single_channel_fall_clears);
+    RUN_TEST(test_stuck_not_trackable_resets);
+    RUN_TEST(test_stuck_heater_stop_cancels);
     return UNITY_END();
 }

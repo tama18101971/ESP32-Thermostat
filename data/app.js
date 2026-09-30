@@ -635,6 +635,23 @@ function renderStatus(s) {
     $('interrupted').hidden = true;
   }
 
+  // [8.3 п.6] Время, потерянное на аварийных переходах в ЭТОЙ сессии.
+  // Раньше эти минуты просто исчезали: enterMode() обнулял seconds_ до
+  // setRelay(), а тот пишет историю только в NORMAL. При повторяющихся
+  // ложных трипах stuck-детектора (раз в 15 минут) статистика, на которой
+  // работает SENSOR_BACKUP, постепенно переставала отражать реальность.
+  // Это другая величина, чем interrupted выше: та — про прошлую сессию
+  // и приходит из NVS, эта — про текущую и живёт в ОЗУ.
+  if (s.lostCycleSeconds > 0) {
+    $('lostCycles').hidden = false;
+    $('lostCycles').textContent =
+      `Аварийные отключения отняли у отопления ${fmtDur(s.lostCycleSeconds)} ` +
+      `за текущую сессию. В историю это не записано (только завершённые ` +
+      `циклы), но время показано, чтобы потери не были молчаливыми.`;
+  } else {
+    $('lostCycles').hidden = true;
+  }
+
   // --- система ---
   const sy = s.system || {};
   const wf = s.wifi || {};
@@ -644,6 +661,26 @@ function renderStatus(s) {
   $('nvsInfo').textContent = sy.nvsHealthy
     ? `${sy.nvsWrites} записей / ${sy.nvsErases} стираний`
     : 'NVS недоступна';
+
+  // [8.3 п.4, п.7] Диагностика датчиков. Три счётчика неисправностей и три
+  // stuck-детектора отвечают на разные вопросы, поэтому показываются все:
+  //   crcErrors      — данные бьются (наводки, фронт, подтяжка, длина)
+  //   busErrors      — нет presence (залипшая шина, обрыв, просадка питания)
+  //   powerOnResets  — датчик перезапустился (85 °C вне стартового окна)
+  //   stuckTrips     — залипание подтверждено (датчик не реагирует ни на что)
+  //   stuckFalseAlarms — проверка охлаждением сняла тревогу: датчик живой,
+  //                      а пороги слишком тугие
+  const ds = s.diagnostics || {};
+  const diagParts = [
+    `CRC: ${ds.crcErrors ?? 0}`,
+    `обрыв: ${ds.busErrors ?? 0}`,
+    `перезапуск: ${ds.powerOnResets ?? 0}`,
+    `залипаний: ${ds.stuckTrips ?? 0}`,
+  ];
+  if ((ds.stuckFalseAlarms ?? 0) > 0) {
+    diagParts.push(`ложных тревог: ${ds.stuckFalseAlarms}`);
+  }
+  $('sensorDiag').textContent = diagParts.join(' · ');
 
   $('wifiState').textContent = wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено';
 
@@ -726,10 +763,32 @@ function renderStatus(s) {
   // --- уведомления о смене режима -------------------------------------
   // Отслеживаем ПЕРЕХОДЫ, а не состояние: иначе уведомление об аварии
   // появлялось бы на каждом обновлении (раз в секунду) и забивало экран.
+  //
+  // [8.3 п.5] Текст выбирается по ПРИЧИНЕ перехода (lastReason), а не по
+  // самому режиму. Раньше стоял только режим, из-за чего ложный трип
+  // stuck-детектора и реальный отказ шины показывались ОДНИМ и тем же
+  // текстом «оба датчика недоступны». Именно это скрыло причину сбоя до
+  // 30.09.2026: датчики были исправны, и SAFE вызывал их отказ.
+  //
+  // Причины (совпадают с ModeReason в thermostat.h):
+  //   1 BOOT, 2 нет истории циклов, 3 потеряны измерения,
+  //   4 датчик завис, 5 восстановление завершено.
   const prevMode = state.lastMode;
   if (prevMode !== undefined && prevMode !== s.mode) {
+    // Причину читаем из полного снимка: в живом WS-кадре она есть (lr),
+    // но при кэшированном состоянии важнее снимок.
+    const reason = s.lastReason !== undefined ? s.lastReason : state.lastReason;
     if (s.mode === 'SAFE MODE') {
-      toast('SAFE MODE: оба датчика недоступны, отопление выключено', 'error');
+      if (reason === 4) {
+        // Датчики отвечают — они просто не реагируют на нагрев. Отдельный
+        // текст принципиально важен: «датчики недоступны» здесь ложно.
+        toast('Датчик не реагирует на нагрев и охлаждение — отопление выключено',
+              'error');
+      } else if (reason === 2) {
+        toast('Нет измерений и нет истории циклов — отопление выключено', 'error');
+      } else {
+        toast('Оба датчика недоступны, отопление выключено', 'error');
+      }
     } else if (s.mode === 'SENSOR BACKUP') {
       toast('Оба датчика потеряны — работа по статистике циклов', 'warn');
     } else if (s.mode === 'NORMAL') {
@@ -737,9 +796,30 @@ function renderStatus(s) {
     }
   }
   state.lastMode = s.mode;
+  state.lastReason = s.lastReason;
+
+  // [8.3 п.7] Идёт принудительная проверка охлаждением: реле выключено
+  // НЕ из-за аварии, а чтобы отличить инерционный нагрев от зависшего
+  // датчика. Без отдельного сообщения пользователь увидит «отопление
+  // выключено» без объяснения.
+  if (s.stuckVerifying && !state.warnedStuckVerify) {
+    toast('Проверка датчика: отопление временно выключено, ждём остывания',
+          'info');
+  }
+  state.warnedStuckVerify = !!s.stuckVerifying;
 
   // Потеря одного датчика — предупреждение, но не авария.
-  const anySensor = s.sensor0 || s.sensor1;
+  // [8.3 п.3] Признак берём из online, а не из valid. valid меняется каждый
+  // тик, поэтому раньше один пропущенный тик давал пару тостов «перестал
+  // отвечать» → «снова на связи». online идёт через TH_SENSOR_FAIL_THRESHOLD,
+  // то есть устойчив.
+  //
+  // При опросе без WebSocket s0o нет вовсе, поэтому нужен фолбэк на
+  // sensors.online0/1 из снимка, иначе признак всегда был бы «оба офлайн».
+  // (Переменная sen объявлена выше, в блоке «датчики», — здесь другое имя.)
+  const online0 = s.s0o !== undefined ? s.s0o : !!sen.online0;
+  const online1 = s.s1o !== undefined ? s.s1o : !!sen.online1;
+  const anySensor = online0 || online1;
   if (state.sensorsOk === true && !anySensor) {
     toast('Один из датчиков перестал отвечать — работаем на оставшемся', 'warn');
   } else if (state.sensorsOk === false && anySensor) {
@@ -786,14 +866,28 @@ function paintSensor(idx, online, valid, raw, rom, fails) {
   const t = $(`sensor${idx}Temp`);
   const p = $(`sensor${idx}State`);
 
-  box.classList.toggle('lost', !online);
-  t.textContent = (valid ? Number(raw).toFixed(2) : '--.--') + ' °C';
-  $(`sensor${idx}Rom`).textContent = rom || '—';
+  // [8.3] rom === undefined означает, что поля rom просто НЕ БЫЛО в ответе,
+  // то есть снимок /api/status не прочитан (обрыв, невалидный JSON, HTTP-ошибка).
+  // rom === '' при этом означает, что устройство ответило, но адрес каналу не
+  // назначило.
+  //
+  // Раньше обе ситуации попадали в одну ветку и обе показывали «нет адреса».
+  // Это не просто неточность: при нечитаемом снимке интерфейс РАПОРТОВАЛ о
+  // неисправности датчиков, которой нет. Наблюдалось 30.09.2026: сломанный
+  // /api/status показывал «нет адреса» у обоих датчиков ~7 минут, и это
+  // выглядело как поломка железа, хотя оба датчика работали.
+  const romKnown = rom !== undefined;
+  const romOk = romKnown && !!rom;
 
-  if (!rom)       { p.textContent = 'нет адреса'; p.className = 'pill'; }
-  else if (online && valid) { p.textContent = 'OK'; p.className = 'pill ok'; }
-  else if (online) { p.textContent = 'нет данных'; p.className = 'pill'; }
-  else { p.textContent = `ошибка (${fails || 0})`; p.className = 'pill lost'; }
+  box.classList.toggle('lost', !romOk || (!online && romOk));
+  t.textContent = (valid ? Number(raw).toFixed(2) : '--.--') + ' °C';
+  $(`sensor${idx}Rom`).textContent = romOk ? rom : '—';
+
+  if (!romKnown)   { p.textContent = 'нет связи';        p.className = 'pill'; }
+  else if (!rom)    { p.textContent = 'нет адреса';       p.className = 'pill'; }
+  else if (online && valid) { p.textContent = 'OK';      p.className = 'pill ok'; }
+  else if (online)  { p.textContent = 'нет данных';      p.className = 'pill'; }
+  else { p.textContent = `ошибка (${fails || 0})`;      p.className = 'pill lost'; }
 }
 
 // ================================================================ ГРАФИК
@@ -1345,6 +1439,11 @@ function applyLive(d) {
   // именно тогда, когда оно нужнее всего.
   merged.sensor0 = !!d.s0;
   merged.sensor1 = !!d.s1;
+  // [8.3 п.3] Живые признаки «канал в сети» отдельными верхнеуровневыми
+  // полями: на них смотрит уведомление о потере датчика, и раньше оно
+  // опиралось на valid, который меняется каждый тик.
+  merged.s0o = d.s0o !== undefined ? !!d.s0o : !!d.s0;
+  merged.s1o = d.s1o !== undefined ? !!d.s1o : !!d.s1;
   // [A-L5] Причины принудительного выключения реле теперь приходят в живом
   // кадре (fo/ol), а не только в 30-секундном снимке: иначе при живом
   // WebSocket до 30 секунд не было видно, ПОЧЕМУ реле выключено.
@@ -1353,6 +1452,14 @@ function applyLive(d) {
   // [A-H1] Расхождение датчиков.
   merged.divergenceSeconds = d.dv !== undefined ? d.dv : 0;
   merged.outlierChannel    = d.do !== undefined ? d.do : -1;
+  // [8.3 п.5] Причина перехода между режимами в живом кадре (lr). Без неё
+  // тост выбирался по самому режиму, и ложный трип stuck-детектора был
+  // неотличим от отказа шины.
+  merged.lastReason = d.lr !== undefined ? d.lr : merged.lastReason;
+  // [8.3 п.7] Принудительная проверка охлаждением (sv). Приходит живым,
+  // потому что это длится 15 минут — из 30-секундного снимка заметить
+  // момент начала и конца нельзя.
+  merged.stuckVerifying = d.sv !== undefined ? !!d.sv : !!merged.stuckVerifying;
 
   renderStatus(merged);
 }

@@ -83,6 +83,12 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
         }
     }
 
+    // [8.3 п.4] Граница окна отбраковки стартового 85 °C. Считается ОДИН РАЗ
+    // от старта; раньше аналогичную границу считали от conversionStartMs_,
+    // которую tick() перезаписывает каждый тик, из-за чего окно не
+    // закрывалось никогда.
+    powerOnWindowEndMs_ = nowMs + TH_DS18B20_REJECT_POWER_ON_MS;
+
     // Сохраняем адреса, если они изменились.
     if (changed || !haveAddrs) {
         SensorAddrsPayload out;
@@ -171,17 +177,33 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     Channel& c = ch_[idx & 1];
     c.hasValue_ = false;
 
-    if (!c.info.hasAddress || !c.info.online) return;
+    // [8.3 п.3] Канал, который отвечает на presence, но не отдаёт данные,
+    // тоже нужно пробовать читать: после rescan() он помечен
+    // presentOnBus_, но online ещё не поднят. Раньше условие
+    // `!online -> return` исключал такой канал из чтения навсегда, и он
+    // болтался между LOST и ONLINE каждые TH_SENSOR_RESCAN_MS.
+    if (!c.info.hasAddress || (!c.info.online && !c.presentOnBus_)) return;
 
     // [ORIGINAL] tempC = sensors.getTempC(tempDeviceAddresN);
     // DallasTemperature сам возвращает DEVICE_DISCONNECTED_C (-127)
     // при обрыве шины, отсутствии ответа и ошибке CRC.
-    float rawC = sensors_.getTempC(c.info.rom);
+    //
+    // [8.3 п.1] getTempC() ОДНОПРОХОДНЫЙ (isConnected -> readScratchPad),
+    // поэтому одна испорченная транзакция сразу даёт -127. Повторяем
+    // обрыв/CRC: одиночный наводящий импульс не должен выглядеть как отказ.
+    // Проверки диапазона и 85 °C ниже НЕ повторяются — это свойство данных,
+    // а не транзакции, и повтор ничего бы не изменил.
+    float rawC;
+    for (uint8_t attempt = 0; attempt < TH_SENSOR_READ_ATTEMPTS; attempt++) {
+        rawC = sensors_.getTempC(c.info.rom);
+        if (rawC != static_cast<float>(TH_DS18B20_DISCONNECTED_C)) break;
+        if (attempt + 1 < TH_SENSOR_READ_ATTEMPTS) delay(TH_SENSOR_READ_RETRY_MS);
+    }
 
     // [A-M3] Стартовое значение DS18B20.
     //
     // При подаче питания датчик отдаёт 85 °C, пока не выполнено первое
-    // преобразование. 85 °C — честое значение ВНУТРИ диапазона [-55..125],
+    // преобразование. 85 °C — частое значение ВНУТРИ диапазона [-55..125],
     // поэтому проверка «в диапазоне» ниже его не отбрасывает: первый замер
     // проходил как настоящий.
     //
@@ -190,23 +212,38 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     // агрегата уходил в Flash со значением 85. Защита «проверкой
     // measuredValid» из [BUG-032] не помогала — 85 °C валидно.
     //
-    // Отбраковка действует ТОЛЬКО в первые TH_DS18B20_REJECT_POWER_ON_MS
-    // (750 мс конверсии в 12 бит плюс запас) и только для входа в память
-    // датчика. Это НЕ отказ датчика: failCount не трогаем, иначе устройство
-    // на старте объявило бы датчик потерянным и ушло бы в SAFE.
+    // [8.3 п.4] Отбраковка действует ТОЛЬКО в первые
+    // TH_DS18B20_REJECT_POWER_ON_MS ПОСЛЕ СТАРТА (750 мс конверсии в 12 бит
+    // плюс запас) и только для входа в память датчика. Это НЕ отказ
+    // датчика: failCount не трогаем, иначе устройство на старте объявило бы
+    // датчик потерянным и ушло бы в SAFE.
     //
-    // Первое чтение идёт ДО запроса преобразования (см. tick(), шаг 1 перед
-    // шагом 3), поэтому для самого первого тика conversionStartMs_ == 0 —
-    // этот случай закрывает первое условие.
-    const bool conversionUnproven =
-        (conversionStartMs_ == 0) ||
-        ((uint32_t)(nowMs - conversionStartMs_) < TH_DS18B20_REJECT_POWER_ON_MS);
-    if (conversionUnproven && rawC == TH_DS18B20_POWER_ON_C) {
-        c.info.lastReadValid = false;
-        c.hasValue_          = false;
-        logPrint(tlog::LVL_DEBUG,
-                 "Sensor %u: power-on value %.0f C discarded (conversion unproven)",
-                 (unsigned)idx, (double)rawC);
+    // Раньше граница считалась от conversionStartMs_ — переменной, которую
+    // tick() перезаписывает на КАЖДОМ тике при запросе нового преобразования.
+    // Реальный возраст всегда был ≈1000 мс при пороге 2000, то есть флаг
+    // всегда истинен, и 85.00 °C отбраковывался всю работу. Теперь граница
+    // отсчитывается от powerOnWindowEndMs_, заданного один раз в begin().
+    // Признак сравнения через int32_t переживает переполнение millis().
+    const bool inPowerOnWindow = (int32_t)(nowMs - powerOnWindowEndMs_) < 0;
+    if (rawC == TH_DS18B20_POWER_ON_C) {
+        if (inPowerOnWindow) {
+            c.info.lastReadValid = false;
+            c.hasValue_          = false;
+            logPrint(tlog::LVL_DEBUG,
+                     "Sensor %u: power-on value %.0f C discarded (startup window)",
+                     (unsigned)idx, (double)rawC);
+        } else {
+            // Вне окна старта 85 °C — это НЕ измерение, а перезапуск датчика
+            // (просадка питания). Ни crcErrors_, ни busErrors_ здесь: по
+            // OPEN_ISSUES §8.4 это третья, отдельная неисправность. Канал
+            // уводится в отказ, чтобы датчик, вечно залипший на 85, был
+            // объявлен потерянным, а не молчал в графике.
+            powerOnResets_++;
+            logPrint(tlog::LVL_WARN,
+                     "Sensor %u: restarted (85 C outside startup window), count %lu",
+                     (unsigned)idx, (unsigned long)powerOnResets_);
+            handleFailure(idx, nowMs);
+        }
         return;
     }
 
@@ -237,6 +274,9 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     c.info.state         = SENSOR_ONLINE;
     c.info.lastOkMs      = nowMs;
     c.hasValue_          = true;
+    // [8.3 п.3] Канал подтверждён полным чтением scratchpad, а не одним
+    // лишь присутствием на шине, — снимаем признак «ждёт данных».
+    c.presentOnBus_      = false;
 
     // [ORIGINAL] tempC0f = kalmanFilter0.filtered(medianFilter0.filtered(tempC0));
     // Фильтры питаются ВСЕГДА, даже пока skip_filters == true.
@@ -312,19 +352,30 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
         }
 
         if (present) {
-            if (!c.info.online) {
-                logPrint(tlog::LVL_INFO, "Sensor %u reappeared on the bus", (unsigned)i);
+            // [8.3 п.3] Присутствие на шине — это НЕ доказательство, что датчик
+            // читается. Раньше здесь поднимались online и обнулялся failCount
+            // по одному ответу на ROM-search, и канал, отвечающий на presence,
+            // но не отдающий scratchpad, мигал ONLINE/LOST каждые
+            // TH_SENSOR_RESCAN_MS (10 с).
+            //
+            // Теперь rescan() только отмечает presentOnBus_, а online и
+            // failCount поднимает исключительно успешное полное чтение
+            // scratchpad в readChannel(). Так failCount честно накапливается,
+            // а канал не «восстанавливается» из ничего.
+            if (!c.info.online && !c.presentOnBus_) {
+                logPrint(tlog::LVL_INFO,
+                         "Sensor %u present on the bus, waiting for a valid reading",
+                         (unsigned)i);
             }
-            c.info.online    = true;
-            c.info.state     = SENSOR_ONLINE;
-            c.info.failCount = 0;
+            c.presentOnBus_ = true;
             applyResolution(i);
         } else {
             if (c.info.online) {
                 logPrint(tlog::LVL_WARN, "Sensor %u disappeared from the bus", (unsigned)i);
             }
-            c.info.online = false;
-            c.info.state  = SENSOR_LOST;
+            c.info.online    = false;
+            c.info.state     = SENSOR_LOST;
+            c.presentOnBus_  = false;
         }
     }
 }

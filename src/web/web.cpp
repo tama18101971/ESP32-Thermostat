@@ -750,7 +750,13 @@ static void wifiTick(uint32_t nowMs) {
 //  WebSocket: live-обновление
 // ===========================================================================
 static uint32_t g_wsLastPushMs = 0;
-static char     g_wsBuf[320];
+// [8.3 п.5] Буфер вырос с 320 до 384 байт: в живой кадр добавлены lr (причина
+// перехода) и sv (проверка охлаждением), и 320 байт оставляли ~20 байт запаса —
+// на рост любого счётчика до 10 знаков этого хватило бы впритык. Окно
+// отправки сокета на ESP8266 измерено как 778..1072 байт, поэтому 384 байта
+// проходят с запасом. Переполнение по-прежнему обнаруживается (см. [A-L17]
+// ниже) и приводит к пропуску кадра с записью в журнал, а не к порче JSON.
+static char     g_wsBuf[384];
 // [5.2] Счётчик отправленных кадров. Позволяет в DevTools отличить «устройство
 // не прислало кадр» от «браузер потерял кадр в сети»: без номера кадра по
 // времени последнего сообщения это неразличимо.
@@ -826,9 +832,17 @@ static bool buildWsMessage(char* buf, size_t cap) {
     // [A-H1] Расхождение датчиков в живом кадре.
     j.add(",\"dv\":%u",  (unsigned)s.divergenceSeconds);
     j.add(",\"do\":%d",  (int)((int8_t)s.outlierChannel));
+    // [8.3 п.5] Причина последнего перехода между режимами — по ней UI выбирает
+    // текст тоста. Без этого поля ложный трип stuck-детектора и реальный отказ
+    // шины показывались ОДНИМ и тем же текстом, и различить их в интерфейсе
+    // было невозможно.
+    j.add(",\"lr\":%u",  (unsigned)s.lastReason);
+    // [8.3 п.7] Идёт принудительная проверка охлаждением. 1/0 вместо
+    // true/false — в кадре важен каждый байт (см. g_wsBuf ниже).
+    j.add(",\"sv\":%u",  s.stuckVerifying ? 1u : 0u);
     j.add("}");
 
-    // [A-L17] Переполнение g_wsBuf[320] раньше не обнаруживалось: обрезанный
+    // [A-L17] Переполнение g_wsBuf раньше не обнаруживалось: обрезанный
     // кадр уходил клиенту целиком и просто молча игнорировался в браузере —
     // выглядело бы как «устройство перестало обновлять интерфейс».
     // Теперь такой кадр не отправляется, а причина печатается в журнал.
@@ -1095,6 +1109,11 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.begin(out, cap);
     j.add("{\"mode\":");            j.str(s.modeName);
     j.add(",\"modeCode\":%u", (unsigned)s.mode);
+    // [8.3 п.5] Причина перехода. Без неё интерфейс выбирал текст тоста по
+    // самому режиму, и ложный трип stuck-детектора был неотличим от отказа
+    // шины: оба показывали «оба датчика недоступны». Именно это скрыло
+    // причину сбоя до 30.09.2026.
+    j.add(",\"lastReason\":%u", (unsigned)s.lastReason);
     j.add(",\"temperature\":");     j.addF(s.temperature, 2);
     j.add(",\"temperatureValid\":");j.raw(s.temperatureValid ? "true" : "false");
     j.add(",\"filteredTemperature\":"); j.addF(s.filteredTemperature, 2);
@@ -1131,6 +1150,19 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.add(",\"lastCooling\":");     j.str(lc);
     j.add(",\"interruptedCycleSeconds\":%u", (unsigned)s.interruptedCycleSeconds);
     j.add(",\"interruptedCycle\":"); j.str(dur);
+    // [8.3 п.6] Время, потерянное на аварийных переходах. Отдельная величина:
+    // interruptedCycleSeconds относится к прошлой сессии (из NVS), а это —
+    // к текущей, и в историю циклов оно не попадает.
+    j.add(",\"lostCycleSeconds\":%u", (unsigned)s.lostCycleSeconds);
+    // [8.3 п.7] Диагностика stuck-детектора: ложные срабатывания и
+    // подтверждённые залипания видны по отдельности.
+    j.add(",\"stuckTrips\":%u", (unsigned)s.stuckTrips);
+    j.add(",\"stuckFalseAlarms\":%u", (unsigned)s.stuckFalseAlarms);
+    j.add(",\"stuckVerifying\":"); j.raw(s.stuckVerifying ? "true" : "false");
+    // [8.3 п.2] Текущая длина серии тиков без измерений.
+    j.add(",\"noReadingTicks\":%u", (unsigned)s.noReadingTicks);
+    // [8.3 п.4] Перезапуски датчика — третья неисправность, ранее невидимая.
+    j.add(",\"powerOnResets\":%u", (unsigned)s.powerOnResets);
 
     j.add(",\"sensors\":{");
     j.kvS("rom0", s.sensor0HasAddr ? t0 : "");
@@ -1193,7 +1225,27 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.kvB("settingsDirty", s.settingsDirty);
     j.kvU("settingsSaves", s.settingsSaveCount);
     j.kvU("cycleSaves", s.cycleSaveCount);
+    // [8.3 п.4, п.7] Диагностика датчиков и stuck-детектора. Считается из
+    // полного снимка раз в 30 с, а не в живом кадре: это материал для разбора
+    // на стенде, а не для показа в реальном времени, и в кадре 384 байта.
+    //
+    // powerOnResets выделен отдельно от crcErrors и busErrors: по
+    // OPEN_ISSUES §8.4 это третья, самостоятельная неисправность (датчик
+    // перезапустился из-за просадки питания), а раньше она не учитывалась
+    // ни в одном счётчике и была невидима.
+    j.add(",\"diagnostics\":{");
+    j.kvU("crcErrors", s.crcErrors);
+    j.kvU("busErrors", s.busErrors);
+    j.kvU("powerOnResets", s.powerOnResets);
+    j.kvU("stuckTrips", s.stuckTrips);
+    j.kvU("stuckFalseAlarms", s.stuckFalseAlarms);
     j.add("}");
+    j.add("}");   // закрывает "system" — без этой скобки объект не
+                  // закрывался, и весь /api/status уезжал битым: wifi
+                  // оказывался вложен в system, а корень не закрывался.
+                  // Буфер не переполнялся (1893 < 2048), поэтому защита
+                  // Json::overflow() молчала, и клиент получал невалидный
+                  // JSON вместо внятной ошибки.
 
     j.add(",\"wifi\":{");
     j.kvB("connected", api().networkConnected());
@@ -1432,6 +1484,12 @@ static void handleSensors() {
     j.kvU("crcErrors", sensors().crcErrors());
     // [A-L12] Обрыв шины отделён от повреждения данных.
     j.kvU("busErrors", sensors().busErrors());
+    // [8.3 п.4] Перезапуски датчика (85 °C вне стартового окна).
+    j.kvU("powerOnResets", sensors().powerOnResets());
+    // [8.3 п.7] Счётчики stuck-детектора: falseAlarms против trips.
+    j.kvU("stuckTrips", thermostat().stuckTrips());
+    j.kvU("stuckFalseAlarms", thermostat().stuckFalseAlarms());
+    j.kvB("stuckVerifying", thermostat().stuckVerifying());
     j.add("}");
     sendJson(j.c_str());
 }

@@ -51,6 +51,8 @@
 #include <Arduino.h>
 #include "config.h"
 #include "divergence.h"
+#include "mode_debounce.h"
+#include "stuck.h"
 
 namespace th {
 
@@ -140,6 +142,27 @@ enum ThermostatMode : uint8_t {
 
 const char* thermostatModeName(uint8_t mode);
 
+/**
+ * Причина последнего перехода между режимами [8.3 п.5].
+ *
+ * Зачем: enterMode() принимает текст причины, но писал его только в Serial.
+ * В интерфейс он не попадал, поэтому тост в data/app.js звучал «оба датчика
+ * недоступны» даже тогда, когда не отказывал никто — ложный трип stuck-детектора
+ * был неотличим от реального отказа шины. Именно это сделало диагностику
+ * невозможной, и только после жалобы владельца причина была установлена.
+ *
+ * Код вместо строки: строка лежит в PROGMEM и потребовала бы переноса на
+ * этот же уровень, а UI нужен именно признак для выбора текста тоста.
+ */
+enum ModeReason : uint8_t {
+    MODE_REASON_NONE           = 0,  // перехода ещё не было
+    MODE_REASON_BOOT           = 1,  // выход из BOOT после прогрева
+    MODE_REASON_NO_HISTORY     = 2,  // потеряны датчики, история циклов пуста
+    MODE_REASON_READINGS_LOST  = 3,  // потеряны датчики, есть работа по истории
+    MODE_REASON_SENSOR_STUCK   = 4,  // датчик не реагирует ни на нагрев, ни на охлаждение
+    MODE_REASON_RECOVERY_DONE  = 5,  // восстановление завершено
+};
+
 // ===========================================================================
 //  Thermostat
 // ===========================================================================
@@ -206,8 +229,21 @@ public:
     uint32_t lastRegulatorMs() const { return lastRelayTickMs_; }
     uint32_t sensorTickMs()    const { return lastSensorTickMs_; }
 
-    // [BUG-009] Сработала ли детекция зависшего датчика и сколько раз.
-    uint32_t stuckTrips()      const { return stuckTrips_; }
+    /** [BUG-009] Сработала ли детекция зависшего датчика и сколько раз. */
+    uint32_t stuckTrips()      const { return stuckState_.trips; }
+    // [8.3 п.7] Сколько раз проверка охлаждением сняла ложную тревогу.
+    // Полезно на стенде: рост этого счётчика означает, что TH_STUCK_MIN_RISE_C
+    // или TH_STUCK_VERIFY_DROP_C стоит подобрать по факту.
+    uint32_t stuckFalseAlarms() const { return stuckState_.falseAlarms; }
+    // [8.3 п.7] Идёт ли сейчас проверка охлаждением (реле принудительно OFF).
+    bool     stuckVerifying()  const { return stuckState_.phase == stk::PHASE_VERIFY_COOL; }
+
+    // [8.3 п.2] Тики подряд без единого валидного измерения (для API/UI).
+    uint8_t  noReadingTicks()  const { return debounce_.noReadingTicks; }
+    // [8.3 п.5] Код причины последнего перехода между режимами.
+    uint8_t  lastModeReason()  const { return lastModeReason_; }
+    // [8.3 п.6] Время циклов, потерянное на аварийных переходах, мс.
+    uint32_t lostCycleSeconds()const { return lostCycleSeconds_; }
     // [BUG-016] Достоверна ли текущая meassured_.
     bool     measuredFresh()   const { return measuredFresh_; }
 
@@ -220,7 +256,8 @@ public:
     uint8_t  outlierChannel()   const { return dvg::channelOf(divergence_); }
 
 private:
-    void enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelper* reason);
+    void enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelper* reason,
+                   uint8_t reasonCode = MODE_REASON_NONE);
     void onRelayChanged(uint32_t nowMs);
     void handleSensorTick(uint32_t nowMs);
     void handleRegulatorTick(uint32_t nowMs);
@@ -230,7 +267,7 @@ private:
     /** Сохранить состояние незавершённого цикла в NVS [BUG-023]. */
     void saveRuntimeState(uint32_t nowMs);
 
-    /** Детекция зависшего датчика  [BUG-009]. */
+    /** Детекция зависшего датчика  [BUG-009] + [8.3 п.7]. */
     void checkStuckSensor(uint32_t nowMs, bool measuredValid);
 
     /** Расхождение двух датчинов  [A-H1].
@@ -274,11 +311,23 @@ private:
     float    recoveryFirst_   = 0.0f;
     bool     recoveryHasFirst_= false;
 
-    // --- детекция зависшего датчика [BUG-009] ---
-    bool     stuckActive_     = false;    // идёт проверка (реле включено)
-    uint32_t stuckSinceMs_    = 0;        // момент включения реле
-    float    stuckBaseC_      = 0.0f;     // температура в этот момент
-    uint32_t stuckTrips_      = 0;        // счётчик срабатываний
+    // --- детекция зависшего датчика [BUG-009] + [8.3 п.7] ---
+    // Правило вынесено в stuck.h и проверяется нативным тестом; здесь только
+    // состояние. Решений раньше было три поля (stuckActive_/stuckSinceMs_/
+    // stuckBaseC_), но правило стало двухстадийным, а проверка роста —
+    // поперёльной, поэтому отсчётных температур две, а не одна.
+    stk::State stuckState_;
+    // [8.3 п.7] Сколько ложных тревог уже отлогировано, чтобы не повторять
+    // сообщение на каждом тике после сброса автомата.
+    uint32_t  lastFalseAlarmLogged_ = 0;
+    // [8.3 п.2] Дебаунс потери измерений; правило в mode_debounce.h.
+    mdb::State debounce_;
+    // [8.3 п.5] Код причины последнего перехода между режимами.
+    uint8_t   lastModeReason_ = MODE_REASON_NONE;
+    // [8.3 п.6] Время циклов, потерянное на аварийных переходах, мс.
+    // В историю не пишется (SPEC §4: только завершённые циклы), но и не
+    // теряется молча, как было раньше.
+    uint32_t  lostCycleSeconds_ = 0;
 
     // --- расхождение датчиков [A-H1] ---
     // Правило и состояние эпизода живут в divergence.h, где их

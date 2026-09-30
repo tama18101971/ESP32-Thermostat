@@ -27,6 +27,10 @@ struct StatusSnapshot {
     // --- режим и управление ---
     uint8_t     mode            = THERMOSTAT_MODE_BOOT;
     const char* modeName        = "BOOT";
+    // [8.3 п.5] Код причины последнего перехода между режимами. Без него тост
+    // выбирался по самому режиму, и ложный трип stuck-детектора был
+    // неотличим от отказа шины: оба показывали «оба датчика недоступны».
+    uint8_t     lastReason      = MODE_REASON_NONE;
     bool        relay           = false;
     bool        autoMode        = true;
     bool        forcedOff       = false;
@@ -69,6 +73,9 @@ struct StatusSnapshot {
     uint32_t    lastHeatingSeconds      = 0;
     uint32_t    lastCoolingSeconds      = 0;
     uint32_t    interruptedCycleSeconds = 0;
+    // [8.3 п.6] Время циклов, потерянное на аварийных переходах. В историю
+    // не пишется (SPEC §4), но и не теряется молча, как было раньше.
+    uint32_t    lostCycleSeconds        = 0;
     uint8_t     heatingCycleCount = 0;
     uint8_t     coolingCycleCount  = 0;
     uint32_t    heatingCycles[CYCLE_HISTORY_SIZE] = {0};
@@ -100,6 +107,22 @@ struct StatusSnapshot {
     uint32_t    crcErrors        = 0;
     // [A-L12] Обрыв шины / отсутствие ответа отдельно от повреждения данных.
     uint32_t    busErrors        = 0;
+    // [8.3 п.4] Перезапуски датчика (85 °C вне стартового окна) — третья
+    // неисправность, ранее не учитывалась ни в одном счётчике.
+    uint32_t    powerOnResets    = 0;
+
+    // --- детекция зависшего датчика [8.3 п.7] ---
+    // Три счётчика вместе отвечают на вопрос «ложные ли это были срабатывания»:
+    // stuckFalseAlarms растёт, значит пороги TH_STUCK_MIN_RISE_C или
+    // TH_STUCK_VERIFY_DROP_C стоит подобрать по фактическому изменению
+    // температуры, а stuckTrips — что залипание действительно было.
+    uint32_t    stuckTrips       = 0;
+    uint32_t    stuckFalseAlarms = 0;
+    bool        stuckVerifying   = false;
+
+    // [8.3 п.2] Тики подряд без единого валидного измерения. Пока меньше
+    // TH_SENSOR_LOSS_DEBOUNCE_TICKS, отключения не происходит.
+    uint8_t     noReadingTicks   = 0;
 };
 
 // ---------------------------------------------------------------------------

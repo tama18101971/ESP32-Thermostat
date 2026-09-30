@@ -109,6 +109,10 @@ public:
     // вне диапазона) и обрыв/отсутствие ответа — разные неисправности.
     uint32_t crcErrors()  const { return crcErrors_; }
     uint32_t busErrors()  const { return busErrors_; }
+    // [8.3 п.4] Перезапуски датчика (85 °C вне стартового окна) — третья
+    // неисправность, ранее не учитывалась ни в одном счётчике и была
+    // невидима в диагностике.
+    uint32_t powerOnResets() const { return powerOnResets_; }
 
 private:
     void readChannel(uint8_t idx, uint32_t nowMs);
@@ -123,6 +127,12 @@ private:
     struct Channel {
         SensorInfo info;
         bool       hasValue_       = false;   // значение прочитано в этом тике
+        // [8.3 п.3] Найден на шине (ответил на ROM-search), но ещё не
+        // подтверждён полным чтением scratchpad. Присутствие не доказывает
+        // читаемость: раньше rescan() по одному presence поднимал online и
+        // обнулял failCount, и канал, отвечающий но не отдающий данные,
+        // мигал ONLINE/LOST каждые TH_SENSOR_RESCAN_MS.
+        bool       presentOnBus_   = false;
         uint16_t   successStreak_  = 0;
     };
 
@@ -138,8 +148,16 @@ private:
     uint32_t  lastRescanMs_ = 0;
     uint32_t  crcErrors_   = 0;
     uint32_t  busErrors_   = 0;   // [A-L12] обрыв шины / нет ответа
+    // [8.3 п.4] Сколько раз датчик отдал 85 °C ВНЕ стартового окна, то есть
+    // перезапустился (просадка питания). Отдельный счётчик: по OPEN_ISSUES §8.4
+    // это третья неисправность, не crcErrors и не busErrors.
+    uint32_t  powerOnResets_ = 0;
     bool      conversionPending_ = false;
     uint32_t  conversionStartMs_ = 0;
+    // [8.3 п.4] Момент закрытия окна отбраковки стартового 85 °C. Задаётся
+    // один раз в begin(); раньше границу считали от conversionStartMs_,
+    // которую tick() перезаписывает каждый тик, и окно не закрывалось никогда.
+    uint32_t  powerOnWindowEndMs_ = 0;
 };
 
 TemperatureSensors& sensors();

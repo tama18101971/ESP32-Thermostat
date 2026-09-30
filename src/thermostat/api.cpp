@@ -34,6 +34,7 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     // --- режим и управление ---
     o.mode         = t.mode();
     o.modeName     = thermostatModeName(t.mode());
+    o.lastReason   = t.lastModeReason();   // [8.3 п.5] причина, а не только режим
     o.relay        = t.relayState();
     o.autoMode     = s.autoMode;
     o.forcedOff    = safety::relayForcedOff();
@@ -106,6 +107,15 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.cycleSaveCount    = h.saveCount();
     o.crcErrors         = sensors().crcErrors();
     o.busErrors         = sensors().busErrors();
+    o.powerOnResets     = sensors().powerOnResets();   // [8.3 п.4]
+
+    // [8.3 п.7] Диагностика stuck-детектора. falseAlarms отдельно от trips:
+    // без него на стенде не отличить «порог слишком тугой» от «датчик завис».
+    o.stuckTrips        = t.stuckTrips();
+    o.stuckFalseAlarms  = t.stuckFalseAlarms();
+    o.stuckVerifying    = t.stuckVerifying();
+    o.noReadingTicks    = t.noReadingTicks();          // [8.3 п.2]
+    o.lostCycleSeconds  = t.lostCycleSeconds();        // [8.3 п.6]
     o.interruptedCycleSeconds = t.interruptedSeconds();
 }
 
