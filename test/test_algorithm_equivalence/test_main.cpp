@@ -835,6 +835,102 @@ static void test_stuck_heater_stop_cancels(void) {
     TEST_ASSERT_EQUAL_UINT32(0, s.trips);
 }
 
+// [BUG-038] Свежий State при uptime >= 2^31 мс (~24,85 суток) обязан всё ещё
+// начинать наблюдение. Без сторожа `cooldownMs != 0` в PHASE_IDLE проверка
+// (int32_t)(nowMs - 0) < 0 была бы истинна навсегда, и защита по датчику
+// молча умерла бы до перезагрузки.
+static void test_stuck_starts_observation_on_long_uptime(void) {
+    th::stk::State s;
+    const uint32_t T0 = 0x80000000UL;
+
+    const th::stk::Action a =
+        th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(T0, s.sinceMs);
+}
+
+// [BUG-038] Пауза после ложной тревоги: пока не вышел час, наблюдение не
+// начинается даже при включённом реле, а на конце паузы стартует заново
+// со свежей базой.
+static void test_stuck_cooldown_blocks_observation(void) {
+    th::stk::State s;
+    const uint32_t T0 = 300000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+    const uint32_t Tfalse = Tcool + TH_STUCK_VERIFY_MS;
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+
+    // Ложная тревога: температура упала, датчик жив.
+    th::stk::Action a = th::stk::step(s, true, false, true, 19.80f, true, 19.80f,
+                                      Tfalse);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
+    TEST_ASSERT_EQUAL_UINT32(Tfalse + TH_STUCK_COOLDOWN_MS, s.cooldownMs);
+
+    // Реле включилось, но час ещё не прошёл: наблюдение не начинается.
+    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+                      Tfalse + 60000);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+
+    // За 1 с до конца паузы — всё ещё пауза.
+    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+                      Tfalse + TH_STUCK_COOLDOWN_MS - 1000);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+
+    // Ровно на конце паузы наблюдение начинается заново, база берётся в
+    // этот момент, а не переносится через паузу.
+    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+                      Tfalse + TH_STUCK_COOLDOWN_MS);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(Tfalse + TH_STUCK_COOLDOWN_MS, s.sinceMs);
+}
+
+// [BUG-038] Пауза корректно ведёт себя через переполнение millis() на
+// 49,7 сутках: ложная тревога происходит за ~4 млн мс до 0xFFFFFFFF,
+// cooldownMs переходит через ноль, и тик ПОСЛЕ переполнения всё ещё обязан
+// оставаться в паузе. Все внутренние сравнения времени — беззнаковые
+// разности, поэтому сама последовательность фаз проходит через переполнение.
+static void test_stuck_cooldown_survives_millis_wrap(void) {
+    th::stk::State s;
+    const uint32_t T0 = 0xFFFFF000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+    const uint32_t Tfalse = Tcool + TH_STUCK_VERIFY_MS;
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+
+    th::stk::Action a = th::stk::step(s, true, false, true, 19.80f, true, 19.80f,
+                                      Tfalse);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
+
+    // Внутри паузы, ещё до переполнения.
+    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+                      Tfalse + 60000);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+
+    // Уже после переполнения millis(), пауза ещё действует.
+    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+                      0x00001000UL);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+
+    // Ровно на конце паузы (значение перешло через ноль) — наблюдение
+    // начинается.
+    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+                      s.cooldownMs);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(s.cooldownMs, s.sinceMs);
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -875,5 +971,8 @@ int main(int, char**) {
     RUN_TEST(test_stuck_single_channel_fall_clears);
     RUN_TEST(test_stuck_not_trackable_resets);
     RUN_TEST(test_stuck_heater_stop_cancels);
+    RUN_TEST(test_stuck_starts_observation_on_long_uptime);
+    RUN_TEST(test_stuck_cooldown_blocks_observation);
+    RUN_TEST(test_stuck_cooldown_survives_millis_wrap);
     return UNITY_END();
 }

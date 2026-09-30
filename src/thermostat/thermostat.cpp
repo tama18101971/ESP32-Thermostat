@@ -742,8 +742,9 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
         lastFalseAlarmLogged_ = stuckState_.falseAlarms;
         logPrint(tlog::LVL_WARN,
                  "Stuck check cleared: temperature fell during forced cooling "
-                 "(false alarm #%lu) - sensor is alive",
-                 (unsigned long)stuckState_.falseAlarms);
+                 "(false alarm #%lu) - sensor is alive, no stuck re-check for %u min",
+                 (unsigned long)stuckState_.falseAlarms,
+                 (unsigned)(TH_STUCK_COOLDOWN_MS / 60000UL));
     }
 }
 
