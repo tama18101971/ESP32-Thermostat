@@ -297,13 +297,15 @@ static struct {
     bool       first   = true; // первый элемент массива ещё не выведен
     bool       stalled = false;
     bool       ovf     = false;
-    // Проходы подряд без единого байта прогресса: предохранитель от потока,
-    // который не может завершиться (см. streamService).
-    uint8_t    silentPasses = 0;
+    // Молчание клиента, отсчитываемое с последнего отправленного байта.
+    uint32_t   lastProgressMs = 0;
 
     // Бюджет текущего прохода.
     uint32_t   startMs = 0;
     uint32_t   sent    = 0;
+
+    // Источник исчерпан, осталось дослать накопленное и закрыть поток.
+    bool       closing   = false;
 
     // Экспорт: снимок берётся ОДИН раз и переживает несколько проходов.
     // Иначе поля менялись бы посреди выгрузки и документ вышел бы
@@ -331,17 +333,70 @@ static size_t g_txLen = 0;
 
 static void txReset() { g_txLen = 0; }
 
-/** Выложить накопленное в сокет. false — клиент не забирает. */
-static bool txFlush() {
-    if (g_txLen == 0) return true;
-    const size_t n = g_txLen;
-    g_txLen = 0;
+// ---------------------------------------------------------------------------
+//  Запись в сокет: только то, что сокет готов принять СЕЙЧАС
+// ---------------------------------------------------------------------------
+//
+// [AUD-03] Здесь и в txFlushSome() сосредоточено главное правило потока: мы
+// НЕ БЛОКИРУЕМСЯ на сокете. Никакого «ждать, пока клиент заберёт», никакого
+// обрыва по таймауту записи.
+//
+// Первая реализация делала наоборот: write() с таймаутом 500 мс, и обрыв по
+// неполной записи. На LAN-стенде это прошло, а на телефоне по 2.4 ГГц вернуло
+// ровно тот симптом, который чинил 6d94f6c («интерфейс грузится с двадцатого
+// рефреша»): у телефона в power-save окно приёмника мало, буфер отправки ESP
+// заполняется, write() честно блокируется дольше 500 мс, и живой клиент
+// объявлялся мёртвым. Обрезанный app.js = сломанный интерфейс.
+//
+// Разбор границы — в include/config.h, раздел «ГЛАВНОЕ ПРАВИЛО».
+// Воспроизведение — tools/test_backpressure.ps1.
+
+/**
+ * Сколько байт полезной нагрузки одного кадра можно записать прямо сейчас.
+ * 0 = писать нечего: сокет переполнен или клиент отвалился.
+ */
+static size_t streamChunkRoom() {
+    WiFiClient& cl = g_server.client();
+    if (!cl.connected()) return 0;
+    const int avail = cl.availableForWrite();
+    // Запас 8 байт — на «%x\r\n» и «\r\n». Ниже 128 байт кадр не пишем:
+    // служебные байты съели бы треть полезной нагрузки, и на длинном файле
+    // получилась бы лавина крошечных кадров.
+    if (avail < 128) return 0;
+    size_t room = (size_t)avail - 8;
+    if (room > TH_HTTP_STREAM_CHUNK) room = TH_HTTP_STREAM_CHUNK;
+    return room;
+}
+
+/**
+ * Записать одну порцию из накопителя, не блокируясь.
+ * @return сколько байт ушло (0 = сокет не готов или клиент отвалился)
+ */
+static size_t txFlushSome() {
+    if (g_txLen == 0) return 0;
+    const size_t room = streamChunkRoom();
+    if (room == 0) return 0;
+    const size_t n = (room < g_txLen) ? room : g_txLen;
     if (!writeChunked(g_txBuf, n)) {
         g_stream.stalled = true;
-        return false;
+        return 0;
     }
+    memmove(g_txBuf, g_txBuf + n, g_txLen - n);
+    g_txLen -= n;
     g_stream.sent += (uint32_t)n;
-    return true;
+    return n;
+}
+
+/**
+ * Освободить в накопителе место под n байт.
+ * @return false, если сокет не готов и места не хватит даже сейчас.
+ *         Шаг потока на этом просто выходит и повторит работу в следующем
+ *         проходе петли, не сдвигая свой индекс.
+ */
+static bool streamRoomFor(size_t n) {
+    if (sizeof(g_txBuf) - 1 - g_txLen >= n) return true;
+    txFlushSome();
+    return sizeof(g_txBuf) - 1 - g_txLen >= n;
 }
 
 /**
@@ -365,32 +420,19 @@ static bool txFlush() {
 static void txAdd(const char* fmt, ...) {
     if (g_stream.ovf || g_stream.stalled) return;
 
-    // C99 разрешает vsnprintf с размером 0 для вычисления длины. Это
-    // дешевле второго статического буфера на 512 байт, а стек здесь
-    // документированно около 1.5 КБ (см. A-M9 ниже).
-    va_list probe;
-    va_start(probe, fmt);
-    const int need = vsnprintf(nullptr, 0, fmt, probe);
-    va_end(probe);
-    if (need < 0) { g_stream.ovf = true; return; }
-
-    const size_t n = (size_t)need;
-    if (n >= sizeof(g_txBuf)) {
-        // Не поместится ни при каком раскладе: дальше данные нельзя
-        // разбить, и молча обрезать их нельзя тем более.
-        logPrint(tlog::LVL_ERROR, "HTTP: single item %u bytes exceeds stream buffer", (unsigned)n);
+    // [AUD-03] Место заранее обеспечено вызывающим (streamRoomFor), поэтому
+    // порция не может не влезть. Проверка остаётся: она ловит ошибку
+    // форматирования, а не молча обрезает данные.
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(g_txBuf + g_txLen, sizeof(g_txBuf) - g_txLen, fmt, ap);
+    va_end(ap);
+    if (n <= 0 || (size_t)n >= sizeof(g_txBuf) - g_txLen) {
+        logPrint(tlog::LVL_ERROR, "HTTP: %s: item does not fit stream buffer", g_stream.path);
         g_stream.ovf = true;
         return;
     }
-
-    if (g_txLen + n >= sizeof(g_txBuf) && !txFlush()) return;
-    if (g_stream.ovf || g_stream.stalled) return;
-
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(g_txBuf + g_txLen, sizeof(g_txBuf) - g_txLen, fmt, ap);
-    va_end(ap);
-    g_txLen += n;
+    g_txLen += (size_t)n;
 }
 
 // ---------------------------------------------------------------------------
@@ -458,16 +500,15 @@ static void streamBegin(StreamKind kind) {
     g_stream.first   = true;
     g_stream.stalled = false;
     g_stream.ovf     = false;
-    g_stream.silentPasses = 0;
+    g_stream.closing = false;
     txReset();
-    // [AUD-03] Обрыв медленного клиента должен наступать быстро: за ним
-    // стоит watchdog. Client::setTimeout() на ESP8266 принимает МИЛЛИСЕКУНДЫ
-    // (Stream.h: «sets maximum milliseconds to wait for stream data»), в
-    // отличие от Print::setTimeout(), где единица — секунды.
+    // [AUD-03] Страховка на случай, когда сокет отчитался о свободном месте,
+    // а запись всё-таки встала. Решения об обрыве по нему НЕ принимается —
+    // обрыв по таймауту записи и есть тот дефект, который ломал отдачу на
+    // телефоне по 2.4 ГГц. Client::setTimeout() на ESP8266 принимает
+    // МИЛЛИСЕКУНДЫ (Stream.h), в отличие от Print::setTimeout().
     g_server.client().setTimeout(TH_HTTP_STREAM_WRITE_MS);
-    // Соединение закрывает клиент: последние сегменты ещё лежат в буфере
-    // отправки, и немедленный stop() обрывал передачу (curl-код 18).
-    // Освобождает сокет ядро на следующем проходе петли.
+    g_stream.lastProgressMs = millis();
     //
     // Бюджет обнуляется НЕ здесь: это разрез на один проход петли, и его
     // надо сбрасывать в streamService() перед каждым проходом. Обнуление
@@ -547,10 +588,14 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
 
 static void streamAbort();
 
-/** Закрыть поток штатно: дописать хвост и завершить chunked-протокол. */
+/**
+ * Закрыть поток штатно.
+ *
+ * Вызывается ТОЛЬКО когда накопитель пуст: закрытие может растянуться на
+ * несколько проходов, пока клиент заберёт остаток. Завершающий кадр
+ * отправляется последним и тоже может потребовать отдельного прохода.
+ */
 static void streamFinish() {
-    if (g_stream.stalled) { streamAbort(); return; }
-    if (!txFlush()) { streamAbort(); return; }
     g_stream.kind = STREAM_NONE;
     g_stream.file.close();
     g_server.client().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
@@ -560,13 +605,11 @@ static void streamFinish() {
     writeChunked("", 0);
     // Сокет ЗДЕСЬ НЕ ЗАКРЫВАЕМ, хотя заголовок обещал Connection: close.
     //
-    // На стенке это выглядело так: сразу после завершающего кадра клиент
+    // На стенде это выглядело так: сразу после завершающего кадра клиент
     // получал обрыв — curl завершался кодом 18 («передана только часть
     // файла»), а Invoke-RestMethod падал с «соединение разорвано». Причина
     // не в протоколе: последние сегменты ещё лежали в буфере отправки, и
-    // stop() закрывал сокет, не дав им уйти. Клиент, который честно читает
-    // до завершающего кадра, при этом данные в多数стве случаев успевал
-    // забрать — то есть дефект был нестабильным и зависел от скорости.
+    // stop() закрывал сокет, не дав им уйти.
     //
     // Соединение отпускает сам сервер на следующем же проходе петли: клиент
     // закрывает свою сторону, увидев Connection: close, а если не закрывает —
@@ -588,11 +631,24 @@ static void streamStop(const __FlashStringHelper* why) {
 //  Пошаговая выдача
 // ---------------------------------------------------------------------------
 //
-// Каждый шаг отдаёт столько, сколько влезает в бюджет, и возвращает
-// управление петле. Ни один шаг не может блокировать дольше
-// TH_HTTP_STREAM_WRITE_MS — это единственное место, где ждёт сокет.
+// Каждый шаг производит столько данных, сколько влезает в накопитель, и
+// возвращает управление петле. Сокет не ждёт НИКОГДА: если места в нём
+// сейчас нет, шаг просто выходит и повторит ту же работу в следующем
+// проходе, не сдвинув свой индекс. Отсюда важное свойство: чем медленнее
+// клиент, тем больше проходов — но ни один проход не длиннее обычного.
+//
+// Место под порцию запрашивается ДО её формирования (streamRoomFor).
+// Это заменило прежнюю схему «накопить, потом разом выложить»: при полном
+// буфере и медленном клиенте та выкладывала пустое место как переполнение.
 
-// /api/graph: кольцо в ОЗУ, до 288 точек по 5 минут.
+// Максимальный размер порции, формируемой шагами ниже. Должен быть не меньше
+// любой одиночной txAdd() и меньше буфера.
+static_assert(STREAM_ITEM_MAX < TH_HTTP_STREAM_CHUNK,
+              "порция потока должна помещаться в накопитель целиком");
+static_assert(STREAM_ITEM_MAX + 8 < TH_HTTP_STREAM_CHUNK,
+              "в накопителе должен оставаться запас под служебные байты кадра");
+
+/** /api/graph: кольцо в ОЗУ, до 288 точек по 5 минут. */
 //
 // Формат точки прежний и компактный: [uptime, raw*100, filt*100,
 // setp*100, relay, mode]. Целочисленные сотые градуса экономят около 40%
@@ -602,8 +658,10 @@ static void streamGraphStep() {
     // ВАЖНО: счётчик uint16_t, а не uint8_t. Ёмкость кольца 288 больше
     // 255, и при uint8_t индекс переполнялся бы на 256-м шаге и цикл отдачи
     // не закончился бы никогда.
+    const size_t item = 32;   // "[4294967295,-32768,-32768,32767,1,1]"
     const uint16_t total = graphHistory().count();
     while (g_stream.index < total && streamBudgetLeft()) {
+        if (!streamRoomFor(item)) return;   // повторим в следующем проходе
         GraphPoint p;
         if (!graphHistory().get(g_stream.index, p)) {
             // Кольцо в ОЗУ расходится с ответом только если перезаполнилось
@@ -619,18 +677,19 @@ static void streamGraphStep() {
         g_stream.first = false;
         g_stream.index++;
     }
-    if (g_stream.index >= total) txAdd("]}");
+    if (g_stream.index >= total && streamRoomFor(2)) txAdd("]}");
 }
 
-// /api/graph/history: часовые агрегаты, до TH_GRAPH_PERSIST_HOURS (144) из Flash.
+/** /api/graph/history: часовые агрегаты, до TH_GRAPH_PERSIST_HOURS (144) из Flash. */
 //
 // Формат прежний: [hourIdx, avg*100, min*100, max*100, relaySec, hasData].
 // Порядок полей менять нельзя — его разбирает data/app.js. Час без единого
 // достоверного замера отдаётся нулями с hasData = 0: маркер gagg::NO_DATA
 // (-327.67) уехал бы далеко за пределы шкалы и растянул её на 327 градусов.
 static void streamGraphHistoryStep() {
-    bool reportedSkip = false;
+    const size_t item = 48;   // "[4294967295,-32768,-32768,-32768,4294967295,1]"
     while (g_stream.index < g_stream.total && streamBudgetLeft()) {
+        if (!streamRoomFor(item)) return;
         GraphHour h;
         if (!graphHistory().persistedGet(g_stream.index, h)) {
             // Одно непрочитанное агрегат пропускаем, а не прерываем поток:
@@ -638,6 +697,7 @@ static void streamGraphHistoryStep() {
             // бы невалидным — то есть клиент потерял бы ВСЮ историю из-за
             // одного сбойного чтения. Пропуск отмечаем один раз на поток,
             // чтобы журнал не засорялся на каждом элементе.
+            static bool reportedSkip = false;
             if (!reportedSkip) {
                 logPrint(tlog::LVL_WARN,
                          "HTTP: graph history hour %u unreadable, skipped",
@@ -658,8 +718,9 @@ static void streamGraphHistoryStep() {
         g_stream.first = false;
         g_stream.index++;
     }
-    if (g_stream.index >= g_stream.total) txAdd("]}");
+    if (g_stream.index >= g_stream.total && streamRoomFor(2)) txAdd("]}");
 }
+
 
 // /api/export.
 //
@@ -689,11 +750,13 @@ static void streamExportStep() {
 
     switch (g_stream.step) {
         case EXP_HEADER:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd("{\"firmware\":\"%s\",\"device\":\"%s\",\"uptimeSeconds\":%u,",
                   TH_FIRMWARE_VERSION, TH_DEVICE_MODEL, (unsigned)s.uptimeSeconds);
             break;
 
         case EXP_SETTINGS:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd("\"settings\":{\"setpoint\":%.2f,\"hysteresis\":%.2f,\"k\":%.2f,"
                   "\"autoMode\":%s,",
                   (double)st.setpoint, (double)st.hysteresis, (double)st.k,
@@ -706,6 +769,7 @@ static void streamExportStep() {
             break;
 
         case EXP_SENSORS:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             fmtRom(rom0, sizeof(rom0), s.rom0);
             fmtRom(rom1, sizeof(rom1), s.rom1);
             txAdd("\"sensors\":[{\"index\":0,\"rom\":\"%s\",\"online\":%s,\"valid\":%s,"
@@ -753,6 +817,7 @@ static void streamExportStep() {
             break;
 
         case EXP_ESTIMATES:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
                   "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
                   "\"crcErrors\":%u,\"busErrors\":%u,\"freeHeap\":%u},",
@@ -766,6 +831,7 @@ static void streamExportStep() {
         // ([A-H2]): обе вещи объясняют, почему реле выключено, а выгрузка —
         // ровно то, что смотрят при разборе. Запятая в конце обязательна.
         case EXP_DIVERGED:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd("\"sensorsDiverged\":{\"seconds\":%u,\"outlierChannel\":%d},"
                   "\"otaLocked\":%s,",
                   (unsigned)s.divergenceSeconds, (int)((int8_t)s.outlierChannel),
@@ -783,9 +849,15 @@ static void streamExportStep() {
 
 // Файл LittleFS. Позиция переживает между проходами, файл остаётся открытым.
 static void streamFileStep() {
-    while (streamBudgetLeft() && g_txLen < sizeof(g_txBuf) - 1) {
-        const size_t room = sizeof(g_txBuf) - 1 - g_txLen;
-        size_t want = room;
+    // Файл набирается в накопитель только настолько, насколько сокет
+    // готов принять прямо сейчас. Иначе при медленном клиенте накопитель
+    // переполнился бы данными, которые некуда отдать, и пришлось бы либо
+    // обрывать поток, либо растить буфер.
+    const size_t free = streamChunkRoom();
+    if (free == 0) return;   // клиент не забирает — ждём следующего прохода
+
+    while (streamBudgetLeft() && g_txLen < free) {
+        size_t want = free - g_txLen;
         if ((uint32_t)want > g_stream.remain) want = g_stream.remain;
         if (want == 0) break;
         const int n = g_stream.file.readBytes(g_txBuf + g_txLen, want);
@@ -799,11 +871,10 @@ static void streamFileStep() {
         g_txLen   += (size_t)n;
         g_stream.remain -= (uint32_t)n;
     }
-    txFlush();
 }
 
-/** Дописана ли порция документа. */
-static bool streamComplete() {
+/** Исчерпан ли источник данных потока (не накопитель — он может быть полон). */
+static bool sourceExhausted() {
     switch (g_stream.kind) {
         case STREAM_GRAPH:         return g_stream.index >= graphHistory().count();
         case STREAM_GRAPH_HISTORY: return g_stream.index >= g_stream.total;
@@ -815,6 +886,10 @@ static bool streamComplete() {
 
 /**
  * Продолжить активный поток. Вызывается из web::loop() после handleClient().
+ *
+ * Проход: шаг источника → отправка того, что сокет готов принять → решение о
+ * закрытии. Сокет нигде не ждёт, поэтому проход не может занять больше
+ * обычного времени работы петли плюс одна запись.
  */
 static void streamService() {
     if (g_stream.kind == STREAM_NONE) return;
@@ -826,10 +901,6 @@ static void streamService() {
     g_stream.startMs = millis();
     g_stream.sent    = 0;
 
-    const uint16_t wasIndex = g_stream.index;
-    const uint8_t  wasStep  = g_stream.step;
-    const uint32_t wasSent  = g_stream.sent;
-
     switch (g_stream.kind) {
         case STREAM_GRAPH:         streamGraphStep();        break;
         case STREAM_GRAPH_HISTORY: streamGraphHistoryStep(); break;
@@ -839,7 +910,11 @@ static void streamService() {
     }
 
     if (g_stream.stalled) {
-        logPrint(tlog::LVL_WARN, "HTTP: client stopped reading (%s), response aborted",
+        // Сюда попадает не «клиент медленный», а «сокет отчитался о свободном
+        // месте, а запись всё-таки не прошла». Это настоящая ошибка записи,
+        // а не признак слабого канала: медленный клиент сюда не приходит
+        // вовсе, он просто замедляет поток (см. streamChunkRoom).
+        logPrint(tlog::LVL_WARN, "HTTP: write failed despite free socket space (%s), response aborted",
                  g_stream.path);
         streamAbort();
         return;
@@ -849,35 +924,45 @@ static void streamService() {
         return;
     }
 
-    // Предохранитель от бесконечного потока. Шаг вправе выйти, ничего не
-    // отдав: индекс элемента может не совпасть с темпом накопления (кольцо
-    // перезаполнилось между проходами), а файл может оказаться короче
-    // объявленного размера. Без этого поток крутился бы вечно, не отдавая ни
-    // байта и не давая петле завершить документ.
-    const bool noProgress = (g_stream.index == wasIndex)
-                         && (g_stream.step  == wasStep)
-                         && (g_stream.sent  == wasSent);
-    if (noProgress) {
-        if (++g_stream.silentPasses >= 3) {
-            streamStop(F("stream made no progress, response aborted"));
-            return;
-        }
-    } else {
-        g_stream.silentPasses = 0;
+    // [AUD-03] Клиент отвалился — обрываем немедленно, не дожидаясь
+    // предохранителя молчания.
+    //
+    // Это дыра, которую внесла неблокирующая запись: streamChunkRoom()
+    // возвращает 0 у разорванного сокета, поэтому writeChunked() больше не
+    // вызывается и его «запись не удалась» не наступает. Без этой проверки
+    // закрытая вкладка держала бы поток (а с ним и обслуживание HTTP) все
+    // TH_HTTP_STREAM_STALL_MS.
+    if (!g_server.client().connected()) {
+        streamAbort();
+        return;
     }
 
-    // [AUD-03] Отдаём накопленное в конце ПРОХОДА, а не в конце потока.
-    // Иначе клиент, документ которого не помещается в бюджет, ждал бы
-    // следующего прохода впустую, а короткий документ — до самого конца.
-    if (!streamComplete() && g_txLen > 0) {
-        if (!txFlush()) {
-            logPrint(tlog::LVL_WARN, "HTTP: %s: client stopped reading", g_stream.path);
-            streamAbort();
-            return;
-        }
+    // Источник исчерпан? Дальше остаётся только дослать накопитель и закрыть
+    // поток. Пока накопитель не пуст, закрытие откладывается на следующие
+    // проходы — медленный клиент не должен получать обрезанный документ.
+    if (!g_stream.closing && sourceExhausted()) g_stream.closing = true;
+
+    const size_t wrote = txFlushSome();
+
+    if (g_stream.closing) {
+        if (g_txLen == 0) streamFinish();   // накопитель пуст — можно закрывать
+        return;
     }
 
-    if (streamComplete()) streamFinish();
+    // [AUD-03] Единственный предохранитель: клиент подключён, но не отдал ни
+    // байта дольше TH_HTTP_STREAM_STALL_MS. Это проверка end-to-end прогресса,
+    // а не пустого окна отправки, — та граница, которую 6d94f6c провёл
+    // правильно, отменив порог TH_HTTP_STALL_MS.
+    //
+    // Прежний вариант (три прохода без байта прогресса) здесь не годился бы:
+    // при неблокирующей записи нормальный медленный клиент тоже может
+    // промолчать несколько проходов подряд, и его обрыв был бы ложным —
+    // ровно тот дефект, который чинил 6d94f6c.
+    if (wrote > 0) {
+        g_stream.lastProgressMs = millis();
+    } else if ((uint32_t)(millis() - g_stream.lastProgressMs) > TH_HTTP_STREAM_STALL_MS) {
+        streamStop(F("client is not reading, response aborted"));
+    }
 }
 
 
@@ -3059,6 +3144,7 @@ uint16_t    wsClients()       { return g_ws.clientCount(); }
 
 } // namespace web
 } // namespace th
+
 
 
 

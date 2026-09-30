@@ -105,5 +105,29 @@ const chunkedSites = (code.match(/setContentLength\(CONTENT_LENGTH_UNKNOWN\)/g) 
 check('core chunked mode used at most once (OTA result page)', chunkedSites <= 1);
 check('stream response declares Connection: close', /Connection: close/.test(code));
 
+// --- 9. [AUD-03] На сокете не блокируемся ----------------------------------
+// 6d94f6c починил обрыв медленного клиента, и это работало. План AUDIT.md
+// предложил «сократить таймаут записи до 500 мс» — и на телефоне по 2.4 ГГц
+// симптом вернулся: у телефона в power-save окно приёмника мало, буфер
+// отправки ESP заполняется, write() честно блокируется дольше 500 мс, и
+// ЖИВОЙ клиент объявлялся мёртвым. Браузер получал обрезанный app.js.
+//
+// Правильный способ тот же, что у 6d94f6c по сути: решение об обрыве
+// принимать по end-to-end прогрессу, а не по неудачной записи. Поэтому
+// пишем только то, что сокет готов принять СЕЙЧАС (availableForWrite), и
+// никогда не блокируемся.
+check('stream writes only what the socket accepts', web.includes('availableForWrite'));
+check('stream has a room helper', web.includes('streamChunkRoom'));
+// Медленный клиент не должен порождать обрыв, поэтому в журнале не должно
+// быть формулировки «клиент перестал читать»: у неблокирующей записи такой
+// причины для обрыва не существует. Проверяется осмысленность сообщения, а не
+// сам факт обрыва по реально упавшей записи.
+check('no "client stopped reading" abort path', !code.includes('client stopped reading'));check('stall backstop is time based, not write based', web.includes('TH_HTTP_STREAM_STALL_MS'));
+check('disconnected client aborts at once', /!\s*g_server\.client\(\)\.connected\(\)/.test(code));
+const writeMs = /#define\s+TH_HTTP_STREAM_WRITE_MS\s+(\d+)UL/.exec(cfg);
+check('write timeout is a backstop, not 500 ms',
+      writeMs && parseInt(writeMs[1], 10) >= 1000);
+
+
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nAll UI checks passed');
 process.exit(failed ? 1 : 0);
