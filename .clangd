@@ -17,12 +17,33 @@
 # `-Iinclude`, and everything from config.h is reported as undeclared.
 
 CompileFlags:
-  # The firmware is built by xtensa-lx106-elf-g++. Naming the driver here keeps
-  # clangd in GCC argument-parsing mode; clang has no Xtensa target, so the
-  # parsing target itself still falls back to the host triple, which is
-  # harmless for navigation as long as the toolchain headers are on the include
-  # path (see the user config).
-  Compiler: xtensa-lx106-elf-g++
+  # Do NOT set `Compiler:` here. clang resolves a bare name against its own
+  # binary directory, so "Compiler: xtensa-lx106-elf-g++" silently replaced the
+  # real driver from the compilation database with
+  # <clangd-dir>/xtensa-lx106-elf-g++, i.e. a path that does not exist.
+  # GCC argument-parsing mode is not lost: clangd derives it from the driver
+  # name that is already in compile_commands.json.
+  Add:
+    # clang has no Xtensa target - clang 19 rejects the triple
+    # "xtensa-lx106-elf" outright - so the parsing target falls back to the
+    # HOST target, which is wrong in two visible ways:
+    #
+    #   * a 64-bit host makes newlib derive _ssize_t from __SIZE_TYPE__, so
+    #     ssize_t becomes 64-bit while lwip/arch.h typedefs it as int, and
+    #     every TU that includes IPAddress.h reports a typedef redefinition;
+    #   * every `reinterpret_cast<uint32_t>(&linkerSymbol)` in the firmware
+    #     reads as a truncating cast, because on Xtensa a pointer IS 32 bits.
+    #
+    # arm-none-eabi is the closest thing clang offers to xtensa-lx106: a
+    # 32-bit bare-metal ILP32 target with no OS pretending to be involved. It
+    # fixes both symptoms at the cause and needs no suppression list, which
+    # matters: a suppression would also hide genuine mistakes in our own code.
+    # The stand-in architecture is safe here - the ESP8266 SDK has no header
+    # that branches on __arm__ / __i386__ / __thumb__ - and arm-none-eabi is
+    # preferred over i686-* because it does not tie the analysis to whatever
+    # architecture the machine running clangd happens to have.
+    - -target
+    - arm-none-eabi
   Remove:
     # GCC-only flags that the clang driver does not understand. They are
     # rejected while the command is parsed, and the noise buries the real
