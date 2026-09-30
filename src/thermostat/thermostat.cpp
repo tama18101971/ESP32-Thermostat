@@ -392,6 +392,31 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
     // В резервном и аварийном режимах реле ведёт свой автомат.
     if (mode_ != THERMOSTAT_MODE_NORMAL) return;
 
+    // [BUG-039] Проверка залипания держит реле сама — ВСЮ фазу, а не только
+    // на тике датчиков, где приходит ACT_FORCE_COOLING.
+    //
+    // Проверка стоит ПЕРВОЙ, до гарда по свежести измерения: реле не должно
+    // оказаться включённым в этой фазе ни при каких обстоятельствах, иначе
+    // измерять падение температуры не на чем.
+    //
+    // Без этой строки регулятор включал реле обратно через 10 с после того,
+    // как проверка его гасила, — получалось ~1 с нагрева на каждые 10 с все
+    // 15 минут. Датчик не остывал, порог падения не достигался никогда, и
+    // любая ложная тревога становилась ACT_STUCK с отключением отопления.
+    //
+    // Побочный эффект пропуска getResultAt() здесь БЕЗОПАСЕН, и это важно:
+    // на первом тике после проверки dt составит ~900 с, поэтому
+    // rate * k в GyverRelayPort::compute() уйдёт практически в ноль, и решение
+    // реле будет принято по одной температуре. Ровно то же, что при dt = 0.
+    // Интегрального члена у регулятора нет (это P+D, термостат.h:80), поэтому
+    // накопления (windup) не возникает. Вызывать здесь regulator_.syncInput()
+    // НЕ нужно: тот метод существует для обратного случая — большого скачка
+    // температуры при МАЛОМ dt (возврат из потери датчиков).
+    if (stk::holdsRelayOff(stuckState_)) {
+        setRelay(false, nowMs);
+        return;
+    }
+
     // [8.3 п.2] На этом тике нет ДОСТОВЕРНОГО измерения — реле удерживаем.
     // Раньше эта проверка стояла только в handleSensorTick(), из-за чего
     // регулятор вёл отопление по meassured_, которая в этот момент была
@@ -832,12 +857,21 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
             // нагрев записался бы в историю как завершённый цикл и оценки
             // SENSOR_BACKUP сместились бы вниз. Позже, при возврате в
             // NORMAL, флаг восстанавливается в enterMode().
-            logPrint(tlog::LVL_WARN,
-                     "Stuck check: no rise over %u min while relay was ON "
-                     "(base ch0 %.3f C, ch1 %.3f C) - forcing %u min of cooling to confirm",
-                     (unsigned)(TH_STUCK_CHECK_MS / 60000UL),
-                     (double)stuckState_.base0, (double)stuckState_.base1,
-                     (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
+            //
+            // [BUG-039] Лог — только на переходе в фазу. Раньше строка
+            // печаталась на каждом тике, то есть 900 одинаковых записей за
+            // 15 минут: они топили в порту всё остальное (в том числе пары
+            // !RELAY ON!/OFF! с той же неисправности) и ничего не добавляли.
+            // Признак перехода — sinceMs, равный текущему времени: фаза
+            // выставляет его один раз, при входе (stuck.h).
+            if (stuckState_.sinceMs == nowMs) {
+                logPrint(tlog::LVL_WARN,
+                         "Stuck check: no rise over %u min while relay was ON "
+                         "(base ch0 %.3f C, ch1 %.3f C) - forcing %u min of cooling to confirm",
+                         (unsigned)(TH_STUCK_CHECK_MS / 60000UL),
+                         (double)stuckState_.base0, (double)stuckState_.base1,
+                         (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
+            }
             cycleTrackingArmed_ = false;
             setRelay(false, nowMs);
             break;

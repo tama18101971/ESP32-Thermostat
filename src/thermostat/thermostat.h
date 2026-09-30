@@ -250,7 +250,7 @@ public:
     // или TH_STUCK_VERIFY_DROP_C стоит подобрать по факту.
     uint32_t stuckFalseAlarms() const { return stuckState_.falseAlarms; }
     // [8.3 п.7] Идёт ли сейчас проверка охлаждением (реле принудительно OFF).
-    bool     stuckVerifying()  const { return stuckState_.phase == stk::PHASE_VERIFY_COOL; }
+    bool     stuckVerifying()  const { return stk::holdsRelayOff(stuckState_); }
 
     // [8.3 п.2] Тики подряд без единого валидного измерения (для API/UI).
     uint8_t  noReadingTicks()  const { return debounce_.noReadingTicks; }

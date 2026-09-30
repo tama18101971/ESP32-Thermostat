@@ -1139,7 +1139,44 @@ static void test_cycle_estimate_weights_newest(void) {
     TEST_ASSERT_EQUAL_UINT32(700, th::cyc::cycleEstimate(hist, 5));
 }
 
-void setUp(void) {    g_fakeMillis = 0;
+// [BUG-039] Пока идёт проверка охлаждением, правило ВЛАДЕЕТ реле — на всём
+// её протяжении, а не только на тике перехода. Без этого регулятор включал
+// реле обратно через 10 с, и «15 минут охлаждения» превращались в ~1 с
+// нагрева на каждые 10 с: падение температуры становилось невозможным, и
+// любая ложная тревога доходила до ACT_STUCK с отключением отопления.
+static void test_stuck_rule_holds_relay_during_cooling_check(void) {
+    th::stk::State s;
+    const uint32_t T0 = 300000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+    const uint32_t Tfalse = Tcool + TH_STUCK_VERIFY_MS;
+
+    TEST_ASSERT_FALSE(th::stk::holdsRelayOff(s));   // вне проверки
+
+    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::Action a =
+        th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
+
+    // Владеет реле сразу на переходе...
+    TEST_ASSERT_TRUE(th::stk::holdsRelayOff(s));
+
+    // ...и на каждом тике до самого конца фазы, включая последний.
+    for (uint32_t t = Tcool + 1000; t < Tfalse; t += 1000) {
+        a = th::stk::step(s, true, false, true, 19.60f, true, 19.60f, t);
+        TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
+        TEST_ASSERT_TRUE(th::stk::holdsRelayOff(s));
+    }
+
+    // Последний тик фазы: решение принято, владение реле снято.
+    a = th::stk::step(s, true, false, true, 19.60f, true, 19.60f, Tfalse);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
+    TEST_ASSERT_FALSE(th::stk::holdsRelayOff(s));
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
+    TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
+}
+
+void setUp(void) {
+    g_fakeMillis = 0;
     rngState = 0x12345678u;
 }
 
@@ -1181,6 +1218,7 @@ int main(int, char**) {
     RUN_TEST(test_stuck_starts_observation_on_long_uptime);
     RUN_TEST(test_stuck_cooldown_blocks_observation);
     RUN_TEST(test_stuck_cooldown_survives_millis_wrap);
+    RUN_TEST(test_stuck_rule_holds_relay_during_cooling_check);
     RUN_TEST(test_latch_rearmed_in_sensor_backup);
     RUN_TEST(test_latch_not_rearmed_without_data_in_normal);
     RUN_TEST(test_latch_without_data_flag);
