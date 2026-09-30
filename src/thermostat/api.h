@@ -34,6 +34,11 @@ struct StatusSnapshot {
     bool        relay           = false;
     bool        autoMode        = true;
     bool        forcedOff       = false;
+    // [AUD-02] Защёлка контроля живости стоит, а снять её некому: достоверных
+    // измерений нет. Именно это состояние раньше выглядело как штатная фаза
+    // охлаждения, а на деле оставляло отопление выключенным до перезагрузки
+    // питания. Отдельный признак нужен, чтобы интерфейс мог сказать правду.
+    bool        latchNoData     = false;
     uint32_t    relayChanges    = 0;
 
     // --- температуры ---
@@ -89,6 +94,12 @@ struct StatusSnapshot {
     uint32_t    phaseElapsedSeconds  = 0;
     uint32_t    phaseRemainingSeconds= 0;
     bool        backupAvailable     = false;
+    // [AUD-09c] Последнее достоверное измерение и его возраст. В SENSOR_BACKUP
+    // измерений нет, поэтому интерфейс обязан показать, на каком основании
+    // автомат решил, что греть нельзя.
+    bool        lastTempValid       = false;
+    float       lastTemperature     = 0.0f;
+    uint32_t    lastTempAgeSeconds  = 0;
 
     // --- система ---
     uint32_t    uptimeSeconds    = 0;

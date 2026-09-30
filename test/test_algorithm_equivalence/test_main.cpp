@@ -44,6 +44,14 @@
 // ошибки в них выше: ложный трип выключает отопление и обрывает цикл.
 #include "thermostat/mode_debounce.h"
 #include "thermostat/stuck.h"
+// [AUD-02] Снятие watchdog-защёлки и [AUD-09c] право на нагрев в резервном
+// режиме — тоже чистые правила из прошивки. Стоимость ошибки в первом выше
+// всего в проекте: защёлка, которую нечем снять, оставляет отопление
+// выключенным до перезагрузки питания.
+#include "thermostat/mode_rule.h"
+// [AUD-07] Арифметика оценки длительности фазы: тоже чистая и тоже из
+// прошивки. Ошибка в ней означала бы до двух часов работы реле вслепую.
+#include "history/cycle_estimate.h"
 
 #include <string.h>
 
@@ -931,8 +939,207 @@ static void test_stuck_cooldown_survives_millis_wrap(void) {
     TEST_ASSERT_EQUAL_UINT32(s.cooldownMs, s.sinceMs);
 }
 
-void setUp(void) {
-    g_fakeMillis = 0;
+// ===========================================================================
+//  [AUD-02] Защёлка контроля живости: снятие и признак «снимать некому」
+// ===========================================================================
+//
+// Ниже воспроизведён ТОТ САМЫЙ сценарий, который лишил объект отопления
+// 30.09.2026, и проверяется именно то условие, которое его создало: две
+// половины правила были взаимно исключающими.
+//
+//     есть достоверная температура -> режим NORMAL -> защёлку снимают;
+//     нет достоверной температуры  -> режим SENSOR_BACKUP -> снять некому
+//
+// Защёлка в SENSOR_BACKUP не снималась НИКОГДА, и отопление не
+// возвращалось до перезагрузки питания.
+
+// Базовый набор входов: защёлка стоит, режим NORMAL.
+static th::mrl::LatchInput latchInput(uint8_t backupMode) {
+    th::mrl::LatchInput in;
+    in.forcedOff      = true;
+    in.measuredValid  = false;
+    in.haveFiltered   = false;
+    in.filteredFinite = false;
+    in.backupMode     = backupMode;
+    return in;
+}
+
+// Правило должно снять защёлку, когда живность петли доказывается самим
+// фактом тика в SENSOR_BACKUP.
+static void test_latch_rearmed_in_sensor_backup(void) {
+    th::mrl::LatchInput in = latchInput(1 /* backupMode */);
+
+    // До исправления здесь стояло «нужна достоверная температура», и
+    // правило возвращало false навсегда.
+    TEST_ASSERT_TRUE_MESSAGE(th::mrl::shouldRearm(in),
+                             "latch must be released in SENSOR_BACKUP: the tick "
+                             "itself proves the loop is alive");
+
+    // Основание сменяется, а результат тот же: наличие защёлки требуется.
+    in.forcedOff = false;
+    TEST_ASSERT_FALSE_MESSAGE(th::mrl::shouldRearm(in),
+                              "nothing to release when no latch is set");
+}
+
+// В NORMAL основание прежнее: достоверная температура. Ослаблять это
+// правило нельзя — иначе защёлка слетела бы при потерянных датчиках и
+// реле включилось бы без данных.
+static void test_latch_not_rearmed_without_data_in_normal(void) {
+    th::mrl::LatchInput in = latchInput(0 /* NORMAL */);
+    TEST_ASSERT_FALSE_MESSAGE(th::mrl::shouldRearm(in),
+                              "NORMAL must not rearm on liveness alone");
+
+    in.haveFiltered   = true;
+    in.filteredFinite = true;
+    TEST_ASSERT_TRUE_MESSAGE(th::mrl::shouldRearm(in),
+                             "NORMAL must rearm once a filtered value exists");
+
+    // Отфильтрованное значение есть, но оно NaN/inf — снимать нельзя.
+    in.filteredFinite = false;
+    TEST_ASSERT_FALSE(th::mrl::shouldRearm(in));
+}
+
+// Признак для интерфейса: «защёлка стоит, а данных нет». Именно это
+// состояние раньше нельзя было отличить от штатной фазы охлаждения.
+static void test_latch_without_data_flag(void) {
+    TEST_ASSERT_TRUE_MESSAGE(
+        th::mrl::latchWithoutData(true, false),
+        "forcedOff with no measurement is the alarm state");
+    TEST_ASSERT_FALSE_MESSAGE(
+        th::mrl::latchWithoutData(true, true),
+        "a measurement means the latch is releasable - not an alarm");
+    TEST_ASSERT_FALSE(th::mrl::latchWithoutData(false, false));
+}
+
+// ===========================================================================
+//  [AUD-09c] Право на нагрев в резервном режиме
+// ===========================================================================
+
+// Реле не подчинилось (защёлка) — замысел «нагрев» обязан превратиться в
+// «охлаждение», иначе интерфейс показывал бы нагрев при выключенном реле.
+static void test_backup_heat_denied_when_relay_refused(void) {
+    TEST_ASSERT_FALSE_MESSAGE(
+        th::mrl::mayHeatInBackup(true, false, false, 0.0f, 21.0f),
+        "relay off means heating was refused by the latch");
+    TEST_ASSERT_TRUE(th::mrl::mayHeatInBackup(true, true, false, 0.0f, 21.0f));
+    TEST_ASSERT_FALSE_MESSAGE(
+        th::mrl::mayHeatInBackup(false, false, false, 0.0f, 21.0f),
+        "cooling phase never discusses heating");
+}
+
+// Последнее известное значение не ниже уставки — греть нельзя ни при каких
+// условиях: температура не опустилась, а обратной связи нет.
+static void test_backup_heat_denied_when_not_cold(void) {
+    TEST_ASSERT_FALSE_MESSAGE(
+        th::mrl::mayHeatInBackup(true, true, true, 22.0f, 21.0f),
+        "already warmer than setpoint - heating must be denied");
+    TEST_ASSERT_FALSE(th::mrl::mayHeatInBackup(true, true, true, 21.0f, 21.0f));
+
+    // Холоднее уставки — можно.
+    TEST_ASSERT_TRUE(th::mrl::mayHeatInBackup(true, true, true, 20.99f, 21.0f));
+
+    // Запаса нет — ограничение не наступает. Это НЕ ослабление правила:
+    // SENSOR_BACKUP недостижим без истории циклов, а история появляется
+    // только на достоверных измерениях, то есть lastTempValid_ там всегда
+    // истинно. Запрещать нагрев «на всякий случай» означало бы запретить
+    // его в единственной ситуации, где он вообще возможен.
+    TEST_ASSERT_TRUE_MESSAGE(
+        th::mrl::mayHeatInBackup(true, true, false, 0.0f, 21.0f),
+        "no last measurement means the cap does not apply");
+}
+
+// Сравнение в mayHeatInBackup() записано как !(a < b) намеренно: значение
+// NaN (некорректный вход датчика) обязано давать ОТКАЗ, а не разрешение.
+static void test_backup_heat_denied_on_nan(void) {
+    const float nan = 0.0f / 0.0f;
+    TEST_ASSERT_FALSE_MESSAGE(
+        th::mrl::mayHeatInBackup(true, true, true, nan, 21.0f),
+        "NaN last temperature must deny heating, not allow it");
+}
+
+// ===========================================================================
+//  [BUG-008] / [AUD-07] Потолок фазы
+// ===========================================================================
+
+static void test_capped_phase_seconds(void) {
+    TEST_ASSERT_EQUAL_UINT32(3600, th::mrl::cappedPhaseSeconds(3600, 7200));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        7200, th::mrl::cappedPhaseSeconds(90000, 7200),
+        "estimate above the cap must be cut to the cap");
+    TEST_ASSERT_TRUE(th::mrl::phaseCapped(90000, 7200));
+    TEST_ASSERT_FALSE(th::mrl::phaseCapped(3600, 7200));
+}
+
+// ===========================================================================
+//  [AUD-07] Оценка длительности фазы не должна раздуваться выбросом
+// ===========================================================================
+
+// Взвешенное среднее без фильтра: 4 нормальных цикла и один на сутки.
+// Сумма 604800*5 + 3600*(1+2+3+4) = 3 042 000, делим на 15 = 202 800 с,
+// то есть более двух суток. Потолок [BUG-008] срежет это до двух часов, и
+// автоматика два часа подряд будет держать реле включённым вслепую.
+static void test_cycle_estimate_ignores_outlier(void) {
+    const uint32_t hist[5] = {3600, 3600, 3600, 3600, 604800};
+    const uint32_t est = th::cyc::cycleEstimate(hist, 5);
+
+    TEST_ASSERT_EQUAL_UINT32(3600, est);
+    TEST_ASSERT_TRUE_MESSAGE(
+        est < TH_BACKUP_MAX_HEAT_SECONDS,
+        "estimate must stay under the backup cap, otherwise the relay is held "
+        "on blind for the whole cap");
+}
+
+// Отбрасывается ТОЛЬКО заведомо неправдоподобное. Разброс в 2-3 раза — это
+// норма для домашнего контура (разные помещения, разные уставки), и такой
+// разброс резать нельзя: получилась бы оценка по одному циклу.
+static void test_cycle_estimate_keeps_plausible_spread(void) {
+    const uint32_t hist[5] = {1800, 2400, 3600, 5400, 7200};
+    TEST_ASSERT_EQUAL_UINT32(th::cyc::cycleMedian(hist, 5), 3600);
+    TEST_ASSERT_FALSE(th::cyc::cycleIsOutlier(7200, 3600));   // ровно 2x медианы
+    TEST_ASSERT_TRUE(th::cyc::cycleIsOutlier(10801, 3600));   // 3x + 1 сек
+    TEST_ASSERT_FALSE_MESSAGE(
+        th::cyc::cycleIsOutlier(10800, 3600), "exactly 3x median is kept");
+}
+
+// Нулевая медиана (почти пустая история) фильтр выключает: иначе отсёк бы
+// всё подряд, и оценка стала бы нулевой.
+static void test_cycle_estimate_zero_median_no_filter(void) {
+    const uint32_t hist[3] = {0, 0, 3600};
+    TEST_ASSERT_EQUAL_UINT32(0, th::cyc::cycleMedian(hist, 3));
+    TEST_ASSERT_FALSE(th::cyc::cycleIsOutlier(3600, 0));
+    TEST_ASSERT_TRUE_MESSAGE(th::cyc::cycleEstimate(hist, 3) > 0,
+                             "a real cycle must not vanish from the estimate");
+}
+
+// Если выбросами оказались ВСЕ циклы, история сорвана целиком. Ноль
+// означал бы «данных нет» и вывел бы устройство из резервного режима, хотя
+// данные на диске есть, — поэтому возвращается медиана.
+static void test_cycle_estimate_all_outliers_returns_median(void) {
+    const uint32_t hist[2] = {604800, 604800};
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        604800, th::cyc::cycleEstimate(hist, 2),
+        "a fully broken history must still report something, not 0");
+}
+
+// Пустая история — честный ноль, из него следует «данных нет».
+static void test_cycle_estimate_empty(void) {
+    TEST_ASSERT_EQUAL_UINT32(0, th::cyc::cycleEstimate(nullptr, 0));
+}
+
+// Вес по ПОЗИЦИИ, а не по времени записи: вытеснение старых циклов не
+// должно менять статистику задним числом.
+//
+// При n = 5 веса равны 1..5 (w(i) = (i+1) * 5 / 5). Берём ровно пять
+// циклов, потому что при других n целочисленное деление даёт неудобные
+// веса (при n = 3 это 1, 3, 5), и проверка была бы про арифметику деления,
+// а не про замысел.
+static void test_cycle_estimate_weights_newest(void) {
+    const uint32_t hist[5] = {600, 600, 600, 600, 900};
+    // (600*(1+2+3+4) + 900*5) / 15 = 10500 / 15 = 700
+    TEST_ASSERT_EQUAL_UINT32(700, th::cyc::cycleEstimate(hist, 5));
+}
+
+void setUp(void) {    g_fakeMillis = 0;
     rngState = 0x12345678u;
 }
 
@@ -974,5 +1181,18 @@ int main(int, char**) {
     RUN_TEST(test_stuck_starts_observation_on_long_uptime);
     RUN_TEST(test_stuck_cooldown_blocks_observation);
     RUN_TEST(test_stuck_cooldown_survives_millis_wrap);
+    RUN_TEST(test_latch_rearmed_in_sensor_backup);
+    RUN_TEST(test_latch_not_rearmed_without_data_in_normal);
+    RUN_TEST(test_latch_without_data_flag);
+    RUN_TEST(test_backup_heat_denied_when_relay_refused);
+    RUN_TEST(test_backup_heat_denied_when_not_cold);
+    RUN_TEST(test_backup_heat_denied_on_nan);
+    RUN_TEST(test_capped_phase_seconds);
+    RUN_TEST(test_cycle_estimate_ignores_outlier);
+    RUN_TEST(test_cycle_estimate_keeps_plausible_spread);
+    RUN_TEST(test_cycle_estimate_zero_median_no_filter);
+    RUN_TEST(test_cycle_estimate_all_outliers_returns_median);
+    RUN_TEST(test_cycle_estimate_empty);
+    RUN_TEST(test_cycle_estimate_weights_newest);
     return UNITY_END();
 }

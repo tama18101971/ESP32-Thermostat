@@ -38,6 +38,10 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.relay        = t.relayState();
     o.autoMode     = s.autoMode;
     o.forcedOff    = safety::relayForcedOff();
+    // [AUD-02] Защёлка стоит, а достоверных измерений нет — снять её некому.
+    // Именно это состояние раньше нельзя было отличить от штатной фазы
+    // охлаждения, и отопление оставалось выключенным до перезагрузки.
+    o.latchNoData  = t.latchWithoutData();
     o.relayChanges = t.relayChanges();
 
     // --- температуры ---
@@ -93,6 +97,11 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.phaseElapsedSeconds      = t.backupPhaseElapsed();
     o.phaseRemainingSeconds    = t.backupPhaseRemaining();
     o.backupAvailable          = h.hasEnoughForBackup();
+    // [AUD-09c] Последнее достоверное измерение: в резервном режиме других
+    // источников нет, и по нему автомат решает, можно ли греть.
+    o.lastTempValid            = t.lastTemperatureValid();
+    o.lastTemperature          = t.lastTemperature();
+    o.lastTempAgeSeconds       = t.lastTemperatureAgeSeconds(millis());
 
     // --- система ---
     o.uptimeSeconds  = t.uptimeSeconds();
@@ -164,13 +173,26 @@ void ThermostatApi::service() {
     if (rebootRequested_) {
         rebootRequested_ = false;
         logWarn(F("Reboot requested"));
-        // Перед перезагрузкой фиксируем состояние реле и незавершённый цикл.
-        RuntimePayload rp;
-        memset(&rp, 0, sizeof(rp));
-        rp.relayOn          = thermostat().relayState() ? 1 : 0;
-        rp.cycleSeconds     = thermostat().currentCycleSeconds();
-        rp.structureVersion = 1;
-        storage().write(REC_RUNTIME, &rp, sizeof(rp));
+        // [AUD-04] Перед перезагрузкой сбрасываем на Flash ВСЁ, что ещё
+        // живёт только в ОЗУ.
+        //
+        // Раньше здесь писался только REC_RUNTIME, вручную собранный из
+        // полей регулятора. Настройки, ожидавшие debounce (5 с), и история
+        // циклов, накопленная с последней записи, молча пропадали. При этом
+        // POST /api/settings отвечает HTTP 200 «сохранено» — то есть
+        // устройство обещало записать и не записало. Пользователь нажимал
+        // «Перезагрузить» именно затем, чтобы ничего не потерять, и
+        // получал обратное.
+        settings().flush();
+        cycleHistory().save();
+        thermostat().flushRuntimeState(millis());
+        graphHistory().flushPending();
+        // Отказ записи виден по тому, что флаг dirty_ остался: persist()
+        // снимает его только после успеха. Молча уходить на перезагрузку с
+        // несохранёнными настройками ровно и нельзя.
+        if (settings().dirty()) {
+            logError(F("Reboot: settings NOT saved (storage error), proceeding anyway"));
+        }
         delay(100);
         ESP.restart();
     }

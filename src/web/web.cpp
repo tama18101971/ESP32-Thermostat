@@ -1,4 +1,4 @@
-/**
+﻿/**
  * web.cpp — Уровень 2: Wi-Fi + mDNS + REST API + WebSocket + Web UI.
  */
 #include "web.h"
@@ -242,7 +242,7 @@ static bool writeChunked(const char* data, size_t len) {
 // ---------------------------------------------------------------------------
 //
 // /api/graph и /api/graph/history возвращают массивы, которые НЕ помещаются
-// в g_jsonBuf[2048]: 288 точек графика — это около 7.9 КБ, 144 часовых
+// в общий буфер g_jsonBuf: 288 точек графика — это около 7.9 КБ, 144 часовых
 // агрегатов — около 5.2 КБ. Раньше оба обработчика собирали документ целиком
 // в этом буфере, а переполнение молча проглатывалось: клиент получал
 // обрезанный и потому нечитаемый JSON. Иными словами, график ломался ровно
@@ -257,80 +257,629 @@ static bool writeChunked(const char* data, size_t len) {
 //   часы   [hourIdx, avg*100, min*100, max*100, relaySec, hasData]
 // Целочисленные сотые градуса экономят около 40% трафика по сравнению с
 // числами с плавающей точкой.
-class ChunkedJson {
-public:
-    /** Начать поток: отправить заголовок ответа с уже собранным началом. */
-    void begin(const char* head) {
-        g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-        g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-        g_server.send(200, "application/json; charset=utf-8", head);
-        len_ = 0;
-        ovf_ = false;
-        stalled_ = false;
-    }
+// ---------------------------------------------------------------------------
+//  Потоковая отдача с бюджетом на проход петли  [AUD-03]
+// ---------------------------------------------------------------------------
+//
+// Разбор того, что здесь происходит, — в include/config.h рядом с
+// TH_HTTP_STREAM_BUDGET_MS. Коротко: поток больше не отдаётся целиком
+// внутри обработчика. Обработчик только НАЧИНАЕТ поток и возвращает
+// управление петле, а сама отдача идёт порциями из web::loop() с бюджетом
+// на проход. Медленный клиент из сети больше не может удерживать отопление
+// выключенным.
+//
+// Почему это не «просто вызвать safety::feed() в обработчике»: так watchdog
+// перестал бы замечать реальное зависание петли. Аварийная защита не должна
+// обманываться тем, что её вызывает.
+//
+// Один активный поток: ESP8266WebServer обслуживает одно соединение.
 
-    /** Добавить один элемент. Форматная строка рассчитана на одну порцию. */
-    void add(const char* fmt, ...) {
-        if (ovf_ || stalled_) return;
+// Опережающее объявление: потоковая выдача /api/export печатает адреса
+// датчиков тем же форматтером, что и остальные обработчики. Само тело
+// fmtRom() живёт ниже, вместе с прочими мелкими помощниками JSON.
+static void fmtRom(char* out, size_t outLen, const uint8_t* rom);
 
-        char line[96];              // одна точка/агрегат всегда влезают
-        va_list ap;
-        va_start(ap, fmt);
-        const int n = vsnprintf(line, sizeof(line), fmt, ap);
-        va_end(ap);
-
-        if (n < 0 || (size_t)n >= sizeof(line)) { ovf_ = true; return; }
-
-        if (len_ + (size_t)n > sizeof(buf_) - 1) {
-            flush();
-            if ((size_t)n >= sizeof(buf_)) { ovf_ = true; return; }
-        }
-        memcpy(buf_ + len_, line, (size_t)n);
-        len_ += (size_t)n;
-        buf_[len_] = '\0';
-    }
-
-    void flush() {
-        if (!len_) return;
-        // [A-M7] Критерий обрыва — факт записи, а не пустое окно: см.
-        // подробный комментарий у writeChunked(). Медленный клиент (телефон
-        // на 2.4 ГГц в power-save) порцию допишет и поток продолжится;
-        // обрывается только клиент, который за таймаут записи не забрал
-        // ничего.
-        if (!writeChunked(buf_, len_)) {
-            logWarn(F("HTTP: client not draining (write timeout), response aborted"));
-            stalled_ = true;
-            len_ = 0;
-            return;
-        }
-        len_ = 0;
-    }
-
-    /** Завершить chunked-ответ. */
-    void end() {
-        if (stalled_) { g_server.client().stop(); return; }
-        flush();
-        g_server.sendContent_P("", 0);
-    }
-
-    bool overflow() const { return ovf_; }
-    /** [A-M7] Клиент перестал забирать ответ, поток прерван. */
-    bool stalled()   const { return stalled_; }
-
-private:
-    // [A-M9] Буфер в статической памяти, а не на стеке. Бюджет стека здесь
-    // около 1.5 КБ (см. storage.h), а 512 байт в самом глубоком месте
-    // вызова (loop -> handleClient -> обработчик) — треть этого бюджета.
-    // Потоковые ответы не пересекаются: HTTP-сервер обрабатывает запросы
-    // последовательно, по одному за раз, поэтому один общий буфер безопасен.
-    // Прецедент g_serveBuf[1400] уже обоснован в serveFile().
-    static char   buf_[512];
-    size_t len_ = 0;
-    bool   ovf_ = false;
-    bool   stalled_ = false;
+// Что за поток идёт.
+enum StreamKind : uint8_t {
+    STREAM_NONE = 0,
+    STREAM_GRAPH,          // кольцо 24 ч из ОЗУ
+    STREAM_GRAPH_HISTORY,  // часовые агрегаты из Flash
+    STREAM_EXPORT,         // /api/export
+    STREAM_FILE,           // файл LittleFS (app.js, стили, иконки)
 };
 
-char ChunkedJson::buf_[512] = {0};
+static struct {
+    StreamKind kind    = STREAM_NONE;
+    uint16_t   index   = 0;    // позиция в массиве (график) / элемент (экспорт)
+    uint8_t    step    = 0;    // шаг документа (экспорт)
+    uint16_t   total   = 0;    // сколько всего элементов (история)
+    uint32_t   remain  = 0;    // сколько байт файла осталось отдать
+    bool       first   = true; // первый элемент массива ещё не выведен
+    bool       stalled = false;
+    bool       ovf     = false;
+    // Проходы подряд без единого байта прогресса: предохранитель от потока,
+    // который не может завершиться (см. streamService).
+    uint8_t    silentPasses = 0;
+
+    // Бюджет текущего прохода.
+    uint32_t   startMs = 0;
+    uint32_t   sent    = 0;
+
+    // Экспорт: снимок берётся ОДИН раз и переживает несколько проходов.
+    // Иначе поля менялись бы посреди выгрузки и документ вышел бы
+    // внутренне противоречивым (нагрев есть, а uptime уже другой).
+    StatusSnapshot snap;
+    Settings       set;
+
+    // Файл LittleFS остаётся открытым между проходами: позиция
+    // запоминается сама, а переоткрытие на каждом проходе означало бы
+    // читать заголовок заново.
+    File           file;
+    char           path[12] = {0};   // только для журнала
+} g_stream;
+
+// Порции копятся здесь и уходят в сокет целиком. 512 байт помещаются в
+// окно отправки ESP8266 (778..1072 байта), поэтому на порцию приходится
+// ровно одна запись. Меньший буфер означал бы отдельную запись на каждый
+// элемент JSON.
+//
+// [A-M9] Буфер статический, а не на стеке: бюджет стека ~1.5 КБ, и 512
+// байт в самом глубоком месте вызова — треть этого бюджета. Прецедент
+// g_serveBuf[1400] уже обоснован в serveFile().
+static char   g_txBuf[TH_HTTP_STREAM_CHUNK];
+static size_t g_txLen = 0;
+
+static void txReset() { g_txLen = 0; }
+
+/** Выложить накопленное в сокет. false — клиент не забирает. */
+static bool txFlush() {
+    if (g_txLen == 0) return true;
+    const size_t n = g_txLen;
+    g_txLen = 0;
+    if (!writeChunked(g_txBuf, n)) {
+        g_stream.stalled = true;
+        return false;
+    }
+    g_stream.sent += (uint32_t)n;
+    return true;
+}
+
+/**
+ * Добавить одну порцию в накопитель.
+ *
+ * Переполнение не обрезает данные молча: выставляется ovf, и вызывающий
+ * решает, что делать. Обрезанный JSON распарсится частично, и интерфейс
+ * показал бы пустой график без единого признака ошибки — ровно тот дефект,
+ * из-за которого /api/graph когда-то и ломался (см. класс ниже по истории).
+ *
+ * [AUD-03] Сначала ВЫЧИСЛЯЕТСЯ нужная длина, и только потом решается судьба
+ * накопленного. Первая версия проверяла `g_txLen >= sizeof(g_txBuf) - 1`,
+ * то есть выносила накопленное только когда буфер был почти полон, и
+ * порция, не поместившаяся в остаток, объявлялась переполнением. На стенде
+ * это выглядело так: /api/export обрывался на 6-м запросе из 12
+ * («response buffer overflow»), а /api/graph и файлы проходили — у них
+ * порции либо крошечные, либо пишутся прямо в буфер с проверкой остатка.
+ * Теперь длина известна заранее, и накопленное выносится ровно тогда, когда
+ * новая порция в остаток не влезает.
+ */
+static void txAdd(const char* fmt, ...) {
+    if (g_stream.ovf || g_stream.stalled) return;
+
+    // C99 разрешает vsnprintf с размером 0 для вычисления длины. Это
+    // дешевле второго статического буфера на 512 байт, а стек здесь
+    // документированно около 1.5 КБ (см. A-M9 ниже).
+    va_list probe;
+    va_start(probe, fmt);
+    const int need = vsnprintf(nullptr, 0, fmt, probe);
+    va_end(probe);
+    if (need < 0) { g_stream.ovf = true; return; }
+
+    const size_t n = (size_t)need;
+    if (n >= sizeof(g_txBuf)) {
+        // Не поместится ни при каком раскладе: дальше данные нельзя
+        // разбить, и молча обрезать их нельзя тем более.
+        logPrint(tlog::LVL_ERROR, "HTTP: single item %u bytes exceeds stream buffer", (unsigned)n);
+        g_stream.ovf = true;
+        return;
+    }
+
+    if (g_txLen + n >= sizeof(g_txBuf) && !txFlush()) return;
+    if (g_stream.ovf || g_stream.stalled) return;
+
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_txBuf + g_txLen, sizeof(g_txBuf) - g_txLen, fmt, ap);
+    va_end(ap);
+    g_txLen += n;
+}
+
+// ---------------------------------------------------------------------------
+//  Жизненный цикл потока
+// ---------------------------------------------------------------------------
+//
+// ---------------------------------------------------------------------------
+//  ПОЧЕМУ ОТВЕТ ПИШЕТСЯ МИМО ЯДРА СЕРВЕРА
+// ---------------------------------------------------------------------------
+// Первая версия потоковой отдачи использовала ядро:
+// setContentLength(CONTENT_LENGTH_UNKNOWN) + send(200, ...). На стенде это
+// дало обрыв: клиент получал заголовки и ПУСТОЕ тело.
+//
+// Причина найдена в ESP8266WebServer-impl.h:
+//
+//     void _handleRequest() {
+//       handled = _currentHandler->handle(*this, _currentMethod, _currentUri);
+//       ...
+//       if (handled) _finalizeResponse();     // <-- сразу после обработчика
+//     }
+//     void _finalizeResponse() {
+//       if (_chunked) sendContent(emptyString);   // завершающий пустой чанк
+//     }
+//
+// Ядро завершает chunked-поток В ТОТ ЖЕ МОМЕНТ, когда обработчик вернул
+// управление. Наш обработчик к этому моменту отдал только заголовок, тело
+// ещё лежало в накопителе — и клиент честно получил документ без тела, то
+// есть /api/graph с обрезанным JSON. Дописывать тело после этого бессмысленно:
+// завершающий чанк уже ушёл, а наши кадры клиент читал как начало нового
+// ответа (это и давало «сервер нарушил протокол» на следующем запросе).
+//
+// Значит ответ НЕЛЬЗЯ переживать границу обработчика средствами ядра: поток
+// либо живёт целиком внутри обработчика (и блокирует петлю, что и было
+// исходным дефектом), либо не использует режим ядра вовсе.
+//
+// Поэтому поток пишет ответ сам: статусная строка, заголовки, кадры
+// chunked-кодирования и завершающий пустой кадр. Ядро при этом остаётся
+// только парсером запроса и продолжает работать как раньше: sendHeader(),
+// setContentLength(CONTENT_LENGTH_UNKNOWN) и send() в потоковом пути НЕ
+// вызываются, поэтому _chunked остаётся false и _finalizeResponse() не
+// добавляет ничего. Заодно исчезает и утечка заголовков: sendHeader() пишет
+// в общий буфер _responseHeaders ядра, который достался бы СЛЕДУЮЩЕМУ
+// ответу, — в потоковом пути таких вызовов больше нет.
+// ---------------------------------------------------------------------------
+
+/** Начать поток: уменьшить таймаут записи сокета, обнулить счётчики. */
+static void streamBegin(StreamKind kind);
+
+/** Оборвать поток: закрыть файл, сокет и сбросить состояние. */
+static void streamAbort() {
+    g_stream.kind    = STREAM_NONE;
+    g_stream.stalled = false;
+    g_stream.file.close();
+    txReset();
+    g_server.client().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
+    g_server.client().stop();
+}
+
+static void streamBegin(StreamKind kind) {
+    g_stream.kind    = kind;
+    g_stream.index   = 0;
+    g_stream.step    = 0;
+    g_stream.total   = 0;
+    g_stream.remain  = 0;
+    g_stream.first   = true;
+    g_stream.stalled = false;
+    g_stream.ovf     = false;
+    g_stream.silentPasses = 0;
+    txReset();
+    // [AUD-03] Обрыв медленного клиента должен наступать быстро: за ним
+    // стоит watchdog. Client::setTimeout() на ESP8266 принимает МИЛЛИСЕКУНДЫ
+    // (Stream.h: «sets maximum milliseconds to wait for stream data»), в
+    // отличие от Print::setTimeout(), где единица — секунды.
+    g_server.client().setTimeout(TH_HTTP_STREAM_WRITE_MS);
+    // Соединение закрывает клиент: последние сегменты ещё лежат в буфере
+    // отправки, и немедленный stop() обрывал передачу (curl-код 18).
+    // Освобождает сокет ядро на следующем проходе петли.
+    //
+    // Бюджет обнуляется НЕ здесь: это разрез на один проход петли, и его
+    // надо сбрасывать в streamService() перед каждым проходом. Обнуление
+    // здесь означало бы, что через 50 мс отдача встала бы навсегда.
+}
+
+// Дополнительные заголовки ответа. Не может быть указателем на строку из
+// flash: ответ собирается целиком в одном буфере.
+struct StreamHeaders {
+    const char* cacheControl;      // nullptr = no-store по умолчанию
+    const char* contentEncoding;   // nullptr = без сжатия
+    const char* contentDisposition;// nullptr = без вложения
+    bool        legacyNoCache;     // Pragma/Expires для клиентов HTTP/1.0
+};
+
+/**
+ * Начать поток и отправить заголовки ответа 200.
+ *
+ * @param kind        что за поток
+ * @param contentType MIME-тип тела
+ * @param extra       дополнительные заголовки
+ * @param head        уже собранное начало документа, может быть пустым
+ */
+static bool streamRespondHead(StreamKind kind, const char* contentType,
+                              const StreamHeaders& extra, const char* head) {
+    streamBegin(kind);
+
+    char hdr[400];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: %s\r\n"
+                     "Cache-Control: %s\r\n",
+                     contentType,
+                     extra.cacheControl ? extra.cacheControl
+                                        : "no-store, no-cache, must-revalidate");
+    if (n > 0 && n < (int)sizeof(hdr) && extra.legacyNoCache) {
+        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
+                      "Pragma: no-cache\r\nExpires: 0\r\n");
+    }
+    if (n > 0 && n < (int)sizeof(hdr) && extra.contentEncoding) {
+        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
+                      "Content-Encoding: %s\r\nVary: Accept-Encoding\r\n",
+                      extra.contentEncoding);
+    }
+    if (n > 0 && n < (int)sizeof(hdr) && extra.contentDisposition) {
+        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
+                      "Content-Disposition: %s\r\n", extra.contentDisposition);
+    }
+    if (n <= 0 || n >= (int)sizeof(hdr)) {
+        logError(F("HTTP: stream response header overflow"));
+        streamAbort();
+        return false;
+    }
+    n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
+                  "Transfer-Encoding: chunked\r\n"
+                  // Соединение закрывается после передачи: пока идёт поток,
+                  // ядро сервера ответ не дочитывает и может оборвать клиента
+                  // по своему таймауту удержания (HTTP_MAX_CLOSE_WAIT).
+                  // Обещать keep-alive было бы враньём.
+                  "Connection: close\r\n"
+                  "\r\n");
+
+    WiFiClient& cl = g_server.client();
+    if (!cl.connected()) { streamAbort(); return false; }
+    if (cl.write(reinterpret_cast<const uint8_t*>(hdr), (size_t)n) != (size_t)n) {
+        logPrint(tlog::LVL_WARN, "HTTP: %s: cannot send response headers", g_stream.path);
+        streamAbort();
+        return false;
+    }
+    if (head && *head && !writeChunked(head, strlen(head))) {
+        g_stream.stalled = true;
+        streamAbort();
+        return false;
+    }
+    return true;
+}
+
+static void streamAbort();
+
+/** Закрыть поток штатно: дописать хвост и завершить chunked-протокол. */
+static void streamFinish() {
+    if (g_stream.stalled) { streamAbort(); return; }
+    if (!txFlush()) { streamAbort(); return; }
+    g_stream.kind = STREAM_NONE;
+    g_stream.file.close();
+    g_server.client().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
+    // Завершающий пустой кадр пишем сами (см. разбор выше): sendContent_P()
+    // ядра при _chunked == false не делает ничего, а полагаться на
+    // _finalizeResponse() нельзя — он отработал ещё в обработчике.
+    writeChunked("", 0);
+    // Сокет ЗДЕСЬ НЕ ЗАКРЫВАЕМ, хотя заголовок обещал Connection: close.
+    //
+    // На стенке это выглядело так: сразу после завершающего кадра клиент
+    // получал обрыв — curl завершался кодом 18 («передана только часть
+    // файла»), а Invoke-RestMethod падал с «соединение разорвано». Причина
+    // не в протоколе: последние сегменты ещё лежали в буфере отправки, и
+    // stop() закрывал сокет, не дав им уйти. Клиент, который честно читает
+    // до завершающего кадра, при этом данные в多数стве случаев успевал
+    // забрать — то есть дефект был нестабильным и зависел от скорости.
+    //
+    // Соединение отпускает сам сервер на следующем же проходе петли: клиент
+    // закрывает свою сторону, увидев Connection: close, а если не закрывает —
+    // ядро снимает клиента по своему таймауту удержания (HTTP_MAX_CLOSE_WAIT).
+}
+
+/** Исчерпан ли бюджет текущего прохода петли. */
+static bool streamBudgetLeft() {
+    if (g_stream.sent >= TH_HTTP_STREAM_BUDGET_BYTES) return false;
+    return (uint32_t)(millis() - g_stream.startMs) < TH_HTTP_STREAM_BUDGET_MS;
+}
+
+static void streamStop(const __FlashStringHelper* why) {
+    logPrint(tlog::LVL_WARN, "HTTP: %s (%s)", why, g_stream.path);
+    streamAbort();
+}
+
+// ---------------------------------------------------------------------------
+//  Пошаговая выдача
+// ---------------------------------------------------------------------------
+//
+// Каждый шаг отдаёт столько, сколько влезает в бюджет, и возвращает
+// управление петле. Ни один шаг не может блокировать дольше
+// TH_HTTP_STREAM_WRITE_MS — это единственное место, где ждёт сокет.
+
+// /api/graph: кольцо в ОЗУ, до 288 точек по 5 минут.
+//
+// Формат точки прежний и компактный: [uptime, raw*100, filt*100,
+// setp*100, relay, mode]. Целочисленные сотые градуса экономят около 40%
+// трафика по сравнению с плавающей точкой, а менять формат нельзя — его
+// разбирает data/app.js.
+static void streamGraphStep() {
+    // ВАЖНО: счётчик uint16_t, а не uint8_t. Ёмкость кольца 288 больше
+    // 255, и при uint8_t индекс переполнялся бы на 256-м шаге и цикл отдачи
+    // не закончился бы никогда.
+    const uint16_t total = graphHistory().count();
+    while (g_stream.index < total && streamBudgetLeft()) {
+        GraphPoint p;
+        if (!graphHistory().get(g_stream.index, p)) {
+            // Кольцо в ОЗУ расходится с ответом только если перезаполнилось
+            // прямо во время отдачи. Останавливаться здесь нельзя: массив
+            // остался бы без закрывающих "]}" и клиент получил бы невалидный
+            // JSON. Пропускаем индекс и идём дальше.
+            g_stream.index++;
+            continue;
+        }
+        txAdd(g_stream.first ? "[%u,%d,%d,%d,%u,%u]" : ",[%u,%d,%d,%d,%u,%u]",
+              (unsigned)p.ts, (int)p.raw, (int)p.filt, (int)p.setp,
+              (unsigned)p.relay, (unsigned)p.mode);
+        g_stream.first = false;
+        g_stream.index++;
+    }
+    if (g_stream.index >= total) txAdd("]}");
+}
+
+// /api/graph/history: часовые агрегаты, до TH_GRAPH_PERSIST_HOURS (144) из Flash.
+//
+// Формат прежний: [hourIdx, avg*100, min*100, max*100, relaySec, hasData].
+// Порядок полей менять нельзя — его разбирает data/app.js. Час без единого
+// достоверного замера отдаётся нулями с hasData = 0: маркер gagg::NO_DATA
+// (-327.67) уехал бы далеко за пределы шкалы и растянул её на 327 градусов.
+static void streamGraphHistoryStep() {
+    bool reportedSkip = false;
+    while (g_stream.index < g_stream.total && streamBudgetLeft()) {
+        GraphHour h;
+        if (!graphHistory().persistedGet(g_stream.index, h)) {
+            // Одно непрочитанное агрегат пропускаем, а не прерываем поток:
+            // иначе массив остался бы без закрывающих "]}" и документ вышел
+            // бы невалидным — то есть клиент потерял бы ВСЮ историю из-за
+            // одного сбойного чтения. Пропуск отмечаем один раз на поток,
+            // чтобы журнал не засорялся на каждом элементе.
+            if (!reportedSkip) {
+                logPrint(tlog::LVL_WARN,
+                         "HTTP: graph history hour %u unreadable, skipped",
+                         (unsigned)g_stream.index);
+                reportedSkip = true;
+            }
+            g_stream.index++;
+            continue;
+        }
+        const bool noData = (h.avgCenti == gagg::NO_DATA);
+        txAdd(g_stream.first ? "[%u,%d,%d,%d,%u,%u]" : ",[%u,%d,%d,%d,%u,%u]",
+              (unsigned)h.hourIdx,
+              (int)(noData ? 0 : h.avgCenti),
+              (int)(noData ? 0 : h.minCenti),
+              (int)(noData ? 0 : h.maxCenti),
+              (unsigned)h.relaySec,
+              noData ? 0u : 1u);
+        g_stream.first = false;
+        g_stream.index++;
+    }
+    if (g_stream.index >= g_stream.total) txAdd("]}");
+}
+
+// /api/export.
+//
+// Документ разбит на шаги, потому что раньше он писался одним заходом из
+// пятнадцати отдельных вызовов writeChunked() по 60-600 байт. На медленном
+// клиенте это до 15 * 5 с = 75 с блокировки петли, то есть ЛЮБАЯ выгрузка
+// отчёта по медленной сети гасила отопление.
+//
+// Формат блоков, порядок ключей и названия полей сохранены один в один:
+// ими пользуются уже сохранённые выгрузки и внешние скрипты разбора.
+enum ExportStep : uint8_t {
+    EXP_HEADER = 0,     // firmware, device, uptimeSeconds
+    EXP_SETTINGS,       // settings + limits
+    EXP_SENSORS,        // оба канала
+    EXP_HEATING,        // циклы нагрева
+    EXP_COOLING,        // циклы остывания
+    EXP_WEIGHTS,        // веса оценки
+    EXP_ESTIMATES,      // оценки + system
+    EXP_DIVERGED,       // sensorsDiverged, otaLocked, mode, relay, хвост
+};
+
+static void streamExportStep() {
+    const StatusSnapshot& s = g_stream.snap;
+    const Settings&       st = g_stream.set;
+    const CycleHistory&   h = cycleHistory();
+    char rom0[20], rom1[20];
+
+    switch (g_stream.step) {
+        case EXP_HEADER:
+            txAdd("{\"firmware\":\"%s\",\"device\":\"%s\",\"uptimeSeconds\":%u,",
+                  TH_FIRMWARE_VERSION, TH_DEVICE_MODEL, (unsigned)s.uptimeSeconds);
+            break;
+
+        case EXP_SETTINGS:
+            txAdd("\"settings\":{\"setpoint\":%.2f,\"hysteresis\":%.2f,\"k\":%.2f,"
+                  "\"autoMode\":%s,",
+                  (double)st.setpoint, (double)st.hysteresis, (double)st.k,
+                  st.autoMode ? "true" : "false");
+            txAdd("\"limits\":{\"setpoint\":[%.2f,%.2f],\"hysteresis\":[%.2f,%.2f],"
+                  "\"k\":[%.2f,%.2f]}},",
+                  (double)TH_SETPOINT_MIN, (double)TH_SETPOINT_MAX,
+                  (double)TH_HYSTERESIS_MIN, (double)TH_HYSTERESIS_MAX,
+                  (double)TH_K_MIN, (double)TH_K_MAX);
+            break;
+
+        case EXP_SENSORS:
+            fmtRom(rom0, sizeof(rom0), s.rom0);
+            fmtRom(rom1, sizeof(rom1), s.rom1);
+            txAdd("\"sensors\":[{\"index\":0,\"rom\":\"%s\",\"online\":%s,\"valid\":%s,"
+                  "\"raw\":%.2f,\"failures\":%u},"
+                  "{\"index\":1,\"rom\":\"%s\",\"online\":%s,\"valid\":%s,\"raw\":%.2f,"
+                  "\"failures\":%u}],",
+                  s.sensor0HasAddr ? rom0 : "", s.sensor0Online ? "true" : "false",
+                  s.sensor0Valid ? "true" : "false", (double)s.sensor0Temperature,
+                  (unsigned)s.sensor0Failures,
+                  s.sensor1HasAddr ? rom1 : "", s.sensor1Online ? "true" : "false",
+                  s.sensor1Valid ? "true" : "false", (double)s.sensor1Temperature,
+                  (unsigned)s.sensor1Failures);
+            break;
+
+        // Массивы циклов разбиты по элементам: пять записей нагрева и пять
+        // остывания, каждая — отдельный шаг. На обычном клиенте это один
+        // проход петли, на медленном — по одному элементу за проход.
+        case EXP_HEATING:
+            if (g_stream.index == 0) txAdd("\"cycles\":{\"heating\":[");
+            if (g_stream.index < h.heatingCount()) {
+                txAdd("%s%u", g_stream.index ? "," : "",
+                      (unsigned)h.heating()[g_stream.index]);
+                g_stream.index++;
+                return;
+            }
+            txAdd("],\"cooling\":[");
+            break;
+
+        case EXP_COOLING:
+            if (g_stream.index < h.coolingCount()) {
+                txAdd("%s%u", g_stream.index ? "," : "",
+                      (unsigned)h.cooling()[g_stream.index]);
+                g_stream.index++;
+                return;
+            }
+            txAdd("],\"weights\":[");
+            break;
+
+        case EXP_WEIGHTS:
+            for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
+                txAdd("%s%u", i ? "," : "", (unsigned)TH_BACKUP_WEIGHTS[i]);
+            }
+            txAdd("],\"estimatedHeating\":%u,\"estimatedCooling\":%u},",
+                  (unsigned)h.estimatedHeating(), (unsigned)h.estimatedCooling());
+            break;
+
+        case EXP_ESTIMATES:
+            txAdd("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
+                  "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
+                  "\"crcErrors\":%u,\"busErrors\":%u,\"freeHeap\":%u},",
+                  (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
+                  (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
+                  (unsigned)graphHistory().persistCount(), (unsigned)s.crcErrors,
+                  (unsigned)s.busErrors, (unsigned)s.freeHeap);
+            break;
+
+        // [5.3] Расхождение датчиков ([A-H1]) и признак OTA-блокировки
+        // ([A-H2]): обе вещи объясняют, почему реле выключено, а выгрузка —
+        // ровно то, что смотрят при разборе. Запятая в конце обязательна.
+        case EXP_DIVERGED:
+            txAdd("\"sensorsDiverged\":{\"seconds\":%u,\"outlierChannel\":%d},"
+                  "\"otaLocked\":%s,",
+                  (unsigned)s.divergenceSeconds, (int)((int8_t)s.outlierChannel),
+                  safety::otaLocked() ? "true" : "false");
+            txAdd("\"mode\":\"%s\",\"relay\":%s}\n",
+                  s.modeName, s.relay ? "true" : "false");
+            break;
+
+        default:
+            break;
+    }
+    g_stream.step++;
+    g_stream.index = 0;
+}
+
+// Файл LittleFS. Позиция переживает между проходами, файл остаётся открытым.
+static void streamFileStep() {
+    while (streamBudgetLeft() && g_txLen < sizeof(g_txBuf) - 1) {
+        const size_t room = sizeof(g_txBuf) - 1 - g_txLen;
+        size_t want = room;
+        if ((uint32_t)want > g_stream.remain) want = g_stream.remain;
+        if (want == 0) break;
+        const int n = g_stream.file.readBytes(g_txBuf + g_txLen, want);
+        if (n <= 0) {
+            // Файл кончился раньше объявленного размера. Дописывать хвост
+            // дальше бессмысленно, а «молча» оборвать ответ нельзя: браузер
+            // увидит битый CSS или JS без единого признака ошибки.
+            streamStop(F("short read from LittleFS"));
+            return;
+        }
+        g_txLen   += (size_t)n;
+        g_stream.remain -= (uint32_t)n;
+    }
+    txFlush();
+}
+
+/** Дописана ли порция документа. */
+static bool streamComplete() {
+    switch (g_stream.kind) {
+        case STREAM_GRAPH:         return g_stream.index >= graphHistory().count();
+        case STREAM_GRAPH_HISTORY: return g_stream.index >= g_stream.total;
+        case STREAM_EXPORT:        return g_stream.step > (uint8_t)EXP_DIVERGED;
+        case STREAM_FILE:          return g_stream.remain == 0;
+        default:                   return true;
+    }
+}
+
+/**
+ * Продолжить активный поток. Вызывается из web::loop() после handleClient().
+ */
+static void streamService() {
+    if (g_stream.kind == STREAM_NONE) return;
+
+    // ГРАНИЦА ПРОХОДА. Бюджет отсчитывается от начала КАЖДОГО прохода, а не
+    // от начала потока: иначе через 50 мс отдача встала бы навсегда (см.
+    // комментарий в streamBegin()). Именно здесь, а не в пошаговых
+    // функциях, потому что счётчик один на все виды потока.
+    g_stream.startMs = millis();
+    g_stream.sent    = 0;
+
+    const uint16_t wasIndex = g_stream.index;
+    const uint8_t  wasStep  = g_stream.step;
+    const uint32_t wasSent  = g_stream.sent;
+
+    switch (g_stream.kind) {
+        case STREAM_GRAPH:         streamGraphStep();        break;
+        case STREAM_GRAPH_HISTORY: streamGraphHistoryStep(); break;
+        case STREAM_EXPORT:        streamExportStep();       break;
+        case STREAM_FILE:          streamFileStep();         break;
+        default:                   streamAbort();            return;
+    }
+
+    if (g_stream.stalled) {
+        logPrint(tlog::LVL_WARN, "HTTP: client stopped reading (%s), response aborted",
+                 g_stream.path);
+        streamAbort();
+        return;
+    }
+    if (g_stream.ovf) {
+        streamStop(F("response buffer overflow"));
+        return;
+    }
+
+    // Предохранитель от бесконечного потока. Шаг вправе выйти, ничего не
+    // отдав: индекс элемента может не совпасть с темпом накопления (кольцо
+    // перезаполнилось между проходами), а файл может оказаться короче
+    // объявленного размера. Без этого поток крутился бы вечно, не отдавая ни
+    // байта и не давая петле завершить документ.
+    const bool noProgress = (g_stream.index == wasIndex)
+                         && (g_stream.step  == wasStep)
+                         && (g_stream.sent  == wasSent);
+    if (noProgress) {
+        if (++g_stream.silentPasses >= 3) {
+            streamStop(F("stream made no progress, response aborted"));
+            return;
+        }
+    } else {
+        g_stream.silentPasses = 0;
+    }
+
+    // [AUD-03] Отдаём накопленное в конце ПРОХОДА, а не в конце потока.
+    // Иначе клиент, документ которого не помещается в бюджет, ждал бы
+    // следующего прохода впустую, а короткий документ — до самого конца.
+    if (!streamComplete() && g_txLen > 0) {
+        if (!txFlush()) {
+            logPrint(tlog::LVL_WARN, "HTTP: %s: client stopped reading", g_stream.path);
+            streamAbort();
+            return;
+        }
+    }
+
+    if (streamComplete()) streamFinish();
+}
+
 
 
 // Вспомогательное: ЧЧ:ММ:СС из секунд.
@@ -856,6 +1405,20 @@ static bool buildWsMessage(char* buf, size_t cap) {
     // — а это ровно то состояние, в котором пользователь ищет ответ.
     j.add(",\"fo\":");    j.raw(s.forcedOff ? "true" : "false");
     j.add(",\"ol\":");    j.raw(safety::otaLocked() ? "true" : "false");
+    // [AUD-02] Защёлка стоит, а достоверных измерений нет — снять её некому.
+    // Раньше это состояние было неотличимо от штатной фазы охлаждения: и то
+    // и другое выглядит как «реле выключено», а отопление при этом не
+    // возвращалось до перезагрузки питания.
+    //
+    // Отдельная двухбуквенная кодировка в живом кадре потребовала бы ещё
+    // ~7 байт в буфере, у которого запас после расширения до 384 байт мал
+    // (переполнение молча пропускает кадр). Признак выводится в полном
+    // снимке (/api/status → relayLatchedNoData), а data/app.js берёт в
+    // живом путь fo И m: оба значения уже есть в кадре, а выводить одно и
+    // то же дважды — значит завести второй источник рассинхрона.
+    // [AUD-09c] Последнее достоверное измерение нужно резервному режиму:
+    // в нём больше нет ни одного источника, и по нему автомат решает,
+    // можно ли греть.
     // [A-H1] Расхождение датчиков в живом кадре.
     j.add(",\"dv\":%u",  (unsigned)s.divergenceSeconds);
     j.add(",\"do\":%d",  (int)((int8_t)s.outlierChannel));
@@ -969,7 +1532,22 @@ static void wifiScanTick(uint32_t nowMs) {
 // ===========================================================================
 //  REST API
 // ===========================================================================
-static char g_jsonBuf[2048];
+// Общий буфер сборки JSON. Держится статическим: 2 КБ на стеке в самом
+// глубоком месте вызова (loop -> handleClient -> обработчик) съели бы весь
+// документированный бюджет стека ~1.5 КБ.
+//
+// РАЗМЕР. [AUD-02] и [AUD-09c] добавили в /api/status четыре поля
+// (relayLatchedNoData, lastTempValid, lastTemperature, lastTempAgeSeconds),
+// то есть примерно +90 байт к худшему случаю. При старых 2048 байтах
+// запас остался бы около 70 байт, и следующее же диагностическое поле
+// молча обрезало бы документ — а обрезанный /api/status внешне неотличим от
+// «поля просто нет».
+//
+// Буфер расширен до 2560 байт: кратно 512, что ESP8266WebServer
+// рекомендует для своих буферов, и оставляет запас примерно в 400 байт.
+// Проверка переполнения в обработчиках при этом не слабается — наоборот,
+// она теперь единственное, что защищает от молчаливого обрезания.
+static char g_jsonBuf[2560];
 
 static void sendJson(const char* json) {
     g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -1149,6 +1727,11 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.add(",\"k\":");               j.addF(s.k, 2);
     j.add(",\"relay\":");           j.raw(s.relay ? "true" : "false");
     j.add(",\"relayForcedOff\":");  j.raw(s.forcedOff ? "true" : "false");
+    // [AUD-02] Защёлка контроля живости стоит, а достоверных измерений нет:
+    // снять её некому. Именно это состояние оставляло отопление выключенным
+    // до перезагрузки питания, и по одному relayForcedOff его нельзя было
+    // отличить от штатной фазы охлаждения резерва.
+    j.add(",\"relayLatchedNoData\":"); j.raw(s.latchNoData ? "true" : "false");
     // [BUG-016] Без этого поля интерфейс не видел причину выключенного
     // реле при открытой странице обновления: safety::locked() включает и
     // блокировку OTA, но наружу отдавался только forcedOff (watchdog).
@@ -1224,6 +1807,12 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.kvS("estimatedCooling", ec);
     j.kvU("estimatedHeatingSeconds", s.estimatedHeatingSeconds);
     j.kvU("estimatedCoolingSeconds",  s.estimatedCoolingSeconds);
+    // [AUD-09c] Последнее достоверное измерение и его возраст. В резервном
+    // режиме измерений нет, и без этой пары нельзя понять, почему нагрев
+    // отменён: в журнале есть, а в интерфейсе — нет.
+    j.kvB("lastTempValid", s.lastTempValid);
+    j.kv("lastTemperature", s.lastTemperature, 2);
+    j.kvU("lastTempAgeSeconds", s.lastTempAgeSeconds);
     j.add("}");
 
     // --- система ---
@@ -1577,24 +2166,31 @@ static void handleGraph() {
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"intervalSec\":%u,\"count\":%u,\"capacity\":%u,\"points\":[",
           (unsigned)(TH_GRAPH_SAMPLE_MS / 1000UL), (unsigned)g.count(), (unsigned)g.capacity());
-    // ВАЖНО: счётчик uint16_t, а не uint8_t. Ёмкость кольца 288 > 255,
-    // и при uint8_t индекс переполнялся бы на 256 и цикл не закончился бы.
-    //
-    // [BUG-015] Массив точек отдаётся ПОТОКОМ: на 288 точках документ
-    // составляет около 7.9 КБ, что вдвое больше g_jsonBuf[2048]. Раньше
-    // переполнение проглатывалось молча и клиент получал обрезанный JSON.
-    ChunkedJson out;
-    out.begin(j.c_str());
-    for (uint16_t i = 0; i < g.count(); i++) {
-        GraphPoint p;
-        if (!g.get(i, p)) break;
-        out.add(i ? ",[%u,%d,%d,%d,%u,%u]" : "[%u,%d,%d,%d,%u,%u]",
-                (unsigned)p.ts, (int)p.raw, (int)p.filt,
-                (int)p.setp, (unsigned)p.relay, (unsigned)p.mode);
+    if (j.overflow()) {
+        logError(F("graph: head overflow"));
+        g_server.send(500, "application/json", "{\"error\":\"buffer\"}");
+        return;
     }
-    out.add("]}");
-    if (out.overflow()) logError(F("graph: point stream overflow"));
-    out.end();          // завершает chunked-ответ
+
+    // [BUG-015] Массив точек отдаётся ПОТОКОМ: на 288 точках документ
+    // составляет около 7.9 КБ, что вчетверо больше g_jsonBuf. Раньше
+    // переполнение проглатывалось молча и клиент получал обрезанный JSON.
+    //
+    // [AUD-03] Обработчик только НАЧИНАЕТ поток и сразу выходит. Сама отдача
+    // идёт из web::loop() порциями с бюджетом на проход: пока 288 точек
+    // писались подряд внутри этого обработчика, медленный клиент держал
+    // петлю занято дольше TH_SAFETY_LOOP_TIMEOUT_MS и гасил отопление.
+    // [AUD-03] Заголовки и начало документа уходят сразу, тело — между
+    // проходами петли. См. разбор у streamRespondHead(): режим ядра
+    // использовать нельзя, он завершает поток сразу после обработчика.
+    strncpy(g_stream.path, "graph", sizeof(g_stream.path) - 1);
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, false};
+    if (streamRespondHead(STREAM_GRAPH, "application/json; charset=utf-8",
+                          hdr, j.c_str())) {
+        // Первый проход отдачи делает web::loop() сразу после handleClient()
+        // вернётся: обработчик не имеет права блокировать петлю даже на одну
+        // порцию. Ничего здесь не отдаём намеренно.
+    }
 }
 
 // --- GET /api/wifi ---
@@ -1641,69 +2237,41 @@ static void handleGraphHistory() {
     logRequest(g_server.uri().c_str());
     GraphHistory& g = graphHistory();
 
-    Json j;
-    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"intervalSec\":3600,\"count\":%u,\"capacity\":%u,\"saves\":%u,",
-          (unsigned)g.persistedCount(), (unsigned)TH_GRAPH_PERSIST_HOURS,
-          (unsigned)g.persistCount());
-    j.add("\"hours\":[");
-
-    // [A-M2] Порядок ответа перестал совпадать со временем.
+    // [AUD-06] Сортировка по hourIdx исчезла вместе с двумя статическими
+    // массивами по 288 байт (576 байт DRAM). persistedGet() теперь сам
+    // отдаёт агрегаты в порядке времени: номера страниц выстроены по их
+    // собственному baseHourIdx, а накопленная страница в ОЗУ идёт последней
+    // и она всегда самая свежая. Сортировать больше нечего, и браузер
+    // получает точки уже в том порядке, в котором их рисует.
     //
-    // Страницы пишутся кольцом (writePage_ = (p+1) % 8), а persistedGet()
-    // обходит типы записей REC_GRAPH_P0..P7. После первого оборота
-    // (8 * 18 ч ≈ 6 суток) и после любой перезагрузки массив выдавался НЕ по
-    // времени, а интерфейс соединяет точки линией в порядке массива — то
-    // есть рисовал зигзаг через всю историю.
-    //
-    // Сортируем ИНДЕКСЫ, а не данные: самих агрегатов в ОЗУ нет (они читаются
-    // из Flash по запросу), и копия 144 * 10 байт здесь означала бы 1.4 КБ
-    // DRAM при бюджете стека ~1.5 КБ. Два статических массива по 288 байт
-    // — это всё, что нужно.
-    //
-    // Агрегат, лежащий в ОЗУ (последний закрытый час), попадает в общий
-    // порядок сам: его hourIdx считывается тем же persistedGet().
-    static uint16_t s_hourIdx[TH_GRAPH_PERSIST_HOURS];
-    static uint16_t s_order[TH_GRAPH_PERSIST_HOURS];
-
+    // Побочная выгода: чтений Flash на элемент стало одно вместо
+    // «до восьми плюс ещё одно на сортировку».
     uint16_t n = g.persistedCount();
     if (n > (uint16_t)TH_GRAPH_PERSIST_HOURS) n = (uint16_t)TH_GRAPH_PERSIST_HOURS;
 
-    bool complete = true;
-    uint16_t got  = 0;
-    for (; got < n; got++) {
-        GraphHour h;
-        if (!g.persistedGet(got, h)) { complete = false; break; }
-        s_hourIdx[got] = h.hourIdx;
-        s_order[got]   = got;
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"intervalSec\":3600,\"count\":%u,\"capacity\":%u,\"saves\":%u,\"hours\":[",
+          (unsigned)n, (unsigned)TH_GRAPH_PERSIST_HOURS,
+          (unsigned)g.persistCount());
+    if (j.overflow()) {
+        logError(F("graph/history: head overflow"));
+        g_server.send(500, "application/json", "{\"error\":\"buffer\"}");
+        return;
     }
-    if (complete) got = n;
-    n = got;
 
-    // Сортировка вставками: 144 элемента ≈ 10 тыс. операций, дешевле любого
-    // выделения памяти. Устойчивая, порядок одинаковых hourIdx сохраняется.
-    gagg::sortByKey(s_order, s_hourIdx, n);
-
-    // [BUG-015] Массив агрегатов (~5.2 КБ на 144 штуки) не помещается
-    // в g_jsonBuf[2048], поэтому отдаётся потоком, как уже сделано
-    // в handleExport(). Заголовок документа к этому моменту собран в j.
-    ChunkedJson out;
-    out.begin(j.c_str());
-    for (uint16_t i = 0; i < n; i++) {
-        GraphHour h;
-        if (!g.persistedGet(s_order[i], h)) break;
-        const bool noData = (h.avgCenti == INT16_MIN);
-        out.add(i ? ",[%u,%d,%d,%d,%u,%u]" : "[%u,%d,%d,%d,%u,%u]",
-                (unsigned)h.hourIdx,
-                (int)(noData ? 0    : h.avgCenti),
-                (int)(noData ? 0    : h.minCenti),
-                (int)(noData ? 0    : h.maxCenti),
-                (unsigned)h.relaySec,
-                noData ? 0u : 1u);
+    // [BUG-015] + [AUD-03] Массив агрегатов (~5.2 КБ на 144 штуки) не
+    // помещаются в g_jsonBuf, поэтому отдаётся потоком. Обработчик
+    // только начинает поток; отдача идёт из web::loop() с бюджетом на
+    // проход, иначе 144 чтения из Flash подряд держали бы петлю занято
+    // дольше порога watchdog'а.
+    strncpy(g_stream.path, "graph-hist", sizeof(g_stream.path) - 1);
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, false};
+    if (streamRespondHead(STREAM_GRAPH_HISTORY, "application/json; charset=utf-8",
+                          hdr, j.c_str())) {
+        g_stream.total = n;   // n <= TH_GRAPH_PERSIST_HOURS (144), тип uint16_t с запасом
     }
-    out.add("]}");
-    if (out.overflow()) logError(F("graph/history: point stream overflow"));
-    out.end();
+    // Отдачу продолжает web::loop() — см. handleGraph().
 }
 
 // ===========================================================================
@@ -1868,6 +2436,21 @@ static void handleUpdatePost() {
         // исключение из правила «без delay»: без него ответ не успевает
         // уйти в сеть, и браузер покажет ошибку при успешной прошивке.
         g_server.client().stop();
+
+        // [AUD-04] Перед перезагрузкой сбрасываем на Flash всё, что ещё
+        // живёт только в ОЗУ. Здесь это не «вежливость»: смена прошивки —
+        // момент, когда пользователь рассчитывает, что состояние сохранено,
+        // и обычно совпадает с кнопкой «перезагрузить». Раньше терялись
+        // настройки, ждавшие debounce, и незавершённый цикл нагрева.
+        // Запись идёт после stop() клиента, чтобы ответ гарантированно ушёл
+        // в сеть: erase-цикл занимает десятки миллисекунд.
+        settings().flush();
+        cycleHistory().save();
+        thermostat().flushRuntimeState(millis());
+        graphHistory().flushPending();
+        if (settings().dirty()) {
+            logError(F("OTA: settings NOT saved before restart (storage error)"));
+        }
         delay(200);
         ESP.restart();
     }
@@ -1923,109 +2506,37 @@ static void handleUpdateConfirm() {
 // --- GET /api/export — выгрузка настроек и статистики в JSON
 //
 // Файл скачивается браузером целиком: это самый надёжный способ забрать
-// данные перед.factory reset или для архива. Отдаём потоком, не собирая
-// весь документ в ОЗУ.
+// данные перед factory reset или для архива.
+//
+// [AUD-03] Раньше документ писался пятнадцатью отдельными вызовами
+// writeChunked() подряд, по 60-600 байт каждый, не отдавая петлю управления.
+// На клиенте, который не успевает забирать, это до 15 * 5 с = 75 с
+// блокировки петли — то есть watchdog срабатывал на ЛЮБОЙ выгрузке отчёта по
+// медленной сети и гасил отопление. Теперь обработчик только начинает поток,
+// а выдача идёт шагами из web::loop() с бюджетом на проход.
+//
+// Формат документа не менялся ни на байт: тем же пользуются уже сохранённые
+// выгрузки и внешние скрипты разбора.
 static void handleExport() {
     logRequest(g_server.uri().c_str());
 
-    StatusSnapshot s;
-    api().snapshot(s);
-    const Settings st = settings().get();
-    const CycleHistory& h = cycleHistory();
-
-    g_server.sendHeader("Content-Disposition",
-                        "attachment; filename=thermostat-export.json");
-    g_server.sendHeader("Cache-Control", "no-store");
-    g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    g_server.send(200, "application/json; charset=utf-8", "");
-
-    // [A-M9] Буфер в статической памяти: 600 байт на стеке в самом глубоком
-    // месте вызова (loop -> handleClient -> обработчик) съедали бы почти
-    // половину документированного бюджета стека ~1.5 КБ. Обработчики
-    // выполняются последовательно, поэтому общий буфер безопасен.
-    static char buf[600];
-    bool stalled = false;
-    auto emit = [&](const char* fmt, ...) {
-        if (stalled) return;
-        va_list ap;
-        va_start(ap, fmt);
-        int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-        va_end(ap);
-        if (n <= 0 || (size_t)n >= sizeof(buf)) return;
-        // [A-M7] Обрыв по факту записи, а не по пустому окну — см.
-        // подробный комментарий у writeChunked().
-        if (!writeChunked(buf, (size_t)n)) {
-            logWarn(F("HTTP: export client not draining (write timeout), response aborted"));
-            stalled = true;
-            g_server.client().stop();
-            return;
-        }
-    };
-
-    emit("{\"firmware\":\"%s\",\"device\":\"%s\",\"uptimeSeconds\":%u,",
-         TH_FIRMWARE_VERSION, TH_DEVICE_MODEL, (unsigned)s.uptimeSeconds);
-
-    // --- настройки ---
-    emit("\"settings\":{\"setpoint\":%.2f,\"hysteresis\":%.2f,\"k\":%.2f,\"autoMode\":%s,",
-         (double)st.setpoint, (double)st.hysteresis, (double)st.k,
-         st.autoMode ? "true" : "false");
-    emit("\"limits\":{\"setpoint\":[%.2f,%.2f],\"hysteresis\":[%.2f,%.2f],\"k\":[%.2f,%.2f]}},",
-         (double)TH_SETPOINT_MIN, (double)TH_SETPOINT_MAX,
-         (double)TH_HYSTERESIS_MIN, (double)TH_HYSTERESIS_MAX,
-         (double)TH_K_MIN, (double)TH_K_MAX);
-
-    // --- датчики ---
-    char rom0[20], rom1[20];
-    fmtRom(rom0, sizeof(rom0), s.rom0);
-    fmtRom(rom1, sizeof(rom1), s.rom1);
-    emit("\"sensors\":[{\"index\":0,\"rom\":\"%s\",\"online\":%s,\"valid\":%s,\"raw\":%.2f,"
-         "\"failures\":%u},{\"index\":1,\"rom\":\"%s\",\"online\":%s,\"valid\":%s,\"raw\":%.2f,"
-         "\"failures\":%u}],",
-         s.sensor0HasAddr ? rom0 : "", s.sensor0Online ? "true" : "false",
-         s.sensor0Valid ? "true" : "false", (double)s.sensor0Temperature,
-         (unsigned)s.sensor0Failures,
-         s.sensor1HasAddr ? rom1 : "", s.sensor1Online ? "true" : "false",
-         s.sensor1Valid ? "true" : "false", (double)s.sensor1Temperature,
-         (unsigned)s.sensor1Failures);
-
-    // --- история циклов ---
-    emit("\"cycles\":{\"heating\":[");
-    for (uint8_t i = 0; i < h.heatingCount(); i++) {
-        emit("%s%u", i ? "," : "", (unsigned)h.heating()[i]);
-    }
-    emit("],\"cooling\":[");
-    for (uint8_t i = 0; i < h.coolingCount(); i++) {
-        emit("%s%u", i ? "," : "", (unsigned)h.cooling()[i]);
-    }
-    emit("],\"weights\":[");
-    for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
-        emit("%s%u", i ? "," : "", (unsigned)TH_BACKUP_WEIGHTS[i]);
-    }
-    emit("],\"estimatedHeating\":%u,\"estimatedCooling\":%u},",
-         (unsigned)h.estimatedHeating(), (unsigned)h.estimatedCooling());
-
-    // --- система: счётчики износа Flash ---
-    emit("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
-         "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
-         "\"crcErrors\":%u,\"busErrors\":%u,\"freeHeap\":%u},",
-         (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
-         (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
-         (unsigned)graphHistory().persistCount(), (unsigned)s.crcErrors,
-         (unsigned)s.busErrors, (unsigned)s.freeHeap);
-    // [5.3] Состояние, которого в выгрузке не было: расхождение датчиков
-    // ([A-H1]) и признак OTA-блокировки ([A-H2]). Обе вещи объясняют, почему
-    // реле выключено, а выгрузка — это ровно то, что смотрят при разборе.
-    // Запятая в конце обязательна: следующий блок начинается с `"mode"`.
-    // Впереди запятой НЕ ставится — предыдущий блок `system` уже заканчивается
-    // ею, и лишняя даёт `,,`, из-за чего документ перестаёт быть JSON.
-    emit("\"sensorsDiverged\":{\"seconds\":%u,\"outlierChannel\":%d},"
-         "\"otaLocked\":%s,",
-         (unsigned)s.divergenceSeconds, (int)((int8_t)s.outlierChannel),
-         safety::otaLocked() ? "true" : "false");
-    emit("\"mode\":\"%s\",\"relay\":%s}\n",
-         s.modeName, s.relay ? "true" : "false");
-
-    if (!stalled) g_server.sendContent_P("", 0);
+    // Снимок и настройки берутся ОДИН раз и живут в g_stream до конца
+    // выгрузки. Иначе поля менялись бы посреди документа и он вышел бы
+    // внутренне противоречивым: например, relay = true при uptime, взятом
+    // уже после следующего переключения.
+    //
+    // Заголовки пишутся вручную: режим ядра здесь использовать нельзя, см.
+    // разбор у streamRespondHead(). Ни sendHeader(), ни send(),
+    // ни setContentLength() в этом пути не вызываются — иначе ядро
+    // завершит chunked-поток сразу после обработчика (именно это и ломало
+    // выгрузку на первой версии: клиент получал пустое тело).
+    strncpy(g_stream.path, "export", sizeof(g_stream.path) - 1);
+    const StreamHeaders hdr = {nullptr, nullptr,
+                               "attachment; filename=thermostat-export.json", false};
+    streamRespondHead(STREAM_EXPORT, "application/json; charset=utf-8", hdr, "");
+    api().snapshot(g_stream.snap);
+    g_stream.set = settings().get();
+    // Отдачу продолжает web::loop() — см. handleGraph().
 }
 
 // --- POST /api/reboot ---
@@ -2100,9 +2611,10 @@ static void handleFactoryReset() {
 // -> обработчик маршрута -> serveFile(). Тот же класс дефекта в 70ea6c3 уже
 // правили для GraphPage (192 байта) — и здесь оставили.
 //
-// serveFile() не реентерабельна: HTTP-сервер обрабатывает запросы
-// последовательно, один за раз, поэтому общий статический буфер безопасен.
-static uint8_t g_serveBuf[1400];
+// [AUD-03] Отдельный буфер чтения больше не нужен: файл отдаётся потоком
+// через общий накопитель g_txBuf, который тоже статический. Место в DRAM
+// освободилось, а вместе с ним исчезла возможность двух разных путей
+// отдачи файла — раньше они расходились по таймауту записи.
 
 static void serveFile(const char* path, const char* contentType) {
     // --- gzip-вариант файла ---
@@ -2153,44 +2665,33 @@ static void serveFile(const char* path, const char* contentType) {
     //
     // Запросы БЕЗ ?v= (прямой набор /app.js, старые закладки) по-прежнему
     // получают no-store — кэшировать нельзя то, чья свежесть не контролируется.
-    if (g_server.hasArg("v")) {
-        g_server.sendHeader("Cache-Control", "public, max-age=31536000, immutable");
-    } else {
-        g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-        g_server.sendHeader("Pragma", "no-cache");
-        g_server.sendHeader("Expires", "0");
-    }
-    if (gzip) {
-        g_server.sendHeader("Content-Encoding", "gzip");
-        // Иначе кэш браузера/прокси может выдать сжатый вариант клиенту,
-        // который gzip не просил, и наоборот.
-        g_server.sendHeader("Vary", "Accept-Encoding");
-    }
-
-    g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    g_server.send(200, contentType, "");
-
-    // [A-M7] Защита от клиента, который перестал забирать ответ.
     //
-    // Запись порции ждёт готовности сокета до таймаута клиента — 5 с на
-    // порцию. /app.js отдаётся примерно 43 порциями (19 в gzip), так что без
-    // обрыва петля могла встать надолго, а петля обслуживает тики регулятора
-    // и watchdog. Мёртвый клиент обрывается на первой же недоставленной
-    // порции (writeChunked вернёт false), медленный — дописывает порции и
-    // получает ответ целиком. См. подробный комментарий у writeChunked().
-    size_t n;
-    bool   stalled = false;
-    while ((n = f.read(g_serveBuf, sizeof(g_serveBuf))) > 0) {
-        if (!writeChunked((const char*)g_serveBuf, n)) {
-            logPrint(tlog::LVL_WARN,
-                     "HTTP: %s client not draining (write timeout), response aborted", path);
-            stalled = true;
-            break;
-        }
+    // [AUD-03] Заголовки НЕ идут через sendHeader(): ответ потока пишется
+    // мимо ядра сервера, а sendHeader() копит их в общий буфер _responseHeaders,
+    // который ядро подставило бы в СЛЕДУЮЩИЙ ответ. Для /api/status такое
+    // выглядело бы как «у /app.js вдруг появился Content-Encoding».
+    const char* cachePolicy = g_server.hasArg("v")
+        ? "public, max-age=31536000, immutable"
+        : "no-store, no-cache, must-revalidate, max-age=0";
+
+    // [AUD-03] Отдача файла идёт между проходами петли, а не внутри этого
+    // обработчика.
+    //
+    // /app.js в gzip — около 26 КБ. Запись порции ждёт готовности сокета до
+    // таймаута клиента, и на клиенте, который не успевает забирать, суммарно
+    // это десятки секунд непрерывной блокировки петли. Петля обслуживает тики
+    // регулятора и watchdog, то есть медленный клиент из сети мог погасить
+    // отопление — ровно тот сценарий, который привёл к [AUD-02].
+    //
+    // Файл остаётся открытым: позиция переживает между проходами сама, а
+    // переоткрывать его на каждом проходе значило бы заново читать заголовок.
+    strncpy(g_stream.path, path + 1, sizeof(g_stream.path) - 1);
+    const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr, !g_server.hasArg("v")};
+    if (streamRespondHead(STREAM_FILE, contentType, hdr, "")) {
+        g_stream.file   = f;
+        g_stream.remain = (uint32_t)f.size();
     }
-    f.close();
-    if (stalled) { g_server.client().stop(); return; }
-    g_server.sendContent_P("", 0);   // завершение chunked-ответа
+    // Отдачу продолжает web::loop() — см. handleGraph().
 }
 
 
@@ -2219,6 +2720,17 @@ static void collectRequestHeaders() {
 static void ensureServers() {
     const uint8_t mode = (uint8_t)WiFi.getMode();
     if (mode == g_serverMode) return;
+
+    // [AUD-03] Смена режима Wi-Fi пересоздаёт сервер, то есть и сокет.
+    // Продолжать писать в старый бессмысленно — файл пришлось бы читать
+    // заново, а клиент всё равно получил бы оборванный ответ. Оборванный
+    // ответ браузер распознаёт по оборванному chunked-потоку и попробует
+    // перезагрузить файл сам.
+    if (g_stream.kind != STREAM_NONE) {
+        g_stream.file.close();
+        g_stream.kind = STREAM_NONE;
+        txReset();
+    }
 
     g_server.stop();
     g_ws.stop();
@@ -2489,7 +3001,21 @@ void loop() {
 
     if (api().networkConnected()) MDNS.update();
 
-    g_server.handleClient();
+    // [AUD-03] Пока идёт потоковая отдача, handleClient() не вызывается:
+    // сервер обслуживает одно соединение, и разбор нового запроса посреди
+    // незакрытого chunked-ответа перемешал бы их. Обслуживание остальных
+    // клиентов от этого не страдает — и без потока они не получили бы
+    // ответ, пока предыдущий не дочитан.
+    //
+    // Порядок обратный: сначала handleClient() (он может вызвать обработчик,
+    // который ТОЛЬКО НАЧНЁТ поток и выйдет), затем — продолжение потока.
+    if (g_stream.kind != STREAM_NONE) {
+        streamService();
+    } else {
+        g_server.handleClient();
+        // Обработчик мог запустить поток, который не поместился в этот проход.
+        streamService();
+    }
     g_ws.loop();
 
     // [5.1] После рукопожатия клиент получает указание обновить снимок.
@@ -2533,4 +3059,7 @@ uint16_t    wsClients()       { return g_ws.clientCount(); }
 
 } // namespace web
 } // namespace th
+
+
+
 

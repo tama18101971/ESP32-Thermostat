@@ -38,3 +38,6 @@ spiffs.bin
 
 # Генерируются scripts/gzip_data.py при каждой сборке
 data/*.gz
+
+# Скриншоты и логи проверок Playwright
+.playwright-mcp/

@@ -1,8 +1,9 @@
-/**
+﻿/**
  * history.cpp — история циклов и буфер графика.
  */
 #include "history.h"
 #include "graph_agg.h"
+#include "cycle_estimate.h"
 #include "log.h"
 #include <string.h>
 #include <stdint.h>
@@ -78,6 +79,16 @@ bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs) {
     pushCycle(heating_, heatingCount_, seconds);
     dirty_ = true;
     lastAcceptedMs_ = nowMs;
+    // [AUD-07] Цикл честно записан, но автоматика всё равно не сможет его
+    // повторить: потолок [BUG-008] короче. Молча обрезанная оценка
+    // выглядит как «резервный режим сломался», поэтому предупреждение идёт
+    // сразу — на стенде это видно по журналу, а не по факту «не греет».
+    if (seconds > TH_BACKUP_MAX_HEAT_SECONDS) {
+        logPrint(tlog::LVL_WARN,
+                 "Heating cycle %u s exceeds backup cap %u s: stored, but the "
+                 "backup automaton will never hold the relay on this long",
+                 (unsigned)seconds, (unsigned)TH_BACKUP_MAX_HEAT_SECONDS);
+    }
     logPrint(tlog::LVL_INFO, "Heating cycle: %u min %u s", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
     return true;
 }
@@ -95,24 +106,42 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs) {
     pushCycle(cooling_, coolingCount_, seconds);
     dirty_ = true;
     lastAcceptedMs_ = nowMs;
+    // [AUD-07] См. addHeating(): цикл длиннее потолка автоматики сохранён,
+    // но оценка будет обрезана — предупреждаем сразу.
+    if (seconds > TH_BACKUP_MAX_COOL_SECONDS) {
+        logPrint(tlog::LVL_WARN,
+                 "Cooling cycle %u s exceeds backup cap %u s: stored, but the "
+                 "backup automaton will never hold the relay off this long",
+                 (unsigned)seconds, (unsigned)TH_BACKUP_MAX_COOL_SECONDS);
+    }
     logPrint(tlog::LVL_INFO, "Cooling cycle: %u min %u s", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
     return true;
 }
 
+// Взвешенная оценка длительности фазы.
+//
+// Арифметика вынесена в cycle_estimate.h, чтобы нативный тест проверял тот
+// же код, что работает в прошивке. Там же разбор [AUD-07]: без фильтра по
+// медиане один цикл длиной в сутки раздувал оценку в 25 часов, и
+// автоматика два часа подряд держала реле включённым вслепую. Здесь
+// остаются только вызов и журнал — сам отбрасываемый цикл пользователю
+// по-прежнему виден в истории и в интерфейсе.
 uint32_t CycleHistory::estimate(const uint32_t* arr, uint8_t count) {
-    if (count == 0) return 0;
-    const uint8_t n = (count > CYCLE_HISTORY_SIZE) ? CYCLE_HISTORY_SIZE : count;
+    const uint32_t est = cyc::cycleEstimate(arr, count);
+    if (est == 0) return 0;
 
-    double   sum  = 0.0;
-    uint32_t wsum = 0;
-    for (uint8_t i = 0; i < n; i++) {
-        // w(i) = (i+1) * NEWEST / n  ->  при n=5: 1,2,3,4,5
-        const uint32_t w = (uint32_t)(((uint32_t)(i + 1) * TH_BACKUP_WEIGHT_NEWEST) / n);
-        sum  += (double)arr[i] * (double)w;
-        wsum += w;
+    // Отбрасывание выброса обязано быть видно в журнале: иначе оценка
+    // молча расходится с тем, что показывает интерфейс.
+    const uint32_t median = cyc::cycleMedian(arr, count);
+    for (uint8_t i = 0; i < count && i < CYCLE_HISTORY_SIZE; i++) {
+        if (cyc::cycleIsOutlier(arr[i], median)) {
+            logPrint(tlog::LVL_WARN,
+                     "Cycle estimate: %u s ignored as outlier (median %u s, limit %u s)",
+                     (unsigned)arr[i], (unsigned)median,
+                     (unsigned)(median * TH_ESTIMATE_MEDIAN_FACTOR));
+        }
     }
-    if (wsum == 0) return 0;
-    return (uint32_t)(sum / (double)wsum);
+    return est;
 }
 
 uint32_t CycleHistory::estimatedHeating() const { return estimate(heating_, heatingCount_); }
@@ -224,6 +253,7 @@ void GraphHistory::begin() {
     page_.structureVersion = 1;
 
     outCount_      = 0;
+    flashCount_    = 0;
     lastHourValid_ = false;
     baseEpochHour_ = 0;
     timeKnown_     = false;
@@ -232,12 +262,71 @@ void GraphHistory::begin() {
     baseHourIdx_   = 0;
 
     loadPersisted();
+    logPrint(tlog::LVL_INFO, "GraphHistory: %u persisted hours (%u in flash, %u pending)",
+             (unsigned)outCount_, (unsigned)flashCount_, (unsigned)pageFill_);
+}
 
-    // [BUG-006] recountFromFlash() был написан, но не вызывался нигде:
-    // outCount_ рос только на один записанный агрегат в ОЗУ (через
-    // setLastHour()). Поэтому /api/graph/history показывал count = 1 вместо
-    // всех накопленных в Flash.
-    recountFromFlash();
+// [AUD-06] Полный обход страниц: метаданные в ОЗУ + порядок по времени.
+//
+// Восемь чтений по 184 байта при старте — плата за то, что дальше
+// /api/graph/history больше не перечитывает Flash на каждый элемент.
+void GraphHistory::scanPages() {
+    pageOrderCount_ = 0;
+    flashCount_     = 0;
+
+    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
+        pages_[p].baseHourIdx = 0;
+        pages_[p].count       = 0;
+
+        GraphPage pg;
+        memset(&pg, 0, sizeof(pg));
+        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
+        if (pg.structureVersion != 1) continue;   // не наша версия
+        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
+
+        pages_[p].baseHourIdx = pg.baseHourIdx;
+        pages_[p].count       = pg.count;
+        orderPage(p);
+        flashCount_ = (uint16_t)(flashCount_ + pg.count);
+    }
+
+    if (flashCount_ > (uint16_t)TH_GRAPH_PERSIST_HOURS) {
+        flashCount_ = (uint16_t)TH_GRAPH_PERSIST_HOURS;
+    }
+    outCount_ = (uint16_t)(flashCount_ + pageFill_);
+}
+
+// [AUD-06] Вставка номера страницы в порядок по убыванию часа.
+// Восемь элементов — дешевле любой сортировки с выделением памяти.
+void GraphHistory::orderPage(uint8_t p) {
+    uint8_t i = pageOrderCount_;
+    pageOrder_[i] = p;
+    while (i > 0 && pages_[pageOrder_[i - 1]].baseHourIdx < pages_[p].baseHourIdx) {
+        pageOrder_[i] = pageOrder_[i - 1];
+        i--;
+    }
+    pageOrder_[i] = p;
+    pageOrderCount_++;
+}
+
+// [AUD-05] Дописать накопленную неполную страницу перед перезагрузкой.
+//
+// Пишет только когда есть что писать, поэтому безопасный вызов «на всякий
+// случай» не стоит лишней записи в Flash. Страница при этом остаётся
+// «полной» с точки зрения кода: pageFill_ обнуляется, и следующий агрегат
+// начнёт новую страницу с честным hourIdx = base + count, а не base + 18 —
+// иначе после каждой перезагрузки в истории зияла бы дыра в 18 часов.
+bool GraphHistory::flushPending() {
+    if (pageFill_ == 0) return false;
+    const uint16_t written = pageFill_;
+    if (!flushPage()) {
+        logError(F("GraphHistory: flush pending FAILED"));
+        return false;
+    }
+    logPrint(tlog::LVL_INFO,
+             "GraphHistory: flushed %u pending hours to Flash before restart",
+             (unsigned)written);
+    return true;
 }
 
 void GraphHistory::accumulateHour(bool tempValid, float tempC, bool relay, uint32_t nowMs) {
@@ -276,18 +365,31 @@ bool GraphHistory::isHourDue(uint32_t nowMs) {
 
 // Последний закрытый агрегат хранится в ОЗУ (одна запись), чтобы
 // /api/graph/history не читал Flash ради самого свежего часа.
+//
+// [AUD-06] outCount_ здесь НЕ растёт. Закрытый агрегат — это последний
+// элемент накапливаемой страницы page_, и он и так входит в outCount_ через
+// pageFill_. Раньше счётчик увеличивался в двух местах (здесь и по факту
+// записи страницы), из-за чего он не сходился с реальным числом доступных
+// агрегатов, и persistedGet() отдавал за прочитанную старьёй следующую
+// страницу.
 void GraphHistory::setLastHour(const GraphHour& h) {
     lastHour_      = h;
     lastHourValid_ = true;
-    if (outCount_ < (uint16_t)TH_GRAPH_PERSIST_HOURS) outCount_++;
 }
 
 bool GraphHistory::persistedGet(uint16_t idx, GraphHour& out) const {
     if (idx >= outCount_) return false;
 
-    // Последний агрегат ещё не записан в страницу — отдаём из ОЗУ.
-    if (idx + 1 == outCount_ && lastHourValid_) {
-        out = lastHour_;
+    // ------------------------------------------------------------------------
+    // [AUD-06] Сначала накапливаемая страница: она всегда самая свежая, и
+    // лежит в ОЗУ, а не в Flash. Её агрегаты в файле ещё не записаны, и
+    // раньше на её месте persistedGet() продолжал обход страниц Flash — то
+    // есть отдавал за прочитанное то, чего в истории ещё нет.
+    // ------------------------------------------------------------------------
+    if (idx >= flashCount_) {
+        const uint16_t inPage = (uint16_t)(idx - flashCount_);
+        if (inPage >= pageFill_) return false;
+        out = page_.h[inPage];
         return true;
     }
 
@@ -295,34 +397,37 @@ bool GraphHistory::persistedGet(uint16_t idx, GraphHour& out) const {
     // 144 агрегата по 10 байт съедали 1.4 КБ DRAM, которого не хватало
     // стеку (см. комментарий у полей класса).
     //
-    // Страницы обходятся от самой свежей к самой старой, поэтому сначала
-    // находим номер страницы, содержащей нужный hourIdx.
-    // [BUG-007] Раньше здесь сравнивались два разных системы координат.
+    // [AUD-06] Число чтений Flash на элемент: ОДНО, а не до восьми.
     //
-    // idx — ПОРЯДКОВЫЙ номер агрегата (0..outCount_-1), а пг.baseHourIdx —
-    // ЧАС от базового часа (накапливается как
-    // baseHourIdx_ + pageFill_). Сравнивать их между собой было нельзя.
-    // Это было замаскито отключённым BUG-006: при outCount_ == 0
-    // страницы не читались, поэтому ошибка была невидимой.
-    // Сейчас по исправлению: idx — порядковый номер, поэтому
-    // ищем какой-новый идекс, а сравнение идёт по hourIdx.
+    // Страницы лежат в Flash по типам записей REC_GRAPH_P0..P7, но
+    // заполняются по кругу, поэтому «тип записи P3» ничего не говорит о
+    // времени. Свежесть каждой страницы лежит в её собственном
+    // baseHourIdx; pageOrder_ построен по нему (от свежей к старой) при
+    // загрузке и после каждой записи.
     //
-    // Решение не основывается на обходе всех восьми
-    // страниц: инератор просто идёт от самой свежей
-    // страницы к времени начала, а затем сканирует все
-    // оставшиеся. Страницы идут в порядке вовремени.
+    // Счётчик wanted идёт по ПОРЯДКОВЫМ номерам агрегатов, а не по часам:
+    // сравнивать idx с baseHourIdx нельзя (это была ошибка BUG-007, которую
+    // маскировал отключённый BUG-006 — при outCount_ == 0 до сюда не
+    // доходили вовсе).
     uint16_t wanted = idx;
-    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
+    for (uint8_t k = 0; k < pageOrderCount_; k++) {
+        // Обход от самой старой страницы к самой свежей: pageOrder_[0] —
+        // самая свежая, а idx = 0 — самый старый агрегат.
+        const uint8_t p    = pageOrder_[pageOrderCount_ - 1 - k];
+        const uint8_t have = pages_[p].count;
+        if (have == 0) continue;
+        if (wanted >= have) {
+            wanted = (uint16_t)(wanted - have);
+            continue;
+        }
+
         GraphPage pg;
         memset(&pg, 0, sizeof(pg));
-        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
-        if (pg.structureVersion != 1) continue;
-        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
-        if (wanted < pg.count) {
-            out = pg.h[wanted];
-            return true;
-        }
-        wanted = (uint16_t)(wanted - pg.count);
+        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) return false;
+        if (pg.structureVersion != 1) return false;
+        if (wanted >= pg.count) return false;   // метаданные устарели
+        out = pg.h[wanted];
+        return true;
     }
     return false;
 }
@@ -350,6 +455,9 @@ void GraphHistory::tick(uint32_t nowMs) {
         page_.h[pageFill_] = h;
         page_.count = (uint8_t)(pageFill_ + 1);
         pageFill_++;
+        // [AUD-06] Агрегат стал доступен для чтения — он в накопленной
+        // странице, и servedGet/persistedGet отдадут его из ОЗУ.
+        outCount_ = (uint16_t)(flashCount_ + pageFill_);
         if (pageFill_ >= (uint16_t)TH_GRAPH_PAGE_HOURS) flushPage();
     }
 }
@@ -362,11 +470,40 @@ bool GraphHistory::flushPage() {
     page_.structureVersion = 1;
 
     const uint8_t target = writePage_;
+
+    // [AUD-06] Перезаписываемая страница может уже числиться в кольце —
+    // так бывает, когда пишется поверх самой старой. Её прежний вклад
+    // снимается, иначе страница была бы учтена дважды: и по старым
+    // метаданным, и по новым.
+    for (uint8_t k = 0; k < pageOrderCount_; k++) {
+        if (pageOrder_[k] != target) continue;
+        flashCount_ = (uint16_t)(flashCount_ - pages_[target].count);
+        for (uint8_t j = k + 1; j < pageOrderCount_; j++) {
+            pageOrder_[j - 1] = pageOrder_[j];
+        }
+        pageOrderCount_--;
+        break;
+    }
+
     if (!storage().write(graphPageType(target), &page_, sizeof(page_))) {
         logPrint(tlog::LVL_ERROR, "Graph: NVS write failed (err=%u)",
                  (unsigned)storage().lastError());
         // Страница остаётся в ОЗУ: при следующей попытке запишем её снова.
+        // Метаданные при этом не тронуты, то есть кольцо остаётся
+        // согласованным — неверным было бы только записать новую страницу
+        // в счёт, не записав её на самом деле.
         return false;
+    }
+
+    // Метаданные только что записанной страницы обновляем сразу, иначе
+    // persistedGet() продолжил бы считать по устаревшим pages_ и отдал бы
+    // индекс, которого в Flash уже нет.
+    pages_[target].baseHourIdx = baseHourIdx_;
+    pages_[target].count       = page_.count;
+    orderPage(target);
+    flashCount_ = (uint16_t)(flashCount_ + page_.count);
+    if (flashCount_ > (uint16_t)TH_GRAPH_PERSIST_HOURS) {
+        flashCount_ = (uint16_t)TH_GRAPH_PERSIST_HOURS;
     }
 
     writePage_   = (uint8_t)((writePage_ + 1) % TH_GRAPH_PAGE_COUNT);
@@ -374,8 +511,11 @@ bool GraphHistory::flushPage() {
     pageFill_    = 0;
     page_.count  = 0;
     hourSaves_++;
-    logPrint(tlog::LVL_INFO, "Graph: page %u saved (%u hours in total)",
-             (unsigned)target, (unsigned)baseHourIdx_);
+    // Страница ушла в Flash, накопленной больше нет: доступно ровно
+    // столько, сколько лежит в Flash.
+    outCount_    = flashCount_;
+    logPrint(tlog::LVL_INFO, "Graph: page %u saved (%u hours available)",
+             (unsigned)target, (unsigned)outCount_);
     return true;
 }
 
@@ -386,73 +526,42 @@ void GraphHistory::loadPersisted() {
     //     сохранённая история была не видна;
     //   * baseHourIdx_ = 0 -> новые страницы перезаписывали старые;
     //   * writePage_ = 0 -> реально шла страница 0 из восьми.
-    // Четыре суток изшанной истории и заявляли ней определяет.
+    // Четыре суток из 6 были недостижимы.
     //
-    // Свежесть страницы определяется по baseHourIdx, а НЕ по
-    // порядку типов записей: страницы пишутся по кругу, и
-    // «последняя записанная» не обязана быть самой
-    // новой по часам.
-    // Ищем самую свежую страницу. Свежесть определяется baseHourIdx, а не
-    // порядком типов записей: страницы пишутся по кругу, и «последняя
-    // записанная» не обязана быть самой новой по часам.
-    int      best    = -1;
-    uint16_t bestBase = 0;
-    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
-        GraphPage pg;
-        memset(&pg, 0, sizeof(pg));
-        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
-        if (pg.structureVersion != 1) continue;
-        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
-        if (best < 0 || pg.baseHourIdx > bestBase) {
-            best    = (int)p;
-            bestBase = pg.baseHourIdx;
-        }
-    }
+    // Свежесть страницы определяется по baseHourIdx, а НЕ по порядку типов
+    // записей: страницы пишутся по кругу, и «последняя записанная» не
+    // обязана быть самой новой по часам.
+    //
+    // [AUD-06] Один обход делает всё сразу: заполняет pages_, строит
+    // pageOrder_ и считает outCount_. Раньше здесь было ДВА полных обхода
+    // (этот плюс recountFromFlash() в begin()), итого 16 чтений по 184
+    // байта на холодном ESP — при включённом реле и смонтированной LittleFS
+    // это десятки миллисекунд, в течение которых термостат ещё не работал.
+    scanPages();
 
-    if (best < 0) {
+    if (pageOrderCount_ == 0) {
         logWarn(F("Graph: no persisted hours yet"));
+        writePage_   = 0;
+        baseHourIdx_ = 0;
+        haveBase_    = false;
         return;
     }
 
-    // Считаем, сколько агрегатов доступно, и находим самую свежую страницу.
-    // Сами агрегаты в ОЗУ НЕ копируются — они читаются из Flash по запросу
-    // (persistedGet), иначе 144 * 10 байт съедали бы стек (см. history.h).
-    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
-        GraphPage pg;
-        memset(&pg, 0, sizeof(pg));
-        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
-        if (pg.structureVersion != 1) continue;
-        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
-        outCount_ = (uint16_t)(outCount_ + pg.count);
-    }
-    if (outCount_ > (uint16_t)TH_GRAPH_PERSIST_HOURS) {
-        outCount_ = (uint16_t)TH_GRAPH_PERSIST_HOURS;
-    }
-
-    // Следующая запись пойдёт в самую старую страницу, hourIdx продолжится
-    // с конца самой свежей.
-    writePage_   = (uint8_t)(((int)best + 1) % TH_GRAPH_PAGE_COUNT);
-    baseHourIdx_ = (uint16_t)(bestBase + TH_GRAPH_PAGE_HOURS);
+    // Самая свежая страница — pageOrder_[0], самая старая —
+    // pageOrder_[pageOrderCount_ - 1]. Следующая запись идёт поверх
+    // самой старой, hourIdx продолжается с конца самой свежей.
+    const uint8_t oldest = pageOrder_[pageOrderCount_ - 1];
+    const uint8_t newest = pageOrder_[0];
+    writePage_   = (uint8_t)((oldest + 1) % TH_GRAPH_PAGE_COUNT);
+    // [AUD-05] + pages_[newest].count, а НЕ + TH_GRAPH_PAGE_HOURS: страница
+    // могла быть дописана неполной (flushPending() перед перезагрузкой), и
+    // прибавка полной страницы вставляла бы в историю дыру в 18 часов.
+    baseHourIdx_ = (uint16_t)(pages_[newest].baseHourIdx + pages_[newest].count);
     haveBase_    = true;
 
-    logPrint(tlog::LVL_INFO, "Graph: %u persisted hours in flash, next page %u",
-             (unsigned)outCount_, (unsigned)writePage_);
-}
-
-void GraphHistory::recountFromFlash() {
-    outCount_ = 0;
-    lastHourValid_ = false;
-    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
-        GraphPage pg;
-        memset(&pg, 0, sizeof(pg));
-        if (!storage().read(graphPageType(p), &pg, sizeof(pg))) continue;
-        if (pg.structureVersion != 1) continue;
-        if (pg.count == 0 || pg.count > TH_GRAPH_PAGE_HOURS) continue;
-        outCount_ = (uint16_t)(outCount_ + pg.count);
-    }
-    if (outCount_ > (uint16_t)TH_GRAPH_PERSIST_HOURS) {
-        outCount_ = (uint16_t)TH_GRAPH_PERSIST_HOURS;
-    }
+    logPrint(tlog::LVL_INFO, "Graph: %u persisted hours, newest base=%u, next page %u",
+             (unsigned)flashCount_, (unsigned)pages_[newest].baseHourIdx,
+             (unsigned)writePage_);
 }
 
 // [BUG-026] clearPersisted() была написана, но не вызывалась ниоткуда:

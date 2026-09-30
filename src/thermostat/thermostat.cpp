@@ -18,6 +18,7 @@
 #include "history/history.h"
 #include "safety/safety.h"
 #include "../filters/filters.h"
+#include "thermostat/mode_rule.h"
 #include "log.h"
 
 namespace th {
@@ -95,8 +96,17 @@ void Thermostat::saveRuntimeState(uint32_t nowMs) {
     lastRuntimeSaveMs_ = nowMs;
 }
 
-void Thermostat::loadRuntimeState() {
-    RuntimePayload rp;
+void Thermostat::flushRuntimeState(uint32_t nowMs) {
+    // [AUD-04] Пишем только когда цикл действительно идёт. Проверка
+    // lastRuntimeSaveMs_ отсекает повторный вызов в ту же секунду, а
+    // условие relay_ — запись без причины: перезагрузка из веб-интерфейса
+    // и так случается редко, лишняя запись Flash тут не нужна.
+    if (!relay_ || seconds_ == 0) return;
+    if (lastRuntimeSaveMs_ == nowMs) return;
+    saveRuntimeState(nowMs);
+}
+
+void Thermostat::loadRuntimeState() {    RuntimePayload rp;
     memset(&rp, 0, sizeof(rp));
     rp.structureVersion = 1;
 
@@ -204,6 +214,15 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         // устаревшей температуре. Теперь флаг проверяется ниже и режим
         // уходит в BACKUP/SAFE сразу, как только измерений нет.
         measuredFresh_ = true;
+        // [AUD-09c] Запоминаем ПОСЛЕДНЕЕ достоверное значение с отметкой
+        // времени. В SENSOR_BACKUP обратной связи нет вообще, и без этого
+        // запаса автомат не знает, опустилась ли температура: он включал бы
+        // реле вслепую даже тогда, когда перед потерей датчиков было уже
+        // не холоднее уставки. Значение обновляется только на достоверном
+        // измерении, поэтому устареть «само» не может.
+        lastTempC_     = measured;
+        lastTempValid_ = true;
+        lastTempMs_    = nowMs;
     } else {
         measuredFresh_ = false;
     }
@@ -223,15 +242,34 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // дойти, если петля заблокирована.
     applyLatch(nowMs);
 
-    // [SAFETY] Снимаем аварийную блокировку реле только когда достоверная
-    // температура действительно есть. Основание для rearm() — не «цикл идёт»,
-    // а наличие валидного измерения: иначе блокировка слетела бы при
-    // потерянных датчиках, и реле включилось бы без данных.
+    // [SAFETY] + [AUD-02] Снимаем аварийную блокировку реле.
+    //
+    // Основание в NORMAL прежнее: достоверная температура действительно
+    // есть. В SENSOR_BACKUP она есть по построению быть не может — ради
+    // отсутствия измерений устройство туда и ушло, — а снимать защёлку
+    // было некому: единственный её вызов стоял ровно здесь и требовал
+    // фильтрованного значения. Итог был такой, что watchdog-защёлка,
+    // поставленная полностью законно (петля живости не отметилась дольше
+    // TH_SAFETY_LOOP_TIMEOUT_MS), становилась ВЕЧНОЙ: есть температура ->
+    // режим NORMAL -> защёлку снимают, нет температуры -> SENSOR_BACKUP ->
+    // снять некому. Отопление выключалось до перезагрузки питания.
+    //
+    // В SENSOR_BACKUP основанием служит живость петли: выполнение этого
+    // тика доказывает, что loop() жив, safety::feed() в этом же проходе
+    // отметился, и защёлка — хвост от прошлого зависания, а не описание
+    // текущего состояния реле.
     //
     // Блокировку OTA rearm() не снимает — её снимает только явное
-    // подтверждение пользователя [BUG-002].
-    if (safety::relayForcedOff() && haveFiltered && flt::isFiniteValue(fAvg)) {
-        safety::rearm();
+    // подтверждение пользователя [BUG-002], то есть открытое окно
+    // обновления по-прежнему держит реле выключенным.
+    {
+        mrl::LatchInput li;
+        li.forcedOff      = safety::relayForcedOff();
+        li.measuredValid  = measuredValid;
+        li.haveFiltered   = haveFiltered;
+        li.filteredFinite = haveFiltered && flt::isFiniteValue(fAvg);
+        li.backupMode     = (mode_ == THERMOSTAT_MODE_SENSOR_BACKUP);
+        if (mrl::shouldRearm(li)) safety::rearm();
     }
 
     // [BUG-009] Детекция зависшего датчика: реле включено, идёт нагрев,
@@ -538,23 +576,48 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // зафиксированные циклы сохраняются (иначе устройство перестало
             // бы видеть собственную историю и потеряло точность оценки),
             // но автоматика никогда не включит реле дольше предела.
-            const uint32_t estHeat = (estimatedHeating() < TH_BACKUP_MAX_HEAT_SECONDS)
-                                   ? estimatedHeating() : TH_BACKUP_MAX_HEAT_SECONDS;
-            const uint32_t estCool = (estimatedCooling() < TH_BACKUP_MAX_COOL_SECONDS)
-                                   ? estimatedCooling() : TH_BACKUP_MAX_COOL_SECONDS;
+            const uint32_t estHeat = mrl::cappedPhaseSeconds(estimatedHeating(),
+                                                             TH_BACKUP_MAX_HEAT_SECONDS);
+            const uint32_t estCool = mrl::cappedPhaseSeconds(estimatedCooling(),
+                                                             TH_BACKUP_MAX_COOL_SECONDS);
 
             logPrint(tlog::LVL_INFO, "Estimated heating time: %u min %u s%s",
                      (unsigned)(estHeat / 60), (unsigned)(estHeat % 60),
-                     (estimatedHeating() > TH_BACKUP_MAX_HEAT_SECONDS) ? " (CAPPED)" : "");
+                     mrl::phaseCapped(estimatedHeating(), TH_BACKUP_MAX_HEAT_SECONDS)
+                        ? " (CAPPED)" : "");
             logPrint(tlog::LVL_INFO, "Estimated cooling time: %u min %u s%s",
                      (unsigned)(estCool / 60), (unsigned)(estCool % 60),
-                     (estimatedCooling() > TH_BACKUP_MAX_COOL_SECONDS) ? " (CAPPED)" : "");
+                     mrl::phaseCapped(estimatedCooling(), TH_BACKUP_MAX_COOL_SECONDS)
+                        ? " (CAPPED)" : "");
 
             // Фаза, в которой мы находимся, определяется текущим состоянием
             // реле: если нагрев шёл — продолжаем нагрев, и наоборот.
             // Уже отработанное время текущей фазы засчитывается, чтобы не
             // удлинять цикл (elapsedInPhase = seconds_ на момент входа).
             backupHeating_ = relay_;
+
+            // [AUD-09c] Но входить в нагрев нельзя, если последнее
+            // достоверное значение уже не ниже уставки. Иначе реле осталось
+            // бы включённым на полный цикл (до двух часов) без единого
+            // измерения — ровно тот случай, ради которого введено это
+            // правило. Сравнение сделано ДО вычисления phaseDuration_, иначе
+            // длительность считалась бы для нагрева, которого не будет.
+            //
+            // Гасить реле нужно ЗДЕСЬ, а не в handleBackupTick(): обе точки
+            // входа в enterMode() заканчиваются return'ом до автоматики
+            // резерва, то есть без этой строки реле дошло бы до следующего
+            // тика (~1 с) включённым — как раз с отменой, о которой здесь
+            // объявлено.
+            if (backupHeating_ && !mrl::mayHeatInBackup(true, true, lastTempValid_,
+                                                       lastTempC_, settings().setpoint())) {
+                backupHeating_ = false;
+                setRelay(false, nowMs);
+                logPrint(tlog::LVL_WARN,
+                         "SENSOR_BACKUP: entry forced to COOLING - last measured %.2f C "
+                         "is not below setpoint %.2f C",
+                         (double)lastTempC_, (double)settings().setpoint());
+            }
+
             phaseDuration_ = backupHeating_ ? estHeat : estCool;
             phaseElapsed_  = (phaseDuration_ > 0 && elapsedInPhase < phaseDuration_)
                                  ? elapsedInPhase : 0;
@@ -580,25 +643,73 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
 // ===========================================================================
 //  SENSOR_BACKUP: циклический автомат по истории завершённых циклов
 // ===========================================================================
+//
+// ---------------------------------------------------------------------------
+//  [AUD-02] Фаза и реле обязаны совпадать ФАКТИЧЕСКИ
+// ---------------------------------------------------------------------------
+// setRelay() молча отказывает, если стоит защёлка (safety::locked()), и
+// возвращается, ничего не сделав. Раньше автомат этого не замечал:
+// backupHeating_ оставался true, фаза нагрева продолжала идти по таймеру,
+// а реле физически было выключено. Итог был двойным:
+//
+//   * интерфейс показывал «фаза нагрева» при выключенном реле — то есть
+//     врал ровно в том состоянии, в котором пользователь ищет причину;
+//   * при снятии защёлки через минуту реле включалось, хотя история
+//     ничего не подтверждала.
+//
+// Теперь после каждого setRelay() замысел сверяется с фактом, и нагрев,
+// который включить не дали, не тикает и не показывается.
+//
+// ---------------------------------------------------------------------------
+//  [AUD-09c] Нагрев отменяется, если уже не холодно
+// ---------------------------------------------------------------------------
+// В резервном режиме обратной связи нет вообще. Если последнее достоверное
+// значение температуры не ниже уставки, греть нельзя ни при каких условиях:
+// температура не опустилась, а автомат пошёл бы нагревать вслепую ещё до двух
+// часов. Отмена действует и на УЖЕ идущую фазу нагрева, а не только на
+// следующую: иначе оставшиеся минуты фазы грели бы впустую.
 void Thermostat::handleBackupTick(uint32_t nowMs) {
+    const uint32_t setpoint = settings().setpoint();
+
+    // [AUD-09c] Отмена действует и на ИДУЩЕЙ фазе, а не только на следующей:
+    // оставшиеся минуты отменённого нагрева грели бы впустую.
+    if (backupHeating_ && !mrl::mayHeatInBackup(true, relay_, lastTempValid_,
+                                                lastTempC_, setpoint)) {
+        backupHeating_ = false;
+        if (phaseElapsed_ > 0) phaseElapsed_--;
+        logPrint(tlog::LVL_WARN,
+                 "SENSOR_BACKUP: heating cancelled - last measured %.2f C is not below "
+                 "setpoint %.2f C (measured %u s ago), relay held OFF",
+                 (double)lastTempC_, (double)setpoint,
+                 (unsigned)((uint32_t)(nowMs - lastTempMs_) / 1000UL));
+    }
+
     if (phaseElapsed_ < 0xFFFFFFFFUL) phaseElapsed_++;
 
     if (phaseElapsed_ < phaseDuration_) {
         // Фаза ещё идёт — удерживаем реле в текущем состоянии.
         setRelay(backupHeating_, nowMs);
+        syncBackupPhase(nowMs);
         return;
     }
 
     // Фаза завершена -> переключение.
     backupHeating_ = !backupHeating_;
 
+    // [AUD-09c] Только что отменённый нагрев не должен воскреснуть через
+    // фазу охлаждения «по расписанию»: если температура не опустилась ниже
+    // уставки, ждать следующей фазы нагрева незачем.
+    if (backupHeating_ && lastTempValid_ && !(lastTempC_ < setpoint)) {
+        backupHeating_ = false;
+    }
+
     // [BUG-008] Тот же потолок, что и при входе в режим: смена фазы не
     // должна была стать путём обхода ограничения.
     const uint32_t rawEst = backupHeating_ ? estimatedHeating() : estimatedCooling();
     const uint32_t cap    = backupHeating_ ? TH_BACKUP_MAX_HEAT_SECONDS
                                            : TH_BACKUP_MAX_COOL_SECONDS;
-    const bool capped = (rawEst > cap);
-    phaseDuration_ = capped ? cap : rawEst;
+    const bool capped = mrl::phaseCapped(rawEst, cap);
+    phaseDuration_ = mrl::cappedPhaseSeconds(rawEst, cap);
     phaseElapsed_  = 0;
     backupCycles_++;
 
@@ -608,6 +719,27 @@ void Thermostat::handleBackupTick(uint32_t nowMs) {
              capped ? " (CAPPED)" : "");
 
     setRelay(backupHeating_, nowMs);
+    syncBackupPhase(nowMs);
+}
+
+// [AUD-02] Сверка замысла автомата с фактическим состоянием реле.
+//
+// Вызывается после каждого setRelay() в резервном режиме. Если реле не
+// подчинилось (защёлка), фаза приводится к факту: иначе автомат продолжал бы
+// считать нагрев, которого нет. Заодно откатывается отсчёт времени текущего
+// тика — фаза, которая не идёт, не должна доходить до конца.
+void Thermostat::syncBackupPhase(uint32_t nowMs) {
+    if (backupHeating_ == relay_) return;
+
+    const bool wasHeating = backupHeating_;
+    backupHeating_ = relay_;
+
+    // Тик, на котором реле не выполнило команду, фазой не засчитывается.
+    if (phaseElapsed_ > 0) phaseElapsed_--;
+
+    logPrint(tlog::LVL_WARN,
+             "SENSOR_BACKUP: relay held OFF by safety latch, %s phase suppressed",
+             wasHeating ? F("HEATING") : F("COOLING"));
 }
 
 // ===========================================================================
@@ -825,6 +957,23 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
         recoverySamples_  = 0;
         recoveryHasFirst_ = false;
 
+        // [AUD-08] Явное состояние реле на время восстановления.
+        //
+        // Раньше здесь стоял только `return`, и реле оставалось ровно в том
+        // состоянии, в каком его оставил аварийный режим: в SENSOR_BACKUP это
+        // означало до двух часов непрерывного нагрева вслепую, и статус был
+        // «восстановление датчиков» — то есть по внешнему виду всё выглядело
+        // штатно. Ровно то же делает проверка охлаждением у stuck-детектора,
+        // и по той же причине: измерений для оценки ещё нет, а греть по
+        // устаревшей фазе нельзя.
+        //
+        // Через SENSOR_RECOVERY_SAMPLES (3 тика) реле снимет
+        // enterMode(NORMAL) и регулятор продолжит работу по живым данным.
+        if (relay_) {
+            logWarn(F("Sensor recovery started: relay forced OFF until readings are stable"));
+            setRelay(false, nowMs);
+        }
+
         // Сбрасываем фильтры вернувшихся каналов, чтобы Median3/Kalman
         // начали с нуля и не выдали переходный выброс.
         for (uint8_t i = 0; i < 2; i++) {
@@ -892,5 +1041,13 @@ uint32_t Thermostat::lastCoolingSeconds() const {
 
 uint32_t Thermostat::estimatedHeating() const { return cycleHistory().estimatedHeating(); }
 uint32_t Thermostat::estimatedCooling()  const { return cycleHistory().estimatedCooling();  }
+
+// [AUD-02] Защёлка стоит, а снять её некому.
+//
+// Правило вынесено в mode_rule.h и проверяется нативным тестом: цена
+// этого состояния — отопление, выключенное до перезагрузки питания.
+bool Thermostat::latchWithoutData() const {
+    return mrl::latchWithoutData(safety::relayForcedOff(), measuredFresh_);
+}
 
 } // namespace th

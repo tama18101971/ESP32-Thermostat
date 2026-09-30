@@ -28,9 +28,10 @@ check('no bare ">" used as arrow', !/\$\{wf\.apSsid\} > /.test(js));
 check('toast has level param', /function toast\(msg, level = 'info'\)/.test(js));
 check('toast error does not auto-hide', /if \(kind !== 'error'\)/.test(js));
 check('toast has close button', /toast-x/.test(js) && /node\.appendChild\(close\)/.test(js));
-check('SAFE MODE raises error', /'SAFE MODE[^']*'\s*,\s*'error'/.test(js));
 // ВНИМАНИЕ: текст сообщения не содержит имени режима ('Оба датчика
 // потеряны…'), а условие — содержит. Проверяем по условию ветки.
+check('SAFE MODE raises error',
+      /s\.mode === 'SAFE MODE'\) \{[\s\S]{0,400}?'error'/.test(js));
 check('SENSOR BACKUP raises warn',
       /s\.mode === 'SENSOR BACKUP'\) \{\s*toast\([^)]*'warn'\)/.test(js));
 check('mode transition guarded', /prevMode !== undefined && prevMode !== s\.mode/.test(js));
@@ -55,6 +56,54 @@ const mojibake = /Ð[-ÿ]|â€|Ã[-ÿ]/;
 check('no mojibake in app.js', !mojibake.test(js));
 check('no mojibake in index.html', !mojibake.test(html));
 check('no mojibake in style.css', !mojibake.test(css));
+
+// --- 6. [AUD-02] Защёлка без источника данных ------------------------------
+// Признак обязан доезжать до интерфейса из полного снимка, а в живом
+// WS-кадре его нет сознательно: буфер кадра 384 байта, и лишний код означал
+// бы риск молча пропустить кадр целиком. Поэтому проверяем обе половины:
+// поле есть в /api/status и интерфейс умеет восстановить его из fo + mode.
+const web = read('src/web/web.cpp');
+check('status exposes relayLatchedNoData', /relayLatchedNoData/.test(web));
+check('status fills latchNoData from snapshot', web.includes('s.latchNoData'));
+check('app.js uses relayLatchedNoData', js.includes('relayLatchedNoData'));
+check('app.js recovers latch from fo + mode in live frame',
+      /relayForcedOff[\s\S]{0,160}SENSOR BACKUP/.test(js));
+
+// --- 7. [AUD-03] Потоковая отдача с бюджетом на проход петли ---------------
+// Отдача внутри обработчика держала петлю занято дольше порога watchdog'а,
+// и медленный клиент из сети гасил отопление. Проверяем, что бюджет есть и
+// что поток реально продолжается между проходами loop().
+const cfg = read('include/config.h');
+check('config has stream budget (ms)', cfg.includes('TH_HTTP_STREAM_BUDGET_MS'));
+check('config has stream budget (bytes)', cfg.includes('TH_HTTP_STREAM_BUDGET_BYTES'));
+check('web.cpp limits stream by budget', web.includes('streamBudgetLeft'));
+check('web::loop continues stream',
+      /if \(g_stream\.kind != STREAM_NONE\) \{\s*streamService\(\);/m.test(web));
+check('old blocking ChunkedJson removed', !web.includes('ChunkedJson'));
+// Отдельного буфера чтения для serveFile больше нет: файл идёт через общий
+// накопитель потока. Проверяем отсутствие объявления, а не упоминания в
+// комментариях — история буфера в коде остаётся намеренно.
+check('old serveFile read buffer removed', !/static\s+uint8_t\s+g_serveBuf/.test(web));
+
+// --- 8. [AUD-03] Поток не переживает границу обработчика --------------------
+// Найдено на стенде: ESP8266WebServer::_finalizeResponse() завершает
+// chunked-поток сразу после возврата из обработчика, поэтому ответ,
+// тело которого пишется между проходами loop(), уходил с ПУСТЫМ телом.
+// Режим ядра (setContentLength(CONTENT_LENGTH_UNKNOWN) + send()) в
+// потоковом пути использовать нельзя. Проверяем, что старый помощник
+// исчез, а заголовки пишутся вручную.
+check('streamStartHeaders (core chunked mode) removed', !web.includes('streamStartHeaders'));
+check('streamRespondHead exists', web.includes('streamRespondHead'));
+check('stream writes its own chunk terminator', /writeChunked\("", 0\)/.test(web));
+// Ровно одно место в коде может переключать ядро в chunked-режим: страница
+// результата прошивки, которая целиком пишется внутри обработчика.
+// Комментарии не считаются: разбор вверху файла упоминает оба вызова.
+const code = web.split('\n')
+  .filter((line) => !/^\s*\/\//.test(line))
+  .join('\n');
+const chunkedSites = (code.match(/setContentLength\(CONTENT_LENGTH_UNKNOWN\)/g) || []).length;
+check('core chunked mode used at most once (OTA result page)', chunkedSites <= 1);
+check('stream response declares Connection: close', /Connection: close/.test(code));
 
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nAll UI checks passed');
 process.exit(failed ? 1 : 0);
