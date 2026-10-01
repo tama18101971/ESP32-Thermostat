@@ -541,15 +541,55 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     // отметка о начавшемся нагреве, а не пустое значение.
     saveRuntimeState(nowMs);
 
-    if (on) {
-        logPrint(tlog::LVL_INFO, "!RELAY ON! Measured: %.2f, Setpoint: %.2f, Hysteresis: %.2f, k: %.2f",
-                 (double)meassured_, (double)regulator_.setpoint,
-                 (double)regulator_.hysteresis, (double)regulator_.k);
+    // [BUG-045] Строка не должна печатать измерение, которого нет.
+    //
+    // setRelay() зовётся из всех режимов, а meassured_ в резерве не
+    // обновляется: после холодного старта он равен нулю, и строка писала
+    // «!RELAY ON! Measured: 0.00» — то есть выдавала ОТСУТСТВИЕ данных за
+    // честное показание. Ровно то, что блок 3 аудита требует не делать в
+    // интерфейсе, только в журнале, куда и ходят искать причину отказа.
+    //
+    // Здесь нужны не «защитные» сравнения, а понимание, что значат данные.
+    // Три случая, три разных ответа:
+    //
+    //   * измерения в сессии не было вовсе — печатаем отсутствие, а не ноль;
+    //   * измерение было, но режим не NORMAL — значение настоящее и СТАРОЕ,
+    //     печатаем его вместе с возрастом: «25.78 (stale 41s)»;
+    //   * NORMAL и измерение есть — значение свежее.
+    //
+    // В не-NORMAL добавляется режим: там реле ведёт не регулятор, а автомат по
+    // таймеру, и «Setpoint: 24.50» рядом с ним читается как «греет, потому что
+    // ниже уставки», что в резерве неверно.
+    //
+    // Строки NORMAL остаются ПОБАЙТОВО прежними: их ищут и сравнивают между
+    // прогонами, и смена формата рвёт преемственность журналов. Поэтому режим
+    // дописывается суффиксом, а не отдельной веткой.
+    //
+    // Литералы здесь намеренно без F(): vsnprintf читает %s обычным указателем,
+    // а PROGMEM-строка лежит в .irom0.text, и обращение к ней обычной
+    // инструкцией даёт Exception (3).
+    char measured[64];
+    if (!lastTempValid_) {
+        snprintf(measured, sizeof(measured), "none (no reading this session)");
+    } else if (mode_ != THERMOSTAT_MODE_NORMAL) {
+        snprintf(measured, sizeof(measured), "%.2f (stale %us)",
+                 (double)meassured_,
+                 (unsigned)((uint32_t)(nowMs - lastTempMs_) / 1000UL));
     } else {
-        logPrint(tlog::LVL_INFO, "!RELAY OFF! Measured: %.2f, Setpoint: %.2f, Hysteresis: %.2f, k: %.2f",
-                 (double)meassured_, (double)regulator_.setpoint,
-                 (double)regulator_.hysteresis, (double)regulator_.k);
+        snprintf(measured, sizeof(measured), "%.2f", (double)meassured_);
     }
+
+    // " [SENSOR BACKUP]" — 16 символов плюс завершающий нуль.
+    char where[24];
+    if (mode_ == THERMOSTAT_MODE_NORMAL) {
+        where[0] = '\0';
+    } else {
+        snprintf(where, sizeof(where), " [%s]", thermostatModeName(mode_));
+    }
+
+    logPrint(tlog::LVL_INFO, "!RELAY %s! Measured: %s%s, Setpoint: %.2f, Hysteresis: %.2f, k: %.2f",
+             on ? "ON" : "OFF", measured, where,
+             (double)regulator_.setpoint, (double)regulator_.hysteresis, (double)regulator_.k);
 }
 
 // ===========================================================================
