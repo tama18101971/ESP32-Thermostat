@@ -2,6 +2,11 @@
  * storage.cpp — журнал записей с wear leveling (см. подробное описание в storage.h).
  */
 #include "storage.h"
+// [M-02] Чистое правило выбора самой свежей записи в слоте. Вынесено, чтобы
+// нативный тест проверял то же решение, что работает здесь: на стенде проверить
+// выбор записи нечем (некешируемый путь — только страницы графика, а график
+// накапливается по часу).
+#include "record_pick.h"
 #include "log.h"
 // Даёт макросы FS_start/FS_end/EEPROM_start — значения из ld-скрипта.
 // Используем FS_end, чтобы проверка диапазона NVS автоматически
@@ -487,10 +492,13 @@ bool Storage::readUncached(uint16_t type, void* out, size_t len) {
             }
             if (!slots_[slot].headerValid) continue;
 
-            // Находим смещение самой свежей записи нужного типа.
-            uint32_t bestOff  = 0;
-            uint32_t bestSeq  = 0;
-            bool     found   = false;
+            // [M-02] Ищем ПОСЛЕДНЮЮ запись нужного типа, то есть с максимальным
+            // sequence. Обход остаётся прежним (проверки magic/commit/границ не
+            // трогаем), меняется только решение «какая найденная запись свежая» —
+            // и оно вынесено в чистый заголовок record_pick.h, чтобы правило
+            // проверялось нативным тестом: на стенде проверить нечем, графика на
+            // устройстве ещё нет.
+            stg::Freshest freshest;
 
             uint32_t off = STORAGE_SLOT_HDR_SIZE;
             while (off + sizeof(RecordHeader) <= TH_NVS_SECTOR_SIZE) {
@@ -504,26 +512,26 @@ bool Storage::readUncached(uint16_t type, void* out, size_t len) {
                 const uint32_t recSize = sizeof(RecordHeader) + align4(rh.length);
                 if (off + recSize > TH_NVS_SECTOR_SIZE) break;
 
-                if (rh.type == type && rh.length == len && rh.sequence >= bestSeq) {
-                    bestOff = off;
-                    bestSeq = rh.sequence;
-                    found   = true;
+                if (rh.type == type && rh.length == len) {
+                    freshest.offer(off, rh.sequence);
                 }
                 off += recSize;
             }
 
-            if (!found) continue;
+            if (!freshest.found) continue;
 
             // Читаем найденное и проверяем CRC, чтобы не отдать повреждённые
-            // данные. Сравнение по sequence, а не по смещению, не щадит ничего,
-            // но и не даёт принять запись с диким sequence за самую свежую.
+            // данные. Повторное чтение заголовка здесь же, поэтому смещение
+            // округления не полагаемся ни на что, кроме того, что оно записано
+            // самим обходом.
             RecordHeader rh;
-            if (!flashRead(slotAddr(slot) + bestOff, &rh, sizeof(rh))) continue;
+            if (!flashRead(slotAddr(slot) + freshest.offset, &rh, sizeof(rh))) continue;
 
             uint32_t cc = crcBegin();
             cc = crcFeed(cc, &rh.type, 2);
             cc = crcFeed(cc, &rh.length, 2);
-            if (!flashRead(slotAddr(slot) + bestOff + sizeof(RecordHeader), out, len)) continue;
+            if (!flashRead(slotAddr(slot) + freshest.offset + sizeof(RecordHeader),
+                           out, len)) continue;
             cc = crcFeed(cc, out, len);
             if (crcEnd(cc) == rh.crc) return true;
         }

@@ -49,11 +49,14 @@
 // вечную привязку канала к старому датчику, либо освобождение канала от одной
 // наводки с последующей подменой датчика.
 #include "temperature/sensor_pool.h"
-// [AUD-02] Снятие watchdog-защёлки и [AUD-09c] право на нагрев в резервном
-// режиме — тоже чистые правила из прошивки. Стоимость ошибки в первом выше
-// всего в проекте: защёлка, которую нечем снять, оставляет отопление
-// выключенным до перезагрузки питания.
+// [AUD-02] Снятие watchdog-защёлки и выбор фазы резервного режима — тоже чистые
+// правила из прошивки. Стоимость ошибки в первом выше всего в проекте: защёлка,
+// которую нечем снять, оставляет отопление выключенным до перезагрузки питания.
 #include "thermostat/mode_rule.h"
+// [M-02] Выбор самой свежей записи в слоте NVS. Правило чистое, но проверить его
+// на стенде нечем: некешируемый путь — только страницы графика, а график
+// накапливается по часу.
+#include "storage/record_pick.h"
 // [AUD-07] Арифметика оценки длительности фазы: тоже чистая и тоже из
 // прошивки. Ошибка в ней означала бы до двух часов работы реле вслепую.
 #include "history/cycle_estimate.h"
@@ -1335,6 +1338,62 @@ static void test_stuck_rule_holds_relay_during_cooling_check(void) {
 }
 
 // ===========================================================================
+//  [M-02] Выбор самой свежей записи в слоте NVS
+// ===========================================================================
+//
+// Дефект: readUncached() отдавал ПЕРВУЮ запись типа, а первая в слоте — самая
+// старая. Проверить это на стенде было нечем: некешируемый путь — только
+// страницы графика, а график накапливается по часу. Поэтому решение вынесено в
+// record_pick.h и проверяется здесь.
+
+// Главное. В слоте три экземпляра ОДНОГО типа — как после нескольких записей в
+// один слот без ротации. Победить должен последний по sequence, а не первый по
+// обходу: первый по обходу — это значение на момент последней ротации.
+static void test_record_pick_takes_newest_same_type(void) {
+    th::stg::Freshest f;
+
+    f.offer(100, 7001UL);   // засевание слота при ротации
+    f.offer(240, 7002UL);
+    f.offer(380, 7003UL);   // текущее значение
+
+    TEST_ASSERT_TRUE_MESSAGE(f.found, "three records of the type were offered");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        380, f.offset,
+        "newest sequence must win, not the first record in slot order");
+    TEST_ASSERT_EQUAL_UINT32(7003UL, f.sequence);
+}
+
+// Проверка на обратный порядок. Если бы правило брало последний по обходу, тест
+// выше прошёл бы и на старом коде, а на новом — нет: смещения идут по убыванию, а
+// sequence по возрастанию, так что «последний по обходу» и «новейший по данным»
+// расходятся. Именно на этом расхождении и поймался бы возврат к прежнему коду.
+static void test_record_pick_wins_by_sequence_not_order(void) {
+    th::stg::Freshest f;
+
+    f.offer(380, 7003UL);   // самый новый, но ПЕРВЫЙ по обходу
+    f.offer(240, 7002UL);
+    f.offer(100, 7001UL);   // самый старый, но ПОСЛЕДНИЙ по обходу
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        380, f.offset,
+        "selection must compare sequence, not rely on walk order");
+    TEST_ASSERT_EQUAL_UINT32(7003UL, f.sequence);
+}
+
+// Типа в слоте нет — искать нечего. «Не найдено» обязано отличаться от смещения
+// 0, иначе читатель ушёл бы в заголовок слота.
+static void test_record_pick_reports_nothing_when_absent(void) {
+    th::stg::Freshest f;
+
+    TEST_ASSERT_FALSE_MESSAGE(f.found, "fresh accumulator starts empty");
+    TEST_ASSERT_EQUAL_UINT32(0, f.offset);
+
+    f.offer(100, 7001UL);   // единственный экземпляр
+    TEST_ASSERT_TRUE(f.found);
+    TEST_ASSERT_EQUAL_UINT32(100, f.offset);
+}
+
+// ===========================================================================
 //  Реестр датчиков: освобождение канала и приём любого датчика
 //  (PLAN_SENSOR_HOTSWAP.md)
 // ===========================================================================
@@ -1726,6 +1785,9 @@ int main(int, char**) {
     RUN_TEST(test_stuck_inert_object_waits_past_typical_cycle);
     RUN_TEST(test_stuck_fast_object_still_detects_at_window);
     RUN_TEST(test_stuck_long_run_measures_relay_on_time);
+    RUN_TEST(test_record_pick_takes_newest_same_type);
+    RUN_TEST(test_record_pick_wins_by_sequence_not_order);
+    RUN_TEST(test_record_pick_reports_nothing_when_absent);
     RUN_TEST(test_stuck_rule_holds_relay_during_cooling_check);
     RUN_TEST(test_sensor_pool_assigns_new_on_first_scan);
     RUN_TEST(test_sensor_pool_present_channel_unchanged);
