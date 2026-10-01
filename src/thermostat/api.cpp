@@ -225,23 +225,64 @@ struct JsonCursor {
     const char* end;
 };
 
-// Ищет "key" : и возвращает указатель на значение после двоеточия.
+// Ищет "key" : на верхнем уровне корневого объекта и возвращает указатель на
+// значение после двоеточия.
+//
+// [L-04] Раньше это был поиск подстроки по всему телу, без учёта вложенности
+// и кавычек, и первым совпадением мог оказаться ключ ВНУТРИ вложенного
+// объекта:
+//
+//     {"profile":{"setpoint":99},"setpoint":25.5}   ->  возвращало 99
+//
+// Для parseSettingsJson это не теория: разбор принимает частичное тело и берёт
+// первое найденное поле, то есть такой запрос не отвергался, а МЕНЯЛ уставку на
+// значение из вложенного объекта. Тот же приём срабатывает на строке, внутри
+// которой есть двоеточие и кавычки, — старая проверка отсекала только случай,
+// когда сразу после ключа шла запятая вместо двоеточия.
+//
+// Поэтому здесь полный проход с учётом глубины и состояния строки. Ключ ищется
+// только на глубине 1, то есть непосредственно в корневом объекте. Настоящий
+// интерфейс шлёт плоский объект (data/app.js, doSave и форма Wi-Fi), поэтому
+// такой разбор его не ломает.
 const char* findKey(const char* body, size_t len, const char* key) {
     const size_t klen = strlen(key);
 
-    for (size_t i = 0; i + klen + 1 < len; i++) {
-        if (body[i] != '"') continue;
-        if (i + klen + 1 >= len) break;
-        if (body[i + 1] != key[0]) continue;
-        if (memcmp(body + i + 1, key, klen) != 0) continue;
-        if (body[i + 1 + klen] != '"') continue;
+    int  depth    = 0;
+    bool inString = false;
+    bool escaped  = false;
 
-        size_t j = i + 2 + klen;
-        while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
-        if (j < len && body[j] == ':') {
-            j++;
+    for (size_t i = 0; i < len; i++) {
+        const char c = body[i];
+
+        if (inString) {
+            if (escaped)    { escaped = false; continue; }
+            if (c == '\\')  { escaped = true;  continue; }
+            if (c == '"')   { inString = false; continue; }
+            continue;
+        }
+
+        if (c == '"') {
+            inString = true;      // по умолчанию это значение, а не ключ
+            if (depth != 1) continue;
+            if (i + klen + 1 >= len) break;
+            if (body[i + 1] != key[0]) continue;
+            if (memcmp(body + i + 1, key, klen) != 0) continue;
+            if (body[i + 1 + klen] != '"') continue;
+
+            size_t j = i + 2 + klen;
             while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
-            return (j < len) ? body + j : nullptr;
+            if (j < len && body[j] == ':') {
+                j++;
+                while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
+                return (j < len) ? body + j : nullptr;
+            }
+            continue;   // совпадение оказалось значением строки, не ключом
+        }
+
+        if (c == '{' || c == '[') {
+            depth++;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
         }
     }
     return nullptr;

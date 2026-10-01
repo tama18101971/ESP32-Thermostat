@@ -454,6 +454,26 @@ bool Storage::readUncached(uint16_t type, void* out, size_t len) {
     const RecordType lastPage  = (RecordType)(REC_GRAPH_P0 + TH_GRAPH_PAGE_COUNT - 1);
     if (type < firstPage || type > lastPage) return false;
 
+    // [M-02] Отдаём ПОСЛЕДНЮЮ запись типа, а не первую.
+    //
+    // В слоте записи идут подряд, и у каждой свой sequence; при ротации новый
+    // слот засевается ровно одним экземпляром каждого типа (текущим
+    // значением), а последующие записи добавляются в конец. Поэтому первый
+    // найденный экземпляр типа — самый старый, то есть значение на момент
+    // последней ротации, а не текущее.
+    //
+    // Насколько это было заметно: активный слот живёт до заполнения (768 байт
+    // на слот, страница графика занимает большую часть), то есть ротация
+    // случается каждые несколько записей. /api/graph при этом отдавал страницу,
+    // отставшую на цикл-другой записи, и график отставал, пока ротация не
+    // случалась. Настройки и историю циклов это не задевало: они кэшируются,
+    // и cache_[t] заполняется в appendRecord() при каждой записи. Именно
+    // поэтому дефект дожил незамеченным — заражён был только некешируемый путь.
+    //
+    // Активный слот содержит самое свежее значение каждого типа по построению
+    // (rotate() переносит последнее значение каждого типа), поэтому проход по
+    // нему первому даёт правильный ответ; остальные слоты — запасной путь на
+    // случай, если в активном нужного типа нет.
     for (uint32_t pass = 0; pass < 2; pass++) {
         for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
             uint32_t slot;
@@ -467,6 +487,11 @@ bool Storage::readUncached(uint16_t type, void* out, size_t len) {
             }
             if (!slots_[slot].headerValid) continue;
 
+            // Находим смещение самой свежей записи нужного типа.
+            uint32_t bestOff  = 0;
+            uint32_t bestSeq  = 0;
+            bool     found   = false;
+
             uint32_t off = STORAGE_SLOT_HDR_SIZE;
             while (off + sizeof(RecordHeader) <= TH_NVS_SECTOR_SIZE) {
                 RecordHeader rh;
@@ -479,19 +504,28 @@ bool Storage::readUncached(uint16_t type, void* out, size_t len) {
                 const uint32_t recSize = sizeof(RecordHeader) + align4(rh.length);
                 if (off + recSize > TH_NVS_SECTOR_SIZE) break;
 
-                if (rh.type == type && rh.length == len) {
-                    // Проверяем CRC, чтобы не отдать повреждённые данные.
-                    uint32_t cc = crcBegin();
-                    cc = crcFeed(cc, &rh.type, 2);
-                    cc = crcFeed(cc, &rh.length, 2);
-                    if (!flashRead(slotAddr(slot) + off + sizeof(RecordHeader), out, len)) break;
-                    cc = crcFeed(cc, out, len);
-                    if (crcEnd(cc) != rh.crc) break;
-                    return true;
+                if (rh.type == type && rh.length == len && rh.sequence >= bestSeq) {
+                    bestOff = off;
+                    bestSeq = rh.sequence;
+                    found   = true;
                 }
                 off += recSize;
             }
-            if (pass == 0) continue;   // активный слот проверен, идём дальше
+
+            if (!found) continue;
+
+            // Читаем найденное и проверяем CRC, чтобы не отдать повреждённые
+            // данные. Сравнение по sequence, а не по смещению, не щадит ничего,
+            // но и не даёт принять запись с диким sequence за самую свежую.
+            RecordHeader rh;
+            if (!flashRead(slotAddr(slot) + bestOff, &rh, sizeof(rh))) continue;
+
+            uint32_t cc = crcBegin();
+            cc = crcFeed(cc, &rh.type, 2);
+            cc = crcFeed(cc, &rh.length, 2);
+            if (!flashRead(slotAddr(slot) + bestOff + sizeof(RecordHeader), out, len)) continue;
+            cc = crcFeed(cc, out, len);
+            if (crcEnd(cc) == rh.crc) return true;
         }
     }
     return false;
