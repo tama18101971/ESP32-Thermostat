@@ -123,6 +123,37 @@ check('sensor diag says counters are since reboot', /с перезагрузки
 check('primary diagnostics source is system.diagnostics',
       /s\.system\?\.diagnostics\s*\|\|\s*s\.diagnostics/.test(js));
 
+// --- 9b. [C-02] Причина работы реле без измерений видна в интерфейсе ------
+//
+// Аудит 01.10.2026, блок 3: реле в резервном режиме работает по таймеру, и
+// без этой строки «реле выключено» неотличимо от штатного состояния. Хуже:
+// подпись «ведётся по статистике завершённых циклов» была ложной на
+// холодном старте, где история НЕ читается, и интерфейс утверждал то, чего
+// устройство не делает.
+check('backup card has a reason line', html.includes('id="backupReason"'));
+check('reason line names the missing feedback', /Обратной связи нет/.test(js));
+check('cold start is told apart from history', /b\.coldStart/.test(js));
+check('cold start text does not claim history use',
+      /История циклов не использовалась/.test(js));
+// Порядок обязателен: сначала признак наличия измерения, потом возраст.
+// Иначе «0 минут» читается как «только что», а означает «не было ни разу».
+const reasonIdx = js.indexOf('Обратной связи нет');
+const coldIdx   = js.indexOf('if (b.coldStart)');
+const validIdx  = js.indexOf('b.lastTempValid');
+check('cold start branch comes first', coldIdx > 0 && coldIdx < validIdx);
+check('age is only shown after the validity check', reasonIdx > validIdx);
+// Возраст в кадре приходит в минутах, в снимке — в секундах. Смешивать их
+// в одно поле нельзя: «0 минут» вместо «31 секунда» без признака источника.
+check('live age is minutes, snapshot age is seconds',
+      /lastTempAgeMinutes:\s*d\.bl/.test(js) &&
+      /fmtDur\(b\.lastTempAgeSeconds\)/.test(js));
+// Оценки остались справочными: автомат берёт последний успешный цикл, и
+// подпись «Оценка нагрева» вводила бы в заблуждение.
+check('backup estimates are labelled as reference only',
+      /Справочно: взвешенная оценка нагрева/.test(js) &&
+      !/Оценка нагрева:/.test(js));
+
+
 // --- 10. [AUD-03] На сокете не блокируемся ----------------------------------
 
 // 6d94f6c починил обрыв медленного клиента, и это работало. План AUDIT.md

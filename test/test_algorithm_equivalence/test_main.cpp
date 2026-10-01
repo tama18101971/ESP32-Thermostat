@@ -723,11 +723,11 @@ static void test_stuck_one_moving_channel_blocks_trip(void) {
 
     // Канал 0 застыл на 18.00, канал 1 честно ползёт вверх. Это НЕ залипание:
     // отопление работает, температура в зоне канала 1 растёт.
-    th::stk::step(s, true, true, true, 18.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 18.00f, true, 20.00f, T0);
     for (uint32_t t = T0 + 1000; t <= T0 + TH_STUCK_CHECK_MS + 60000; t += 1000) {
         const float t1 = 20.00f + (float)(t - T0) * 0.00005f;
         const th::stk::Action a =
-            th::stk::step(s, true, true, true, 18.00f, true, t1, t);
+            th::stk::step(s, true, true, 0, true, 18.00f, true, t1, t);
         TEST_ASSERT_TRUE_MESSAGE(a == th::stk::ACT_NONE,
                                  "a moving channel must keep the heater trusted");
     }
@@ -741,17 +741,17 @@ static void test_stuck_both_flat_enters_verify(void) {
     th::stk::State s;
     const uint32_t T0 = 200000UL;
 
-    th::stk::Action a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::Action a = th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
 
     // За окно нагрева ничего не трипает.
-    a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f,
+    a = th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f,
                       T0 + TH_STUCK_CHECK_MS - 1000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
 
     // Окно вышло, роста нет -> выключаем реле и ждём падения.
-    a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f,
+    a = th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f,
                       T0 + TH_STUCK_CHECK_MS);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_VERIFY_COOL, s.phase);
@@ -766,12 +766,12 @@ static void test_stuck_cooling_drop_clears_false_alarm(void) {
     const uint32_t T0 = 300000UL;
     const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, Tcool);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_VERIFY_COOL, s.phase);
 
     // Реле выключено, температура упала на 0.2 C — выше порога 0.05.
-    th::stk::Action a = th::stk::step(s, true, false, true, 19.80f, true, 19.80f,
+    th::stk::Action a = th::stk::step(s, true, false, 0, true, 19.80f, true, 19.80f,
                                       Tcool + TH_STUCK_VERIFY_MS);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
@@ -786,11 +786,11 @@ static void test_stuck_confirms_on_no_fall(void) {
     const uint32_t T0 = 400000UL;
     const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, Tcool);
 
     // Реле выключено 15 минут, температура не изменилась НИ НА СКОЛЬКО.
-    th::stk::Action a = th::stk::step(s, true, false, true, 20.00f, true, 20.00f,
+    th::stk::Action a = th::stk::step(s, true, false, 0, true, 20.00f, true, 20.00f,
                                       Tcool + TH_STUCK_VERIFY_MS);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_STUCK, a,
                                     "frozen sensor must be reported");
@@ -804,10 +804,10 @@ static void test_stuck_single_channel_fall_clears(void) {
     const uint32_t T0 = 500000UL;
     const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.10f, T0);
-    th::stk::step(s, true, true, true, 20.00f, true, 20.10f, Tcool);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.10f, T0);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.10f, Tcool);
     // Упал только канал 1. Канал 0 стоит — но одного движения достаточно.
-    th::stk::Action a = th::stk::step(s, true, false, true, 20.00f, true, 19.90f,
+    th::stk::Action a = th::stk::step(s, true, false, 0, true, 20.00f, true, 19.90f,
                                       Tcool + TH_STUCK_VERIFY_MS);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
@@ -819,18 +819,18 @@ static void test_stuck_not_trackable_resets(void) {
     th::stk::State s;
     const uint32_t T0 = 600000UL;
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
 
     // Тик вне NORMAL (например, резервный режим).
-    th::stk::Action a = th::stk::step(s, false, true, true, 20.00f, true, 20.00f,
+    th::stk::Action a = th::stk::step(s, false, true, 0, true, 20.00f, true, 20.00f,
                                       T0 + 1000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::PHASE_IDLE, s.phase,
                                      "state must reset outside NORMAL");
 
     // Возврат в NORMAL начинает наблюдение заново, а не продолжает старое.
-    a = th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0 + 2000);
+    a = th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0 + 2000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
     TEST_ASSERT_EQUAL_UINT32(T0 + 2000, s.sinceMs);
 }
@@ -840,8 +840,8 @@ static void test_stuck_heater_stop_cancels(void) {
     th::stk::State s;
     const uint32_t T0 = 700000UL;
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
-    th::stk::Action a = th::stk::step(s, true, false, true, 20.00f, true, 20.00f,
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+    th::stk::Action a = th::stk::step(s, true, false, 0, true, 20.00f, true, 20.00f,
                                       T0 + 1000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
@@ -857,7 +857,7 @@ static void test_stuck_starts_observation_on_long_uptime(void) {
     const uint32_t T0 = 0x80000000UL;
 
     const th::stk::Action a =
-        th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+        th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
     TEST_ASSERT_EQUAL_UINT32(T0, s.sinceMs);
@@ -872,11 +872,11 @@ static void test_stuck_cooldown_blocks_observation(void) {
     const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
     const uint32_t Tfalse = Tcool + TH_STUCK_VERIFY_MS;
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, Tcool);
 
     // Ложная тревога: температура упала, датчик жив.
-    th::stk::Action a = th::stk::step(s, true, false, true, 19.80f, true, 19.80f,
+    th::stk::Action a = th::stk::step(s, true, false, 0, true, 19.80f, true, 19.80f,
                                       Tfalse);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
@@ -884,20 +884,20 @@ static void test_stuck_cooldown_blocks_observation(void) {
     TEST_ASSERT_EQUAL_UINT32(Tfalse + TH_STUCK_COOLDOWN_MS, s.cooldownMs);
 
     // Реле включилось, но час ещё не прошёл: наблюдение не начинается.
-    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+    a = th::stk::step(s, true, true, 0, true, 19.80f, true, 19.80f,
                       Tfalse + 60000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
 
     // За 1 с до конца паузы — всё ещё пауза.
-    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+    a = th::stk::step(s, true, true, 0, true, 19.80f, true, 19.80f,
                       Tfalse + TH_STUCK_COOLDOWN_MS - 1000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
 
     // Ровно на конце паузы наблюдение начинается заново, база берётся в
     // этот момент, а не переносится через паузу.
-    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+    a = th::stk::step(s, true, true, 0, true, 19.80f, true, 19.80f,
                       Tfalse + TH_STUCK_COOLDOWN_MS);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
@@ -915,33 +915,153 @@ static void test_stuck_cooldown_survives_millis_wrap(void) {
     const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
     const uint32_t Tfalse = Tcool + TH_STUCK_VERIFY_MS;
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, Tcool);
 
-    th::stk::Action a = th::stk::step(s, true, false, true, 19.80f, true, 19.80f,
+    th::stk::Action a = th::stk::step(s, true, false, 0, true, 19.80f, true, 19.80f,
                                       Tfalse);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
     TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
 
     // Внутри паузы, ещё до переполнения.
-    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+    a = th::stk::step(s, true, true, 0, true, 19.80f, true, 19.80f,
                       Tfalse + 60000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
 
     // Уже после переполнения millis(), пауза ещё действует.
-    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+    a = th::stk::step(s, true, true, 0, true, 19.80f, true, 19.80f,
                       0x00001000UL);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
 
     // Ровно на конце паузы (значение перешло через ноль) — наблюдение
     // начинается.
-    a = th::stk::step(s, true, true, true, 19.80f, true, 19.80f,
+    a = th::stk::step(s, true, true, 0, true, 19.80f, true, 19.80f,
                       s.cooldownMs);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
     TEST_ASSERT_EQUAL_UINT32(s.cooldownMs, s.sinceMs);
+}
+
+// ===========================================================================
+//  [H-01] Порог длительности нагрева
+// ===========================================================================
+//
+// Ложный трип стоит дороже позднего обнаружения: он обрывает цикл, «время,
+// потерянное на аварийных переходах» растёт, а на истории циклов кормится сам
+// SENSOR_BACKUP. Решение владельца (01.10.2026) — окно 60 мин плюс порог
+// «реле включено дольше 2 x медианы истории нагрева».
+
+// Порог считается от медианы, а не от среднего: медиану нельзя сдвинуть одним
+// выбросом, ровно как в оценке длительности фазы [AUD-07].
+static void test_stuck_long_run_threshold(void) {
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        1800000UL, th::stk::longRunThresholdMs(900),   // 15 мин -> 30 мин
+        "threshold is twice the median heating cycle");
+
+    // Пустая история: порога нет. Поведение прежнее — иначе первое же
+    // залипание на объекте без накопленной истории не было бы замечено.
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        0, th::stk::longRunThresholdMs(0), "no history means no threshold");
+
+    // Потолок наступает раньше, чем кажется: 2 x 90 мин = 3 ч, но порог не
+    // может превысить 2 ч. Иначе медиана в семь суток дала бы порог в две
+    // недели, и настоящее залипание на таком объекте не было бы обнаружено
+    // никогда — цена защиты от ложного трипа стала бы ценой вечного молчания.
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        TH_STUCK_LONG_RUN_MAX_MS, th::stk::longRunThresholdMs(5400),
+        "a 90 min median must saturate the threshold at the 2 h ceiling");
+    // Та же граница проверяется на краю потолка и выше: при медиане ровно в
+    // 60 мин удвоенный порог ещё не упирается в потолок.
+    TEST_ASSERT_EQUAL_UINT32(7200000UL, th::stk::longRunThresholdMs(3600));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        TH_STUCK_LONG_RUN_MAX_MS, th::stk::longRunThresholdMs(3601),
+        "one second past the boundary already saturates");
+    // Умножение в uint64_t: 604800 x 1000 x 2 не влезает в uint32_t при
+    // большем множителе, и без промежуточного типа потолок был бы неверным.
+    TEST_ASSERT_EQUAL_UINT32(TH_STUCK_LONG_RUN_MAX_MS,
+                             th::stk::longRunThresholdMs(604800));
+    TEST_ASSERT_TRUE(th::stk::longRunThresholdMs(604800) > 0);
+}
+
+// ГЛАВНОЕ: инерционный объект. Медиана нагрева 90 мин -> удвоенный порог 3 ч,
+// но упирается в потолок 2 ч. Нагрев идёт час без единого замеченного
+// движения, и оба канала застыли — но штатный цикл на таком объекте длиннее
+// часа, и рубить его нельзя.
+static void test_stuck_inert_object_waits_past_typical_cycle(void) {
+    th::stk::State s;
+    const uint32_t T0 = 400000UL;
+    const uint32_t longRun = th::stk::longRunThresholdMs(5400);   // 3 ч -> потолок 2 ч
+
+    th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f, T0);
+
+    // Ровно на конце окна в 60 мин трипа быть НЕ должно: порог ещё не пройден.
+    th::stk::Action a = th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f,
+                                      T0 + TH_STUCK_CHECK_MS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_NONE, a,
+                                    "60 min on an inert object is still a normal cycle");
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
+
+    // За минуту до порога — всё ещё нет.
+    a = th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f,
+                      T0 + longRun - 60000);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_NONE, a,
+                                    "a minute short of the threshold is still short");
+
+    // Ровно на пороге — подтверждаем: условие «не меньше порога», а не
+    // «строго больше». Строгое неравенство означало бы, что на миллисекунде
+    // границы залипание ещё не видно, а проверка идёт раз в секунду — то есть
+    // граница была бы произвольной.
+    a = th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f,
+                      T0 + longRun);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_FORCE_COOLING, a,
+                                    "at the threshold a flat sensor is stuck");
+}
+
+// Обратная сторона: защита от залипания НЕ ослаблена там, где она нужна.
+// Медиана 10 мин -> порог 20 мин, то есть меньше окна 60 мин, и решающим
+// остаётся окно. Через 60 минут непрерывного нагрева без роста трип есть.
+static void test_stuck_fast_object_still_detects_at_window(void) {
+    th::stk::State s;
+    const uint32_t T0 = 500000UL;
+    const uint32_t longRun = th::stk::longRunThresholdMs(600);   // 10 мин -> 20 мин
+
+    th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f, T0);
+
+    th::stk::Action a = th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f,
+                                      T0 + TH_STUCK_CHECK_MS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_FORCE_COOLING, a,
+                                    "a fast-cycling object must still be protected");
+}
+
+// Порог меряет ВРЕМЯ ВКЛЮЧЕНИЯ, а не «время без роста». Канал дёргается на
+// 0.06 C каждые 20 минут: sinceMs при этом сдвигается, и только отметка о
+// включении реле продолжает копить время. Если бы порог сравнивался с
+// sinceMs, детектор срабатывал бы ровно там, где порог объявлен, чтобы не
+// допустить этого.
+static void test_stuck_long_run_measures_relay_on_time(void) {
+    th::stk::State s;
+    const uint32_t T0 = 600000UL;
+    const uint32_t longRun = th::stk::longRunThresholdMs(5400);   // 3 ч
+
+    th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f, T0);
+
+    // Каждые 20 минут — видимое движение обоих каналов. sinceMs обнуляется,
+    // поэтому «время без роста» никогда не достигает 60 мин.
+    uint32_t t = T0 + 1200000UL;
+    th::stk::Action a = th::stk::ACT_NONE;
+    for (uint32_t stepMs = 1200000UL; stepMs < longRun + 1200000UL; stepMs += 1200000UL) {
+        const float v = 20.00f + (float)(stepMs / 1200000UL) * 0.06f;
+        a = th::stk::step(s, true, true, longRun, true, v, true, v, t);
+        t += 1200000UL;
+    }
+
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_NONE, a,
+                                    "a sensor that keeps rising is never stuck");
+    // Отметка о включении реле НЕ сдвинулась ни разу.
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(T0, s.onSinceMs,
+                                    "relay-on mark must survive temperature movement");
 }
 
 // ===========================================================================
@@ -1017,49 +1137,83 @@ static void test_latch_without_data_flag(void) {
 }
 
 // ===========================================================================
-//  [AUD-09c] Право на нагрев в резервном режиме
+//  [C-02] Какая фаза включается, когда датчики пропали
 // ===========================================================================
 
-// Реле не подчинилось (защёлка) — замысел «нагрев» обязан превратиться в
-// «охлаждение», иначе интерфейс показывал бы нагрев при выключенном реле.
-static void test_backup_heat_denied_when_relay_refused(void) {
-    TEST_ASSERT_FALSE_MESSAGE(
-        th::mrl::mayHeatInBackup(true, false, false, 0.0f, 21.0f),
-        "relay off means heating was refused by the latch");
-    TEST_ASSERT_TRUE(th::mrl::mayHeatInBackup(true, true, false, 0.0f, 21.0f));
-    TEST_ASSERT_FALSE_MESSAGE(
-        th::mrl::mayHeatInBackup(false, false, false, 0.0f, 21.0f),
-        "cooling phase never discusses heating");
-}
-
-// Последнее известное значение не ниже уставки — греть нельзя ни при каких
-// условиях: температура не опустилась, а обратной связи нет.
-static void test_backup_heat_denied_when_not_cold(void) {
-    TEST_ASSERT_FALSE_MESSAGE(
-        th::mrl::mayHeatInBackup(true, true, true, 22.0f, 21.0f),
-        "already warmer than setpoint - heating must be denied");
-    TEST_ASSERT_FALSE(th::mrl::mayHeatInBackup(true, true, true, 21.0f, 21.0f));
-
-    // Холоднее уставки — можно.
-    TEST_ASSERT_TRUE(th::mrl::mayHeatInBackup(true, true, true, 20.99f, 21.0f));
-
-    // Запаса нет — ограничение не наступает. Это НЕ ослабление правила:
-    // SENSOR_BACKUP недостижим без истории циклов, а история появляется
-    // только на достоверных измерениях, то есть lastTempValid_ там всегда
-    // истинно. Запрещать нагрев «на всякий случай» означало бы запретить
-    // его в единственной ситуации, где он вообще возможен.
+// Инверсия фазы — решение владельца (01.10.2026). Реле выключено = шла фаза
+// охлаждения = температура не холодно => включаем нагрев.
+static void test_backup_entry_phase_inverted(void) {
     TEST_ASSERT_TRUE_MESSAGE(
-        th::mrl::mayHeatInBackup(true, true, false, 0.0f, 21.0f),
-        "no last measurement means the cap does not apply");
+        th::mrl::backupEntryPhaseHeating(false, true),
+        "sensors lost during cooling (relay OFF) must start HEATING");
+    TEST_ASSERT_FALSE_MESSAGE(
+        th::mrl::backupEntryPhaseHeating(true, true),
+        "sensors lost during heating (relay ON) must start COOLING");
 }
 
-// Сравнение в mayHeatInBackup() записано как !(a < b) намеренно: значение
-// NaN (некорректный вход датчика) обязано давать ОТКАЗ, а не разрешение.
-static void test_backup_heat_denied_on_nan(void) {
-    const float nan = 0.0f / 0.0f;
-    TEST_ASSERT_FALSE_MESSAGE(
-        th::mrl::mayHeatInBackup(true, true, true, nan, 21.0f),
-        "NaN last temperature must deny heating, not allow it");
+// Холодный старт: достоверных измерений в этой сессии нет, реле выключено
+// принудительно (safety::begin()), и сказать, какая фаза шла, нечем. Решение
+// владельца — начинаем с нагрева фиксированной длины. Это ровно тот случай,
+// где «реле выключено» НЕ означает «шла фаза охлаждения».
+static void test_backup_entry_cold_start_heats(void) {
+    TEST_ASSERT_TRUE_MESSAGE(
+        th::mrl::backupEntryPhaseHeating(false, false),
+        "cold start has no phase to invert - heating is the decision");
+    // Неизвестная фаза, но реле включено — так тоже бывает, если датчик
+    // вернулся и снова пропал до первого измерения. Решение то же: фаза
+    // неизвестна, значит держимся холодного старта, а не догадки.
+    TEST_ASSERT_TRUE(th::mrl::backupEntryPhaseHeating(true, false));
+}
+
+// САМ дефект C-02. Проверяем не «значение функции», а отсутствие у неё
+// входов, которыми решалась судьба отопления: ни уставки, ни температуры.
+// Компиляция этого теста сама по себе ловит возврат сигнатуры с ними.
+static void test_backup_entry_has_no_temperature_input(void) {
+    // Ключ C-01: 25.5 приводилось к 25, и 25.02..25.49 «не холодно».
+    // Правила выбора фазы этих чисел не видят вообще.
+    const bool heating = th::mrl::backupEntryPhaseHeating(true, true);
+    TEST_ASSERT_FALSE_MESSAGE(heating,
+        "no temperature, no setpoint, no float arithmetic: nothing to truncate");
+}
+
+// Расписание: ровно последний успешный цикл каждого типа, с потолком.
+static void test_backup_schedule_uses_last_cycles(void) {
+    const th::mrl::BackupSchedule s = th::mrl::backupSchedule(
+            true,        // были измерения в этой сессии
+            1800, 5400,  // последний нагрев / последнее охлаждение, сек
+            7200, 14400, // потолки
+            1800, 1800); // холодный старт (не применяется)
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        1800, s.heatingSeconds,
+        "heating phase must equal the last successful heating cycle");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        5400, s.coolingSeconds,
+        "cooling phase must equal the last successful cooling cycle");
+}
+
+// Потолок [BUG-008] действует и на «ровно последний цикл»: цикл в семь суток
+// (залипшее реле) иначе держал бы реле включённым неделю.
+static void test_backup_schedule_caps_last_cycles(void) {
+    const th::mrl::BackupSchedule s = th::mrl::backupSchedule(
+            true, 604800, 604800, 7200, 14400, 1800, 1800);
+
+    TEST_ASSERT_EQUAL_UINT32(7200, s.heatingSeconds);
+    TEST_ASSERT_EQUAL_UINT32(14400, s.coolingSeconds);
+    TEST_ASSERT_TRUE(th::mrl::phaseCapped(604800, 7200));
+}
+
+// Холодный старт историю НЕ читает. Решение владельца: 30 мин нагрева /
+// 30 мин охлаждения. Проверяем именно это — иначе первый же нормальный цикл
+// из истории удлинил бы нагрев после перезагрузки.
+static void test_backup_schedule_cold_start_ignores_history(void) {
+    const th::mrl::BackupSchedule s = th::mrl::backupSchedule(
+            false, 604800, 604800, 7200, 14400, 1800, 1800);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+        1800, s.heatingSeconds,
+        "cold start must use the fixed 30 min heating, not the last cycle");
+    TEST_ASSERT_EQUAL_UINT32(1800, s.coolingSeconds);
 }
 
 // ===========================================================================
@@ -1157,9 +1311,9 @@ static void test_stuck_rule_holds_relay_during_cooling_check(void) {
 
     TEST_ASSERT_FALSE(th::stk::holdsRelayOff(s));   // вне проверки
 
-    th::stk::step(s, true, true, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
     th::stk::Action a =
-        th::stk::step(s, true, true, true, 20.00f, true, 20.00f, Tcool);
+        th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, Tcool);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
 
     // Владеет реле сразу на переходе...
@@ -1167,13 +1321,13 @@ static void test_stuck_rule_holds_relay_during_cooling_check(void) {
 
     // ...и на каждом тике до самого конца фазы, включая последний.
     for (uint32_t t = Tcool + 1000; t < Tfalse; t += 1000) {
-        a = th::stk::step(s, true, false, true, 19.60f, true, 19.60f, t);
+        a = th::stk::step(s, true, false, 0, true, 19.60f, true, 19.60f, t);
         TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
         TEST_ASSERT_TRUE(th::stk::holdsRelayOff(s));
     }
 
     // Последний тик фазы: решение принято, владение реле снято.
-    a = th::stk::step(s, true, false, true, 19.60f, true, 19.60f, Tfalse);
+    a = th::stk::step(s, true, false, 0, true, 19.60f, true, 19.60f, Tfalse);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_FALSE(th::stk::holdsRelayOff(s));
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
@@ -1568,6 +1722,10 @@ int main(int, char**) {
     RUN_TEST(test_stuck_starts_observation_on_long_uptime);
     RUN_TEST(test_stuck_cooldown_blocks_observation);
     RUN_TEST(test_stuck_cooldown_survives_millis_wrap);
+    RUN_TEST(test_stuck_long_run_threshold);
+    RUN_TEST(test_stuck_inert_object_waits_past_typical_cycle);
+    RUN_TEST(test_stuck_fast_object_still_detects_at_window);
+    RUN_TEST(test_stuck_long_run_measures_relay_on_time);
     RUN_TEST(test_stuck_rule_holds_relay_during_cooling_check);
     RUN_TEST(test_sensor_pool_assigns_new_on_first_scan);
     RUN_TEST(test_sensor_pool_present_channel_unchanged);
@@ -1588,9 +1746,12 @@ int main(int, char**) {
     RUN_TEST(test_latch_rearmed_in_sensor_backup);
     RUN_TEST(test_latch_not_rearmed_without_data_in_normal);
     RUN_TEST(test_latch_without_data_flag);
-    RUN_TEST(test_backup_heat_denied_when_relay_refused);
-    RUN_TEST(test_backup_heat_denied_when_not_cold);
-    RUN_TEST(test_backup_heat_denied_on_nan);
+    RUN_TEST(test_backup_entry_phase_inverted);
+    RUN_TEST(test_backup_entry_cold_start_heats);
+    RUN_TEST(test_backup_entry_has_no_temperature_input);
+    RUN_TEST(test_backup_schedule_uses_last_cycles);
+    RUN_TEST(test_backup_schedule_caps_last_cycles);
+    RUN_TEST(test_backup_schedule_cold_start_ignores_history);
     RUN_TEST(test_manual_mode_blocks_relay_in_any_mode);
     RUN_TEST(test_capped_phase_seconds);
     RUN_TEST(test_cycle_estimate_ignores_outlier);
