@@ -716,6 +716,39 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
 void Thermostat::handleBackupTick(uint32_t nowMs) {
     const uint32_t setpoint = settings().setpoint();
 
+    // [BUG-044] Ручной режим — реле выключено и фаза ЗАМОРОЖЕНА.
+    //
+    // Раньше autoMode читался только в handleRegulatorTick(), а тот выходит по
+    // «mode_ != NORMAL» на первой строке: в SENSOR_BACKUP до проверки дело не
+    // доходило, и резервный автомат продолжал включать нагрев по таймеру
+    // истории циклов, пока владелец считал регулирование выключенным.
+    //
+    // Фаза не тикает намеренно: переключатель это пауза, а не сброс цикла.
+    // Иначе при возврате в автоматический режим устройство продолжило бы
+    // нагрев с середины фазы, рассчитанной вслепую.
+    if (mrl::manualModeHoldsRelayOff(settings().autoMode())) {
+        if (relay_ || backupHeating_) {
+            backupHeating_ = false;
+            setRelay(false, nowMs);
+            // Фаза обязана совпадать с фактическим реле [AUD-02]: иначе
+            // интерфейс показывал бы нагрев при выключенном реле.
+            syncBackupPhase(nowMs);
+        }
+        // Признак ставится ВСЕГДА, а не только в ветке выше. Иначе состояние
+        // «регулирование выключено, фаза стоит» было бы неотличимо от
+        // «регулирование выключено, фаза и так не идёт», а интерфейс показывал
+        // бы замершие часы без единого признака причины.
+        if (!backupSuspended_) {
+            backupSuspended_ = true;
+            logPrint(tlog::LVL_WARN,
+                     "Manual mode: SENSOR_BACKUP heating suspended (autoMode=off),"
+                     " relay held OFF, phase frozen");
+        }
+        return;
+    }
+    // Ветка ниже в этой же функции снимет признак.
+    backupSuspended_ = false;
+
     // [AUD-09c] Отмена действует и на ИДУЩЕЙ фазе, а не только на следующей:
     // оставшиеся минуты отменённого нагрева грели бы впустую.
     if (backupHeating_ && !mrl::mayHeatInBackup(true, relay_, lastTempValid_,

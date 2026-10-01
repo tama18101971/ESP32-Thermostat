@@ -228,6 +228,10 @@ public:
     uint32_t backupPhaseDuration() const { return phaseDuration_; }
     uint32_t backupPhaseElapsed()  const { return phaseElapsed_; }
     uint32_t backupPhaseRemaining()const { return (phaseDuration_ > phaseElapsed_) ? (phaseDuration_ - phaseElapsed_) : 0; }
+    /** [BUG-044] Резервный нагрев приостановлен ручным режимом: фаза
+     *  заморожена, реле выключено. Интерфейс обязан это показывать, иначе
+     *  таймер выглядит зависшим. */
+    bool     backupSuspended()  const { return backupSuspended_; }
     uint32_t estimatedHeating() const;
     uint32_t estimatedCooling()  const;
     // --- восстановление ---
@@ -359,6 +363,10 @@ private:
     uint32_t phaseDuration_   = 0;
     uint32_t phaseElapsed_    = 0;
     uint32_t backupCycles_    = 0;
+    // [BUG-044] Фаза резерва заморожена ручным режимом. Отдельный флаг, а не
+    // вычисление по autoMode(), потому что интерфейсу нужен признак текущего
+    // состояния, а не перечитывание настройки.
+    bool     backupSuspended_ = false;
 
     // --- восстановление ---
     bool     recovering_      = false;

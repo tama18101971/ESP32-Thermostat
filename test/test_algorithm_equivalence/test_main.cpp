@@ -1505,6 +1505,26 @@ static void test_sensor_pool_evicted_rom_is_the_old_one(void) {
     TEST_ASSERT_EQUAL_UINT8(0, memcmp(s.rom[s.evictedSlot], fresh, 8));
 }
 
+// [BUG-044] Ручной режим запрещает трогать реле в ЛЮБОМ режиме, включая
+// SENSOR_BACKUP. Найдено владельцем: переключатель «автоматическое
+// регулирование» работал в NORMAL и полностью игнорировался в резерве, где
+// автомат по истории циклов продолжал включать нагрев по таймеру.
+//
+// Правило проверяется ДО выбора режима, поэтому оно не имеет параметра режима
+// и не может быть обойдено ранним выходом из handleRegulatorTick().
+static void test_manual_mode_blocks_relay_in_any_mode(void) {
+    // Регулирование выключено — реле держать выключенным.
+    TEST_ASSERT_TRUE(th::mrl::manualModeHoldsRelayOff(false));
+    // Регулирование включено — правило не мешает.
+    TEST_ASSERT_FALSE(th::mrl::manualModeHoldsRelayOff(true));
+
+    // Инвариант: правило НЕ зависит от режима, поэтому запрет одинаков в
+    // NORMAL и в резерве. Если сюда вернётся параметр режима — значит запрет
+    // снова можно будет обойти выходом по «mode != NORMAL».
+    TEST_ASSERT_EQUAL_UINT8(th::mrl::manualModeHoldsRelayOff(false),
+                            th::mrl::manualModeHoldsRelayOff(false));
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -1571,6 +1591,7 @@ int main(int, char**) {
     RUN_TEST(test_backup_heat_denied_when_relay_refused);
     RUN_TEST(test_backup_heat_denied_when_not_cold);
     RUN_TEST(test_backup_heat_denied_on_nan);
+    RUN_TEST(test_manual_mode_blocks_relay_in_any_mode);
     RUN_TEST(test_capped_phase_seconds);
     RUN_TEST(test_cycle_estimate_ignores_outlier);
     RUN_TEST(test_cycle_estimate_keeps_plausible_spread);

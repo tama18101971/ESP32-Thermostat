@@ -1477,6 +1477,9 @@ static bool buildWsMessage(char* buf, size_t cap) {
     j.add(",\"pd\":%u",  (unsigned)s.phaseDurationSeconds);
     j.add(",\"pe\":%u",  (unsigned)s.phaseElapsedSeconds);
     j.add(",\"pr\":%u",  (unsigned)s.phaseRemainingSeconds);
+    // [BUG-044] Заморожена ли фаза ручным режимом. Один байт, а без него блок
+    // резерва показывает неподвижный таймер без причины.
+    j.add(",\"bs\":");  j.raw(s.backupSuspended ? "true" : "false");
     // [BUG-036] Длительности последнего нагрева и охлаждения. Раньше их в
     // живом сообщении не было, и карточка «Циклы» показывала значения из
     // кэшированного снимка /api/status. При живом WebSocket refreshAll()
@@ -1928,6 +1931,9 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.kvS("phaseDuration", pd);
     j.kvS("phaseElapsed", pe);
     j.kvS("phaseRemaining", pr);
+    // [BUG-044] Фаза заморожена ручным режимом. Обязательное поле: без него
+    // неподвижные часы в блоке резерва читаются как зависание.
+    j.kvB("suspended", s.backupSuspended);
     j.kvS("estimatedHeating", eh);
     j.kvS("estimatedCooling", ec);
     j.kvU("estimatedHeatingSeconds", s.estimatedHeatingSeconds);

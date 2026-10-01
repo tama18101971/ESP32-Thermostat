@@ -106,6 +106,9 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.phaseElapsedSeconds      = t.backupPhaseElapsed();
     o.phaseRemainingSeconds    = t.backupPhaseRemaining();
     o.backupAvailable          = h.hasEnoughForBackup();
+    // [BUG-044] Признак замороженной фазы: без него интерфейс показывает
+    // неподвижные часы и молчит о причине.
+    o.backupSuspended         = t.backupSuspended();
     // [AUD-09c] Последнее достоверное измерение: в резервном режиме других
     // источников нет, и по нему автомат решает, можно ли греть.
     o.lastTempValid            = t.lastTemperatureValid();

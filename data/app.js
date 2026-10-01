@@ -656,9 +656,17 @@ function renderStatus(s) {
   $('backupCard').hidden = !backupOn;
   if (backupOn) {
     $('backupPhase').textContent = b.phase || '—';
-    $('backupElapsed').textContent = 'прошло ' + (b.phaseElapsed || '00:00:00');
-    $('backupRemaining').textContent = b.phaseRemaining || '—';
-    $('backupDuration').textContent = 'из ' + (b.phaseDuration || '00:00:00');
+    // [BUG-044] Замороженная фаза — не зависание. Показываем причину вместо
+    // часов, которые стоят намертво и молчат о причине.
+    if (b.suspended) {
+      $('backupElapsed').textContent = 'нагрев приостановлен';
+      $('backupRemaining').textContent = 'регулирование выключено';
+      $('backupDuration').textContent = '';
+    } else {
+      $('backupElapsed').textContent = 'прошло ' + (b.phaseElapsed || '00:00:00');
+      $('backupRemaining').textContent = b.phaseRemaining || '—';
+      $('backupDuration').textContent = 'из ' + (b.phaseDuration || '00:00:00');
+    }
     $('backupCycles').textContent =
       `Оценка нагрева: ${b.estimatedHeating || '—'} · оценка остывания: ${b.estimatedCooling || '—'}` +
       ` · доступных циклов: ${state.cyc.heating} нагрев / ${state.cyc.cooling} остывание` +
@@ -1537,6 +1545,10 @@ function applyLive(d) {
       phaseDuration: fmtDur(d.pd),
       phaseElapsed: fmtDur(d.pe),
       phaseRemaining: fmtDur(d.pr),
+      // [BUG-044] Признак замороженной фазы приходит ЖИВЫМ: из снимка он
+      // отставал бы на 30 с, а именно здесь пользователь смотрит на часы,
+      // которые не идут.
+      suspended: d.bs !== undefined ? !!d.bs : false,
     },
     // [DEBUG] uptimeSeconds берём из кадра (bt), а не из кэша снимка:
     // при живом WebSocket снимок /api/status не обновляется, и без этого
