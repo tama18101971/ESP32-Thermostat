@@ -225,7 +225,22 @@ bool WebSocketServer::handshake(uint8_t i) {
 //
 // Решение: не писать в сокет, который не готов принять кадр. Клиент,
 // не читающий данные, отключается вместо того, чтобы держать петлю.
-bool WebSocketServer::sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payload, size_t len) {
+//
+// [L-01] Проверка availableForWrite() снимает «не поместился», но не снимает
+// ЧАСТИЧНУЮ запись. write() возвращает фактически записанное число байт, и оно
+// может оказаться меньше длины даже тогда, когда окно на проверке было достаточным
+// (окно двигается, lwip отдаёт место под retransmit и т.п.). Кадр при этом уже
+// лежит в потоке частично, то есть границы сообщений у клиента разъехались, и
+// дальнейшие кадры он прочитает как продолжение обрезанного.
+//
+// Поэтому частичная запись — не «не поместился», а испорченный поток:
+// она помечается отдельно, и вызывающий рвёт соединение сразу, а не через
+// WS_DROP_AFTER_MS. Молча ждать 30 с, отправляя в испорченный поток, — это ровно
+// тот случай, когда интерфейс выглядит «устройство перестало обновляться».
+bool WebSocketServer::sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payload, size_t len,
+                                bool* streamBroken) {
+    if (streamBroken) *streamBroken = false;
+
     Client& c = clients_[i];
     if (!c.handshaked || !c.sock.connected()) return false;
 
@@ -249,8 +264,20 @@ bool WebSocketServer::sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payloa
         return false;   // >64KB не используется
     }
 
-    if (c.sock.write(hdr, n) != n) return false;
-    if (len && c.sock.write(payload, len) != len) return false;
+    // [L-01] Каждая из двух записей проверяется на ПОЛНОТУ, и частичная
+    // запись помечается: байты уже в потоке, откатить их нельзя.
+    const int hdrDone = c.sock.write(hdr, n);
+    if (hdrDone != n) {
+        if (streamBroken) *streamBroken = true;
+        return false;
+    }
+    if (len) {
+        const int bodyDone = c.sock.write(payload, len);
+        if (bodyDone != (int)len) {
+            if (streamBroken) *streamBroken = true;
+            return false;
+        }
+    }
     // flush() НЕ вызываем: он ждёт полной отправки буфера, то есть ровно то
     // же блокирование. Данные lwip отправит сам в фоне петли.
     return true;
@@ -386,9 +413,21 @@ bool WebSocketServer::broadcastText(const char* text) {
     for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
         if (!clients_[i].handshaked) continue;
 
-        if (sendFrame(i, OP_TEXT, reinterpret_cast<const uint8_t*>(text), len)) {
+        bool broken = false;
+        if (sendFrame(i, OP_TEXT, reinterpret_cast<const uint8_t*>(text), len, &broken)) {
             clients_[i].stallMs = 0;
             sent = true;
+            continue;
+        }
+
+        // [L-01] Кадр записан частично: поток байтов испорчен, клиент больше не
+        // сошлётся на границы сообщений. Рвём сразу. Ждать тут нечего: счётчик
+        // простоя ниже рассчитан на «окно не освободилось», а это другая
+        // причина, и промедление на 30 с только добавит мусорных кадров.
+        if (broken) {
+            logPrint(tlog::LVL_WARN,
+                     "WebSocket: client %u truncated the frame, dropping at once", (unsigned)i);
+            drop(i);
             continue;
         }
 

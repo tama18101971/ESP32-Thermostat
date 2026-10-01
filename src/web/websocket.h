@@ -125,7 +125,18 @@ private:
     bool handshake(uint8_t i);
     /** true, если в буфере накопился конец заголовков «\r\n\r\n». */
     static bool hsComplete(const uint8_t* buf, uint16_t len);
-    bool sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payload, size_t len);
+    /**
+     * Отправить кадр клиенту i.
+     *
+     * @param streamBroken если задан, сюда кладётся признак того, что кадр
+     *        записан ЧАСТИЧНО. Это не «не поместился» (соединение цело, можно
+     *        повторить), а испорченный поток байтов: клиент получит обрезанный
+     *        кадр и не сможет восстановить границы сообщений. [L-01]
+     *
+     * @return true, только если весь кадр записан.
+     */
+    bool sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payload, size_t len,
+                   bool* streamBroken = nullptr);
     void drop(uint8_t i);
 
     // [BUG-033] Сколько клиент может не забирать данные, прежде чем его
