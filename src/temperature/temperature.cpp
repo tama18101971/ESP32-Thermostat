@@ -50,26 +50,35 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
     uint8_t foundCount = sensors_.getDeviceCount();
     logPrint(tlog::LVL_INFO, "DS18B20: found %u device(s) on bus", (unsigned)foundCount);
 
-    // Подставляем сохранённые ROM-адреса.
+    // [PLAN_SENSOR_HOTSWAP] Поднимаем РЕЕСТР известных адресов. Он хранит
+    // больше, чем каналы: адрес помнит и после освобождения канала, чтобы
+    // вернувшийся датчик узнавался, а не считался новым.
+    sp::reset(pool_);
     SensorAddrsPayload addrs;
-    bool haveAddrs = settings().getSensorAddrs(addrs);
-
+    const bool haveAddrs = settings().getSensorAddrs(addrs);
     if (haveAddrs) {
-        for (uint8_t i = 0; i < 2; i++) {
-            if (addrs.valid[i]) {
-                memcpy(ch_[i].info.rom, addrs.rom[i], 8);
-                ch_[i].info.hasAddress = true;
-                ch_[i].info.state      = SENSOR_UNUSED;
-            }
+        for (uint8_t k = 0; k < sp::SP_MAX_SLOTS; k++) {
+            if (!addrs.known[k]) continue;
+            memcpy(pool_.rom[k], addrs.rom[k], 8);
+            pool_.known[k] = true;
         }
+        logPrint(tlog::LVL_INFO, "Sensor registry: restored from NVS");
+    }
+    for (uint8_t i = 0; i < 2; i++) {
+        ch_[i].slotOf_ = -1;
+        ch_[i].info.state = SENSOR_UNUSED;
     }
 
-    // Первичное назначение: если адреса не сохранены (первый запуск) либо
-    // в сохранённом адресе больше нет на шине — берём свободное устройство.
-    const bool changed = assignAddresses(foundCount);
+    // Первичное назначение: занять каналы известными или новыми устройствами.
+    uint8_t bus[8 * 8];
+    const uint8_t busCount = collectBus(bus, 8);
+    for (uint8_t i = 0; i < 2; i++) {
+        applyPoolAction(i, sp::step(pool_, i, bus, busCount,
+                                    TH_SENSOR_ABSENCE_RESCANS), nowMs);
+    }
 
     for (uint8_t i = 0; i < 2; i++) {
-        if (ch_[i].info.hasAddress) {
+        if (ch_[i].slotOf_ >= 0) {
             ch_[i].info.online = true;   // оптимизм до первого чтения
             ch_[i].info.state  = SENSOR_ONLINE;
             applyResolution(i);
@@ -83,22 +92,14 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
         }
     }
 
-    // [8.3 п.4] Граница окна отбраковки стартового 85 °C. Считается ОДИН РАЗ
-    // от старта; раньше аналогичную границу считали от conversionStartMs_,
-    // которую tick() перезаписывает каждый тик, из-за чего окно не
-    // закрывалось никогда.
-    powerOnWindowEndMs_ = nowMs + TH_DS18B20_REJECT_POWER_ON_MS;
+    // [8.3 п.4] + [PLAN_SENSOR_HOTSWAP, S6] Граница окна отбраковки стартового
+    // 85 °C теперь ПОКАнальная и задаётся при назначении адреса, то есть выше,
+    // в applyPoolAction(). Каналу, которому адрес не достался, окно не нужно.
 
-    // Сохраняем адреса, если они изменились.
-    if (changed || !haveAddrs) {
-        SensorAddrsPayload out;
-        memset(&out, 0, sizeof(out));
-        for (uint8_t i = 0; i < 2; i++) {
-            memcpy(out.rom[i], ch_[i].info.rom, 8);
-            out.valid[i] = ch_[i].info.hasAddress ? 1 : 0;
-        }
-        settings().setSensorAddrs(out);
-    }
+    // Реестр записываем, только если он изменился: первый запуск обязателен
+    // (иначе после сброса питания тот же датчик снова будет «новым»), а
+    // дальше изменения идут отложенно (R5).
+    if (!haveAddrs || knownSlots() > 0) storeRegistry(nowMs, !haveAddrs);
 
     rescanDueMs_   = nowMs + TH_SENSOR_RESCAN_MS;
     lastRescanMs_  = nowMs;
@@ -110,9 +111,6 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
 //  Назначение адресов  [A-M4]
 // ---------------------------------------------------------------------------
 //
-// Логика вынесена из begin() без изменения, потому что вызывается теперь из
-// ДВУХ мест.
-//
 // [A-M4] Проблема, которую это чинит: hasAddress ставился ТОЛЬКО в begin(),
 // а rescan() каналы с !hasAddress пропускал («их обработает begin()», но begin
 // больше никогда не вызывается). Сценарий «стенд запустили без датчиков, потом
@@ -121,47 +119,152 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
 // перезагрузки питания. Тот же путь и для второго датчика, добавленного к
 // уже работающему.
 //
-// Возвращает true, если назначение изменилось (нужна запись в NVS).
+// [PLAN_SENSOR_HOTSWAP] Теперь назначением занимается реестр (sp::step), а
+// эта функция — тонкая обёртка: решение принимает чистое правило, применение
+// делает applyPoolAction(). Причина, по которой обёртка сохранена, а не удалена:
+// rescan() зовёт назначение ДО проверки присутствия (см. комментарий [A-M4]
+// там), и обе точки вызова должны остаться.
 bool TemperatureSensors::assignAddresses(uint8_t foundCount) {
     bool changed = false;
-    bool assigned[8] = {false};
-    // Помечаем адреса, уже занятые сохранёнными/назначенными каналами.
+    uint8_t bus[8 * 8];
+    const uint8_t busCount = (foundCount <= 8) ? foundCount : 8;
+    // Если вызывающий уже знает количество, но адреса не собирались, берём
+    // их с шины сами: getDeviceCount() мог посчитать, а getAddress() — нет.
+    if (busCount) collectBus(bus, 8);
     for (uint8_t i = 0; i < 2; i++) {
-        if (!ch_[i].info.hasAddress) continue;
-        for (uint8_t f = 0; f < foundCount && f < 8; f++) {
-            DeviceAddress addr;
-            if (!sensors_.getAddress(addr, f)) continue;
-            if (romEqual(addr, ch_[i].info.rom)) assigned[f] = true;
-        }
-    }
-    for (uint8_t i = 0; i < 2; i++) {
-        if (ch_[i].info.hasAddress) continue;
-        for (uint8_t f = 0; f < foundCount && f < 8; f++) {
-            if (assigned[f]) continue;
-            DeviceAddress addr;
-            if (!sensors_.getAddress(addr, f)) continue;
-            memcpy(ch_[i].info.rom, addr, 8);
-            ch_[i].info.hasAddress = true;
-            assigned[f] = true;
-            changed = true;
-
-            // Новый канал должен начать читаться немедленно: иначе тик
-            // чтения пропустит его по online == false, и выход в NORMAL
-            // задержится ещё на цикл восстановления.
-            ch_[i].info.online    = true;
-            ch_[i].info.state     = SENSOR_ONLINE;
-            ch_[i].info.failCount = 0;
-            ch_[i].info.lastReadValid = false;
-            ch_[i].successStreak_ = 0;
-            applyResolution(i);
-            char rom[20];
-            romToString(i, rom, sizeof(rom));
-            logPrint(tlog::LVL_INFO, "Sensor assigned to channel %u: %s",
-                     (unsigned)i, rom);
-            break;
-        }
+        if (ch_[i].slotOf_ >= 0) continue;
+        const sp::Action act = sp::step(pool_, i, bus, busCount,
+                                        TH_SENSOR_ABSENCE_RESCANS);
+        if (act == sp::ACT_ASSIGN_KNOWN || act == sp::ACT_ASSIGN_NEW) changed = true;
     }
     return changed;
+}
+
+// ---------------------------------------------------------------------------
+//  Реестр датчиков: сбор шины, назначение, освобождение  [PLAN_SENSOR_HOTSWAP]
+// ---------------------------------------------------------------------------
+
+// [PLAN_SENSOR_HOTSWAP] DallasTemperature отдаёт адреса через getAddress(i),
+// и порядок discovery нестабилен между перезагрузками (это и зафиксировано в
+// temperature.h как причина текущей архитектуры). Реестру порядок безразличен,
+// поэтому собираем адреса в плотный массив — так их и ждёт sp::step().
+uint8_t TemperatureSensors::collectBus(uint8_t* out, uint8_t maxCount) {
+    uint8_t n = 0;
+    for (uint8_t f = 0; f < 8 && n < maxCount; f++) {
+        DeviceAddress addr;
+        if (!sensors_.getAddress(addr, f)) break;
+        memcpy(out + (size_t)n * 8, addr, 8);
+        n++;
+    }
+    return n;
+}
+
+uint8_t TemperatureSensors::knownSlots() const {
+    uint8_t n = 0;
+    for (uint8_t k = 0; k < sp::SP_MAX_SLOTS; k++) {
+        if (pool_.known[k]) n++;
+    }
+    return n;
+}
+
+// [PLAN_SENSOR_HOTSWAP] ЕДИНСТВЕННОЕ место, где меняется занятость канала.
+// Всё остальное (rom, hasAddress, state, счётчики) — зеркала, и они обязаны
+// меняться здесь вместе со слотом, иначе реестр и наблюдаемое состояние
+// разойдутся.
+void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t nowMs) {
+    Channel& c = ch_[idx & 1];
+    const uint8_t chan = idx & 1;
+
+    // [PLAN_SENSOR_HOTSWAP] СИНХРОНИЗАЦИЯ С ИСТОЧНИКОМ ИСТИНЫ. Решение принял
+    // sp::step(), и он изменил pool_. Зеркала в Channel обязаны быть перенесены
+    // ОТСЮДА, а не вычисляться заново: в первой редакции слот читался из
+    // c.slotOf_, который никто не обновлял, и канал оставался свободным при
+    // заполненном реестре — то есть ни один датчик не выходил в работу.
+    c.slotOf_      = pool_.slotOf[chan];
+    c.absentScans_ = pool_.absentScans[chan];
+
+    if (act == sp::ACT_NONE) return;
+
+    if (act == sp::ACT_RELEASE) {
+        logPrint(tlog::LVL_WARN,
+                 "Sensor %u: confirmed absent for %u rescans - channel released"
+                 " (address kept in registry)",
+                 (unsigned)idx, (unsigned)TH_SENSOR_ABSENCE_RESCANS);
+        c.info.hasAddress = false;
+        c.info.online     = false;
+        c.info.state      = SENSOR_UNUSED;
+        c.info.lastReadValid = false;
+        c.info.failCount  = 0;
+        c.hasValue_       = false;
+        c.presentOnBus_   = false;
+        c.successStreak_  = 0;
+        memset(c.info.rom, 0, sizeof(c.info.rom));
+        chain_[idx & 1].reset();
+        c.needsSeed_ = true;   // придёт новый датчик — посеем его первым замером
+        return;
+    }
+
+    // ACT_ASSIGN_KNOWN / ACT_ASSIGN_NEW — канал получил датчика.
+    const int8_t slot = c.slotOf_;   // уже синхронизирован с pool_ выше
+    if (slot < 0) {
+        logError(F("Sensor pool: assign without slot - internal inconsistency"));
+        return;
+    }
+    memcpy(c.info.rom, pool_.rom[slot], 8);
+    c.info.hasAddress = true;
+    // [R3] Новый датчик — новое физическое место, поэтому состояние канала
+    // сбрасывается целиком. Фильтры иначе выдали бы переходный выброс прежних
+    // показаний — и не только выброс: обнулённая цепочка Калмана десятки
+    // секунд выдаёт значения НИЖЕ истины, а на холодной комнате это означает
+    // включение нагрева по несуществующим +0 °C. Поэтому не сброс, а ПОСЕВ
+    // первым настоящим замером (см. readChannel и seedChannelFilters).
+    chain_[idx & 1].reset();
+    c.needsSeed_ = true;
+    c.info.failCount     = 0;
+    c.info.lastReadValid = false;
+    c.info.online        = true;   // оптимизм до первого чтения
+    c.info.state         = SENSOR_ONLINE;
+    c.hasValue_          = false;
+    c.presentOnBus_      = true;
+    c.successStreak_     = 0;
+    // [S6] Окно отбраковки 85 °C открывается ЗДЕСЬ: первый замер нового
+    // датчика — это законное значение power-on reset, и оно должно быть
+    // отброшено молча, а не увести канал в отказ (см. R4 и temperature.cpp
+    // в ветке TH_DS18B20_POWER_ON_C).
+    powerOnWindowEndMs_[idx & 1] = nowMs + TH_DS18B20_REJECT_POWER_ON_MS;
+
+    rebinds_++;
+    lastReboundChannel_ = (int8_t)(idx & 1);
+    applyResolution(idx);
+    char rom[20];
+    romToString(idx, rom, sizeof(rom));
+    logPrint(act == sp::ACT_ASSIGN_KNOWN ? tlog::LVL_INFO : tlog::LVL_WARN,
+             "Sensor %u: %s address %s (slot %d), rebind #%lu",
+             (unsigned)idx,
+             act == sp::ACT_ASSIGN_KNOWN ? "known" : "NEW",
+             rom, (int)slot, (unsigned long)rebinds_);
+}
+
+// [PLAN_SENSOR_HOTSWAP, R5] Запись реестра. Первое назначение пишем сразу,
+// дальше откладываем: вызывается из rescan(), а он идёт каждые 10 с.
+void TemperatureSensors::storeRegistry(uint32_t nowMs, bool immediate) {
+    SensorAddrsPayload out;
+    memset(&out, 0, sizeof(out));
+    for (uint8_t k = 0; k < sp::SP_MAX_SLOTS; k++) {
+        if (!pool_.known[k]) continue;
+        memcpy(out.rom[k], pool_.rom[k], 8);
+        out.known[k] = 1;
+    }
+    out.structureVersion = SENSOR_ADDRS_VERSION;
+    if (immediate) {
+        settings().setSensorAddrs(out);
+    } else {
+        // setSensorAddrs() обновляет и ОЗУ-копию; отложенный путь должен
+        // получить те же данные, поэтому отдаём их через общий сеттер, а
+        // отложенность обеспечиваем флагом.
+        settings().setSensorAddrsMem(out);
+        settings().markSensorAddrsDirty(nowMs);
+    }
 }
 
 void TemperatureSensors::applyResolution(uint8_t idx) {
@@ -218,13 +321,15 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     // датчика: failCount не трогаем, иначе устройство на старте объявило бы
     // датчик потерянным и ушло бы в SAFE.
     //
-    // Раньше граница считалась от conversionStartMs_ — переменной, которую
+    // [8.3 п.4] Раньше граница считалась от conversionStartMs_ — переменной, которую
     // tick() перезаписывает на КАЖДОМ тике при запросе нового преобразования.
     // Реальный возраст всегда был ≈1000 мс при пороге 2000, то есть флаг
     // всегда истинен, и 85.00 °C отбраковывался всю работу. Теперь граница
-    // отсчитывается от powerOnWindowEndMs_, заданного один раз в begin().
+    // отсчитывается от powerOnWindowEndMs_[idx], заданного В МОМЕНТ НАЗНАЧЕНИЯ
+    // адреса этому каналу (PLAN_SENSOR_HOTSWAP, S6) — для датчика, который
+    // встал в канал через минуту после старта, его собственное окно ещё открыто.
     // Признак сравнения через int32_t переживает переполнение millis().
-    const bool inPowerOnWindow = (int32_t)(nowMs - powerOnWindowEndMs_) < 0;
+    const bool inPowerOnWindow = (int32_t)(nowMs - powerOnWindowEndMs_[idx]) < 0;
     if (rawC == TH_DS18B20_POWER_ON_C) {
         if (inPowerOnWindow) {
             c.info.lastReadValid = false;
@@ -280,7 +385,18 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
 
     // [ORIGINAL] tempC0f = kalmanFilter0.filtered(medianFilter0.filtered(tempC0));
     // Фильтры питаются ВСЕГДА, даже пока skip_filters == true.
-    chain_[idx & 1].process(rawC, &c.info.median, &c.info.filtered);
+    //
+    // [PLAN_SENSOR_HOTSWAP] Первый замер после смены датчика или восстановления
+    // ПОСЕВАЕТ цепочку, а не разгоняет её от нуля. Иначе регулятор десятки
+    // секунд работает по значениям, которых физически не было: наблюдалось
+    // включение нагрева при «измеренных» 17.20 °C в комнате, где было 25.
+    if (c.needsSeed_) {
+        seedChannelFilters(idx, rawC);
+        c.info.median   = rawC;
+        c.info.filtered = rawC;
+    } else {
+        chain_[idx & 1].process(rawC, &c.info.median, &c.info.filtered);
+    }
 
     if (c.successStreak_ < 0xFFFF) c.successStreak_++;
 }
@@ -324,32 +440,58 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
     uint8_t foundCount = sensors_.getDeviceCount();
     logPrint(tlog::LVL_DEBUG, "DS18B20: rescan, %u device(s)", (unsigned)foundCount);
 
-    // [A-M4] Назначение адресов — ДО проверки присутствия. Раньше каналы с
-    // !hasAddress просто пропускались с комментарием «обработает begin()»,
-    // но begin() больше не вызывается: датчик, подключённый после старта,
-    // не получал канала никогда.
-    if (assignAddresses(foundCount)) {
-        SensorAddrsPayload out;
-        memset(&out, 0, sizeof(out));
-        for (uint8_t i = 0; i < 2; i++) {
-            memcpy(out.rom[i], ch_[i].info.rom, 8);
-            out.valid[i] = ch_[i].info.hasAddress ? 1 : 0;
+    // [A-M4] + [PLAN_SENSOR_HOTSWAP] Назначение идёт ДО проверки присутствия,
+    // и теперь это решение реестра: sp::step() за один проход и подтверждает
+    // отсутствие (R1), и занимает свободный канал.
+    //
+    // Порядок важен и остаётся прежним: если бы присутствие проверялось
+    // первым, канал, только что освобождённый, не успел бы получить нового
+    // датчика в том же проходе.
+    uint8_t bus[8 * 8];
+    const uint8_t busCount = (foundCount <= 8) ? foundCount : 8;
+    collectBus(bus, 8);
+    char evictedRom[20];
+
+    bool registryChanged = false;
+    // [R7] Счётчики отсутствия ВСЕХ известных адресов, а не только тех, что
+    // сейчас в каналах. По ним выбирается, кого забыть при нехватке места.
+    sp::markBusPresence(pool_, bus, busCount);
+
+    for (uint8_t i = 0; i < 2; i++) {
+        pool_.evictedSlot = -1;
+        const sp::Action act = sp::step(pool_, i, bus, busCount,
+                                        TH_SENSOR_ABSENCE_RESCANS);
+        // applyPoolAction() переносит слот и счётчик отсутствия из pool_ даже
+        // при ACT_NONE, потому что счётчик мог измениться и без действия.
+        applyPoolAction(i, act, nowMs);
+        if (act == sp::ACT_NONE) continue;
+        registryChanged = true;
+        if (pool_.evictedSlot >= 0) {
+            // Место в реестре кончилось, и новый датчик вытеснил свободный
+            // слот. Говорим КАКОГО — и говорим ПРАВДУ: счётчик отсутствия
+            // накапливается только пока идут пересканы, а они идут лишь при
+            // неполадках. Поэтому «отсутствовал N пересканов» — это факт,
+            // а «давно отсутствовал» было бы враньём: нередко счётчик у всех
+            // свободных слотов одинаков, и выбирается первый по номеру.
+            // Вытеснить любой свободный слот безопасно — там всё равно ничего
+            // не подключено, — поэтому политика «дольше всех» тут лишь
+            // приятный приоритет, а не основание для вывода.
+            registryEvictions_++;
+            printRomHex(pool_.evictedRom, evictedRom, sizeof(evictedRom));
+            logPrint(tlog::LVL_WARN,
+                     "Sensor registry full: slot %d (%s) evicted after %u rescans"
+                     " absent - making room for a new sensor",
+                     (int)pool_.evictedSlot, evictedRom,
+                     (unsigned)pool_.slotAbsentScans[pool_.evictedSlot]);
         }
-        settings().setSensorAddrs(out);
+        pool_.evictedSlot = -1;
     }
 
     for (uint8_t i = 0; i < 2; i++) {
         Channel& c = ch_[i];
+        if (c.slotOf_ < 0) continue;          // канал свободен
 
-        if (!c.info.hasAddress) continue;   // устройств на шине нет
-
-        // Ищем сохранённый адрес среди найденных.
-        bool present = false;
-        for (uint8_t f = 0; f < foundCount && f < 8; f++) {
-            DeviceAddress addr;
-            if (!sensors_.getAddress(addr, f)) continue;
-            if (romEqual(addr, c.info.rom)) { present = true; break; }
-        }
+        const bool present = sp::isPresent(bus, busCount, pool_.rom[c.slotOf_]);
 
         if (present) {
             // [8.3 п.3] Присутствие на шине — это НЕ доказательство, что датчик
@@ -359,7 +501,7 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
             // TH_SENSOR_RESCAN_MS (10 с).
             //
             // Теперь rescan() только отмечает presentOnBus_, а online и
-            // failCount поднимает исключительно успешное полное чтение
+            // failCount поднимает исклюствительно успешное полное чтение
             // scratchpad в readChannel(). Так failCount честно накапливается,
             // а канал не «восстанавливается» из ничего.
             if (!c.info.online && !c.presentOnBus_) {
@@ -370,14 +512,23 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
             c.presentOnBus_ = true;
             applyResolution(i);
         } else {
+            // Отсутствие НЕ освобождает канал мгновенно: сколько оно длится,
+            // решает реестр (R1, TH_SENSOR_ABSENCE_RESCANS ресканов). Здесь
+            // только состояние канала.
             if (c.info.online) {
-                logPrint(tlog::LVL_WARN, "Sensor %u disappeared from the bus", (unsigned)i);
+                logPrint(tlog::LVL_WARN,
+                         "Sensor %u disappeared from the bus (absent rescan %u/%u)",
+                         (unsigned)i, (unsigned)c.absentScans_,
+                         (unsigned)TH_SENSOR_ABSENCE_RESCANS);
             }
             c.info.online    = false;
             c.info.state     = SENSOR_LOST;
             c.presentOnBus_  = false;
         }
     }
+
+    // [R5] Набор адресов изменился — запись отложенная, кроме первого.
+    if (registryChanged) storeRegistry(nowMs, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -443,13 +594,23 @@ void TemperatureSensors::tick(uint32_t nowMs) {
     }
 
     // 4) Периодический перескан шины (только если есть проблемы с датчиками).
+    //
+    // [PLAN_SENSOR_HOTSWAP] Свободный канал — это «владелец воткнул датчик,
+    // ждём». В этом состоянии опросучащается до TH_SENSOR_FREE_CHANNEL_RESCAN_MS:
+    // иначе вставленный датчик обнаруживался бы на 8 секунд позже, и на экране
+    // всё это время висело бы «канал свободен» — ровно то поведение, которое
+    // и смутило при замене. Свободный канал длится секунды, так что цена
+    // учащённого ROM-search ничтожна.
     bool needRescan = false;
+    bool freeChannel = false;
     for (uint8_t i = 0; i < 2; i++) {
-        if (!ch_[i].info.hasAddress || !ch_[i].info.online) { needRescan = true; break; }
+        if (ch_[i].slotOf_ < 0) { needRescan = true; freeChannel = true; break; }
+        if (!ch_[i].info.online) { needRescan = true; break; }
     }
     if (needRescan && (int32_t)(nowMs - rescanDueMs_) >= 0) {
         rescan(nowMs);
-        rescanDueMs_ = nowMs + TH_SENSOR_RESCAN_MS;
+        rescanDueMs_ = nowMs + (freeChannel ? TH_SENSOR_FREE_CHANNEL_RESCAN_MS
+                                           : TH_SENSOR_RESCAN_MS);
     }
 }
 

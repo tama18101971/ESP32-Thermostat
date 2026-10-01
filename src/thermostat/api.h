@@ -64,6 +64,16 @@ struct StatusSnapshot {
     float       sensor1Filtered    = 0.0f;
     uint8_t     sensor0Failures = 0;
     uint8_t     sensor1Failures = 0;
+    // [PLAN_SENSOR_HOTSWAP] Состояние реестра в снимке статуса. slot = -1
+    // означает «канал свободен, ждёт датчика», absentScans — сколько ресканов
+    // подряд канал не виден. Без них интерфейс не может отличить освобождённый
+    // канал от молчащего датчика: снаружи оба выглядят одинаково.
+    int8_t      sensor0Slot = -1;
+    int8_t      sensor1Slot = -1;
+    uint8_t     sensor0AbsentScans = 0;
+    uint8_t     sensor1AbsentScans = 0;
+    uint8_t     knownSlots = 0;
+    uint32_t    sensorRebinds = 0;
     uint8_t     onlineCount    = 0;
     uint8_t     recoverySamples = 0;
     bool        recovering     = false;

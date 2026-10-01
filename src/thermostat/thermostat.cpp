@@ -277,6 +277,16 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // работающем нагревателе так быть не может.
     checkStuckSensor(nowMs, measuredValid);
 
+    // [PLAN_SENSOR_HOTSWAP, S5] Датчик в канале заменили: расхождение и
+    // детектор залипания хранят показания ПРЕЖНЕГО датчика, и без сброса они
+    // дали бы ложное расхождение через 10 минут или ложный трип через 30.
+    // Сбрасываем только тот канал, который перепривязался, — второй датчик не
+    // трогаем, иначе зря терялось бы наблюдение за ним.
+    if (const int8_t rb = sensors().lastReboundChannel(); rb >= 0) {
+        onSensorRebound((uint8_t)rb);
+        sensors().clearLastReboundChannel();
+    }
+
     // --- график: 5 минут, кольцо в ОЗУ (24 ч) ---
     //
     // [BUG-032] Два артефакта на старте, из-за которых график выглядел
@@ -388,6 +398,16 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
 // ===========================================================================
 //  Тик регулятора — здесь живёт оригинальный алгоритм управления
 // ===========================================================================
+// [PLAN_SENSOR_HOTSWAP, S5] Канал получил другого датчика — сбрасываем всё
+// состояние, в котором лежат показания ПРЕЖНЕГО.
+void Thermostat::onSensorRebound(uint8_t idx) {
+    dvg::reset(divergence_);
+    stk::reset(stuckState_);
+    logPrint(tlog::LVL_INFO,
+             "Thermostat: channel %u rebound to a new sensor - divergence and"
+             " stuck check reset", (unsigned)idx);
+}
+
 void Thermostat::handleRegulatorTick(uint32_t nowMs) {
     // В резервном и аварийном режимах реле ведёт свой автомат.
     if (mode_ != THERMOSTAT_MODE_NORMAL) return;

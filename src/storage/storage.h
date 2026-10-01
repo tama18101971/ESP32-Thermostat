@@ -149,10 +149,21 @@ struct SettingsPayload {    // 24 байта
     uint32_t structureVersion;
 };
 
-struct SensorAddrsPayload { // 24 байта
-    uint8_t  rom[2][8];     // ROM-адреса датчиков
-    uint8_t  valid[2];      // 1 = адрес известен и подтверждён
-    uint8_t  reserved[6];
+// Реестр известных датчиков (тип REC_SENSOR_ADDRS).
+//
+// [PLAN_SENSOR_HOTSWAP] Было 24 байта и ровно два адреса — привязка канала к
+// ROM была вечной, и замена датчика требовала factory reset. Теперь это реестр
+// из четырёх слотов, а канал ссылается на слот (sensor_pool.h).
+//
+// structureVersion = 2. Запись версии 1 (24 байта) при чтении отбрасывается
+// целиком: Storage::read() сверяет длину (storage.cpp, «структура изменилась —
+// данные непригодны»), поэтому миграция v1 → v2 не нужна и безопасна —
+// теряются только привязки датчиков, но не настройки.
+struct SensorAddrsPayload { // 49 байт: 32 + 4 + 9 + 4
+    uint8_t  rom[4][8];     // известные ROM-адреса (реестр)
+    uint8_t  known[4];      // 1 = слот валиден и адрес подтверждён на шине
+    uint8_t  reserved[9];   // до 32
+    uint32_t structureVersion;  // = 2
 };
 
 struct CycleHistoryPayload { // 48 байт
@@ -367,5 +378,18 @@ Storage& storage();
 // порче памяти и перезагрузке ESP ещё до первого вывода в порт
 // (симптом: rst cause:2, отсутствие баннера THERMOSTAT START).
 #pragma pack(pop)
+
+// [PLAN_SENSOR_HOTSWAP] Реестр датчиков обязан занимать ровно столько, сколько
+// указано в комментарии структуры: Storage::read() отбрасывает запись по
+// ДЛИНЕ, и любое расхождение превращает обновление прошивки в потерю привязок
+// датчиков. static_assert ловит это на этапе сборки, а не на стенде.
+static_assert(sizeof(th::SensorAddrsPayload) == 49,
+              "SensorAddrsPayload must stay 49 bytes (v2 sensor registry)");
+static_assert(sizeof(th::SensorAddrsPayload) <= STORAGE_MAX_PAYLOAD,
+              "SensorAddrsPayload must fit into STORAGE_MAX_PAYLOAD");
+
+// Версия реестра датчиков. Поднимается только при смене ФОРМАТА записи; поля
+// добавляются без неё нельзя, потому что отбраковка идёт по длине.
+#define SENSOR_ADDRS_VERSION 2u
 
 #endif // TH_STORAGE_H

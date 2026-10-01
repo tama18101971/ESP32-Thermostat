@@ -24,6 +24,7 @@
 #include <DallasTemperature.h>
 #include "../filters/filters.h"
 #include "config.h"
+#include "sensor_pool.h"
 
 namespace th {
 
@@ -35,6 +36,10 @@ enum SensorState : uint8_t {
 
 struct SensorInfo {
     uint8_t  rom[8]        = {0};
+    // [PLAN_SENSOR_HOTSWAP] Канал считается занятым не «есть ли адрес», а
+    // ссылкой на слот реестра: освобождение канала и есть сброс этого флага.
+    // Истина источника — sp::State::slotOf; это поле держится с ним синхронно
+    // и существует для веба/API, которые ничего не знают о реестре.
     bool     hasAddress    = false;
     bool     online        = false;
     bool     lastReadValid = false;
@@ -87,7 +92,20 @@ public:
     /** Сбросить цепочку фильтров канала (Median3+Kalman) в нулевое состояние.
      *  Используется при восстановлении датчика, чтобы фильтры не выдавали
      *  переходный выброс накопленного ранее состояния. */
-    void resetChannelFilters(uint8_t idx) { chain_[idx & 1].reset(); }
+    void resetChannelFilters(uint8_t idx) {
+        ch_[idx & 1].needsSeed_ = true;
+        chain_[idx & 1].reset();
+    }
+
+    /** Посев цепочки фильтров канала ПЕРВЫМ настоящим замером. Разница с
+     *  resetChannelFilters() принципиальна: сброс обнуляет оценку, и регулятор
+     *  десятки секунд работает по значениям, которых физически не было, а
+     *  посев начинает с истины. Вызывается автоматически на первом успешном
+     *  чтении канала, помеченного needsSeed_. */
+    void seedChannelFilters(uint8_t idx, float value) {
+        chain_[idx & 1].seed(value);
+        ch_[idx & 1].needsSeed_ = false;
+    }
 
     /** Обнулить счётчики отказов канала (после успешного переподключения). */
     void clearFailures(uint8_t idx) { ch_[idx & 1].info.failCount = 0; }
@@ -114,6 +132,30 @@ public:
     // невидима в диагностике.
     uint32_t powerOnResets() const { return powerOnResets_; }
 
+    // --- [PLAN_SENSOR_HOTSWAP] наблюдаемость реестра ---
+    /** Слот реестра, который занимает канал, либо -1. */
+    int8_t  channelSlot(uint8_t idx) const { return ch_[idx & 1].slotOf_; }
+    /** Сколько ресканов подряд канал не виден на шине (0 = только что был). */
+    uint8_t absentScans(uint8_t idx) const { return ch_[idx & 1].absentScans_; }
+    /** Сколько адресов помнит реестр. */
+    uint8_t knownSlots() const;
+    /** Сколько раз канал освобождался и перепривязывался заново. */
+    uint32_t rebinds() const { return rebinds_; }
+    /** [PLAN_SENSOR_HOTSWAP, R7] Сколько адресов вытеснено из реестра, чтобы
+     *  освободить место новому датчику. Ненулевое значение — признак того, что
+     *  реестр переполнялся, то есть менялось больше двух партий датчиков. */
+    uint32_t registryEvictions() const { return registryEvictions_; }
+
+    /** [PLAN_SENSOR_HOTSWAP, S5] Кого канал получил при ПОСЛЕДНЕЙ
+     *  перепривязке, либо -1 если перепривязок не было. Ядру регулятора нужно
+     *  знать, КАКОЙ канал поменялся: сбрасывать расхождение и детектор
+     *  залипания надо по индексу, а не всем сразу — иначе зря теряется
+     *  наблюдение за вторым датчиком, который не трогали. */
+    int8_t  lastReboundChannel() const { return lastReboundChannel_; }
+    /** Сбросить флаг после того, как ядро сбросило свои состояния. Иначе тот
+     *  же канал опрашивался бы заново на каждом тике. */
+    void clearLastReboundChannel() { lastReboundChannel_ = -1; }
+
 private:
     void readChannel(uint8_t idx, uint32_t nowMs);
     void handleFailure(uint8_t idx, uint32_t nowMs);
@@ -121,18 +163,36 @@ private:
     void applyResolution(uint8_t idx);
     /** [A-M4] Назначить свободным каналам свободные устройства с шины. */
     bool assignAddresses(uint8_t foundCount);
+    /** [PLAN_SENSOR_HOTSWAP] Собрать адреса шины в массив по 8 байт без
+     *  пропусков (так их ждёт sp::step) и вернуть их количество.
+     *  Не const: DallasTemperature::getAddress() не объявлен const, хотя по
+     *  смыслу не меняет состояние — читается только таблица адресов. */
+    uint8_t collectBus(uint8_t* out, uint8_t maxCount);
+    /** [PLAN_SENSOR_HOTSWAP] Применить решение реестра к каналу: занять,
+     *  освободить или ничего не менять. Единственное место, где меняются
+     *  slotOf_ и зеркальные поля SensorInfo. */
+    void applyPoolAction(uint8_t idx, sp::Action act, uint32_t nowMs);
+    /** [PLAN_SENSOR_HOTSWAP] Перенести реестр в NVS (отложенно, см. R5). */
+    void storeRegistry(uint32_t nowMs, bool immediate);
     static bool romEqual(const uint8_t* a, const uint8_t* b);
     static void printRomHex(const uint8_t* rom, char* out, size_t outLen);
 
     struct Channel {
         SensorInfo info;
         bool       hasValue_       = false;   // значение прочитано в этом тике
+        // [PLAN_SENSOR_HOTSWAP] Слот реестра, который занимает канал.
+        // -1 = канал свободен, и это единственное, что означает свободу.
+        int8_t     slotOf_         = -1;
+        uint8_t    absentScans_    = 0;
         // [8.3 п.3] Найден на шине (ответил на ROM-search), но ещё не
         // подтверждён полным чтением scratchpad. Присутствие не доказывает
         // читаемость: раньше rescan() по одному presence поднимал online и
         // обнулял failCount, и канал, отвечающий но не отдающий данные,
         // мигал ONLINE/LOST каждые TH_SENSOR_RESCAN_MS.
         bool       presentOnBus_   = false;
+        // [PLAN_SENSOR_HOTSWAP] Цепочка фильтров ждёт первого замера, чтобы
+        // посеяться настоящим значением, а не разгоняться от нуля.
+        bool       needsSeed_     = true;
         uint16_t   successStreak_  = 0;
     };
 
@@ -142,6 +202,12 @@ private:
     // Цепочка Median3 -> Kalman на каждый канал, как в оригинале.
     FilterChain      chain_[2];
     Channel          ch_[2];
+
+    // [PLAN_SENSOR_HOTSWAP] Реестр известных адресов. ИСТОЧНИК ИСТИНЫ для
+    // «какой датчик в каком канале»: ch_[i].slotOf_ и ch_[i].absentScans_
+    // обязаны совпадать с этим состоянием, а rom/hasAddress в SensorInfo —
+    // зеркала для API и веба, которые о реестре ничего не знают.
+    sp::State        pool_{};
 
     bool      skipFilters_ = true;      // [ORIGINAL] boolean skip_filters = true;
     uint32_t  rescanDueMs_ = 0;
@@ -154,10 +220,21 @@ private:
     uint32_t  powerOnResets_ = 0;
     bool      conversionPending_ = false;
     uint32_t  conversionStartMs_ = 0;
-    // [8.3 п.4] Момент закрытия окна отбраковки стартового 85 °C. Задаётся
-    // один раз в begin(); раньше границу считали от conversionStartMs_,
-    // которую tick() перезаписывает каждый тик, и окно не закрывалось никогда.
-    uint32_t  powerOnWindowEndMs_ = 0;
+    // [PLAN_SENSOR_HOTSWAP, S6] Окно отбраковки стартового 85 °C стало
+    // ПОКАнальным. Раньше оно было одно на всё устройство и задавалось в
+    // begin(); для датчика, назначенного через минуту после старта, оно давно
+    // закрывалось — и первый его замер 85 °C принимался как показание. Теперь
+    // окно открывается заново в момент назначения адреса каналу.
+    uint32_t  powerOnWindowEndMs_[2] = {0, 0};
+    // [PLAN_SENSOR_HOTSWAP] Счётчик перепривязок: столько раз канал менял
+    // датчика. Виден в диагностике, потому что иначе замена датчика выглядит
+    // снаружи так же, как обычная потеря связи.
+    uint32_t  rebinds_ = 0;
+    // [PLAN_SENSOR_HOTSWAP, R7] Счётчик вытеснений из реестра.
+    uint32_t  registryEvictions_ = 0;
+    // [PLAN_SENSOR_HOTSWAP, S5] Канал последней перепривязки, -1 = не было.
+    // Читает ядро регулятора, чтобы сбросить ровно его состояния.
+    int8_t    lastReboundChannel_ = -1;
 };
 
 TemperatureSensors& sensors();

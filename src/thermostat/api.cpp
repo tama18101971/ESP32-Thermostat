@@ -66,6 +66,15 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.sensor1Filtered    = i1.filtered;
     o.sensor0Failures    = i0.failCount;
     o.sensor1Failures    = i1.failCount;
+    // [PLAN_SENSOR_HOTSWAP] Реестр в снимке статуса, чтобы интерфейс мог
+    // показать «канал свободен» и «отсутствует N ресканов» без отдельного
+    // запроса /api/sensors.
+    o.sensor0Slot        = sensors().channelSlot(0);
+    o.sensor1Slot        = sensors().channelSlot(1);
+    o.sensor0AbsentScans = sensors().absentScans(0);
+    o.sensor1AbsentScans = sensors().absentScans(1);
+    o.knownSlots         = sensors().knownSlots();
+    o.sensorRebinds      = sensors().rebinds();
     o.onlineCount        = sensors().onlineCount();
     o.recoverySamples    = t.recoverySamples();
     o.recovering         = t.recoveryInProgress();

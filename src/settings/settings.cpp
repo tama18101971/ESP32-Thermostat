@@ -104,8 +104,25 @@ void SettingsStore::begin() {
         strncpy(net_.hostname, TH_MDNS_HOSTNAME, sizeof(net_.hostname) - 1);
     }
 
+    // [PLAN_SENSOR_HOTSWAP] Реестр датчиков. Запись версии 1 (24 байта) здесь
+    // просто не читается: Storage::read() сверяет длину и отдаёт false. Отказ
+    // МОЛЧАТЬ не должен — владелец увидел бы пустые датчики и решил, что они
+    // сгорели, поэтому говорим прямо, что реестр будет собран заново. Теряться
+    // при этом ничего, кроме привязок: настройки лежат в другой записи.
     memset(&addrs_, 0, sizeof(addrs_));
-    storage().read(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_));
+    if (!storage().read(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_))) {
+        SensorAddrsPayload probe;
+        memset(&probe, 0, sizeof(probe));
+        if (storage().read(REC_SENSOR_ADDRS, &probe, sizeof(probe))) {
+            dropped_++;
+            logPrint(tlog::LVL_WARN,
+                     "Sensor registry: NVS record REJECTED (structureVersion=%u"
+                     " expected 2) - реестр будет собран заново, привязки потеряны",
+                     (unsigned)probe.structureVersion);
+        }
+        memset(&addrs_, 0, sizeof(addrs_));
+    }
+    addrs_.structureVersion = SENSOR_ADDRS_VERSION;
 
     lastSaveMs_ = millis();
     // Если настроек не было — записать заводские один раз.
@@ -156,6 +173,8 @@ void SettingsStore::setAutoMode(bool on) {
 //  Отложенное сохранение
 // ---------------------------------------------------------------------------
 void SettingsStore::tick(uint32_t nowMs) {
+    // [PLAN_SENSOR_HOTSWAP, R5] Реестр и настройки отложены независимо.
+    tickAddrs(nowMs);
     if (!dirty_) return;
     if ((uint32_t)(nowMs - dirtySinceMs_) < saveRetryMs_) return;
     persist();
@@ -258,16 +277,57 @@ bool SettingsStore::getNetwork(char* ssid, size_t ssidLen, char* pass, size_t pa
 }
 
 // ---------------------------------------------------------------------------
-//  Адреса датчиков
+//  Реестр датчиков
 // ---------------------------------------------------------------------------
 bool SettingsStore::getSensorAddrs(SensorAddrsPayload& out) const {
     out = addrs_;
-    return addrs_.valid[0] || addrs_.valid[1];
+    for (uint8_t k = 0; k < 4; k++) {
+        if (addrs_.known[k]) return true;
+    }
+    return false;
 }
 
+// [PLAN_SENSOR_HOTSWAP] Немедленная запись остаётся для ПЕРВОГО назначения:
+// реестр пуст, и его надо записать сейчас, иначе после сброса питания тот же
+// датчик снова будет опознаваться как новый. Дальше изменения набора идут через
+// markSensorAddrsDirty() — см. R5 про износ Flash.
 bool SettingsStore::setSensorAddrs(const SensorAddrsPayload& in) {
     addrs_ = in;
+    addrs_.structureVersion = SENSOR_ADDRS_VERSION;
     return storage().write(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_));
+}
+
+// [PLAN_SENSOR_HOTSWAP, R5] Отложенная запись. Вызывается из rescan(), который
+// идёт каждые TH_SENSOR_RESCAN_MS: без отсрочки «мигающий» датчик писал бы в
+// NVS каждые 10 с, а это сотни записей в сутки на пустом месте.
+void SettingsStore::markSensorAddrsDirty(uint32_t nowMs) {
+    // Запись состояла, а теперь состоит — отложенная попытка бессмысленна.
+    if (!addrsDirty_) addrsDirtySinceMs_ = nowMs;
+    addrsDirty_ = true;
+    addrsRetryMs_ = SENSOR_ADDRS_SAVE_DELAY;
+}
+
+void SettingsStore::tickAddrs(uint32_t nowMs) {
+    if (!addrsDirty_) return;
+    if ((int32_t)(nowMs - addrsDirtySinceMs_) < (int32_t)SENSOR_ADDRS_SAVE_DELAY) return;
+    if ((int32_t)(nowMs - addrsRetryMs_) < 0) return;
+
+    addrsDirty_ = false;
+    addrs_.structureVersion = SENSOR_ADDRS_VERSION;
+    if (storage().write(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_))) {
+        addrsRetryMs_ = SENSOR_ADDRS_SAVE_DELAY;
+        uint8_t known = 0;
+        for (uint8_t k = 0; k < 4; k++) { if (addrs_.known[k]) known++; }
+        logPrint(tlog::LVL_INFO, "Sensor registry saved: %u known address(es)", (unsigned)known);
+    } else {
+        // Отказ не должен превращаться в тысячи попыток: тот же приём, что в
+        // persist() для настроек (BUG-013).
+        addrsRetryMs_ = nowMs + SETTINGS_SAVE_RETRY_MS;
+        logPrint(tlog::LVL_WARN,
+                 "Sensor registry: NVS write failed (code %u), retry in %u s",
+                 (unsigned)storage().lastError(),
+                 (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
+    }
 }
 
 SettingsStore& settings() {

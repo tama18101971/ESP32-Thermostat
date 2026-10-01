@@ -584,8 +584,22 @@ function renderStatus(s) {
 
   // --- датчики ---
   const sen = s.sensors || {};
-  paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0);
-  paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1);
+  paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0,
+              sen.slot0, sen.absentScans0);
+  paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1,
+              sen.slot1, sen.absentScans1);
+
+  // [PLAN_SENSOR_HOTSWAP] Перепривязка — ровно то событие, ради которого всё
+  // затевалось, и оно не должно требовать поиска глазами по таблице датчиков.
+  // Счётчик перепривязок монотонный, поэтому по нему событие и ловится.
+  if (typeof sen.sensorRebinds === 'number') {
+    if (state.lastRebinds === undefined) state.lastRebinds = sen.sensorRebinds;
+    else if (sen.sensorRebinds > state.lastRebinds) {
+      const roms = [sen.rom0, sen.rom1].filter(Boolean).join(' и ');
+      toast('Датчик подключён: ' + (roms || 'новый адрес') + ' — канал занят', 'ok');
+      state.lastRebinds = sen.sensorRebinds;
+    }
+  }
 
   // [A-L2] Строка восстановления читает ВЕРХНЕУРОВНЕЕВОЕ поле, а не sensors{}.
   // Раньше здесь стояло s.recoverySamples, которого в /api/status нет: значение
@@ -949,7 +963,7 @@ function updateGraphHint() {
   }
 }
 
-function paintSensor(idx, online, valid, raw, rom, fails) {
+function paintSensor(idx, online, valid, raw, rom, fails, slot, absent) {
   const box = $(`sensor${idx}Box`);
   const t = $(`sensor${idx}Temp`);
   const p = $(`sensor${idx}State`);
@@ -964,16 +978,28 @@ function paintSensor(idx, online, valid, raw, rom, fails) {
   // неисправности датчиков, которой нет. Наблюдалось 30.09.2026: сломанный
   // /api/status показывал «нет адреса» у обоих датчиков ~7 минут, и это
   // выглядело как поломка железа, хотя оба датчика работали.
+  //
+  // [BUG-043] Свободный канал (slot === -1) проверяется ПЕРВЫМ и делает rom
+  // недействительным. Иначе вердикт зависел бы от адреса из снимка, который
+  // отстаёт на 30 секунд: у только что освобождённого канала адрес ещё есть, и
+  // карточка писала бы «нет адреса» вместо «вставьте датчик». И наоборот —
+  // снимок мог ещё показывать пустой rom у канала, который уже подключён, и
+  // тогда рядом с ЖИВОЙ температурой появлялось «вставьте датчик».
+  const freeChannel = slot === -1;
   const romKnown = rom !== undefined;
-  const romOk = romKnown && !!rom;
+  const romOk = romKnown && !!rom && !freeChannel;
 
   box.classList.toggle('lost', !romOk || (!online && romOk));
   t.textContent = (valid ? Number(raw).toFixed(2) : '--.--') + ' °C';
   $(`sensor${idx}Rom`).textContent = romOk ? rom : '—';
 
   if (!romKnown)   { p.textContent = 'нет связи';        p.className = 'pill'; }
+  else if (freeChannel) { p.textContent = 'канал свободен — вставьте датчик';
+                          p.className = 'pill warn'; }
   else if (!rom)    { p.textContent = 'нет адреса';       p.className = 'pill'; }
   else if (online && valid) { p.textContent = 'OK';      p.className = 'pill ok'; }
+  else if (absent > 0) { p.textContent = `нет на шине, ждём (${absent})`;
+                         p.className = 'pill lost'; }
   else if (online)  { p.textContent = 'нет данных';      p.className = 'pill'; }
   else { p.textContent = `ошибка (${fails || 0})`;      p.className = 'pill lost'; }
 }
@@ -1540,6 +1566,13 @@ function applyLive(d) {
     merged.sensors.online1 = d.s1o !== undefined ? !!d.s1o : !!d.s1;
     if (d.s0f !== undefined) merged.sensors.failures0 = d.s0f;
     if (d.s1f !== undefined) merged.sensors.failures1 = d.s1f;
+    // [BUG-043] Занятость канала приходит ЖИВЫМ кадром. Раньше она бралась
+    // только из 30-секундного снимка, и карточка датчика смешивала живые
+    // температуры с устаревшим снимком: получалось «26.38 °C» рядом с «вставьте
+    // датчик». Вердикт карточки строится на этом поле, поэтому расхождение
+    // больше невозможно.
+    if (d.sl0 !== undefined) merged.sensors.slot0 = d.sl0;
+    if (d.sl1 !== undefined) merged.sensors.slot1 = d.sl1;
   }
   // ВАЖНО: обновляем и верхнеуровневые sensor0/sensor1. Раньше они брались
   // только из /api/status, то есть в режиме WebSocket (раз в секунду) не

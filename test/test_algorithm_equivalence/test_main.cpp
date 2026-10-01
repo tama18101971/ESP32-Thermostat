@@ -44,6 +44,11 @@
 // ошибки в них выше: ложный трип выключает отопление и обрывает цикл.
 #include "thermostat/mode_debounce.h"
 #include "thermostat/stuck.h"
+// Реестр известных датчиков и освобождение канала при их замене — тоже чистое
+// правило из прошивки (PLAN_SENSOR_HOTSWAP.md). Ошибка в нём означает либо
+// вечную привязку канала к старому датчику, либо освобождение канала от одной
+// наводки с последующей подменой датчика.
+#include "temperature/sensor_pool.h"
 // [AUD-02] Снятие watchdog-защёлки и [AUD-09c] право на нагрев в резервном
 // режиме — тоже чистые правила из прошивки. Стоимость ошибки в первом выше
 // всего в проекте: защёлка, которую нечем снять, оставляет отопление
@@ -1175,6 +1180,331 @@ static void test_stuck_rule_holds_relay_during_cooling_check(void) {
     TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
 }
 
+// ===========================================================================
+//  Реестр датчиков: освобождение канала и приём любого датчика
+//  (PLAN_SENSOR_HOTSWAP.md)
+// ===========================================================================
+
+static void makeRom(uint8_t* dst, uint8_t seed) {
+    memset(dst, 0, 8);
+    dst[0] = 0x28; dst[1] = 0xAA; dst[7] = seed;
+}
+
+// Шина как её видит DallasTemperature: адреса подряд, по 8 байт.
+struct PoolBus {
+    uint8_t rom[8 * 8];
+    uint8_t count = 0;
+    void add(uint8_t seed) { makeRom(rom + (size_t)count * 8, seed); count++; }
+    void clear() { count = 0; }
+};
+
+static th::sp::Action rescan(th::sp::State& s, uint8_t ch, const PoolBus& b,
+                             uint8_t threshold = 3) {
+    return th::sp::step(s, ch, b.rom, b.count, threshold);
+}
+
+// Первое назначение: пустой реестр, один датчик на шине — новый адрес.
+static void test_sensor_pool_assigns_new_on_first_scan(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_ASSIGN_NEW, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_INT8(0, s.slotOf[0]);
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[1]);
+    TEST_ASSERT_TRUE(s.known[0]);
+}
+
+// Канал занят, датчик на месте — ничего не меняется (пункт 1 чек-листа).
+static void test_sensor_pool_present_channel_unchanged(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    rescan(s, 0, b);
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_UINT8(0, s.absentScans[0]);
+    TEST_ASSERT_EQUAL_INT8(0, s.slotOf[0]);
+}
+
+// Два рескана без датчика при пороге 3 — ещё не пропажа (пункт 2).
+static void test_sensor_pool_needs_confirmation(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    rescan(s, 0, b);
+    b.clear();
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_UINT8(2, s.absentScans[0]);
+    TEST_ASSERT_EQUAL_INT8(0, s.slotOf[0]);   // канал ещё занят
+}
+
+// Третий рескан подтверждает отсутствие — канал освобождён (пункт 3).
+// Адрес ОСТАЁТСЯ в реестре: в этом весь смысл «вернуть старого».
+static void test_sensor_pool_releases_after_threshold(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    rescan(s, 0, b);
+    b.clear();
+    rescan(s, 0, b); rescan(s, 0, b);
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_RELEASE, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[0]);
+    TEST_ASSERT_EQUAL_UINT8(0, s.absentScans[0]);
+    TEST_ASSERT_TRUE(s.known[0]);              // адрес помнен
+    TEST_ASSERT_EQUAL_INT8(0, th::sp::findSlot(s, b.rom));  // слот 0 на месте
+}
+
+// На шине прежний датчик — канал занимает ЕГО, слот прежний (пункт 4).
+static void test_sensor_pool_known_address_returned(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    rescan(s, 0, b);
+    uint8_t saved[8]; memcpy(saved, s.rom[0], 8);
+    b.clear(); rescan(s, 0, b); rescan(s, 0, b); rescan(s, 0, b);
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[0]);
+
+    b.clear(); b.add(1);
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_ASSIGN_KNOWN, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_INT8(0, s.slotOf[0]);
+    TEST_ASSERT_TRUE(0 == memcmp(saved, s.rom[0], 8));
+    TEST_ASSERT_EQUAL_UINT8(1, s.known[0]);    // реестр не вырос
+}
+
+// На шине НОВЫЙ датчик — канал занимает он, адрес попадает в реестр (пункт 5).
+static void test_sensor_pool_takes_new_address(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    rescan(s, 0, b);
+    b.clear(); rescan(s, 0, b); rescan(s, 0, b); rescan(s, 0, b);
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[0]);
+
+    b.clear(); b.add(2);
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_ASSIGN_NEW, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_INT8(1, s.slotOf[0]);           // новый слот
+    TEST_ASSERT_TRUE(s.known[0] && s.known[1]);       // старый адрес помнен
+}
+
+// Реестр полон, оба канала свободны, на шине незнакомый датчик.
+// [R7] Он должен вытеснить призрака и занять канал. Прежнее поведение было
+// «реестр полон → игнорировать», и это означало, что при забитом реестре новый
+// датчик не принимался ВООБЩЕ — то есть замена датчика переставала работать.
+static void test_sensor_pool_registry_full_evicts_ghost(void) {
+    th::sp::State s; th::sp::reset(s);
+    for (uint8_t k = 0; k < th::sp::SP_MAX_SLOTS; k++) {
+        makeRom(s.rom[k], k + 1);      // 4 адреса, НИ ОДИН не на шине
+        s.known[k] = true;
+    }
+    th::sp::markBusPresence(s, nullptr, 0);
+    for (uint8_t k = 0; k < th::sp::SP_MAX_SLOTS; k++) {
+        TEST_ASSERT_TRUE(s.slotAbsentScans[k] > 0);
+    }
+
+    PoolBus b; b.add(9);                 // единственный датчик на шине, новый
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_ASSIGN_NEW, rescan(s, 0, b));
+    TEST_ASSERT_TRUE(s.slotOf[0] >= 0);  // канал занят
+    TEST_ASSERT_EQUAL_INT8(0, th::sp::channelOfRom(s, b.rom));
+
+    uint8_t known = 0;
+    for (uint8_t k = 0; k < th::sp::SP_MAX_SLOTS; k++) { if (s.known[k]) known++; }
+    TEST_ASSERT_EQUAL_UINT8(4, known);   // вытеснили, а не выросли
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[1]);   // второй канал ждёт
+}
+
+// Три устройства, два канала: третий лишний, дубликатов нет (пункт 7).
+// Это и есть осознанное ограничение — каналов РОВНО два.
+static void test_sensor_pool_three_devices_two_channels(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1); b.add(2); b.add(3);
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_ASSIGN_NEW, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_ASSIGN_NEW, rescan(s, 1, b));
+    TEST_ASSERT_NOT_EQUAL(s.slotOf[0], s.slotOf[1]);
+    // Ни один занятый слот не совпадает с третьим адресом.
+    const uint8_t* third = b.rom + 2 * 8;
+    TEST_ASSERT_EQUAL_INT8(-1, th::sp::channelOfRom(s, third));
+    TEST_ASSERT_EQUAL_INT8(0, th::sp::channelOfRom(s, b.rom));
+    TEST_ASSERT_EQUAL_INT8(1, th::sp::channelOfRom(s, b.rom + 8));
+}
+
+// R2: адрес, уже занятый другим каналом, повторно не назначается.
+static void test_sensor_pool_no_duplicate_address(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    rescan(s, 0, b);
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[1]);
+
+    // Свободный канал при единственном известном адресе, уже занятом.
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 1, b));
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[1]);
+
+    // assignChannel() отказывает даже при прямом вызове.
+    TEST_ASSERT_FALSE(th::sp::assignChannel(s, 1, s.slotOf[0]));
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[1]);
+}
+
+// Возврат датчика сбрасывает счётчик отсутствия: две короткие отлучки подряд
+// НЕ должны суммироваться в подтверждённое отсутствие (пункт 9 после правки).
+static void test_sensor_pool_absence_counter_resets_on_return(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1);
+    rescan(s, 0, b);
+
+    b.clear();
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_UINT8(1, s.absentScans[0]);
+    b.add(1);                                        // вернулся
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_UINT8(0, s.absentScans[0]);
+    b.clear();
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, b));
+    TEST_ASSERT_EQUAL_UINT8(1, s.absentScans[0]);    // счёт с нуля, не с двух
+    TEST_ASSERT_EQUAL_INT8(0, s.slotOf[0]);
+}
+
+// Регрессия: один канал освобождён, второй живой — второй не тронут.
+static void test_sensor_pool_release_leaves_live_channel(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus b; b.add(1); b.add(2);
+    rescan(s, 0, b);
+    rescan(s, 1, b);
+    const int8_t live = s.slotOf[1];
+
+    PoolBus only2; only2.add(2);                     // датчик 1 вынут
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, only2));
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_NONE, rescan(s, 0, only2));
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_RELEASE, rescan(s, 0, only2));
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[0]);
+    TEST_ASSERT_EQUAL_INT8(live, s.slotOf[1]);       // второй на месте
+    TEST_ASSERT_EQUAL_UINT8(0, s.absentScans[1]);
+}
+
+// [R7] Реестр полон, на шине новый датчик — он должен ВЫТЕСНИТИ того, кто
+// отсутствует дольше всех, а не быть отвергнут. Прежнее поведение («реестр
+// полон → игнорировать») было прямой дорогой к отказу принять датчик.
+static void test_sensor_pool_evicts_longest_absent(void) {
+    th::sp::State s; th::sp::reset(s);
+    // Замена при ПОЛНОМ реестре: слоты 0 и 1 — рабочие A и B, слоты 2 и 3 —
+    // призраки. Датчик A вынут, вставлен третий: он должен вытеснить
+    // призрака, занять канал и НЕ тронуть B.
+    PoolBus ab; ab.add(1); ab.add(2);
+    rescan(s, 0, ab);
+    rescan(s, 1, ab);
+    makeRom(s.rom[2], 3); s.known[2] = true;
+    makeRom(s.rom[3], 4); s.known[3] = true;
+    TEST_ASSERT_EQUAL_INT8(0, s.slotOf[0]);
+    TEST_ASSERT_EQUAL_INT8(1, s.slotOf[1]);
+
+    // A вынут; призраки отсутствуют давно, B — нет.
+    PoolBus onlyB; onlyB.add(2);
+    for (int i = 0; i < 9; i++) th::sp::markBusPresence(s, onlyB.rom, onlyB.count);
+    TEST_ASSERT_EQUAL_UINT8(9, s.slotAbsentScans[2]);
+    TEST_ASSERT_EQUAL_UINT8(9, s.slotAbsentScans[3]);
+    TEST_ASSERT_EQUAL_UINT8(0, s.slotAbsentScans[1]);
+
+    for (int i = 0; i < 3; i++) rescan(s, 0, onlyB);
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[0]);
+
+    // Вставлен новый датчик C. Места нет — вытесняем призрака.
+    PoolBus bc; bc.add(2); bc.add(5);
+    th::sp::markBusPresence(s, bc.rom, bc.count);
+    TEST_ASSERT_EQUAL_UINT8(th::sp::ACT_ASSIGN_NEW, rescan(s, 0, bc));
+    TEST_ASSERT_EQUAL_INT8(1, th::sp::channelOfRom(s, bc.rom));     // B на месте
+    TEST_ASSERT_EQUAL_INT8(0, th::sp::channelOfRom(s, bc.rom + 8));  // C в канале
+    TEST_ASSERT_EQUAL_INT8(1, s.slotOf[1]);                         // слот B прежний
+    uint8_t known = 0;
+    for (uint8_t k = 0; k < th::sp::SP_MAX_SLOTS; k++) { if (s.known[k]) known++; }
+    TEST_ASSERT_EQUAL_UINT8(4, known);
+}
+
+// Слот, занятый каналом, вытеснять нельзя даже при нехватке места.
+static void test_sensor_pool_never_evicts_live_channel(void) {
+    th::sp::State s; th::sp::reset(s);
+    for (uint8_t k = 0; k < th::sp::SP_MAX_SLOTS; k++) {
+        makeRom(s.rom[k], k + 1);
+        s.known[k] = true;
+        s.slotAbsentScans[k] = 0xFF;            // «давно отсутствует» у всех
+    }
+    PoolBus bus; bus.add(1); bus.add(2);
+    rescan(s, 0, bus);
+    rescan(s, 1, bus);
+    TEST_ASSERT_EQUAL_INT8(0, s.slotOf[0]);
+    TEST_ASSERT_EQUAL_INT8(1, s.slotOf[1]);
+    // Заняты слоты 0 и 1, свободны 2 и 3: кандидат обязан быть среди них,
+    // сколь угодно «давними» бы ни были счётчики отсутствия у занятых.
+    const int8_t cand = th::sp::evictionCandidate(s);
+    TEST_ASSERT_TRUE(cand >= 2);
+    TEST_ASSERT_EQUAL_INT8(-1, th::sp::channelOfRom(s, s.rom[cand]));
+}
+
+// Явное забывание адреса освобождает слот и снимает его с канала.
+static void test_sensor_pool_forget_rom(void) {
+    th::sp::State s; th::sp::reset(s);
+    PoolBus bus; bus.add(1); bus.add(2);
+    rescan(s, 0, bus);
+    rescan(s, 1, bus);
+    TEST_ASSERT_TRUE(th::sp::forgetRom(s, bus.rom));
+    TEST_ASSERT_EQUAL_INT8(-1, s.slotOf[0]);
+    TEST_ASSERT_EQUAL_INT8(-1, th::sp::findSlot(s, bus.rom));
+    TEST_ASSERT_EQUAL_INT8(1, s.slotOf[1]);     // второй не тронут
+    TEST_ASSERT_FALSE(th::sp::forgetRom(s, bus.rom + 8 - 8));  // уже забыт
+}
+
+// [BUG-041] Посев фильтров первым настоящим замером. Без него после смены
+// датчика цепочка разгоняется от нуля и десятки секунд выдаёт значения НИЖЕ
+// истины: наблюдалось на живом устройстве включение нагрева при «измеренных»
+// 17.20 °C в комнате, где было 25. Тест фиксирует главное свойство — на
+// посеве выход СРАЗУ равен измерению, без переходного процесса.
+static void test_filter_chain_seed_has_no_transient(void) {
+    th::FilterChain chain;
+    const float first = 17.20f;
+
+    // Обнулённая цепочка без посева: первый выход сильно ниже истины.
+    chain.reset();
+    const float cold = chain.process(first);
+    TEST_ASSERT_TRUE(cold < first - 1.0f);
+
+    // Посев: первый же выход равен измеренному.
+    th::FilterChain seeded;
+    seeded.seed(first);
+    TEST_ASSERT_EQUAL_FLOAT(first, seeded.process(first));
+
+    // Дальше ведёт себя как обычная цепочка: повтор измерения не уводит.
+    TEST_ASSERT_EQUAL_FLOAT(first, seeded.process(first));
+    TEST_ASSERT_EQUAL_FLOAT(first, seeded.process(first));
+
+    // И на существенно другой температуре (переезд датчика) — без
+    // перелёта через ноль, то есть без выброса в зону нереальных значений.
+    th::FilterChain moved;
+    moved.seed(25.0f);
+    TEST_ASSERT_EQUAL_FLOAT(25.0f, moved.process(25.0f));
+    for (int i = 0; i < 40; i++) moved.process(6.0f);
+    TEST_ASSERT_TRUE(moved.process(6.0f) > 5.0f);
+    TEST_ASSERT_TRUE(moved.process(6.0f) < 9.0f);
+}
+
+// [BUG-042] Вытесненный адрес должен быть виден В СЛОТЕ ДО перезаписи: иначе
+// вызывающий прочитает в слоте адрес нового датчика и напишет в журнал, что
+// вытеснили именно его. На живом устройстве лог именно так и врал:
+// «slot 1 (28-0E8A…) evicted» — где 28-0E8A был только что ПОДКЛЮЧЁН.
+static void test_sensor_pool_evicted_rom_is_the_old_one(void) {
+    th::sp::State s; th::sp::reset(s);
+    for (uint8_t k = 0; k < th::sp::SP_MAX_SLOTS; k++) {
+        makeRom(s.rom[k], k + 1);          // адреса 1..4
+        s.known[k] = true;
+        s.slotAbsentScans[k] = (uint8_t)(k + 1);
+    }
+    // Слот 0 занят каналом — вытеснением он стать не может.
+    s.slotOf[0] = 0;
+
+    uint8_t fresh[8];
+    makeRom(fresh, 99);
+    const int8_t got = th::sp::registerRom(s, fresh);
+
+    TEST_ASSERT_TRUE(got >= 0);
+    // Вытесненный адрес — НЕ новый: последний байт адреса в makeRom() это его
+    // номер, так что у 1..4 он равен номеру слота + 1.
+    TEST_ASSERT_TRUE(s.evictedRom[7] != 99);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)(s.evictedSlot + 1), s.evictedRom[7]);
+    // И этот же слот теперь занят новым адресом — то есть адрес в evictedRom
+    // взят ИМЕННО из вытесненного слота, а не из уже перезаписанного.
+    TEST_ASSERT_EQUAL_UINT8(0, memcmp(s.rom[s.evictedSlot], fresh, 8));
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -1219,6 +1549,22 @@ int main(int, char**) {
     RUN_TEST(test_stuck_cooldown_blocks_observation);
     RUN_TEST(test_stuck_cooldown_survives_millis_wrap);
     RUN_TEST(test_stuck_rule_holds_relay_during_cooling_check);
+    RUN_TEST(test_sensor_pool_assigns_new_on_first_scan);
+    RUN_TEST(test_sensor_pool_present_channel_unchanged);
+    RUN_TEST(test_sensor_pool_needs_confirmation);
+    RUN_TEST(test_sensor_pool_releases_after_threshold);
+    RUN_TEST(test_sensor_pool_known_address_returned);
+    RUN_TEST(test_sensor_pool_takes_new_address);
+    RUN_TEST(test_sensor_pool_registry_full_evicts_ghost);
+    RUN_TEST(test_sensor_pool_three_devices_two_channels);
+    RUN_TEST(test_sensor_pool_no_duplicate_address);
+    RUN_TEST(test_sensor_pool_absence_counter_resets_on_return);
+    RUN_TEST(test_sensor_pool_release_leaves_live_channel);
+    RUN_TEST(test_sensor_pool_evicts_longest_absent);
+    RUN_TEST(test_sensor_pool_never_evicts_live_channel);
+    RUN_TEST(test_sensor_pool_forget_rom);
+    RUN_TEST(test_filter_chain_seed_has_no_transient);
+    RUN_TEST(test_sensor_pool_evicted_rom_is_the_old_one);
     RUN_TEST(test_latch_rearmed_in_sensor_backup);
     RUN_TEST(test_latch_not_rearmed_without_data_in_normal);
     RUN_TEST(test_latch_without_data_flag);

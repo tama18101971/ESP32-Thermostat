@@ -1502,6 +1502,19 @@ static bool buildWsMessage(char* buf, size_t cap) {
     j.add(",\"s1o\":");  j.raw(s.sensor1Online ? "true" : "false");
     j.add(",\"s0f\":%u", (unsigned)s.sensor0Failures);
     j.add(",\"s1f\":%u", (unsigned)s.sensor1Failures);
+    // [BUG-043] Занятость канала в живом кадре. Раньше слот приходил только из
+    // 30-секундного снимка /api/status, а температуры и «достоверность» — из
+    // живого кадра. В итоге карточка датчика смешивала данные разной давности и
+    // могла показывать ТЕМПЕРАТУРУ рядом с «вставьте датчик»: снимок ещё не
+    // успел увидеть перепривязку, а кадр уже слал живые показания. Наблюдалось
+    // 01.10.2026 на живом устройстве.
+    //
+    // Ром-адрес сюда НЕ влезает: восемь символов на канал, и кадр перестанет
+    // помещаться в буфер. Поэтому вердикт карточки строится на слоте, а адрес
+    // остаётся из снимка и может отстать на 30 секунд — но вердикт «вставьте
+    // датчик» больше не может быть ложным.
+    j.add(",\"sl0\":%d", (int)s.sensor0Slot);
+    j.add(",\"sl1\":%d", (int)s.sensor1Slot);
     // [A-L5] Причины принудительного выключения реле приходят в живом кадре.
     // Раньше forcedOff/otaLocked жили только в 30-секундном снимке, и при живом
     // WebSocket интерфейс до 30 секунд показывал «реле выключено» без причины
@@ -1890,6 +1903,15 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.kv("raw1", s.sensor1Temperature, 2);
     j.kv("filtered1", s.sensor1Filtered, 2);
     j.kv("failures1", (int)s.sensor1Failures, 0);
+    // [PLAN_SENSOR_HOTSWAP] Реестр: свободный канал и накопленное отсутствие
+    // должны быть видны в обычном снимке, иначе «канал освобождён» и «датчик
+    // молчит» выглядят снаружи одинаково.
+    j.kv("slot0", (int)s.sensor0Slot, 0);
+    j.kv("slot1", (int)s.sensor1Slot, 0);
+    j.kv("absentScans0", (int)s.sensor0AbsentScans, 0);
+    j.kv("absentScans1", (int)s.sensor1AbsentScans, 0);
+    j.kv("knownSlots", (int)s.knownSlots, 0);
+    j.kvU("sensorRebinds", s.sensorRebinds);
     j.kv("onlineCount", (int)s.onlineCount, 0);
     j.kvU("recoverySamples", s.recoverySamples);
     j.kvB("recovering", s.recovering);
@@ -2195,6 +2217,12 @@ static void handleSensors() {
         j.kv("failures", (int)si.failCount, 0);
         j.kv("resolution", (int)si.resolution, 0);
         j.kvB("state", si.state == SENSOR_ONLINE);
+        // [PLAN_SENSOR_HOTSWAP] Наблюдаемость реестра. Без slot и absentScans
+        // освобождение канала неотличимо от «датчик не отвечает»: снаружи
+        // оба выглядят как молчащий датчик, а владелец ищет именно эту разницу.
+        // slot = -1 означает, что канал свободен и ждёт датчика.
+        j.kv("slot", (int)sensors().channelSlot(i), 0);
+        j.kv("absentScans", (int)sensors().absentScans(i), 0);
         j.add("}");
     }
     j.add("],\"recoverySamples\":%u", (unsigned)thermostat().recoverySamples());
@@ -2205,6 +2233,15 @@ static void handleSensors() {
     j.kvU("busErrors", sensors().busErrors());
     // [8.3 п.4] Перезапуски датчика (85 °C вне стартового окна).
     j.kvU("powerOnResets", sensors().powerOnResets());
+    // [PLAN_SENSOR_HOTSWAP] Сколько адресов помнит реестр и сколько раз канал
+    // менял датчика. Именно эти два числа отличают замену датчика от потери
+    // связи: при замене растут оба сразу.
+    j.kv("knownSlots", (int)sensors().knownSlots(), 0);
+    j.kvU("rebinds", sensors().rebinds());
+    // [PLAN_SENSOR_HOTSWAP, R7] Вытеснения из реестра. Ненулевое значение
+    // означает, что датчиков менялось больше, чем помнит реестр, и кто-то из
+    // прежних адресов забыт безвозвратно — полезно знать при разборе.
+    j.kvU("registryEvictions", sensors().registryEvictions());
     // [8.3 п.7] Счётчики stuck-детектора: falseAlarms против trips.
     j.kvU("stuckTrips", thermostat().stuckTrips());
     j.kvU("stuckFalseAlarms", thermostat().stuckFalseAlarms());

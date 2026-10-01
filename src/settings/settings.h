@@ -76,9 +76,21 @@ public:
     /** Сохранён ли пароль: нужно UI, чтобы не требовать ввод повторно. */
     bool networkHasPassword() const { return net_.password[0] != '\0'; }
 
-    // --- адреса датчиков (тип REC_SENSOR_ADDRS) ---
+    // --- реестр датчиков (тип REC_SENSOR_ADDRS) ---
     bool getSensorAddrs(SensorAddrsPayload& out) const;
     bool setSensorAddrs(const SensorAddrsPayload& in);
+    /** [PLAN_SENSOR_HOTSWAP, R5] Обновить ОЗУ-копию реестра БЕЗ записи в
+     *  Flash. Отложенный путь: память должна быть актуальна сразу (её читает
+     *  слой датчиков), а Flash переносится на SENSOR_ADDRS_SAVE_DELAY. */
+    void setSensorAddrsMem(const SensorAddrsPayload& in) { addrs_ = in; }
+
+    // [PLAN_SENSOR_HOTSWAP, R5] Отложенная запись реестра. Раньше
+    // setSensorAddrs() писал в NVS НЕМЕДЛЕННО и звался из rescan(), а перескан
+    // идёт каждые 10 с: «мигающий» датчик давал запись в Flash каждые 10 с.
+    // Теперь запись откладывается и делается при ИЗМЕНЕНИИ набора адресов, по
+    // образцу markDirty()/tick() для настроек.
+    void markSensorAddrsDirty(uint32_t nowMs);
+    void tickAddrs(uint32_t nowMs);
 
     /** Валидация/нормализация значений. Защищает от NaN, inf и выхода
      *  за границы, заданные оригиналом. */
@@ -107,6 +119,13 @@ private:
 
     NetworkPayload     net_{};
     SensorAddrsPayload addrs_{};
+
+    // [PLAN_SENSOR_HOTSWAP, R5] Отложенная запись реестра: свои флаги и свои
+    // таймеры, чтобы износ Flash от ресканов не смешивался с износом от
+    // правки настроек и не блокировал её.
+    bool     addrsDirty_       = false;
+    uint32_t addrsDirtySinceMs_ = 0;
+    uint32_t addrsRetryMs_     = SENSOR_ADDRS_SAVE_DELAY;
 };
 
 SettingsStore& settings();
