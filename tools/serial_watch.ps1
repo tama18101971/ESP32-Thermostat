@@ -16,8 +16,14 @@
 #      goes to files: digest.txt is normally 20-60 lines. An agent that
 #      ingested the raw log directly would blow its context immediately.
 #
+#   4. TEMPERATURE IS A TIME SERIES, AND THE DIGEST IS NOT. The HB-line
+#      signature deliberately ignores temp/filtered, so the digest keeps one
+#      HB line per state change, not one per minute. A rate of change cannot
+#      be recovered from the digest at all, so it is computed here from every
+#      sample before filtering (see RATE below).
+#
 # CHUNKING. This script runs ONE chunk and exits by itself. The agent calls
-# it repeatedly (for example 16 x 30 min = 8 hours). A chunk boundary can
+# it repeatedly (for example 12 x 30 min = 6 hours). A chunk boundary can
 # split a reboot, so uptime and counters must also be polled separately
 # via tools\http_raw.ps1 -Path /api/status.
 #
@@ -95,6 +101,7 @@ $total = $all.Count
 $relay = New-Object System.Collections.ArrayList
 $hbKept = New-Object System.Collections.ArrayList
 $other = New-Object System.Collections.ArrayList
+$hbSamples = New-Object System.Collections.ArrayList
 $nHttp = 0; $nHb = 0; $nSig = 0; $nFresh0 = 0
 $prevSig = ''
 $tMin = [double]::PositiveInfinity
@@ -112,6 +119,15 @@ foreach ($l in $all) {
       if ($t -lt $tMin) { $tMin = $t }
       if ($t -gt $tMax) { $tMax = $t }
     }
+    # Rate samples: taken from EVERY HB line, before the change filter below.
+    # The filter throws the temperature away by design, so this is the only
+    # place where the series still exists.
+    # [regex]::Match does not touch $Matches, so the order below is safe.
+    $hSec = [int]([regex]::Match($l, '\+\s*(\d+)s').Groups[1].Value)
+    $hOn = ($l -match 'relay=ON')
+    if ($l -match 'filtered=(-?[0-9.]+)') {
+      [void]$hbSamples.Add(@($hSec, [double]$Matches[1], $hOn))
+    }
     # Keep a line when the mode/relay/fresh part changed, or on a problem.
     $sig = ($l -replace '^\[\+\s*\d+s\]\s*', '') -replace 'temp=[-\d.]+ filtered=[-\d.]+ cycle=\S+ heap=\d+', ''
     if ($problem -or $sig -ne $prevSig) { [void]$hbKept.Add($l) }
@@ -120,6 +136,55 @@ foreach ($l in $all) {
   }
   if ($l -match $rxSig) { $nSig++ }
   [void]$other.Add($l)
+}
+
+# Temperature rate of change, C/h, split by relay state.
+#
+# Two decisions that a reader would get wrong, so they are fixed here rather
+# than left to the model:
+#
+#   * FILTERED, not raw temp. The raw DS18B20 value jitters by tenths of a
+#     degree between two consecutive reads, so a 60 s difference of raw values
+#     is noise: it yields rates of several C/h in both directions with no
+#     heating involved at all. filtered is the Kalman output, and it is what
+#     the thermostat itself regulates on.
+#
+#   * ONLY SAME-STATE PAIRS. An interval whose relay state differs at its ends
+#     straddles a switch. Attributing it to a phase would invent a thermal rate
+#     out of a setpoint crossing, and switch rates must never be mixed with
+#     thermal rates - that is how a relay that toggles every second would
+#     masquerade as a fast-heating room.
+#
+# Averaged as total delta over total covered time, not as a mean of per-sample
+# rates: one 120 s interval must not weigh the same as one 60 s interval, or a
+# single dropped heartbeat line skews the answer.
+$heatSum = 0.0; $heatSec = 0; $heatN = 0
+$coolSum = 0.0; $coolSec = 0; $coolN = 0
+for ($i = 1; $i -lt $hbSamples.Count; $i++) {
+  $p = $hbSamples[$i - 1]
+  $c = $hbSamples[$i]
+  if ($p[2] -ne $c[2]) { continue }
+  $dt = $c[0] - $p[0]
+  if ($dt -le 0) { continue }
+  $dv = $c[1] - $p[1]
+  if ($c[2]) { $heatSum += $dv; $heatSec += $dt; $heatN++ }
+  else       { $coolSum += $dv; $coolSec += $dt; $coolN++ }
+}
+$heatRate = $null
+$coolRate = $null
+if ($heatSec -gt 0) { $heatRate = $heatSum / ($heatSec / 3600.0) }
+if ($coolSec -gt 0) { $coolRate = $coolSum / ($coolSec / 3600.0) }
+
+function Fmt-Rate {
+  param($v, $sec, $n)
+  if ($null -eq $v) { return 'n/a (relay state had no steady interval)' }
+  # The sign is emitted from a string literal on purpose. A '+' inside the
+  # format string is a literal in .NET Framework (Windows PowerShell 5.1) but a
+  # format specifier in .NET 7+, so the same script printed "+0.30" under 5.1 and
+  # "0.42" under pwsh 7. A number whose printed form depends on the host shell
+  # is a number a model will eventually mis-parse.
+  $sgn = if ($v -ge 0) { '+' } else { '-' }
+  return ('{0}{1:0.00} C/h over {2}s in {3} intervals' -f $sgn, [math]::Abs($v), $sec, $n)
 }
 
 # Exact chatter metric: most relay transitions inside any 600 s window.
@@ -154,6 +219,9 @@ $d = New-Object System.Text.StringBuilder
 $chatter = ($maxWin -gt 4)
 [void]$d.AppendLine(("CHATTER={0}   rule: more than 4 relay transitions inside any 600 s window" -f `
   $(if ($chatter) { 'YES' } else { 'no' })))
+[void]$d.AppendLine(('RATE heat={0} | cool={1}' -f `
+  (Fmt-Rate $heatRate $heatSec $heatN), `
+  (Fmt-Rate $coolRate $coolSec $coolN)))
 [void]$d.AppendLine('')
 
 [void]$d.AppendLine(("--- RELAY EVENTS: {0} ---" -f $relay.Count))
