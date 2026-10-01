@@ -21,7 +21,7 @@ const $ = (id) => document.getElementById(id);
 //         всегда показывала нули.
 // 1.0.9 — Service: кнопки разложены по две в ряд, «Обновить прошивку» стала
 //         настоящей кнопкой вместо ссылки.
-const UI_VERSION = '1.0.10';
+const UI_VERSION = '1.0.11';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -738,7 +738,12 @@ function renderStatus(s) {
   const wf = s.wifi || {};
   $('firmware').textContent = sy.firmware || '—';
   $('uptime').textContent = fmtUptime(sy.uptimeSeconds || 0);
-  $('heap').textContent = sy.freeHeap ? `${(sy.freeHeap / 1024).toFixed(1)} KB` : '—';
+  // [M-03 п.4] Живое значение кучи приходит кадром в байтах (hf, кладётся в
+  // merged как liveHeapBytes), снимок даёт то же самое в system.freeHeap. Живой
+  // кадр важнее: из снимка показатель обновлялся бы раз в 30 с и выглядел
+  // живым, а провал кучи виден только по соседним кадрам.
+  const heapBytes = s.liveHeapBytes !== undefined ? s.liveHeapBytes : sy.freeHeap;
+  $('heap').textContent = heapBytes ? `${(heapBytes / 1024).toFixed(1)} KB` : '—';
   $('nvsInfo').textContent = sy.nvsHealthy
     ? `${sy.nvsWrites} записей / ${sy.nvsErases} стираний`
     : 'NVS недоступна';
@@ -1599,6 +1604,9 @@ function applyLive(d) {
     // метка сборки в подвале показывала бы время на момент загрузки
     // страницы — то есть выглядела бы «зависшей».
     system: last ? { ...last.system, uptimeSeconds: d.bt } : undefined,
+    // [M-03 п.4] Куча живым кадром (hf, байты). Раньше она бралась из снимка и
+    // обновлялась раз в 30 с, то есть выглядела живой, будучи устаревшей.
+    ...(d.hf !== undefined ? { liveHeapBytes: d.hf } : {}),
     wifi: last ? last.wifi : undefined,
     sensors: last ? last.sensors : undefined,
     interruptedCycleSeconds: last ? last.interruptedCycleSeconds : 0,
