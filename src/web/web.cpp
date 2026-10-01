@@ -572,7 +572,13 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
                   "\r\n");
 
     WiFiClient& cl = g_server.client();
-    if (!cl.connected()) { streamAbort(); return false; }
+    // [BUG-040] Тот же молчаливый обрыв, что и в pumpStream(): клиент уже
+    // отвалился к моменту ответа. Логируем, иначе в логе не остаётся следов.
+    if (!cl.connected()) {
+        logPrint(tlog::LVL_WARN,
+                 "HTTP: client gone before response headers (%s)", g_stream.path);
+        streamAbort(); return false;
+    }
     if (cl.write(reinterpret_cast<const uint8_t*>(hdr), (size_t)n) != (size_t)n) {
         logPrint(tlog::LVL_WARN, "HTTP: %s: cannot send response headers", g_stream.path);
         streamAbort();
@@ -932,7 +938,19 @@ static void streamService() {
     // вызывается и его «запись не удалась» не наступает. Без этой проверки
     // закрытая вкладка держала бы поток (а с ним и обслуживание HTTP) все
     // TH_HTTP_STREAM_STALL_MS.
+    //
+    // [BUG-040] Раньше этот путь был единственным МОЛЧАЛИВЫМ обрывом потока.
+    // Остальные четыре логируются (streamStop, «write failed despite free
+    // socket space», «cannot send response headers»), а этот — нет, и в логе
+    // оставалась одна строка «HTTP /api/graph от <ip>», то есть факт ПРИХОДА
+    // запроса. Оборванный ответ и полный выглядели в логе одинаково, а для
+    // клиента это разные вещи: тело chunked обрывается, getJSON бросает
+    // исключение, и график пропадает. Именно из-за этой немоты симптом
+    // пришлось ловить по косвенным признакам. Теперь обрыв виден всегда.
     if (!g_server.client().connected()) {
+        logPrint(tlog::LVL_WARN,
+                 "HTTP: client gone mid-stream (%s), delivered %u of %u items - response truncated",
+                 g_stream.path, (unsigned)g_stream.index, (unsigned)g_stream.total);
         streamAbort();
         return;
     }

@@ -461,10 +461,25 @@ function openHtmlModal(title, html) {
   document.body.appendChild(back);
 }
 
-async function getJSON(url) {
-  const r = await fetch(url, { cache: 'no-store' });
-  if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
-  return r.json();
+async function getJSON(url, timeoutMs = 12000) {
+  // [BUG-040] Раньше был голый fetch без таймаута: «медленный» ответ занимал
+  // соединение на неопределённое время, и при обрыве тела страница висела
+  // молча. AbortController покрывает и заголовки, и чтение тела — то есть
+  // ровно тот случай, когда устройство оборвало потоковый chunked-ответ.
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { cache: 'no-store', signal: ac.signal });
+    if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
+    return await r.json();
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      throw new Error(`${url} — нет ответа ${timeoutMs / 1000} с`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // `prompted` — уже спрашивали токен для этого запроса. Без этого флага
@@ -512,6 +527,12 @@ async function post(url, prompted) {
 const state = {
   graph: [],        // [uptimeSec, raw*100, filt*100, setp*100, relay, mode]
   graphInterval: 300,
+  // [BUG-040] Причина последнего провала выборки графика и агрегатов.
+  // Раньше провал молчал (пустой catch), и отказ связи был неотличим от
+  // «данных ещё нет»: график рисовал «накопление данных…» про устройство,
+  // которое на самом деле отдавало 113 точек.
+  graphError: null,
+  hoursError: null,
   hours: [],        // [hourIdx, avg*100, min*100, max*100, relaySec, hasData]
   range: '24h',     // '24h' — точки из ОЗУ, '6d' — агрегаты из Flash
   last: null,       // последний снимок статуса
@@ -904,6 +925,13 @@ function renderStatus(s) {
 function updateGraphHint() {
   const el = $('graphHint');
   if (!el) return;
+  // [BUG-040] Провал выборки показываем явно, до подробностей о периоде:
+  // иначе подпись продолжала бы обещать «доступно 24.0 ч» при пустом графике.
+  const fail = (state.range === '6d') ? state.hoursError : state.graphError;
+  if (fail) {
+    el.textContent = 'График не обновлён: не удалось получить данные с устройства — ' + fail;
+    return;
+  }
   if (state.range === '6d') {
     const n = (state.hours || []).length;
     el.textContent = `6 сут · агрегаты по часам из Flash · доступно ${n} ч · шаг 1 ч`;
@@ -995,7 +1023,12 @@ function drawChart() {
   }
   if (pts.length < 2) {
     g.fillStyle = C('--fg-dim'); g.font = '12px system-ui'; g.textAlign = 'center';
-    g.fillText('накопление данных…', w / 2, h / 2);
+    // [BUG-040] Раньше здесь всегда было «накопление данных…» — то есть
+    // одинаковый текст для двух разных вещей: «данных ещё нет» и «данные
+    // есть, но не пришли». Второе вводило в заблуждение и об устройстве,
+    // и о самой проблеме.
+    const fail = (state.range === '6d') ? state.hoursError : state.graphError;
+    g.fillText(fail ? 'не удалось получить график' : 'накопление данных…', w / 2, h / 2);
     return;
   }
 
@@ -1094,10 +1127,20 @@ async function loadGraph() {
     const g = await getJSON('/api/graph');
     state.graphInterval = g.intervalSec || 300;
     state.graph = dropWrapped(g.points || []);
+    state.graphError = null;
     if (state.range === '6d') await loadGraphHistory();
     else updateGraphHint();
     drawChart();
-  } catch (e) { /* график не критичен */ }
+  } catch (e) {
+    // [BUG-040] Раньше здесь стоял пустой catch с комментарием «график не
+    // критичен». Из-за него отказ выборки был неотличим от отсутствия
+    // данных: state.graph оставался пустым, график рисовал «накопление
+    // данных…», и нигде не было видно, что устройство ответить не смогло.
+    state.graphError = (e && e.message) ? e.message : String(e);
+    console.warn('График: не удалось получить /api/graph —', state.graphError);
+    updateGraphHint();
+    drawChart();
+  }
 }
 
 // [A-L11] Ось X графика — uptime, который переполнялся каждые 49,7 суток
@@ -1129,8 +1172,13 @@ async function loadGraphHistory() {
     // строку и снимает зависимость от порядка в ответе — иначе регрессия
     // была бы видна только как «график с зигзагом».
     state.hours = hrs.slice().sort((a, b) => a[0] - b[0]);
+    state.hoursError = null;
   } catch (e) {
     state.hours = [];
+    // [BUG-040] Как и для суточного кольца: пустой массив здесь означал бы
+    // «истории ещё нет», хотя на деле запрос не прошёл.
+    state.hoursError = (e && e.message) ? e.message : String(e);
+    console.warn('График: не удалось получить /api/graph/history —', state.hoursError);
   }
   updateGraphHint();
   drawChart();
@@ -1564,7 +1612,12 @@ async function refreshAll() {
     const [s, g] = await Promise.all([getJSON('/api/status'), getJSON('/api/graph')]);
     httpAlive = true;   // [BUG-034] устройство отвечает
     state.graphInterval = g.intervalSec || 300;
-    state.graph = g.points || [];
+    // [BUG-040] dropWrapped() обязателен и здесь. refreshAll() зовётся при
+    // загрузке страницы и переподключении сокета — то есть сразу после
+    // перезагрузки устройства, когда uptime начинается с нуля. Раньше этот
+    // путь срез пропускал, и линия соединяла конец истории с её началом.
+    state.graph = dropWrapped(g.points || []);
+    state.graphError = null;
     renderStatus(s);
     loadHistory();
     applyLink();       // [BUG-034] признак «отвечает» обновлён выше
@@ -1574,6 +1627,14 @@ async function refreshAll() {
     // запроса безусловно ставился «offline», даже когда WebSocket был
     // открыт и только что прислал живые данные.
     httpAlive = false;
+    // [BUG-040] Причина провала показывается, а не теряется. Заметим честно
+    // ограничение этого места: Promise.all общий, поэтому провал одного
+    // запроса (/api/status) отменяет и запись графика, даже если /api/graph
+    // пришёл целиком. Через 30 с это чинит loadGraph(); здесь только
+    // устраняем молчание.
+    state.graphError = (e && e.message) ? e.message : String(e);
+    console.warn('Снимок: не удалось получить /api/status + /api/graph —', state.graphError);
+    updateGraphHint();
     applyLink();
   }
 }
