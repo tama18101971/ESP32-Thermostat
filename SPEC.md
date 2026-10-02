@@ -945,7 +945,7 @@ delay()
 
 ```text
 THERMOSTAT START
-Firmware: 1.0.0
+Firmware: 1.0.1
 
 Sensor 0: 28-xxxxxxxxxxxx
 Sensor 1: 28-yyyyyyyyyyyy
