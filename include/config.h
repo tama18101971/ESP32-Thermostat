@@ -26,7 +26,7 @@
 //  Прошивка / идентификация
 // ===========================================================================
 #ifndef TH_FIRMWARE_VERSION
-#define TH_FIRMWARE_VERSION "1.0.1"
+#define TH_FIRMWARE_VERSION "2.0.0"
 #endif
 #define TH_DEVICE_MODEL "ESP8266 Wi-Fi Thermostat"
 

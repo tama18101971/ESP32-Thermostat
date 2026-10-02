@@ -9,7 +9,7 @@
 <!-- ВЕРСИИ ?v= ОБЯЗАТЕЛЬНО поднимать при любом изменении style.css/app.js:
      сервер отдаёт версионные URL с долгим кэшем (immutable), и без смены
      номера браузер продолжит показывать старую копию. -->
-<link rel="stylesheet" href="/style.css?v=1.0.20">
+<link rel="stylesheet" href="/style.css?v=1.0.23">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#127777;</text></svg>">
 </head>
 <body>
@@ -193,14 +193,37 @@
       <div><div class="label">Current</div><div class="value sm" id="curCycle">--</div></div>
     </div>
 
+    <!-- [v3] Heating/Cooling history оформлены ТАБЛИЦЕЙ, в стиле журнала
+         ниже, а не списком с буллитами: те же тонкие разделители, те же
+         моноширинные цифры, та же договорённость «пусто — значит нет данных».
+         Список требовал отдельного оформления, который со временем разошёлся бы
+         с журналом, а журнал — уже проверенный образец для одних и тех же
+         данных.
+
+         Заголовки получили класс label — тот же кегль и начертание, что у
+         «Last heating»: это подпись к блоку, а не его собственный заголовок,
+         и разный кегль у подписи и у заголовка делал карточку рваной.
+
+         Столбца «Тип» здесь нет намеренно: тип и есть заголовок колонки, и
+         второй раз повторять его в каждой строке незачем. -->
     <div class="cycles">
       <div class="cyc-col">
-        <h3>Heating history</h3>
-        <ol id="heatingList" class="cyc-list"><li class="empty">нет данных</li></ol>
+        <h3 class="label">Heating history</h3>
+        <table class="tbl cyc-tbl">
+          <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
+          <tbody id="heatingList">
+            <tr class="empty"><td colspan="2">нет данных</td></tr>
+          </tbody>
+        </table>
       </div>
       <div class="cyc-col">
-        <h3>Cooling history</h3>
-        <ol id="coolingList" class="cyc-list"><li class="empty">нет данных</li></ol>
+        <h3 class="label">Cooling history</h3>
+        <table class="tbl cyc-tbl">
+          <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
+          <tbody id="coolingList">
+            <tr class="empty"><td colspan="2">нет данных</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
@@ -208,7 +231,7 @@
          показывают то же самое, но без времени: два столбца «нагрев 8 мин»
          и «остывание 22 мин» не отвечают на вопрос «когда это было», а
          именно его задаёт журнал. -->
-    <h3>Журнал циклов</h3>
+    <h3 class="label cyc-journal">Журнал циклов</h3>
     <div class="tbl-wrap">
       <table class="tbl" id="cycTable">
         <thead>
@@ -404,7 +427,7 @@
      1.0.9 — Service: четыре кнопки разложены по две в ряд, «Обновить
      прошивку» стала кнопкой; Danger zone: высота кнопок выровнена
      (.btn обнуляет margin-bottom, который протекал из класса-плашки .warn). -->
-<script src="/app.js?v=1.0.21"></script>
+<script src="/app.js?v=1.0.22"></script>
 </body>
 </html>
 

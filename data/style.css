@@ -309,11 +309,41 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .cycles { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
 @media (max-width: 360px) {
   .cycles { grid-template-columns: 1fr; gap: 10px; }
-  .cyc-list { padding-left: 16px; font-size: 12px; }
+  .cyc-tbl { font-size: 12px; }
 }
-.cyc-list { margin: 0; padding-left: 18px; font-size: 13px; }
-.cyc-list li { font-variant-numeric: tabular-nums; margin-bottom: 3px; }
-.cyc-list .empty { list-style: none; margin-left: -18px; color: var(--fg-dim); }
+/* Компактная таблица истории нагрева/остывания — тот же вид, что у журнала
+   циклов, но в две колонки и без «Типа»: тип и есть заголовок.
+   Стили .cyc-list удалены вместе с разметкой <ol>: списка в карточке больше
+   нет, а оставить его оформление — значит оставить код, который ничего не
+   рисует и при этом выглядит рабочим. */
+.cyc-tbl { font-size: 12.5px; }
+.cyc-tbl th, .cyc-tbl td { padding: 4px 6px 4px 0; }
+.cyc-tbl th.ta-r, .cyc-tbl td.ta-r { text-align: right; }
+.cyc-tbl td.no-time { color: var(--fg-dim); }
+
+/* Заголовок колонки истории — подпись, а не заголовок раздела, поэтому он
+   должен выглядеть как «Last heating».
+   Понадобился отдельный селектор: `.card h3` (0,1,1) перебивает `.label`
+   (0,1,0), и класс на <h3> применялся НАПОЛОВИНУ — разрядку и верхний
+   регистр от метки, кегль 12 px и насыщенность 600 от заголовка. Смешанный
+   стиль хуже любого из двух: он не совпадает ни с подписью, ни с заголовком,
+   и глазом это не «почти так». Переопределяем явно и с достаточной
+   специфичностью, иначе правило снова разъедется по половинам. */
+.card h3.label {
+  font-size: 11px; font-weight: 400; letter-spacing: .1em;
+  text-transform: uppercase; color: var(--fg-dim);
+  margin: 0 0 6px;
+}
+
+/* Отступ перед журналом циклов. Заголовок идёт сразу за сеткой истории
+   нагрева/остывания, а у самой сетки поле сверху есть, и без поля у заголовка
+   он прилипал к последней строке таблицы.
+
+   Пишется отдельным селектором, а не «margin-top» рядом с предыдущим
+   правилом: `.card h3.label` задаёт margin ЦЕЛИКОМ, и добавленный отдельно
+   margin-top оказался бы слабее — та же ловушка со специфичностью, что
+   описана выше. Переопределяем верхнее поле явно, нижние 6 px остаются. */
+.card h3.label.cyc-journal { margin-top: 18px; }
 
 /* ---------------- System ---------------- */
 .kv { display: flex; justify-content: space-between; gap: 10px;

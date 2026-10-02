@@ -1676,10 +1676,35 @@ async function loadHistory() {
   } catch (e) { /* не критично */ }
 }
 
+// [v3] Heating/Cooling history рисуются ТАБЛИЦЕЙ в стиле журнала циклов:
+// те же разделители, те же моноширинные цифры. Список с буллитами требовал
+// второго оформления, которое со временем разошлось бы с журналом, хотя
+// данные одни и те же.
+//
+// Время показано без даты: колонка на телефоне шириной около 158 px, и
+// «02.10 19:56:43» в неё не влезает. Полная дата с секундами уходит в
+// подсказку строки, а даты подробно стоят в журнале ниже.
+//
+// Цикл БЕЗ времени (устройство работало без RTC и без сети) показывается
+// прочерком, а не нулевой датой: нулевая дата — это 01.01.1970, то есть
+// правдоподобное и неверное значение одновременно.
 function fillList(id, arr) {
-  const ol = $(id);
-  if (!arr.length) { ol.innerHTML = '<li class="empty">нет данных</li>'; return; }
-  ol.innerHTML = arr.map((c) => `<li>${c.duration} <span class="small">(${c.seconds} s)</span></li>`).join('');
+  const body = $(id);
+  if (!arr.length) {
+    body.innerHTML = '<tr class="empty"><td colspan="2">нет данных</td></tr>';
+    return;
+  }
+  body.innerHTML = arr.map((c) => {
+    const hasTime = !!c.endEpoch;
+    const start = hasTime && c.startLocal ? c.startLocal.slice(11) : null;
+    const title = hasTime && c.startLocal
+      ? `${c.startLocal} — ${fmtDur(c.seconds)}`
+      : 'время неизвестно';
+    return `<tr title="${title}">
+      <td${hasTime && start ? '' : ' class="no-time"'}>${start || '—'}</td>
+      <td class="ta-r">${fmtDur(c.seconds)}</td>
+    </tr>`;
+  }).join('');
 }
 
 // [v3] Журнал циклов одной таблицей: дата, начало, тип, длительность.
