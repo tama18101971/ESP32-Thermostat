@@ -11,6 +11,7 @@
 #include "thermostat/thermostat.h"
 #include "temperature/temperature.h"
 #include "clock/clock.h"
+#include "schedule/schedule.h"
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
@@ -1538,7 +1539,15 @@ static uint32_t g_wsLastPushMs = 0;
 // свершившийся факт, поэтому устраняется здесь, а не остаётся на следующую
 // правку. Окончательно закрывает это место [L-01] аудита (проверка, что кадр
 // не больше окна отправки).
-static char     g_wsBuf[448];
+//
+// [v3] Расширен с 448 до 512: в кадр добавлены as/sc/nc (действующая уставка,
+// состояние расписания и момент следующей смены). Расчёт по форматам даёт
+// ~426 байт в обычном состоянии и до ~434, когда режим SENSOR BACKUP
+// (самое длинное имя) — то есть против 448 запас был бы 14 байт, а любое
+// следующее поле его бы съело. Расширение безопасно по той же причине, по
+// которой были безопасны предыдущие: измеренное окно отправки сокета —
+// 778..1072 байта.
+static char     g_wsBuf[512];
 // [5.2] Счётчик отправленных кадров. Позволяет в DevTools отличить «устройство
 // не прислало кадр» от «браузер потерял кадр в сети»: без номера кадра по
 // времени последнего сообщения это неразличимо.
@@ -1695,6 +1704,18 @@ static bool buildWsMessage(char* buf, size_t cap) {
     // изменению ce.
     j.add(",\"cv\":%u", s.clockValid ? 1u : 0u);
     j.add(",\"ce\":%lu", (unsigned long)s.clockEpochUtc);
+    // [v3] Расписание — три поля. Их мало, и каждое обязано быть живым:
+    // действующая уставка меняется по часам, а из 30-секундного снимка
+    // она отставала бы на полминуты — то есть ровно на том интервале, ради
+    // которого расписание и затевалось.
+    //
+    // as — действующая уставка (sp остаётся ручной: разводить их обязательно,
+    // иначе в интерфейсе нельзя показать «ручная 25.0, действующая 24.0»).
+    // sc — состояние одним числом: 0 выключено, 1 действует, 2 включено, но
+    // времени нет. nc — ближайшая смена, epoch UTC, 0 = неизвестно.
+    j.add(",\"as\":");    j.addF(s.activeSetpoint, 2);
+    j.add(",\"sc\":%u",   (unsigned)s.scheduleState);
+    j.add(",\"nc\":%lu",  (unsigned long)s.scheduleNextChange);
     j.add("}");
 
     // [A-L17] Переполнение g_wsBuf раньше не обнаруживалось: обрезанный
@@ -2217,10 +2238,57 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.kvU("rtcWrites", s.clockRtcWrites);
     j.kvU("sntpAttempts", s.clockSntpAttempts);
     j.kvU("sntpSets", s.clockSntpSets);
+    // [v3] Моменты последних событий с часами. Источник без даты последней
+    // синхронизации — это «когда-то»: владелец, у которого часы ушли, ищет
+    // ответ именно здесь. Ноль означает «события не было» и остаётся нулём:
+    // подставлять вместо него текущее время значило бы выдумать событие.
+    j.kvU("lastNtpSyncUtc", s.clockLastNtpSync);
+    j.kvU("lastRtcCheckUtc", s.clockLastRtcCheck);
+    j.kvU("lastRtcWriteUtc", s.clockLastRtcWrite);
+    j.kv("lastCorrectionSeconds", (int)s.clockLastCorrection, 0);
     // Привязка оси графика к календарю: без неё интерфейс обязан подписывать
     // ось относительными «N ч назад», а с ней может назвать настоящий час.
     j.kvB("graphTimeKnown", s.graphTimeKnown);
     j.kvU("graphBaseEpochHour", s.graphBaseEpochHour);
+    j.add("}");
+
+    // --- расписание [v3] ---
+    //
+    // Отдельный блок рядом с часами, потому что он ими и определяется: без
+    // времени расписание не действует, и интерфейс обязан показывать это
+    // как «расписание включено, но времени нет», а не как «расписание
+    // выключено». Состояния по коду: 0 off, 1 active, 2 no-time.
+    //
+    // Сам набор точек здесь НЕ отдаётся: он меняется раз в день и в снимок
+    // раз в 30 с попадает только на 2 % обновлений. За него отвечает
+    // GET /api/schedule.
+    j.add(",\"schedule\":{");
+    j.kvB("enabled", s.scheduleEnabled);
+    j.kv("count", (int)s.scheduleCount, 0);
+    j.kvS("state", s.scheduleState == 1 ? "active" :
+                   (s.scheduleState == 2 ? "no-time" : "off"));
+    j.kvB("timeKnown", s.clockValid);
+    j.kv("activeSetpoint", s.activeSetpoint, 2);
+    j.kv("manualSetpoint", s.setpoint, 2);
+    j.kv("activeIndex", (int)s.scheduleActiveIndex, 0);
+    j.kvU("nextChange", s.scheduleNextChange);
+    {
+        // Следующая смена текстом — тем же языком, что и local, и по той же
+        // причине: интерфейс не обязан сам считать календарь.
+        char stamp[20];
+        if (s.scheduleNextChange != 0) {
+            ds3231::formatLocal((int64_t)s.scheduleNextChange, s.clockUtcOffsetMin,
+                                stamp, sizeof(stamp));
+        } else {
+            stamp[0] = '\0';
+        }
+        j.kvS("nextChangeLocal", stamp);
+    }
+    // Счётчики записей и смен уставки в снимок НЕ идут: это диагностика,
+    // она меняется раз в месяц, а снимок собирается каждые 30 с в буфер
+    // 3072 байт. Запас там и так ограничен, и эти два числа ничего не решают
+    // в интерфейсе — они в GET /api/schedule.
+    j.kvB("dirty", s.scheduleDirty);
     j.add("}");
 
     j.add("}");
@@ -2468,6 +2536,43 @@ static void handleSensors() {
     sendJson(j.c_str());
 }
 
+// [v3] Одна строка истории цикла.
+//
+// Кроме длительности (она и раньше была, и остаётся основной величиной для
+// SENSOR_BACKUP) отдаются начало и конец в Unix-времени и их местная запись.
+// Нулевое время — НЕ ноль в JSON: отсутствие времени пропускается целиком,
+// чтобы интерфейс не нарисовал «01.01.1970» там, где времени просто не было.
+//
+// Местная строка отдаётся потому, что интерфейсу не нужно самому считать
+// календарь: тот же utcOffsetMin, что и у часов, и тот же формат, что у поля
+// clock.local. Расхождение форматов в одном ответе читалось бы как разные
+// данные, а это одни и те же.
+static void addCycleEntry(Json& j, uint32_t seconds,
+                          uint32_t startEpoch, uint32_t endEpoch) {
+    char startLocal[20], endLocal[20];
+    int32_t offsetMin = settings().utcOffsetMin();
+    if (startEpoch) {
+        ds3231::formatLocal((int64_t)startEpoch, offsetMin, startLocal, sizeof(startLocal));
+    } else {
+        startLocal[0] = '\0';
+    }
+    if (endEpoch) {
+        ds3231::formatLocal((int64_t)endEpoch, offsetMin, endLocal, sizeof(endLocal));
+    } else {
+        endLocal[0] = '\0';
+    }
+    j.add("{\"seconds\":%u,\"duration\":\"%u min\"", (unsigned)seconds, (unsigned)(seconds / 60));
+    if (endEpoch) {
+        j.add(",\"endEpoch\":%lu", (unsigned long)endEpoch);
+        j.add(",\"endLocal\":\"%s\"", endLocal);
+    }
+    if (startEpoch) {
+        j.add(",\"startEpoch\":%lu", (unsigned long)startEpoch);
+        j.add(",\"startLocal\":\"%s\"", startLocal);
+    }
+    j.add("}");
+}
+
 // --- GET /api/history ---
 static void handleHistory() {
     logRequest(g_server.uri().c_str());
@@ -2483,14 +2588,12 @@ static void handleHistory() {
     j.add("{\"heating\":[");
     for (uint8_t i = 0; i < h.heatingCount(); i++) {
         if (i) j.ch(',');
-        j.add("{\"index\":%u,\"seconds\":%u,\"duration\":\"%u min\"}",
-              (unsigned)i, (unsigned)h.heating()[i], (unsigned)(h.heating()[i] / 60));
+        addCycleEntry(j, h.heating()[i], h.heatingStart(i), h.heatingEnd()[i]);
     }
     j.add("],\"cooling\":[");
     for (uint8_t i = 0; i < h.coolingCount(); i++) {
         if (i) j.ch(',');
-        j.add("{\"index\":%u,\"seconds\":%u,\"duration\":\"%u min\"}",
-              (unsigned)i, (unsigned)h.cooling()[i], (unsigned)(h.cooling()[i] / 60));
+        addCycleEntry(j, h.cooling()[i], h.coolingStart(i), h.coolingEnd()[i]);
     }
     j.add("],\"counts\":{\"heating\":%u,\"cooling\":%u},",
           (unsigned)h.heatingCount(), (unsigned)h.coolingCount());
@@ -2510,7 +2613,135 @@ static void handleHistory() {
     j.add("],\"currentCycleSeconds\":%u", (unsigned)thermostat().currentCycleSeconds());
     j.add(",\"interruptedCycleSeconds\":%u", (unsigned)thermostat().interruptedSeconds());
     j.add(",\"rejected\":%u", (unsigned)h.rejected());
+    // [v3] Время известно — интерфейс обязан знать, прежде чем рисовать
+    // даты в таблице. Без этого признака «нет даты» и «дата 1970 года» были
+    // бы снаружи одинаковы.
+    j.add(",\"timeKnown\":");
+    j.raw(clock().timeValid() ? "true" : "false");
+    j.add(",\"utcOffsetMin\":");
+    j.add("%d", (int)settings().utcOffsetMin());
     j.add("}");
+    // [v3] Ответ вырос примерно на 700 байт из-за дат в каждом цикле, и
+    // проверка переполнения здесь обязательна по общему правилу проекта:
+    // молча обрезанный JSON выглядит снаружи как «поля просто нет».
+    if (j.overflow()) {
+        logPrint(tlog::LVL_ERROR, "history: JSON overflow (%u of %u bytes)",
+                 (unsigned)j.size(), (unsigned)j.capacity());
+        g_server.send(503, "application/json",
+                      "{\"ok\":false,\"error\":\"buffer\"}");
+        return;
+    }
+    sendJson(j.c_str());
+}
+
+// ---------------------------------------------------------------------------
+//  GET /api/schedule  ·  PUT /api/schedule
+// ---------------------------------------------------------------------------
+//
+// Отдельный ресурс, а не поле в /api/settings: у расписания своя частота
+// (правят раз в месяц) и свой отложенный таймаут записи. Класть его в
+// настройки означало бы, что движение по полю времени переписывает запись
+// настроек — то есть износ Flash на каждый символ.
+static void handleGetSchedule() {
+    logRequest(g_server.uri().c_str());
+    ScheduleInfo si;
+    schedule().info(si);
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"ok\":true,\"enabled\":"); j.raw(si.enabled ? "true" : "false");
+    j.add(",\"count\":%u", (unsigned)si.count);
+    j.add(",\"state\":\"%s\"", scheduleStateName((ScheduleState)si.state));
+    j.add(",\"timeKnown\":"); j.raw(si.timeKnown ? "true" : "false");
+    j.add(",\"activeIndex\":%d", (int)si.activeIndex);
+    j.add(",\"activeSetpoint\":"); j.addF(si.activeSetpoint, 2);
+    j.add(",\"manualSetpoint\":"); j.addF(si.manualSetpoint, 2);
+    j.add(",\"dirty\":"); j.raw(si.dirty ? "true" : "false");
+    j.add(",\"saves\":%u", (unsigned)si.saveCount);
+    j.add(",\"changes\":%u", (unsigned)si.changes);
+    j.add(",\"nextChange\":%lu", (unsigned long)si.nextChangeEpoch);
+    {
+        char stamp[20];
+        if (si.nextChangeEpoch) {
+            ds3231::formatLocal((int64_t)si.nextChangeEpoch, settings().utcOffsetMin(),
+                                stamp, sizeof(stamp));
+        } else {
+            stamp[0] = '\0';
+        }
+        j.add(",\"nextChangeLocal\":\"%s\"", stamp);
+    }
+    j.add(",\"points\":[");
+    for (uint8_t i = 0; i < si.count; i++) {
+        if (i) j.ch(',');
+        // Минуты суток, а не "HH:MM": разбор на устройстве не должен знать
+        // про строковый формат времени (см. parseScheduleJson). Время для
+        // показа — забота интерфейса, у которого есть utcOffsetMin.
+        j.add("{\"minute\":%u,\"setpoint\":%d}",
+              (unsigned)sched::minuteOfDay(si.e[i].hour, si.e[i].minute),
+              (int)si.e[i].setpointCenti);
+    }
+    j.add("]");
+    j.add(",\"limits\":{\"maxPoints\":%d,\"setpointMin\":", (int)TH_SCHEDULE_MAX_POINTS);
+    j.addF(TH_SETPOINT_MIN, 2);
+    j.add(",\"setpointMax\":");
+    j.addF(TH_SETPOINT_MAX, 2);
+    j.add("}}");
+    if (j.overflow()) {
+        logPrint(tlog::LVL_ERROR, "schedule: JSON overflow (%u of %u bytes)",
+                 (unsigned)j.size(), (unsigned)j.capacity());
+        g_server.send(503, "application/json",
+                      "{\"ok\":false,\"error\":\"buffer\"}");
+        return;
+    }
+    sendJson(j.c_str());
+}
+
+static void handlePutSchedule() {
+    if (!requireAuth()) return;
+    logRequest(g_server.uri().c_str());
+    if (!g_server.hasArg("plain")) {
+        g_server.send(400, "application/json",
+                      "{\"ok\":false,\"error\":\"empty body\"}");
+        return;
+    }
+    const String& body = g_server.arg("plain");
+    if (body.length() > TH_HTTP_MAX_BODY) {
+        g_server.send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
+        return;
+    }
+
+    ParsedSchedule p;
+    char err[64] = {0};
+    if (!ThermostatApi::parseScheduleJson(body.c_str(), body.length(), p, err, sizeof(err))) {
+        Json j;
+        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+        j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "parse error"); j.add("}");
+        g_server.send(400, "application/json", j.c_str());
+        return;
+    }
+
+    // Валидация — в самом расписании, а не здесь: единственное место, где
+    // живёт правило «час 0..23, уставка в диапазоне, повторы запрещены».
+    if (!api().setSchedule(p, err, sizeof(err))) {
+        Json j;
+        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+        j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "rejected"); j.add("}");
+        g_server.send(400, "application/json", j.c_str());
+        return;
+    }
+
+    // Ответ отдаётся ДО записи во Flash — как и в PUT /api/settings: запись
+    // отложенная, и обещать её в ответе было бы враньём. Состояние dirty в
+    // ответе говорит ровно то, что происходит.
+    ScheduleInfo si;
+    schedule().info(si);
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"ok\":true,\"enabled\":"); j.raw(si.enabled ? "true" : "false");
+    j.add(",\"count\":%u", (unsigned)si.count);
+    j.add(",\"activeSetpoint\":"); j.addF(si.activeSetpoint, 2);
+    j.add(",\"dirty\":"); j.raw(si.dirty ? "true" : "false");
+    j.add(",\"note\":\"saved to flash after 5 s of idle\"}");
     sendJson(j.c_str());
 }
 
@@ -3175,6 +3406,10 @@ bool begin() {
     g_server.on("/api/settings", HTTP_POST, handlePutSettings);
     g_server.on("/api/sensors",  HTTP_GET,  handleSensors);
     g_server.on("/api/history",  HTTP_GET,  handleHistory);
+    // [v3] Расписание: свой ресурс со своим отложенным таймаутом записи.
+    g_server.on("/api/schedule", HTTP_GET,  handleGetSchedule);
+    g_server.on("/api/schedule", HTTP_PUT,  handlePutSchedule);
+    g_server.on("/api/schedule", HTTP_POST, handlePutSchedule);
     g_server.on("/api/graph",    HTTP_GET,  handleGraph);
     g_server.on("/api/graph/history", HTTP_GET, handleGraphHistory);
     g_server.on("/api/export",   HTTP_GET,  handleExport);
@@ -3296,8 +3531,8 @@ bool begin() {
     // методов у второстепенных маршрутов.
     logPrint(tlog::LVL_INFO,
              "API routes: ping, status, settings(GET/PUT/POST), sensors, history, "
-             "graph, graph/history, export, wifi, wifi/scan, reboot, "
-             "ap/enable, factory-reset, update, update/confirm");
+             "schedule(GET/PUT), graph, graph/history, export, wifi, wifi/scan, "
+             "reboot, ap/enable, factory-reset, update, update/confirm");
 
     g_server.onNotFound([]() {
         // Очень полезно для диагностики: сразу видно, КАКОЙ именно запрос

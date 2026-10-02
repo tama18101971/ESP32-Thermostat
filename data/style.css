@@ -534,3 +534,47 @@ input[type=number]:focus, input[type=range]:focus-visible {
   opacity: .85;
   min-height: 1.2em;
 }
+
+/* ---------------- Расписание [v3] ---------------- */
+/* Точки расписания — по одной на строку: на телефоне две колонки нечитаемы,
+   а восемь строк прокручиваются быстрее, чем разбираешься, что записано. */
+.sched-pts { margin: 10px 0; }
+.sched-pt {
+  display: flex; gap: 8px; align-items: center; margin-bottom: 6px;
+  /* Строка ограничена шириной: на широком экране иначе поле уставки
+     растягивалось на все 1000 пикселей, и одна цифра «24.00» плавала в
+     чёрной полосе — выглядело как сломанная вёрстка, хотя значения были
+     верные. На телефоне ограничение не мешает. */
+  max-width: 420px;
+}
+.sched-pt input[type=time] {
+  flex: 0 0 auto; width: 8.2em; padding: 6px 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: #12161c; color: var(--fg);
+  font-size: 15px; font-variant-numeric: tabular-nums;
+}
+.sched-pt input[type=number] {
+  /* Ширина фиксированная, а не «всё оставшееся место»: уставка — это
+     «24.00», и растягивать её незачем. */
+  flex: 0 1 8em; min-width: 5.5em; width: 8em;
+  padding: 6px 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: #12161c; color: var(--fg);
+  font-size: 15px; font-variant-numeric: tabular-nums;
+}
+.sched-pt .unit { color: var(--fg-dim); font-size: 13px; }
+.sched-x {
+  flex: 0 0 auto; width: 30px; height: 30px; border-radius: 8px;
+  border: 1px solid var(--line); background: #1b2028; color: var(--fg-dim);
+  font-size: 17px; line-height: 1; cursor: pointer;
+}
+.sched-hint { margin-top: 6px; }
+
+/* ---------------- Журнал циклов [v3] ---------------- */
+.tbl-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px;
+  font-variant-numeric: tabular-nums; }
+.tbl th, .tbl td { text-align: left; padding: 5px 8px 5px 0;
+  border-bottom: 1px solid var(--line); white-space: nowrap; }
+.tbl th { color: var(--fg-dim); font-weight: 500; }
+.tbl td.typ-heat { color: #ff8a5c; }
+.tbl td.typ-cool { color: #5cc8ff; }
+.tbl tr.empty td { color: var(--fg-dim); text-align: center; }

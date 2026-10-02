@@ -63,11 +63,22 @@ class CycleHistory {
 public:
     void begin();
 
-    /** Добавить завершённый цикл. Возвращает false, если цикл отброшен
-     *  как недостоверный (слишком короткий/длинный) или чаще минимального
-     *  интервала. Отброшенный цикл тоже не попадает в статистику. */
-    bool addHeating(uint32_t seconds, uint32_t nowMs);
-    bool addCooling(uint32_t seconds, uint32_t nowMs);
+    /**
+     * Добавить завершённый цикл. Возвращает false, если цикл отброшен
+     * как недостоверный (слишком короткий/длинный) или чаще минимального
+     * интервала. Отброшенный цикл тоже не попадает в статистику.
+     *
+     * [v3] endEpochUtc — момент ОКОНЧАНИЯ цикла в Unix-времени (UTC) либо
+     * 0, если время неизвестно. Начало не передаётся: оно равно
+     * endEpochUtc - seconds, и хранить его отдельно было бы пятнадцатью
+     * лишними байтами на запись.
+     *
+     * Время — ДОПОЛНЕНИЕ. Ни одна функция оценки длительности фазы (а на них
+     * держится SENSOR_BACKUP) не читает и не изменит этот параметр: цикл без
+     * времени останется в истории ровно так же полноценным, как цикл с ним.
+     */
+    bool addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc);
+    bool addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc);
 
     bool hasEnoughForBackup() const {
         return heatingCount_ >= TH_MIN_CYCLES_FOR_BACKUP
@@ -87,6 +98,26 @@ public:
     const uint32_t* heating() const { return heating_; }
     const uint32_t* cooling()  const { return cooling_;  }
 
+    /**
+     * [v3] Момент окончания i-го цикла, epoch UTC. 0 = время на тот момент
+     * было неизвестно (устройство работало без RTC и без сети).
+     *
+     * Отдельные массивы, а не поля в структуре цикла: массивы длительностей
+     * heating_/cooling_ читает взвешенная оценка фазы, и менять их тип
+     * означало бы тронуть код, на котором держится SENSOR_BACKUP. Время
+     * добавлено рядом и ничего в них не меняет.
+     */
+    const uint32_t* heatingEnd() const { return heatingEnd_; }
+    const uint32_t* coolingEnd()  const { return coolingEnd_;  }
+
+    /** Начало i-го цикла, epoch UTC. 0, если время неизвестно. */
+    uint32_t heatingStart(uint8_t idx) const {
+        return startEpoch(heating_, heatingEnd_, idx);
+    }
+    uint32_t coolingStart(uint8_t idx) const {
+        return startEpoch(cooling_, coolingEnd_, idx);
+    }
+
     /** Отложенная запись в NVS. Вызывается из основного цикла. */
     void tick(uint32_t nowMs);
     bool save();
@@ -99,12 +130,25 @@ public:
     uint32_t rejected() const { return rejected_; }
 
 private:
-    static void  pushCycle(uint32_t* arr, uint8_t& count, uint32_t seconds);
+    static void  pushCycle(uint32_t* arr, uint32_t* stamps, uint8_t& count,
+                           uint32_t seconds, uint32_t stamp);
     static uint32_t estimate(const uint32_t* arr, uint8_t count);
     static bool  isPlausible(uint32_t seconds);
+    /** Начало цикла = конец минус длительность. 0, если время неизвестно. */
+    static uint32_t startEpoch(const uint32_t* lenArr,
+                               const uint32_t* endArr, uint8_t idx) {
+        if (idx >= CYCLE_HISTORY_SIZE) return 0u;
+        const uint32_t end = endArr[idx];
+        if (end == 0u) return 0u;              // время на тот момент не знали
+        const uint32_t len = lenArr[idx];
+        return (end > len) ? (end - len) : 0u; // защита от «неправдоподобного»
+    }
 
     uint32_t heating_[CYCLE_HISTORY_SIZE] = {0};
     uint32_t cooling_[CYCLE_HISTORY_SIZE]  = {0};
+    // [v3] Моменты окончания в Unix-времени, параллельно массивам выше.
+    uint32_t heatingEnd_[CYCLE_HISTORY_SIZE] = {0};
+    uint32_t coolingEnd_[CYCLE_HISTORY_SIZE]  = {0};
     uint8_t  heatingCount_ = 0;
     uint8_t  coolingCount_  = 0;
 

@@ -192,7 +192,7 @@ bool Storage::scanSlot(uint32_t slot, SlotInfo& info) {
         // это ещё 1.6 КБ ОЗУ, которых не хватает стеку. Их значения
         // читаются из Flash напрямую в Storage::read().
         if (rh.length && rh.type <= REC_TYPE_MAX && cacheable(rh.type)) {
-            Cache& cache = cache_[rh.type];
+            Cache& cache = cache_[cacheIndex(rh.type)];
             if (!cache.valid || rh.sequence > cache.seq) {
                 if (!flashRead(slotAddr(slot) + off + sizeof(RecordHeader), cache.data, rh.length)) break;
                 cache.len   = rh.length;
@@ -279,7 +279,7 @@ bool Storage::appendRecord(uint16_t type, const void* data, size_t len) {
     // В кэш попадают только базовые типы: страницы графика (REC_GRAPH_P0..)
     // не кэшируются, иначе на 8 типах ушло бы лишних ~1.6 КБ ОЗУ.
     if (type <= REC_TYPE_MAX && cacheable(type)) {
-        Cache& cache = cache_[type];
+        Cache& cache = cache_[cacheIndex(type)];
         if (len <= STORAGE_MAX_PAYLOAD) {
             memcpy(cache.data, data, len);
             cache.len   = (uint16_t)len;
@@ -335,8 +335,9 @@ bool Storage::rotate(uint16_t skipType) {
         if (t == skipType) continue;
 
         if (cacheable(t)) {
-            if (!cache_[t].valid) continue;
-            if (!appendRecord(t, cache_[t].data, cache_[t].len)) {
+            const uint8_t ci = cacheIndex(t);
+            if (ci == 0xFF || !cache_[ci].valid) continue;
+            if (!appendRecord(t, cache_[ci].data, cache_[ci].len)) {
                 active_   = prevActive;
                 nextSeq_  = prevNextSeq;
                 lastError_ = ERR_NO_SPACE;
@@ -441,7 +442,7 @@ bool Storage::begin() {
 
 bool Storage::exists(uint16_t type) const {
     if (type == REC_INVALID || type > REC_TYPE_MAX) return false;
-    if (cacheable(type)) return cache_[type].valid;
+    if (cacheable(type)) return cache_[cacheIndex(type)].valid;
     // Страница графика: проверяем наличие в Flash полным чтением.
     // read() неконстантный (он работает с состоянием), поэтому страница
     // читается напрямую, без изменения семантики exists().
@@ -545,7 +546,7 @@ bool Storage::read(uint16_t type, void* out, size_t len) {
 
     if (!cacheable(type)) return readUncached(type, out, len);
 
-    const Cache& c = cache_[type];
+    const Cache& c = cache_[cacheIndex(type)];
     if (!c.valid) return false;
     if (c.len != len) return false;   // структура изменилась — данные непригодны
     memcpy(out, c.data, len);

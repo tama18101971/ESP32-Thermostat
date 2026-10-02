@@ -8,6 +8,7 @@
 #include "safety/safety.h"
 #include "storage/storage.h"
 #include "clock/clock.h"
+#include "schedule/schedule.h"
 #include "log.h"
 #include <stdlib.h>
 #include <string.h>
@@ -166,6 +167,29 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.clockSntpSets       = ci.sntpSets;
     o.graphTimeKnown      = ci.graphTimeKnown;
     o.graphBaseEpochHour  = ci.graphBaseEpochHour;
+    o.clockLastNtpSync    = ci.lastNtpSyncUtc;
+    o.clockLastRtcCheck   = ci.lastRtcCheckUtc;
+    o.clockLastRtcWrite   = ci.lastRtcWriteUtc;
+    o.clockLastCorrection = ci.lastCorrectionSeconds;
+
+    // --- расписание [v3] ---
+    //
+    // Снимок НЕ содержит самих точек: они лежат в GET /api/schedule. Здесь
+    // только то, что нужно для показа в каждый кадр, — действующая уставка,
+    // состояние и момент следующей смены. Точки в снимок означали бы 8x3
+    // байта в структуре, которая лежит на стеке сборщика JSON, ради данных,
+    // которые меняются раз в день.
+    ScheduleInfo si;
+    schedule().info(si);
+    o.activeSetpoint      = si.activeSetpoint;
+    o.scheduleEnabled     = si.enabled;
+    o.scheduleCount       = si.count;
+    o.scheduleState       = (uint8_t)si.state;
+    o.scheduleActiveIndex = si.activeIndex;
+    o.scheduleNextChange  = si.nextChangeEpoch;
+    o.scheduleDirty       = si.dirty;
+    o.scheduleSaveCount   = si.saveCount;
+    o.scheduleChanges     = si.changes;
 }
 
 // ---------------------------------------------------------------------------
@@ -176,6 +200,24 @@ void ThermostatApi::setHysteresis(float v) { settings().setHysteresis(v); }
 void ThermostatApi::setK(float v)          { settings().setK(v); }
 void ThermostatApi::setAutoMode(bool on)   { settings().setAutoMode(on); }
 void ThermostatApi::setUtcOffsetMin(int32_t minutes) { settings().setUtcOffsetMin(minutes); }
+
+void ThermostatApi::setScheduleEnabled(bool on) { schedule().setEnabled(on); }
+
+bool ThermostatApi::setSchedule(const ParsedSchedule& p, char* err, size_t errLen) {
+    // Порядок: сначала включение, потом точки. Обратный дал бы тонкую ошибку —
+    // включить расписание ПУСТЫМ (на секунду действует ручная уставка, но
+    // интерфейс уже показывает «расписание действует»), а потом отказать по
+    // точкам, оставив устройство в этом промежуточном состоянии.
+    if (!p.hasPoints) {
+        // Запрос только про включение: точки не трогаем ВООБЩЕ.
+        if (p.hasEnabled) schedule().setEnabled(p.enabled);
+        if (err && errLen) err[0] = '\0';
+        return true;
+    }
+    if (!schedule().setEntries(p.e, p.count, err, errLen)) return false;
+    if (p.hasEnabled) schedule().setEnabled(p.enabled);
+    return true;
+}
 
 void ThermostatApi::setWifi(const char* ssid, const char* pass, const char* hostname,
                            uint8_t staChannel) {
@@ -206,6 +248,13 @@ void ThermostatApi::service() {
         storage().eraseAll();
         settings().factoryReset();
         cycleHistory().factoryReset();
+        // [v3] Расписание тоже. Без этого после сброса в NVS осталась бы
+        // запись расписания, а стирание журнала её уже удалило: устройство
+        // вернулось бы к ручной уставке, но в интерфейсе осталось бы
+        // включённое расписание без точек. Расхождение состояния и его
+        // отображения — ровно тот класс дефекта, который в проекте уже
+        // находили дважды.
+        schedule().factoryReset();
         logWarn(F("Factory reset complete, restarting"));
         delay(100);
         ESP.restart();
@@ -226,6 +275,11 @@ void ThermostatApi::service() {
         // получал обратное.
         settings().flush();
         cycleHistory().save();
+        // [v3] Расписание — то же правило: правка из интерфейса отвечает
+        // «ok», а запись в Flash случается через 5 с. Без flush() кнопка
+        // «Перезагрузить» уничтожила бы расписание, ожидающее debounce, —
+        // ровно то, из-за чего раньше терялись настройки.
+        schedule().flush();
         thermostat().flushRuntimeState(millis());
         graphHistory().flushPending();
         // Отказ записи виден по тому, что флаг dirty_ остался: persist()
@@ -312,28 +366,10 @@ const char* findKey(const char* body, size_t len, const char* key) {
     return nullptr;
 }
 
-bool parseNumber(const char* v, size_t len, float* out) {
-    if (!v) return false;
-    char buf[48];
-    size_t n = 0;
-    while (n < len && n < sizeof(buf) - 1) {
-        char c = v[n];
-        if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\r' || c == '\n') break;
-        buf[n] = c;
-        n++;
-    }
-    buf[n] = '\0';
-    if (n == 0) return false;
-
-    char* endp = nullptr;
-    float f = strtof(buf, &endp);
-    if (endp == buf) return false;
-    // Отсекаем мусор вроде "25abc" — но допускаем "25.0" и "-1e1".
-    if (*endp != '\0') return false;
-    if (f != f) return false;   // NaN
-    *out = f;
-    return true;
-}
+// Разбор числа живёт в schedule/schedule_logic.h (sched::parseNumber).
+// Своей копии здесь больше нет намеренно: разбор чисел и массивов уже
+// приносил по одному тихому дефекту, и две реализации на трёх вызовах
+// разошлись бы снова.
 
 bool parseString(const char* v, size_t len, char* out, size_t outLen) {
     if (!v || outLen == 0) return false;
@@ -361,13 +397,13 @@ bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
     const char* v;
 
     v = findKey(body, len, "setpoint");
-    if (v && parseNumber(v, len - (size_t)(v - body), &out.setpoint)) out.hasSetpoint = true;
+    if (v && sched::parseNumber(v, len - (size_t)(v - body), &out.setpoint)) out.hasSetpoint = true;
 
     v = findKey(body, len, "hysteresis");
-    if (v && parseNumber(v, len - (size_t)(v - body), &out.hysteresis)) out.hasHysteresis = true;
+    if (v && sched::parseNumber(v, len - (size_t)(v - body), &out.hysteresis)) out.hasHysteresis = true;
 
     v = findKey(body, len, "k");
-    if (v && parseNumber(v, len - (size_t)(v - body), &out.k)) out.hasK = true;
+    if (v && sched::parseNumber(v, len - (size_t)(v - body), &out.k)) out.hasK = true;
 
     v = findKey(body, len, "autoMode");
     if (v) {
@@ -383,7 +419,7 @@ bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
     v = findKey(body, len, "utcOffsetMin");
     if (v) {
         float mins = 0.0f;
-        if (parseNumber(v, len - (size_t)(v - body), &mins)) {
+        if (sched::parseNumber(v, len - (size_t)(v - body), &mins)) {
             out.utcOffsetMin = (int32_t)mins;
             out.hasUtcOffset = true;
         }
@@ -394,7 +430,7 @@ bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
     v = findKey(body, len, "staChannel");
     if (v) {
         float ch = 0.0f;
-        if (parseNumber(v, len - (size_t)(v - body), &ch) && ch >= 1.0f && ch <= 13.0f) {
+        if (sched::parseNumber(v, len - (size_t)(v - body), &ch) && ch >= 1.0f && ch <= 13.0f) {
             out.staChannel = (uint8_t)ch;
         }
     }
@@ -422,6 +458,108 @@ bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
     if (err && errLen) err[0] = '\0';
     if (!out.hasSetpoint && !out.hasHysteresis && !out.hasK &&
         !out.hasAutoMode && !out.hasUtcOffset && !out.hasWifi) {
+        if (err && errLen) strncpy(err, "no known fields", errLen - 1);
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Разбор расписания [v3]
+// ---------------------------------------------------------------------------
+//
+// Формат тела — намеренно плоский, двумя параллельными массивами:
+//
+//     {"enabled": true, "minutes": [360, 480, 1020, 1380],
+//                          "setpoints": [24.0, 21.5, 25.0, 22.0]}
+//
+// Почему не [{"h":"06:00","s":24.0}, ...]: вложенные объекты потребовали бы
+// полноценного разбора массивов объектов, а этот парсер (findKey) находит
+// ключи только на глубине 1. Расписание — настройка, которую правят раз в
+// месяц, и экономить тут нечего: зато формат однозначен (индекс i в minutes
+// соответствует индексу i в setpoints) и не допускает «точки без уставки».
+bool ThermostatApi::parseScheduleJson(const char* body, size_t len,
+                                      ParsedSchedule& out, char* err, size_t errLen) {
+    if (err && errLen) err[0] = '\0';
+    if (!body || len == 0) {
+        if (err && errLen) strncpy(err, "empty body", errLen - 1);
+        return false;
+    }
+
+    const char* v = findKey(body, len, "enabled");
+    if (v) {
+        if (v[0] == 't' || v[0] == '1') { out.enabled = true;  out.hasEnabled = true; }
+        else if (v[0] == 'f' || v[0] == '0') { out.enabled = false; out.hasEnabled = true; }
+    }
+
+    // Время приходит МИНУТАМИ СУТОК, а не строкой "HH:MM" и не парой
+    // hour/minute. Причина: минуты суток — единственное представление, в
+    // котором сортировка, поиск действующей точки и переход через полночь
+    // одинаковы для всех трёх. Разбирать "06:00" здесь означало бы ещё раз
+    // разбирать время — второе место, где живёт представление времени суток.
+    float minutes[TH_SCHEDULE_MAX_POINTS];
+    float setpoints[TH_SCHEDULE_MAX_POINTS];
+    const char* vm = findKey(body, len, "minutes");
+    const char* vs = findKey(body, len, "setpoints");
+    // Признак «ключ присутствовал» — до разбора, а не по результату: пустой
+    // массив и отсутствие ключа дают одинаковый count = 0, но означают разное
+    // (осознанная очистка против «в теле этого не было»).
+    out.hasPoints = (vm != nullptr) || (vs != nullptr);
+
+    // Границы для разбора массива — ОСТАТОК ТЕЛА, а не всё тело: findKey()
+    // возвращает указатель внутрь тела, и передача полной длины выводила
+    // end за пределы буфера. Работать это могло только потому, что цикл
+    // всегда натыкался на ']' раньше мусора, то есть правильность зависела
+    // от того, что после массива стоит закрывающая скобка.
+    const char* tail = body + len;
+    bool overMinutes = false, overSetpoints = false;
+    const uint8_t nm = vm ? sched::parseFloatArray(vm, tail, minutes,
+                                                  TH_SCHEDULE_MAX_POINTS,
+                                                  &overMinutes) : 0;
+    const uint8_t ns = vs ? sched::parseFloatArray(vs, tail, setpoints,
+                                                  TH_SCHEDULE_MAX_POINTS,
+                                                  &overSetpoints) : 0;
+
+    if (nm != ns) {
+        // Разные длины — это не «часть точек отбрось», это ошибка запроса:
+        // интерфейс не может знать, какая из сторон верна, а молча взять
+        // меньшую означало бы стереть у пользователя часть расписания.
+        if (err && errLen) strncpy(err, "minutes and setpoints length mismatch", errLen - 1);
+        return false;
+    }
+    if (nm > TH_SCHEDULE_MAX_POINTS || ns > TH_SCHEDULE_MAX_POINTS ||
+        overMinutes || overSetpoints) {
+        // Проверено на стенде: девять точек в массиве на восемь раньше
+        // читались как корректные восемь, и клиент получал «ok», не зная,
+        // что одна его точка исчезла. Переполнение объявляется ошибкой.
+        if (err && errLen) strncpy(err, "too many points", errLen - 1);
+        return false;
+    }
+
+    for (uint8_t i = 0; i < nm; i++) {
+        const float mm = minutes[i];
+        // Минуты суток вне 0..1439 отбрасываются ЗДЕСЬ, а не в normalize():
+        // округлять 25-ю минуту до следующего часа молча нельзя, это
+        // изменило бы расписание без спроса. normalize() отбросит точку, и
+        // setEntries() сообщит об этом в err.
+        //
+        // [v3] Проверено на стенде: приведение к uint8_t ДО деления давало
+        // (uint8_t)360 = 104, то есть точку «06:00» устройство тихо
+        // превращало в «01:44». Расписание из четырёх точек возвращалось как
+        // одна с неверным временем, и единственным следом был подозрительный
+        // nextChange. Деление и остаток считаются в int, а уже ГОТОВЫЕ час и
+        // минута усекаются — обе величины заведомо меньше 60 и 24.
+        if (mm >= 0.0f && mm < (float)sched::kMinutesPerDay) {
+            sched::splitMinuteOfDay((int)mm, out.e[i].hour, out.e[i].minute);
+        } else {
+            out.e[i].hour   = 24u;   // заведомо недопустимо -> normalize() выбросит
+            out.e[i].minute = 0u;
+        }
+        out.e[i].setpointCenti = (int16_t)(setpoints[i] * 100.0f);
+    }
+    out.count = nm;
+
+    if (!out.hasEnabled && !out.hasPoints) {
         if (err && errLen) strncpy(err, "no known fields", errLen - 1);
         return false;
     }

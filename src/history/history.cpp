@@ -21,6 +21,8 @@ CycleHistory& cycleHistory() {
 void CycleHistory::begin() {
     memset(heating_, 0, sizeof(heating_));
     memset(cooling_,  0, sizeof(cooling_));
+    memset(heatingEnd_, 0, sizeof(heatingEnd_));
+    memset(coolingEnd_,  0, sizeof(coolingEnd_));
     heatingCount_ = 0;
     coolingCount_  = 0;
     dirty_         = false;
@@ -29,20 +31,37 @@ void CycleHistory::begin() {
 
     CycleHistoryPayload p;
     memset(&p, 0, sizeof(p));
-    p.structureVersion = 1;
+    p.structureVersion = CYCLE_HISTORY_VERSION;
 
     // [BUG-018] Версия проверяется наравне с длиной, иначе изменение
     // разметки CycleHistoryPayload прошло бы незаметно.
-    if (storage().read(REC_CYCLE_HISTORY, &p, sizeof(p)) && p.structureVersion == 1) {
+    //
+    // [v3] Версия записи поднята до 2 (добавлены моменты окончания циклов).
+    // Запись версии 1 короче, поэтому Storage::read() отбросит её по длине и
+    // история начнётся заново. Отличить этот случай от «записи не было» можно
+    // только через exists(), и различать их обязательно: молчаливый сброс
+    // истории выглядел бы как «устройство забыло данные», а на деле их
+    // формат поменялся. Уставка, гистерезис, k и сеть при этом целы — они
+    // лежат в других записях.
+    if (storage().read(REC_CYCLE_HISTORY, &p, sizeof(p)) &&
+        p.structureVersion == CYCLE_HISTORY_VERSION) {
         // [SPEC §18] историю циклов НЕ сбрасываем при перезагрузке.
         heatingCount_ = p.heatingCount;
         coolingCount_  = p.coolingCount;
         if (heatingCount_ > CYCLE_HISTORY_SIZE) heatingCount_ = CYCLE_HISTORY_SIZE;
         if (coolingCount_  > CYCLE_HISTORY_SIZE) coolingCount_  = CYCLE_HISTORY_SIZE;
-        for (uint8_t i = 0; i < heatingCount_; i++) heating_[i] = p.heating[i];
-        for (uint8_t i = 0; i < coolingCount_;  i++) cooling_[i]  = p.cooling[i];
+        for (uint8_t i = 0; i < heatingCount_; i++) {
+            heating_[i]    = p.heating[i];
+            heatingEnd_[i] = p.heatingEnd[i];
+        }
+        for (uint8_t i = 0; i < coolingCount_; i++) {
+            cooling_[i]    = p.cooling[i];
+            coolingEnd_[i] = p.coolingEnd[i];
+        }
         logPrint(tlog::LVL_INFO, "Cycle history: heating=%u cooling=%u",
                  (unsigned)heatingCount_, (unsigned)coolingCount_);
+    } else if (storage().exists(REC_CYCLE_HISTORY)) {
+        logWarn(F("Cycle history: old record format, history restarted"));
     } else {
         logWarn(F("Cycle history: not found in NVS"));
     }
@@ -54,18 +73,29 @@ bool CycleHistory::isPlausible(uint32_t seconds) {
     return seconds >= TH_MIN_CYCLE_SECONDS && seconds <= TH_MAX_CYCLE_SECONDS;
 }
 
-void CycleHistory::pushCycle(uint32_t* arr, uint8_t& count, uint32_t seconds) {
+// [v3] Добавить цикл в пару массивов: длительность и метку времени.
+//
+// Сдвиг делается один раз и для обоих массивов. Это не оптимизация, а
+// требование корректности: индекс i обязан означать один и тот же цикл в
+// обоих массивах, иначе в интерфейсе у duration и у даты разъедутся цифры.
+void CycleHistory::pushCycle(uint32_t* arr, uint32_t* stamps,
+                             uint8_t& count, uint32_t seconds, uint32_t stamp) {
     if (count < CYCLE_HISTORY_SIZE) {
-        arr[count] = seconds;
+        arr[count]    = seconds;
+        stamps[count] = stamp;
         count++;
     } else {
         // Сдвигаем: индекс 0 — самый старый.
-        for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE - 1; i++) arr[i] = arr[i + 1];
-        arr[CYCLE_HISTORY_SIZE - 1] = seconds;
+        for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE - 1; i++) {
+            arr[i]    = arr[i + 1];
+            stamps[i] = stamps[i + 1];
+        }
+        arr[CYCLE_HISTORY_SIZE - 1]    = seconds;
+        stamps[CYCLE_HISTORY_SIZE - 1] = stamp;
     }
 }
 
-bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs) {
+bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc) {
     // Защита от дребезга реле: не чаще, чем раз в TH_CYCLE_SAVE_MIN_GAP_MS.
     if (lastAcceptedMs_ != 0 && (uint32_t)(nowMs - lastAcceptedMs_) < TH_CYCLE_SAVE_MIN_GAP_MS) {
         rejected_++;
@@ -76,7 +106,10 @@ bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs) {
         logPrint(tlog::LVL_WARN, "Cycle history: reject heating cycle of %u s", (unsigned)seconds);
         return false;
     }
-    pushCycle(heating_, heatingCount_, seconds);
+    // Длительность и её метка времени двигаются ВМЕСТЕ, одной операцией.
+    // Две отдельные вставки сдвинули бы массивы неодинаково (и счётчик пришлось
+    // бы двигать дважды), то есть рано или поздно расписались бы индексы.
+    pushCycle(heating_, heatingEnd_, heatingCount_, seconds, endEpochUtc);
     dirty_ = true;
     lastAcceptedMs_ = nowMs;
     // [AUD-07] Цикл честно записан, но автоматика всё равно не сможет его
@@ -93,7 +126,7 @@ bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs) {
     return true;
 }
 
-bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs) {
+bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc) {
     if (lastAcceptedMs_ != 0 && (uint32_t)(nowMs - lastAcceptedMs_) < TH_CYCLE_SAVE_MIN_GAP_MS) {
         rejected_++;
         return false;
@@ -103,7 +136,7 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs) {
         logPrint(tlog::LVL_WARN, "Cycle history: reject cooling cycle of %u s", (unsigned)seconds);
         return false;
     }
-    pushCycle(cooling_, coolingCount_, seconds);
+    pushCycle(cooling_, coolingEnd_, coolingCount_, seconds, endEpochUtc);
     dirty_ = true;
     lastAcceptedMs_ = nowMs;
     // [AUD-07] См. addHeating(): цикл длиннее потолка автоматики сохранён,
@@ -152,10 +185,12 @@ bool CycleHistory::save() {
     memset(&p, 0, sizeof(p));
     p.heatingCount = heatingCount_;
     p.coolingCount  = coolingCount_;
-    p.structureVersion = 1;
+    p.structureVersion = CYCLE_HISTORY_VERSION;
     for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
-        p.heating[i] = heating_[i];
-        p.cooling[i] = cooling_[i];
+        p.heating[i]    = heating_[i];
+        p.cooling[i]    = cooling_[i];
+        p.heatingEnd[i] = heatingEnd_[i];
+        p.coolingEnd[i] = coolingEnd_[i];
     }
 
     if (!storage().write(REC_CYCLE_HISTORY, &p, sizeof(p))) {
@@ -171,6 +206,8 @@ bool CycleHistory::save() {
 void CycleHistory::factoryReset() {
     memset(heating_, 0, sizeof(heating_));
     memset(cooling_,  0, sizeof(cooling_));
+    memset(heatingEnd_, 0, sizeof(heatingEnd_));
+    memset(coolingEnd_,  0, sizeof(coolingEnd_));
     heatingCount_ = 0;
     coolingCount_  = 0;
     dirty_ = true;

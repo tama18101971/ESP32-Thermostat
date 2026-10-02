@@ -1,4 +1,4 @@
-﻿/* app.js — логика Web UI термостата.
+/* app.js — логика Web UI термостата.
  *
  * ВАЖНО: этот файл НИКАК не влияет на Thermostat Core.
  * Он только читает /api/* и шлёт настройки через PUT /api/settings.
@@ -21,7 +21,9 @@ const $ = (id) => document.getElementById(id);
 //         всегда показывала нули.
 // 1.0.9 — Service: кнопки разложены по две в ряд, «Обновить прошивку» стала
 //         настоящей кнопкой вместо ссылки.
-const UI_VERSION = '1.0.11';
+// 1.1.0 — [v3] Карточки «Время» и «Расписание», журнал циклов с календарными
+//         датами, ось графика по реальному времени вместо «N ч назад».
+const UI_VERSION = '1.1.0';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -44,6 +46,62 @@ function fmtUptime(sec) {
   if (d) return `${d} d ${h} h ${m} m`;
   if (h) return `${h} h ${m} m`;
   return `${m} m ${Math.floor(sec % 60)} s`;
+}
+
+// ---------------------------------------------------------------- время [v3]
+//
+// Форматирование ВРЕМЕНИ УСТРОЙСТВА, а не времени браузера.
+//
+// Разница не косметическая: устройство может стоять в другом часовом поясе, а
+// без RTC и без сети у него вообще нет времени. Если форматировать через
+// Date(), интерфейс показал бы дату КОМПЬЮТЕРА рядом с уставкой, посчитанной
+// по часам УСТРОЙСТВА, и в журнале циклов появились бы даты, которых не
+// было. Здесь используется epoch + смещение, которые пришли от прошивки.
+//
+// epoch === 0 — это «времени нет», а не «полночь 1970 года». Во всех
+// случаях наружу отдаётся «—»: правдоподобная дата там, где её нет, хуже
+// отсутствующей, и владелец поверит первую.
+function dateStr(epoch) {
+  if (!epoch) return '—';
+  const d = new Date((epoch + state.clock.offsetMin * 60) * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
+}
+
+function timeStr(epoch) {
+  if (!epoch) return '—';
+  const d = new Date((epoch + state.clock.offsetMin * 60) * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+
+function dateTimeStr(epoch) {
+  if (!epoch) return '—';
+  return `${dateStr(epoch)} ${timeStr(epoch)}`;
+}
+
+/** Минуты суток -> "ЧЧ:ММ". */
+function minStr(minute) {
+  if (minute === undefined || minute === null || isNaN(minute)) return '—';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(Math.floor(minute / 60) % 24)}:${p(minute % 60)}`;
+}
+
+/** "ЧЧ:ММ" -> минуты суток. null, если разобрать не удалось. */
+function parseMinStr(text) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(text || '').trim());
+  if (!m) return null;
+  const h = parseInt(m[1], 10), mi = parseInt(m[2], 10);
+  if (h > 23 || mi > 59) return null;
+  return h * 60 + mi;
+}
+
+/** Смещение в минутах -> "+03:00" (для показа в карточке часов). */
+function offsetStr(min) {
+  const sign = min < 0 ? '-' : '+';
+  const a = Math.abs(min);
+  const p = (n) => String(n).padStart(2, '0');
+  return `UTC${sign}${p(Math.floor(a / 60))}:${p(a % 60)}`;
 }
 
 // ---------------------------------------------------------------- уведомления
@@ -550,6 +608,28 @@ const state = {
   // /api/status обновляется раз в 30 с, и правка на другом устройстве
   // затиралась бы устаревшим значением.
   localDirty: new Set(),
+
+  // [v3] Время. Одно поле на всё: и подпись карточки, и ось графика, и
+  // расписание берут время ОТСЮДА. Держать вторую копию (например, посчитанную
+  // в браузере из Date) означало бы, что интерфейс может показать дату, которой
+  // нет на устройстве, — то есть разойтись с ним на часовом поясе.
+  //   epoch — 0, когда времени нет; тогда dateStr() честно отдаёт «—».
+  //   offsetMin — смещение устройства (utcOffsetMin), применяется к epoch.
+  clock: { epoch: 0, valid: false, offsetMin: 0, source: 'none' },
+
+  // [v3] Расписание: точки приходят из GET /api/schedule и правятся здесь.
+  // sched.dirty означает «есть несохранённые правки ЛОКАЛЬНО» — путать его с
+  // deviceDirty (устройство приняло, но ещё не записало во Flash) нельзя:
+  // это два разных состояния с двумя разными последствиями.
+  sched: {
+    points: [],      // [{minute, setpoint}]
+    enabled: false,
+    deviceState: 'off',
+    nextChange: 0,
+    dirty: false,
+    deviceDirty: false,
+    loaded: false,
+  },
 };
 
 // ================================================================ РЕНДЕР
@@ -581,6 +661,29 @@ function renderStatus(s) {
   $('cardHero').querySelector('.hero-relay').classList.toggle('on', s.relay);
   $('cycleText').textContent = 'cycle ' + (s.currentCycle || '00:00:00');
   $('curCycle').textContent = s.currentCycle || '--';
+
+  // [v3] Время и расписание. Вызывается здесь же, а не по setInterval:
+  // карточка обязана обновляться с тем же источником, что и остальной
+  // интерфейс, иначе после полуночи время в шапке разошлось бы с уставкой,
+  // которая по нему же вычислена.
+  renderClock(s.clock);
+  renderSchedule(s.schedule);
+
+  // [v3] Разница между ручной и действующей уставкой — под ползунком.
+  // Правило простое: показываем строку ТОЛЬКО когда они разошлись, то есть
+  // когда двигаешь ползунок и не видишь эффекта. Постоянная строка «действует
+  // то же, что и на ползунке» была бы шумом.
+  const spNote = $('setpointActiveNote');
+  const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
+  const active = (typeof s.activeSetpoint === 'number') ? s.activeSetpoint : null;
+  if (manual !== null && active !== null && Math.abs(active - manual) > 0.005) {
+    spNote.hidden = false;
+    spNote.textContent =
+      `Ползунок задаёт ручную уставку ${manual.toFixed(2)} °C. Сейчас действует ` +
+      `${active.toFixed(2)} °C — по расписанию.`;
+  } else {
+    spNote.hidden = true;
+  }
 
   // --- датчики ---
   const sen = s.sensors || {};
@@ -1050,6 +1153,209 @@ function paintSensor(idx, online, valid, raw, rom, fails, slot, absent) {
   else { p.textContent = `ошибка (${fails || 0})`;      p.className = 'pill lost'; }
 }
 
+// ================================================================ ЧАСЫ [v3]
+// Источник времени показывается рядом с самой датой и всегда: «NTP» без даты
+// последней синхронизации означает «когда-то», а владелец ищет ответ именно
+// здесь, когда часы ушли. Отсутствие времени — это ПРОБЛЕМА, и она обязана
+// быть видна сразу, а не прятаться в общем списке.
+const CLOCK_SOURCE_NAME = {
+  rtc: 'RTC DS3231',
+  sntp: 'NTP (сеть)',
+  none: 'нет',
+};
+
+function renderClock(c) {
+  if (!c) return;
+  // Смещение берём из того же ответа: брать его из браузера нельзя, тогда
+  // подпись «время устройства» была бы посчитана по часам компьютера.
+  state.clock.offsetMin = c.utcOffsetMin || 0;
+  state.clock.source = c.source || 'none';
+
+  // cv/ce приходят ЖИВЫМ кадром (buildWsMessage), а блок clock — из снимка.
+  // Живое значение важнее: снимок обновляется раз в 30 с, и после полуночи
+  // дата в шапке на полминуты отставала бы от уставки, которая уже сменилась.
+  const liveValid = state.last && state.last.clockLiveValid;
+  const liveEpoch = state.last && state.last.clockLiveEpoch;
+  const valid = (liveValid !== undefined) ? liveValid : c.valid;
+  const epoch = (liveEpoch !== undefined) ? liveEpoch : c.epochUtc;
+  state.clock.valid = !!valid;
+  state.clock.epoch = valid ? (epoch || 0) : 0;
+
+  $('clockNow').textContent = state.clock.epoch
+    ? dateTimeStr(state.clock.epoch)
+    : '— время неизвестно —';
+  $('clockSource').textContent = 'источник: ' + (CLOCK_SOURCE_NAME[c.source] || c.source);
+
+  $('clockSrcName').textContent = CLOCK_SOURCE_NAME[c.source] || (c.source || '—');
+
+  // Дата последней синхронизации — только если она была. Ноль означает
+  // «не было», и подставлять вместо него текущее время значило бы выдумать
+  // событие, которого не было.
+  $('clockLastNtp').textContent = c.lastNtpSyncUtc
+    ? dateTimeStr(c.lastNtpSyncUtc)
+    : (c.source === 'sntp' ? 'сейчас' : 'не было');
+
+  let rtc = 'модуль не отвечает';
+  if (c.rtcPresent) {
+    if (c.rtcBadData) rtc = 'отвечает, но дата негодна';
+    else if (c.rtcOscStopped) rtc = 'отвечает, осциллятор останавливался';
+    else rtc = 'отвечает, время достоверно';
+    if (c.rtcDriftValid) {
+      const d = c.rtcDriftSeconds;
+      rtc += `, расхождение ${d > 0 ? '+' : ''}${d} с`;
+    }
+    if (c.lastRtcCheckUtc) rtc += `, проверка ${timeStr(c.lastRtcCheckUtc)}`;
+  }
+  $('clockRtc').textContent = rtc;
+  $('clockOffset').textContent = offsetStr(c.utcOffsetMin || 0);
+
+  // Предупреждение о времени. Показывается по СОСТОЯНИЮ, а не по отсутствию
+  // поля: «устройство не прислало clock» и «времени нет» — разные вещи, и
+  // второе требует действия владельца (починить часы или сеть).
+  const warn = $('clockWarn');
+  if (!c.valid) {
+    let why = '';
+    if (c.rtcBadData) why = 'RTC отвечает, но держит негодную дату';
+    else if (!c.rtcPresent) why = 'модуль RTC DS3231 не отвечает';
+    else if (c.source === 'none') why = 'нет ни RTC, ни сети';
+    else why = 'источник времени недоступен';
+    warn.hidden = false;
+    warn.textContent =
+      `Время неизвестно (${why}). Отопление и регулирование работают, но расписание ` +
+      `не действует: вместо него применяется ручная уставка. Даты в журнале циклов ` +
+      `и на графике недоступны.`;
+  } else {
+    warn.hidden = true;
+  }
+}
+
+// ================================================================ РАСПИСАНИЕ [v3]
+//
+// Три состояния показываются ТРЕМЯ РАЗНЫМИ словами, а не «включено/выключено»:
+// «расписание включено, но времени нет» и «расписание выключено» требуют от
+// владельца противоположных действий, и свести их к одному слову значит
+// оставить его без подсказки.
+const SCHED_STATE_TEXT = {
+  off: 'Расписание выключено — действует ручная уставка.',
+  active: 'Расписание действует: уставка меняется по точкам ниже.',
+  'no-time': 'Расписание включено, но ВРЕМЕНИ НЕТ: действует ручная уставка. ' +
+             'Расписание заработает само, как только появятся часы (RTC или сеть).',
+};
+
+function renderSchedule(sc) {
+  if (!sc) return;
+  // Точки правятся локально и НЕ затираются каждым снимком: иначе правка,
+  // до которой пользователь не добрался, исчезла бы через 30 с. Полость
+  // устройства подтягивается отдельно, через loadSchedule().
+  state.sched.deviceState = sc.state;
+  state.sched.nextChange = sc.nextChange || 0;
+  state.sched.deviceDirty = !!sc.dirty;
+
+  $('schedManual').textContent = (sc.manualSetpoint ?? 0).toFixed(2) + ' °C';
+  $('schedActive').textContent = (sc.activeSetpoint ?? 0).toFixed(2) + ' °C';
+  $('schedState').textContent = SCHED_STATE_TEXT[sc.state] || SCHED_STATE_TEXT.off;
+
+  if (sc.state === 'active' && sc.nextChange) {
+    $('schedNext').textContent =
+      `Следующая смена: ${dateTimeStr(sc.nextChange)} (${minStr(nextPointMinute(sc.nextChange))})`;
+  } else if (sc.state === 'no-time') {
+    $('schedNext').textContent = 'Следующая смена неизвестна: нет времени.';
+  } else {
+    $('schedNext').textContent = 'Следующая смена: расписание выключено.';
+  }
+}
+
+// Минута суток ближайшей точки по её epoch. Точка стоит в начале минуты, так
+// что минуты достаточно — секунды в сутках не различаются.
+function nextPointMinute(epoch) {
+  if (!epoch) return 0;
+  return Math.floor(((epoch + state.clock.offsetMin * 60) % 86400) / 60);
+}
+
+// --- редактор точек ---
+function renderScheduleEditor() {
+  const box = $('schedPoints');
+  if (!box) return;
+  const pts = state.sched.points;
+  if (!pts.length) {
+    box.innerHTML = '<div class="small">Точек нет. Добавьте первую — расписание ' +
+                    'станет суточным: уставка между точками постоянна.</div>';
+    return;
+  }
+  box.innerHTML = pts.map((p, i) => `
+    <div class="sched-pt" data-i="${i}">
+      <input type="time" class="sp-min" value="${minStr(p.minute)}"
+             step="60" aria-label="Время точки ${i + 1}">
+      <input type="number" class="sp-val" value="${(p.setpoint / 100).toFixed(2)}"
+             step="0.01" min="10" max="30" aria-label="Уставка точки ${i + 1}">
+      <span class="unit">°C</span>
+      <button type="button" class="sched-x" data-del="${i}"
+              aria-label="Удалить точку ${i + 1}">×</button>
+    </div>`).join('');
+}
+
+async function loadSchedule() {
+  try {
+    const r = await getJSON('/api/schedule');
+    // Локальные несохранённые правки не затираются ответом: иначе ответ на
+    // 30-секундный опрос уничтожил бы то, что пользователь набирает.
+    if (!state.sched.dirty) {
+      state.sched.points = (r.points || []).map((p) => ({
+        minute: p.minute, setpoint: p.setpoint,
+      }));
+      state.sched.enabled = !!r.enabled;
+    }
+    state.sched.loaded = true;
+    const en = $('schedEnabled');
+    if (en && document.activeElement !== en) en.checked = !!r.enabled;
+    renderScheduleEditor();
+  } catch (e) {
+    console.warn('Расписание: не удалось получить /api/schedule —', e.message);
+  }
+}
+
+function markScheduleDirty() {
+  state.sched.dirty = true;
+  $('schedSaveState').textContent =
+    'Есть несохранённые правки. Нажмите «Сохранить расписание».';
+}
+
+// Кнопка сохранения. Один PUT на всю серию правок: устройство запишет в Flash
+// одну запись через 5 с, а не по одной на каждое нажатие.
+async function saveSchedule() {
+  const minutes = [];
+  const setpoints = [];
+  for (const p of state.sched.points) {
+    if (p.minute === null || p.minute === undefined) {
+      toast('У одной из точек не задано время', 'error');
+      return;
+    }
+    minutes.push(p.minute);
+    setpoints.push(p.setpoint);
+  }
+  try {
+    const res = await putJSON('/api/schedule', {
+      enabled: $('schedEnabled').checked,
+      minutes: minutes,
+      setpoints: setpoints,
+    });
+    state.sched.dirty = false;
+    // Перечитываем с устройства: ответ — это и есть каноническое состояние
+    // после нормализации (сортировка, отброшенные дубли), а не то, что мы
+    // отправили. Показывать отправленное означало бы показывать то, чего
+    // устройство не сохранило.
+    await loadSchedule();
+    $('schedSaveState').textContent =
+      `Применено: точек ${res.count}, действующая уставка ` +
+      `${Number(res.activeSetpoint).toFixed(2)} °C. Устройство запишет во Flash ` +
+      `через 5 с без изменений.`;
+    toast('Расписание сохранено', 'ok');
+  } catch (e) {
+    $('schedSaveState').textContent = 'Ошибка сохранения: ' + e.message;
+    toast('Ошибка сохранения расписания: ' + e.message, 'error');
+  }
+}
+
 // ================================================================ ГРАФИК
 function drawChart() {
   const cv = $('chart');
@@ -1073,9 +1379,23 @@ function drawChart() {
   //   [ось X, raw, filt, setp, relay, mode]
   // Для суточного режима это часовые агрегаты из /api/graph/history:
   //   [hourIdx, avg, min, max, relaySec, hasData]
-  // Ось X у агрегатов — индекс часа, а не uptime, поэтому живая точка
-  // справа добавляется только в режиме 24 ч.
+  //
+  // [v3] Ось X — РЕАЛЬНОЕ ВРЕМЯ, когда оно известно, и uptime, когда нет.
+  //
+  // Раньше ось всегда была в uptime, и подписи говорили «−3 ч». Это правда,
+  // но не та правда, которую ищут: «во сколько было 22 градуса» из uptime не
+  // следует вообще, а с RTC и NTP следует точно. Преобразование делается
+  // ЗДЕСЬ, на клиенте, и обоснование конкретное:
+  //   * кольцо на 24 ч живёт в ОЗУ и всегда относится к текущей сессии, то
+  //     есть к одному непрерывному отрезку uptime, — привязка к календарю
+  //     через одну точку (сейчас) точна;
+  //   * часовые агрегаты в Flash уже привязаны к календарю на устройстве
+  //     (baseEpochHour), и hourIdx переживает перезагрузку — поэтому после
+  //     перезагрузки график НЕ начинается заново с нуля.
+  // Второй источник истины здесь не появляется: epoch берётся из ответа
+  // прошивки, а не считается в браузере.
   let pts;
+  let useEpoch = false;   // ось в Unix-времени (true) или в uptime (false)
   if (state.range === '6d') {
     const n = state.hours || [];
     if (!n.length) {
@@ -1083,14 +1403,29 @@ function drawChart() {
       g.fillText('история ещё не накоплена (нужен 1 час работы)', w / 2, h / 2);
       return;
     }
-    pts = n.map((a) => [a[0] * 3600, a[1], a[1], a[1], a[4] > 0 ? 1 : 0, a[5] ? 1 : 0]);
+    const baseHour = (state.last && state.last.graphBaseEpochHour) || 0;
+    useEpoch = !!(state.clock.valid && baseHour);
+    // Календарный час МЕСТНЫЙ (baseEpochHour считается из локального времени
+    // в clock.cpp), поэтому для подписи и для оси epoch одинаков: смещение
+    // прибавляется только при печати времени, см. timeStr().
+    pts = n.map((a) => [useEpoch ? (baseHour + a[0]) * 3600 : a[0] * 3600,
+                        a[1], a[1], a[1], a[4] > 0 ? 1 : 0, a[5] ? 1 : 0]);
   } else {
-    pts = state.graph.slice();
+    const up = (state.last && state.last.system) ? state.last.system.uptimeSeconds : 0;
+    if (state.clock.valid && state.graph.length) {
+      useEpoch = true;
+      pts = state.graph.map((p) => [state.clock.epoch - (up - p[0]),
+                                    p[1], p[2], p[3], p[4], p[5]]);
+    } else {
+      pts = state.graph.slice();
+    }
     // Живая точка справа
     if (state.last) {
-      const now = state.last.system ? state.last.system.uptimeSeconds : 0;
-      pts.push([now, state.last.temperature * 100, state.last.filteredTemperature * 100,
-                state.last.setpoint * 100, state.last.relay ? 1 : 0, 1]);
+      const sp = (state.last.activeSetpoint !== undefined)
+        ? state.last.activeSetpoint : state.last.setpoint;
+      const x = useEpoch ? state.clock.epoch : up;
+      pts.push([x, state.last.temperature * 100, state.last.filteredTemperature * 100,
+                sp * 100, state.last.relay ? 1 : 0, 1]);
     }
   }
   if (pts.length < 2) {
@@ -1140,13 +1475,26 @@ function drawChart() {
     g.fillText((v / 100).toFixed(dec), padL - 5, y);
   }
   g.textAlign = 'center'; g.textBaseline = 'top';
-  // В суточном режиме ось X — это часы от начала истории, поэтому
-  // подписываем «N ч назад», а не календарное время: ESP8266 без RTC,
-  // абсолютная дата неизвестна (см. GraphHour в storage.h).
-  g.fillText(state.range === '6d' ? `${Math.round(span / 3600)} ч назад` : hoursLabel(t0),
-             padL, h - padB + 4);
-  g.fillText(state.range === '6d' ? 'сейчас' : hoursLabel(t1),
-             w - padR, h - padB + 4);
+  // [v3] Подписи оси X. При известном времени — настоящее время суток, при
+  // неизвестном — прежние «N ч назад». Второй вариант НЕ выбрасывается: без
+  // RTC и без сети абсолютного времени не существует, и подставлять время
+  // браузера означало бы показать дату, которой у устройства нет.
+  if (useEpoch) {
+    g.fillText(timeStr(t0).slice(0, 5), padL, h - padB + 4);
+    g.fillText(timeStr(t1).slice(0, 5), w - padR, h - padB + 4);
+    // Дата в середине: за окно в 24 часа смена суток проходит один раз, и
+    // без неё «23:30 → 00:30» читается как 30 минут, а не как сутки.
+    if (state.range === '24h' &&
+        dateStr(t0) !== dateStr(t1)) {
+      g.fillText(dateStr(Math.round((t0 + t1) / 2)).slice(0, 5),
+                 padL + iw / 2, h - padB + 4);
+    }
+  } else {
+    g.fillText(state.range === '6d' ? `${Math.round(span / 3600)} ч назад` : hoursLabel(t0),
+               padL, h - padB + 4);
+    g.fillText(state.range === '6d' ? 'сейчас' : hoursLabel(t1),
+               w - padR, h - padB + 4);
+  }
 
   // --- полосы реле (фоном) ---
   g.fillStyle = C('--bad');
@@ -1272,6 +1620,11 @@ async function loadHistory() {
     state.cyc.heating = h.counts ? h.counts.heating : 0;
     state.cyc.cooling = h.counts ? h.counts.cooling : 0;
     state.cyc.weights = h.weights ? `[${h.weights.join(', ')}]` : '—';
+    // [v3] Таблица с датами. Строится здесь же, из того же ответа: отдельный
+    // запрос означал бы второе место, где живёт история циклов, и возможность
+    // показать в таблице не то, что в списках выше.
+    state.clock.offsetMin = h.utcOffsetMin || state.clock.offsetMin;
+    fillCycleTable(h);
     if (state.last) renderStatus(state.last);
   } catch (e) { /* не критично */ }
 }
@@ -1280,6 +1633,65 @@ function fillList(id, arr) {
   const ol = $(id);
   if (!arr.length) { ol.innerHTML = '<li class="empty">нет данных</li>'; return; }
   ol.innerHTML = arr.map((c) => `<li>${c.duration} <span class="small">(${c.seconds} s)</span></li>`).join('');
+}
+
+// [v3] Журнал циклов одной таблицей: дата, начало, тип, длительность.
+//
+// Порядок — от свежих к старым, чередуя нагрев и остывание. Раздельно по
+// типам (как в списках выше) время не читается: журнал отвечает на вопрос
+// «что происходило вечером», а не «сколько обычно длится нагрев».
+//
+// Цикл БЕЗ времени (устройство работало без RTC и без сети) показывается с
+// прочерками, а не с нулевой датой: нулевая дата — это 01.01.1970, то есть
+// правдоподобное и неверное значение одновременно.
+function fillCycleTable(h) {
+  const body = $('cycTableBody');
+  if (!body) return;
+  const rows = [];
+  const push = (c, type) => {
+    if (!c) return;
+    const hasTime = !!c.endEpoch;
+    rows.push({
+      epoch: c.endEpoch || 0,
+      date: hasTime ? dateStr(c.startEpoch || c.endEpoch) : '—',
+      start: hasTime ? timeStr(c.startEpoch || c.endEpoch).slice(0, 8) : '—',
+      type,
+      // Длительность берётся из `seconds`, а не из строки `duration`
+      // устройства: там целые минуты, и цикл 170 секунд показывался как
+      // «2 min» — то есть на минуту короче того, что длился на самом деле.
+      // С секундами расхождения быть не может: это тот же источник, из
+      // которого SENSOR_BACKUP берёт длительность фазы.
+      dur: c.seconds !== undefined ? fmtDur(c.seconds) : (c.duration || '—'),
+      cls: type === 'HEATING' ? 'typ-heat' : 'typ-cool',
+    });
+  };
+  (h.cooling || []).forEach((c) => push(c, 'COOLING'));
+  (h.heating || []).forEach((c) => push(c, 'HEATING'));
+  rows.sort((a, b) => b.epoch - a.epoch);
+
+  if (!rows.length) {
+    body.innerHTML = '<tr class="empty"><td colspan="4">нет данных</td></tr>';
+    $('cycTableNote').hidden = true;
+    return;
+  }
+  body.innerHTML = rows.map((r) => `<tr>
+      <td>${r.date}</td><td>${r.start}</td>
+      <td class="${r.cls}">${r.type}</td><td>${r.dur}</td>
+    </tr>`).join('');
+
+  // Почему часть строк без даты — показываем, а не прячем: иначе выглядело бы
+  // так, будто циклов было меньше, чем на самом деле.
+  const noTime = rows.filter((r) => !r.epoch).length;
+  const note = $('cycTableNote');
+  if (noTime > 0) {
+    note.hidden = false;
+    note.textContent =
+      `${noTime} из ${rows.length} циклов без даты: устройство работало без ` +
+      `часов (ни RTC, ни сети). Длительность сохранена полностью — на неё ` +
+      `опирается резервный режим.`;
+  } else {
+    note.hidden = true;
+  }
 }
 
 // ================================================================ НАСТРОЙКИ
@@ -1405,6 +1817,46 @@ function bindSettings() {
   // --- период графика ---
   $('range24').addEventListener('click', () => setRange('24h'));
   $('range6d').addEventListener('click', () => setRange('6d'));
+
+  // [v3] Расписание. Правка полей идёт в state.sched.points и НИКУДА не
+  // отправляется, пока пользователь не нажмёт «Сохранить»: PUT отправляет всю
+  // серию одним запросом, и устройство делает одну запись в Flash. Автосохранение
+  // по каждому нажатию клавиши означало бы запись на каждый символ.
+  $('schedPoints').addEventListener('input', (ev) => {
+    const row = ev.target.closest('.sched-pt');
+    if (!row) return;
+    const i = parseInt(row.dataset.i, 10);
+    if (isNaN(i) || !state.sched.points[i]) return;
+    if (ev.target.classList.contains('sp-min')) {
+      // Неверное время (пусто или «ab:cd») даёт null, и точка помечается
+      // min: null: сохранение её не пропустит, а поле покажет «--:--».
+      // Молча игнорировать нельзя — точка выпала бы из расписания незаметно.
+      state.sched.points[i].minute = parseMinStr(ev.target.value);
+    } else if (ev.target.classList.contains('sp-val')) {
+      state.sched.points[i].setpoint = Math.round(parseFloat(ev.target.value) * 100);
+    }
+    markScheduleDirty();
+  });
+  $('schedPoints').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-del]');
+    if (!btn) return;
+    const i = parseInt(btn.dataset.del, 10);
+    if (isNaN(i)) return;
+    state.sched.points.splice(i, 1);
+    markScheduleDirty();
+    renderScheduleEditor();
+  });
+  $('btnSchedAdd').addEventListener('click', () => {
+    if (state.sched.points.length >= 8) {
+      toast('Больше восьми точек устройство не хранит', 'warn');
+      return;
+    }
+    state.sched.points.push({ minute: 8 * 60, setpoint: 2100 });
+    markScheduleDirty();
+    renderScheduleEditor();
+  });
+  $('btnSchedSave').addEventListener('click', saveSchedule);
+  $('schedEnabled').addEventListener('change', markScheduleDirty);
 
   // [A-H2] Снятие OTA-блокировки из баннера. Отдельная кнопка нужна
   // потому, что баннер виден и после перезагрузки страницы — то есть
@@ -1665,6 +2117,38 @@ function applyLive(d) {
   // потому что это длится 15 минут — из 30-секундного снимка заметить
   // момент начала и конца нельзя.
   merged.stuckVerifying = d.sv !== undefined ? !!d.sv : !!merged.stuckVerifying;
+
+  // [v3] Время и расписание — живым кадром.
+  //
+  // Время (cv/ce) обязано быть живым: после полуночи или после смены уставки
+  // по расписанию снимок раз в 30 с показывал бы вчерашнюю дату рядом с
+  // сегодняшним решением регулятора. Источник времени (строка «NTP»/«RTC») в
+  // кадре не помещается по разумной цене и меняется раз в полгода, поэтому он
+  // остаётся в снимке — это осознанный разный ритм, а не забывчивость.
+  if (d.cv !== undefined) merged.clockLiveValid = !!d.cv;
+  if (d.ce !== undefined) merged.clockLiveEpoch = d.ce;
+
+  // Расписание: as — действующая уставка (sp остаётся ручной), sc — состояние,
+  // nc — ближайшая смена. Расписание меняет уставку по часам, и из снимка
+  // раз в 30 с карточка показывала бы «следующая смена 08:00» ещё полминуты
+  // после того, как уставка уже сменилась.
+  if (d.as !== undefined) {
+    merged.activeSetpoint = d.as;
+    merged.schedule = {
+      ...((last && last.schedule) || {}),
+      activeSetpoint: d.as,
+      state: d.sc === 0 ? 'off' : (d.sc === 2 ? 'no-time' : 'active'),
+    };
+  }
+  if (d.nc !== undefined) {
+    merged.schedule = {
+      ...((last && last.schedule) || {}),
+      nextChange: d.nc,
+    };
+  }
+  if (merged.schedule && merged.schedule.activeSetpoint === undefined) {
+    merged.schedule.activeSetpoint = merged.activeSetpoint;
+  }
 
   renderStatus(merged);
 }
@@ -1948,6 +2432,10 @@ function togglePassVisibility() {
 function init() {
   bindSettings();
   loadSettings();
+  // [v3] Расписание грузится один раз при старте и дальше обновляется тем же
+  // 30-секундным тактом. Отдельного таймера нет намеренно: два таймера на
+  // один и тот же ресурс — это два места, где может разойтись состояние.
+  loadSchedule();
   refreshAll();
 
   $('btnScan').addEventListener('click', scanWifi);
@@ -2013,6 +2501,7 @@ function init() {
   setInterval(() => {
     loadHistory();
     loadGraph();
+    loadSchedule();
     refreshStatus();
     // [A-M5/3.2] Страховка переподключения раз в такт. Сокет, застрявший в
     // CONNECTING, не вызывает onclose, поэтому без этого он мог бы

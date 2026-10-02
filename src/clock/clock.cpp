@@ -14,6 +14,10 @@
 #include <Wire.h>
 #include <time.h>
 #include <sys/time.h>
+// sntp_get_current_timestamp() — из SDK-заголовка tools/sdk/include/sntp.h;
+// time.h его не подтягивает. Объявление «легаси-NOS-SDK», в lwip2 его нет,
+// поэтому включается именно этот заголовок, а не lwip/apps/sntp.h.
+#include <sntp.h>
 
 #include "log.h"
 #include "settings/clamp.h"
@@ -160,6 +164,10 @@ void Clock::begin() {
     if (rtcRead(dt) == RtcRead::kOk) {
         rtcPresent_ = true;
         const int64_t epoch = ds3231::epochFromUtc(dt);
+        // [v3] Успешное чтение при загрузке — тоже чтение: иначе после
+        // перезагрузки поле «последняя сверка RTC» показывало бы «никогда»,
+        // хотя часы были только что прочитаны.
+        lastRtcCheckUtc_ = (uint32_t)epoch;
 
         uint8_t status = 0;
         if (i2cReadRegs(ds3231::REG_STATUS, &status, 1) &&
@@ -197,7 +205,8 @@ void Clock::begin() {
         // Модуля может не быть вовсе — это не поломка устройства: без него
         // время берётся по SNTP, а если нет и сети, устройство живёт без
         // часов и говорит об этом.
-        logWarn(F("Clock: DS3231 not found on I2C (SDA=D2 SCL=D1)"));
+        logPrint(tlog::LVL_WARN, "Clock: DS3231 not found on I2C (SDA=%d SCL=%d)",
+                 TH_RTC_SDA_PIN, TH_RTC_SCL_PIN);
     }
 }
 
@@ -222,7 +231,7 @@ void Clock::tick(uint32_t nowMs) {
             // Время появилось впервые. Источник — SNTP: RTC выставляет время
             // сам в begin() и тогда lastSysValid_ уже истинно, то есть сюда
             // попадает только путь от сетевого источника.
-            onSystemTime((uint32_t)sys, nowMs);
+            onSystemTime((uint32_t)sys, nowMs, 0);
         } else {
             const int64_t expected = (int64_t)lastSysEpoch_ + (int64_t)((nowMs - lastCheckMs_) / 1000UL);
             const int64_t jump = sys - expected;
@@ -231,7 +240,7 @@ void Clock::tick(uint32_t nowMs) {
                 logPrint(tlog::LVL_INFO,
                          "Clock: time corrected by %+lld s (was %lu, now %lu)",
                          (long long)jump, (unsigned long)expected, (unsigned long)sys);
-                onSystemTime((uint32_t)sys, nowMs);
+                onSystemTime((uint32_t)sys, nowMs, (int32_t)jump);
             } else {
                 lastSysEpoch_ = (uint32_t)sys;
                 valid_        = true;
@@ -256,10 +265,79 @@ void Clock::tick(uint32_t nowMs) {
 
     // --- 4) SNTP ---
     sntpService(nowMs);
+
+    // --- 5) Ответ SNTP, который не вызвал скачка системного времени ---
+    //
+    // [v3] Найдено на стенде. Существующий признак синхронизации — расхождение
+    // системного времени с ходом millis() — молчит, когда ответ сервера
+    // СОВПАДАЕТ с тем, что уже стояло. Для устройства с исправным RTC это
+    // обычный случай, а не редкий: время уже верное, скачок не нужен, и
+    // устройство считалось бы «никогда не синхронизированным» — то есть в
+    // интерфейсе висело бы «NTP: не было» при работающем NTP и вечно
+    // повторялся бы запрос.
+    //
+    // Признак ответа — sntp_get_current_timestamp(): значение, измеренное
+    // сервером. Проверено на стенде, что оно UTC-эпоха без смещения (в
+    // заголовке SDK написано «GMT+8» — это неверно) и что оно меняется при
+    // каждом ответе.
+    if (sntpPending_ && valid_) {
+        const uint32_t stamp = sntp_get_current_timestamp();
+        if (!epochLooksValid((int64_t)stamp)) {
+            // Сервер ответил неправдоподобной датой — такой ответ хуже
+            // отсутствия ответа, и принимать его нельзя. Остаёмся в ожидании.
+            // Молча проглотили бы и выставили бы 1970 год.
+            if (stamp != sntpStampAtRequest_) {
+                sntpStampAtRequest_ = stamp;
+                logWarn(F("Clock: SNTP answered with an implausible date, ignored"));
+            }
+        } else if (stamp != sntpStampAtRequest_) {
+            sntpStampAtRequest_ = stamp;
+            const int32_t diff = (int32_t)((int64_t)stamp - (int64_t)epochUtc_);
+            if (diff > TH_CLOCK_JUMP_TOLERANCE_SEC ||
+                diff < -TH_CLOCK_JUMP_TOLERANCE_SEC) {
+                // Сервер ответил другим временем и ядро его НЕ применило.
+                // Полагаться на «ядро применит» здесь нельзя: тогда клиент
+                // молчал бы и время осталось бы неверным до следующей
+                // попытки. Выставляем сами.
+                onSystemTime(stamp, nowMs, diff);
+                logPrint(tlog::LVL_INFO, "Clock: time set from SNTP answer, %+ld s",
+                         (long)diff);
+            } else {
+                // Сервер подтвердил наше время. Это полноценная
+                // синхронизация: поправки нет, и это тоже надо зафиксировать,
+                // иначе источник навсегда остался бы «RTC».
+                onSntpConfirmed(stamp, nowMs);
+            }
+        }
+    }
+}
+
+// Ответ SNTP, подтвердивший уже верное системное время.
+//
+// Отдельная функция, а не onSystemTime(), потому что ЭТО НЕ ЕСТЬ
+// «время появилось или было исправлено»: время уже было верным, скачка не
+// было. Но источник после такого ответа — SNTP, а не RTC, иначе устройство,
+// и работающее в сети продолжает называть RTC основным источником, а это
+// неправда: подтверждает время именно сервер.
+void Clock::onSntpConfirmed(uint32_t epochUtc, uint32_t nowMs) {
+    lastCheckMs_    = nowMs;
+    source_         = ClockSource::kSntp;
+    sntpSets_++;
+    lastNtpSyncUtc_ = epochUtc;
+    lastCorrectionSec_ = 0;
+    sntpPending_    = false;
+    // Системное время НЕ трогаем: оно уже равно ответу в пределах
+    // TH_CLOCK_JUMP_TOLERANCE_SEC, и «подгонка» здесь была бы движением
+    // на 1-2 секунды без причины — а именно такие скачки портят график по
+    // времени и расписание.
+
+    char stamp[20];
+    ds3231::formatLocal((int64_t)epochUtc, settings().utcOffsetMin(), stamp, sizeof(stamp));
+    logPrint(tlog::LVL_INFO, "Clock: NTP confirmed the time, %s", stamp);
 }
 
 // Момент, когда системное время появилось или было поправлено.
-void Clock::onSystemTime(uint32_t epochUtc, uint32_t nowMs) {
+void Clock::onSystemTime(uint32_t epochUtc, uint32_t nowMs, int32_t jumpSeconds) {
     valid_        = true;
     epochUtc_     = epochUtc;
     lastSysEpoch_ = epochUtc;
@@ -267,6 +345,16 @@ void Clock::onSystemTime(uint32_t epochUtc, uint32_t nowMs) {
     lastCheckMs_  = nowMs;
     source_       = ClockSource::kSntp;
     sntpSets_++;
+    // [v3] Последняя успешная синхронизация и величина поправки. Обе нужны
+    // интерфейсу: без даты источник «SNTP» означал бы «когда-то», а без
+    // величины поправки журнал «часы уехали на 2 часа» остался бы без
+    // подтверждения.
+    lastNtpSyncUtc_    = epochUtc;
+    lastCorrectionSec_ = jumpSeconds;
+    // [v3] Ответ получен: срок до следующей попытки снова становится штатным
+    // шестичасовым. Пока флаг стоит, sntpService() повторяет запрос через
+    // TH_SNTP_CONFIRM_RETRY_MS — то есть промах стоит пяти минут, а не суток.
+    sntpPending_        = false;
 
     char stamp[20];
     ds3231::formatLocal((int64_t)epochUtc, settings().utcOffsetMin(), stamp, sizeof(stamp));
@@ -322,6 +410,10 @@ void Clock::rtcService(uint32_t nowMs) {
         logPrint(tlog::LVL_INFO, "Clock: DS3231 answering again after %u errors",
                  (unsigned)rtcErrors_);
     }
+    // [v3] Последнее УСПЕШНОЕ чтение. Именно успешное, а не последнее
+    // попытка: интерфейс показывает это рядом с «RTC status», и смешивать
+    // «модуль ответил» с «модуль не ответил» здесь нельзя.
+    lastRtcCheckUtc_ = (uint32_t)ds3231::epochFromUtc(dt);
 
     const int64_t rtcEpoch = ds3231::epochFromUtc(dt);
     if (!epochLooksValid(rtcEpoch)) {
@@ -331,6 +423,28 @@ void Clock::rtcService(uint32_t nowMs) {
         if (!rtcBadData_) {
             rtcBadData_ = true;
             logWarn(F("Clock: DS3231 date is plausible but stale, waiting for SNTP"));
+        }
+        // Перезапись нужна именно здесь, а не только при сверке дрейфа.
+        // Протухшая дата — это не расхождение с системным временем, а
+        // полное отсутствие времени, и до записи она останется прежней:
+        // RTC без батарейки держит её с прошлого включения, поэтому при
+        // следующем обесточивании устройство снова окажется без часов, а
+        // ожидание этого не предотвращает. Ранний выход делал часы
+        // одноразовыми: SNTP выставил системное время, а модуль остался
+        // пустым, и OSF так и не снимался.
+        if (valid_) {
+            ds3231::DateTime now;
+            ds3231::dateTimeFromEpoch((int64_t)epochUtc_, now);
+            if (rtcWrite(now)) {
+                rtcWrites_++;
+                lastRtcWriteUtc_ = epochUtc_;
+                rtcDriftValid_ = false;
+                logPrint(tlog::LVL_INFO, "Clock: RTC was stale, time written from %s",
+                         clockSourceName(source_));
+            } else {
+                rtcErrors_++;
+                logWarn(F("Clock: RTC write failed"));
+            }
         }
         return;
     }
@@ -350,6 +464,7 @@ void Clock::rtcService(uint32_t nowMs) {
         ds3231::dateTimeFromEpoch(sys, now);
         if (rtcWrite(now)) {
             rtcWrites_++;
+            lastRtcWriteUtc_ = (uint32_t)sys;
             logPrint(tlog::LVL_INFO,
                      "Clock: RTC corrected, drift %+ld s (was %s)",
                      (long)drift, clockSourceName(source_));
@@ -367,10 +482,44 @@ void Clock::sntpService(uint32_t nowMs) {
     if (!networkUp_) return;
     if (nextSntpMs_ != 0 && (int32_t)(nowMs - nextSntpMs_) < 0) return;
 
-    // Срок до следующей попытки: пока времени нет — часто (это единственный
-    // способ его получить), после получения — раз в TH_SNTP_SYNC_PERIOD_MS.
-    nextSntpMs_ = nowMs + (valid_ ? TH_SNTP_SYNC_PERIOD_MS : TH_SNTP_RETRY_MS);
+    // Срок до следующей попытки выбирается по ТРЁМ состояниям, а не по двум.
+    //
+    //   времени нет            -> часто: это единственный способ его получить;
+    //   время есть, попытка
+    //   не подтвердилась       -> TH_SNTP_CONFIRM_RETRY_MS;
+    //   время есть и есть
+    //   успешная синхронизация -> раз в TH_SNTP_SYNC_PERIOD_MS.
+    //
+    // [v3] Найдено на стенде: варианта «время есть» раньше не было, поэтому
+    // промах SNTP при живом RTC означал следующую попытку через 6 часов —
+    // устройство оставалось на точности RTC до конца суток. Признак
+    // «попытка не подтвердилась» — это sntpRequests_ без единого
+    // sntpSets_: configTime() не сообщает о провале, молчит и не отвечает.
+    uint32_t delayMs;
+    if (!valid_) {
+        delayMs = TH_SNTP_RETRY_MS;
+    } else if (sntpPending_) {
+        // Ответа от предыдущей попытки так и не было: configTime() о провале
+        // не сообщает — он молчит. Поэтому «ждём» означает ровно «syntPending_,
+        // а сбрасывается флаг только в onSystemTime(), то есть по факту
+        // пришедшего времени.
+        //
+        // Сравнение счётчиков (attempts > sets) здесь НЕ годилось: при
+        // ПЕРВОЙ попытке оба нулевые, и флаг выдавал 6 часов — то есть ровно
+        // тот дефект, ради устранения которого код и написан. Признак
+        // «ждём» инициализируется ИСТИННЫМ: до первого подтверждения
+        // неизвестно, синхронизировались мы или нет.
+        delayMs = TH_SNTP_CONFIRM_RETRY_MS;
+    } else {
+        delayMs = TH_SNTP_SYNC_PERIOD_MS;
+    }
+    nextSntpMs_ = nowMs + delayMs;
     sntpAttempts_++;
+    sntpPending_ = true;   // результата ещё нет; снимется по ответу сервера
+    // Отметка для сравнения: ответом считается значение, ОТЛИЧАЮЩЕЕСЯ от
+    // этого. Само lwip подставляет полученное время и в системные часы, так
+    // что сравнение с системным временем дало бы «равно» всегда.
+    sntpStampAtRequest_ = sntp_get_current_timestamp();
 
     // configTime() в ядре 3.1.2 останавливает прежний клиент SNTP, задаёт
     // серверы и запускает новый. Ожидания внутри нет: обмен идёт в фоне,
@@ -383,8 +532,9 @@ void Clock::sntpService(uint32_t nowMs) {
     // настройка разошлись бы на глаз: в /api/status было бы одно, в
     // localtime() другое.
     configTime(0, 0, TH_NTP_SERVER_1, TH_NTP_SERVER_2, TH_NTP_SERVER_3);
-    logPrint(tlog::LVL_INFO, "Clock: SNTP requested (%u), waiting",
-             (unsigned)sntpAttempts_);
+    logPrint(tlog::LVL_INFO, "Clock: SNTP requested (%u), next in %lu s, stamp now %lu",
+             (unsigned)sntpAttempts_, (unsigned long)(delayMs / 1000UL),
+             (unsigned long)sntpStampAtRequest_);
 }
 
 void Clock::anchorGraph(int64_t epochUtc, uint32_t nowMs) {
@@ -401,6 +551,10 @@ void Clock::onNetworkUp() {
     // остаток шестичасового срока: после перезагрузки это единственный
     // способ узнать время, если RTC недоступен или его время стояло.
     nextSntpMs_ = 0;
+    // Ответ предыдущей попытки, если он не пришёл до обрыва, больше не
+    // имеет значения: sntpService() перезадаст отметку под новый запрос.
+    sntpPending_        = false;
+    sntpStampAtRequest_ = 0;
 }
 
 void Clock::onNetworkDown() {
@@ -425,6 +579,10 @@ void Clock::info(ClockInfo& out) const {
     out.rtcWrites      = rtcWrites_;
     out.sntpAttempts   = sntpAttempts_;
     out.sntpSets       = sntpSets_;
+    out.lastNtpSyncUtc     = lastNtpSyncUtc_;
+    out.lastRtcCheckUtc    = lastRtcCheckUtc_;
+    out.lastRtcWriteUtc    = lastRtcWriteUtc_;
+    out.lastCorrectionSeconds = lastCorrectionSec_;
     out.graphTimeKnown = graphHistory().timeKnown();
     out.graphBaseEpochHour = graphHistory().baseEpochHour();
 }

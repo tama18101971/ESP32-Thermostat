@@ -24,6 +24,8 @@
 #include "safety/safety.h"
 #include "../filters/filters.h"
 #include "thermostat/mode_rule.h"
+#include "clock/clock.h"
+#include "schedule/schedule.h"
 #include "log.h"
 
 namespace th {
@@ -55,7 +57,12 @@ bool Thermostat::begin(uint32_t nowMs) {
     digitalWrite(TH_RELAY_PIN, LOW);
 
     // ШАГ 2: параметры регулятора из NVS.
-    regulator_.setpoint   = settings().setpoint();
+    //
+    // [v3] Уставка берётся у расписания, а не напрямую из Settings. Ядро при
+    // этом НЕ знает, откуда уставка: schedule() либо отдаёт её из расписания,
+    // либо (расписание выключено, пусто, либо время неизвестно) отдаёт ручную
+    // Settings::setpoint(). Ни одна строка регулирования ниже не меняется.
+    regulator_.setpoint   = schedule().activeSetpoint(settings().setpoint());
     regulator_.hysteresis = settings().hysteresis();
     regulator_.k          = settings().k();
     regulator_.input      = 0.0f;
@@ -322,8 +329,13 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         // показании ровно 85.00 °C.
         const float filtForGraph = sensors().skipFilters() ? TH_DS18B20_DISCONNECTED_C
                                                           : filteredAvg_;
+        // [v3] На графике рисуется ДЕЙСТВУЮЩАЯ уставка, а не ручная: иначе
+        // линия уставки расходилась бы с тем, по чему на самом деле
+        // работал регулятор, и переход по расписанию на графике выглядел бы
+        // как скачок температуры.
         graphHistory().sample(nowMs / 1000UL,
-                              meassured_, filtForGraph, settings().setpoint(),
+                              meassured_, filtForGraph,
+                              schedule().activeSetpoint(settings().setpoint()),
                               relay_, mode_);
     }
 
@@ -463,7 +475,13 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
     }
 
     const Settings s = settings().get();
-    regulator_.setpoint   = s.setpoint;
+    // [v3] Единственное место, где ядро получает уставку. Раньше здесь стояло
+    // s.setpoint напрямую; теперь это activeSetpoint(), который возвращает
+    // расписание, когда оно действует, и то же s.setpoint, когда нет.
+    // Расписание меняет ТОЛЬКО уставку: решение о реле по-прежнему принимает
+    // штатный алгоритм ниже, со своим гистерезисом, фильтрами и минимальным
+    // интервалом переключения.
+    regulator_.setpoint   = schedule().activeSetpoint(s.setpoint);
     regulator_.hysteresis = s.hysteresis;
     regulator_.k          = s.k;
 
@@ -524,12 +542,22 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     // Цикл, прерванный блокировкой, тоже не идёт в статистику: это не
     // завершённый нагрев, а его аварийное прерывание.
     if (cycleTrackingArmed_ && mode_ == THERMOSTAT_MODE_NORMAL && !safety::locked()) {
+        // [v3] Момент окончания цикла для истории. Берётся ОДИН раз на цикл:
+        // системное время могло бы уехать между двумя чтениями, а расхождение
+        // означало бы, что длительность и метка времени описывают разные
+        // моменты.
+        //
+        // Если времени нет (ни RTC, ни сети), передаётся 0: цикл в историю
+        // попадает с полной длительностью, но без даты. Лучше отсутствие даты,
+        // чем выдуманная: SENSOR_BACKUP от длительности не зависит, и
+        // выдуманная дата была бы единственным, что сломало бы ему работу.
+        const uint32_t endEpoch = clock().timeValid() ? clock().epochUtc() : 0u;
         if (wasOn) {
             lastHeating_ = seconds_;
-            cycleHistory().addHeating(seconds_, nowMs);
+            cycleHistory().addHeating(seconds_, nowMs, endEpoch);
         } else {
             lastCooling_ = seconds_;
-            cycleHistory().addCooling(seconds_, nowMs);
+            cycleHistory().addCooling(seconds_, nowMs, endEpoch);
         }
     }
 

@@ -55,6 +55,17 @@ struct ClockInfo {
     uint32_t    rtcWrites   = 0;
     uint32_t    sntpAttempts = 0;
     uint32_t    sntpSets    = 0;       // сколько раз SNTP реально выставил время
+    // [v3] Когда состоялись последние события с часами. Интерфейс обязан
+    // показывать их рядом с источником: «NTP» без даты последней синхронизации
+    // означает «когда-то», а владелец именно в этой строке ищет ответ, если
+    // часы ушли. 0 = события не было.
+    uint32_t    lastNtpSyncUtc = 0;    // последний УСПЕШНЫй set от SNTP
+    uint32_t    lastRtcCheckUtc = 0;   // последнее успешное чтение RTC
+    uint32_t    lastRtcWriteUtc = 0;   // последняя запись времени в RTC
+    // [v3] Величина последней правки системного времени, секунды. Именно та
+    // поправка, которую видно в журнале как «time corrected by N s». Знак
+    // совпадает со знаком исправления: положительное — часы перевели вперёд.
+    int32_t     lastCorrectionSeconds = 0;
     // График: привязка hourIdx к календарю. Без известного времени она
     // невозможна, и интерфейс обязан это знать, а не подставлять «N ч назад».
     bool        graphTimeKnown = false;
@@ -90,7 +101,12 @@ private:
 
     void rtcService(uint32_t nowMs);
     void sntpService(uint32_t nowMs);
-    void onSystemTime(uint32_t epochUtc, uint32_t nowMs);
+    /** Ответ SNTP подтвердил уже верное время: скачка нет, поправки нет,
+     *  но источником становится SNTP, а не RTC. */
+    void onSntpConfirmed(uint32_t epochUtc, uint32_t nowMs);
+    /** jumpSeconds — величина поправки для журнала и снимка; 0 = время
+     *  появилось впервые, а не было исправлено. */
+    void onSystemTime(uint32_t epochUtc, uint32_t nowMs, int32_t jumpSeconds);
     void anchorGraph(int64_t epochUtc, uint32_t nowMs);
 
     bool     valid_        = false;
@@ -108,6 +124,25 @@ private:
 
     uint32_t sntpAttempts_ = 0;
     uint32_t sntpSets_     = 0;
+    // «Мы спросили и ответа ещё нет». Ставится ТОЛЬКО там, где вопрос
+    // действительно задан: в sntpService() при configTime() и в onNetworkUp().
+    // Изначально ЛОЖНО, и это не формальность: при `true` от рождения
+    // прошивка подтверждала синхронизацию ДО первого запроса. Причина —
+    // sntp_get_current_timestamp() без клиента SNTP возвращает ход
+    // СИСТЕМНЫХ часов, он совпадает с epochUtc_, разница нулевая, и в журнал
+    // писалось «NTP confirmed the time» при любом состоянии сети.
+    // Найдено на стенде: подтверждение приходило раньше первого запроса.
+    bool     sntpPending_  = false;
+    // Значение sntp_get_current_timestamp() на момент последнего запроса.
+    // Ответом считается значение, ОТЛИЧАЮЩЕЕСЯ от него: само lwip
+    // подставляет полученное время и в системные часы, поэтому сравнение
+    // с системным временем всегда давало бы «равно» и ответа не было видно
+    // никогда.
+    uint32_t sntpStampAtRequest_ = 0;
+    uint32_t lastNtpSyncUtc_  = 0;
+    uint32_t lastRtcCheckUtc_ = 0;
+    uint32_t lastRtcWriteUtc_ = 0;
+    int32_t  lastCorrectionSec_ = 0;
 
     bool     networkUp_    = false;
     uint32_t nextSntpMs_   = 0;

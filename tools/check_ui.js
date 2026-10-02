@@ -1,4 +1,4 @@
-﻿// Проверка целостности Web UI без браузера: ищет следы порчи кодировки
+// Проверка целостности Web UI без браузера: ищет следы порчи кодировки
 // и проверяет, что ключевые элементы нового UI присутствуют.
 // Запуск:  node tools/check_ui.js
 const fs = require('fs');
@@ -101,6 +101,7 @@ check('stream writes its own chunk terminator', /writeChunked\("", 0\)/.test(web
 const code = web.split('\n')
   .filter((line) => !/^\s*\/\//.test(line))
   .join('\n');
+const history = read('src/history/history.h');
 const chunkedSites = (code.match(/setContentLength\(CONTENT_LENGTH_UNKNOWN\)/g) || []).length;
 check('core chunked mode used at most once (OTA result page)', chunkedSites <= 1);
 check('stream response declares Connection: close', /Connection: close/.test(code));
@@ -178,6 +179,54 @@ const writeMs = /#define\s+TH_HTTP_STREAM_WRITE_MS\s+(\d+)UL/.exec(cfg);
 check('write timeout is a backstop, not 500 ms',
       writeMs && parseInt(writeMs[1], 10) >= 1000);
 
+
+// --- 11. [v3] Время, расписание и календарные даты ----------------------
+//
+// Проверяются не «наличие строк», а ПРАВИЛА, которые в этом проекте уже
+// однажды нарушались молча:
+//
+//  * ручная и действующая уставки не смешаны в одно поле — иначе двигаешь
+//    ползунок и не видишь эффекта, и это выглядит как поломка;
+//  * действующая уставка приходит ЖИВЫМ кадром, а не 30-секундным снимком:
+//    расписание меняет уставку по часам, и из снимка карточка отставала бы
+//    полминуты;
+//  * отсутствие времени отображается как отсутствие, а не как нулевая дата:
+//    правдоподобное и неверное значение одновременно — худший вид подмены.
+const api = read('src/thermostat/api.h');
+check('time card present', html.includes('id="clockNow"'));
+check('schedule card present', html.includes('id="schedCard"'));
+check('schedule points editor present', html.includes('id="schedPoints"'));
+check('manual vs active setpoint shown separately',
+      html.includes('id="schedManual"') && html.includes('id="schedActive"') &&
+      /manualSetpoint/.test(web) && /activeSetpoint/.test(web));
+check('live frame carries active setpoint', /j\.add\(",\\"as\\":"\)/.test(web));
+check('live frame carries schedule state', /j\.add\(",\\"sc\\":%u"/.test(web));
+check('live frame carries next change', /j\.add\(",\\"nc\\":%lu"/.test(web));
+check('app.js merges live active setpoint', /activeSetpoint:\s*d\.as/.test(js));
+check('app.js merges live schedule state',
+      /state: d\.sc === 0 \? 'off' : \(d\.sc === 2 \? 'no-time' : 'active'\)/.test(js));
+check('no-time schedule state is told apart from off',
+      /'no-time'/.test(js) && /'active'/.test(js) && /Расписание включено, но ВРЕМЕНИ НЕТ/.test(js));
+check('absent time is rendered as absent, not as 1970',
+      /if \(!epoch\) return '—'/.test(js) && /время неизвестно/.test(js));
+check('cycle table with calendar dates present',
+      html.includes('id="cycTableBody"') && /startEpoch/.test(web) && /endEpoch/.test(web));
+check('cycle timestamps are added BESIDE durations, not instead of them',
+      /uint32_t heating\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
+      /uint32_t heatingEnd\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
+      /static_assert\(sizeof\(CycleHistoryPayload\) == 88/.test(read('src/storage/storage.h')));
+// SENSOR_BACKUP кормится ДЛИТЕЛЬНОСТЯМИ. Время — дополнение, и проверяется
+// здесь именно это: оценка фазы по-прежнему считается по массиву секунд.
+check('SENSOR_BACKUP still estimates from durations only',
+      /return cyc::cycleEstimate\(arr, count\);/.test(read('src/history/history.cpp')) &&
+      /uint32_t estimatedHeating\(\) const;/.test(history));
+check('thermostat core still reads one setpoint value',
+      /regulator_\.setpoint   = schedule\(\)\.activeSetpoint\(s\.setpoint\);/.test(read('src/thermostat/thermostat.cpp')));
+check('schedule never touches the relay pin',
+      !/digitalWrite|setRelay/.test(read('src/schedule/schedule.cpp')));
+// Расписание обязано переживать перезагрузку: flush() перед ребутом — тот же
+// приём, что у настроек, иначе правка, ожидающая debounce, пропадала бы.
+check('schedule is flushed before reboot', /schedule\(\)\.flush\(\);/.test(read('src/thermostat/api.cpp')));
 
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nAll UI checks passed');
 process.exit(failed ? 1 : 0);

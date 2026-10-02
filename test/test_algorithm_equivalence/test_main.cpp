@@ -61,6 +61,7 @@
 // прошивки. Ошибка в ней означала бы до двух часов работы реле вслепую.
 #include "history/cycle_estimate.h"
 #include "clock/ds3231_codec.h"
+#include "schedule/schedule_logic.h"
 
 #include <string.h>
 
@@ -1945,6 +1946,297 @@ static void test_manual_mode_blocks_relay_in_any_mode(void) {
                             th::mrl::manualModeHoldsRelayOff(false));
 }
 
+// ===========================================================================
+//  Расписание уставки [v3]
+// ===========================================================================
+//
+// Проверяется ровно то, что на стенде не проверить: «в 06:00 уставка стала
+// 24.0», «в полночь расписание не схлопнулось», «после 23:59 пришло 00:00».
+// Ждать ночи ради проверки арифметики — не способ, а тест проверяет тот же
+// код, что работает в прошивке (schedule_logic.h, функции inline).
+
+namespace {
+
+// Расписание из примера в задании: 4 точки, поданы вразнобой, чтобы заодно
+// проверить сортировку на входе.
+th::ScheduleEntryRecord makeDaySchedule(th::ScheduleEntryRecord* arr) {
+    arr[0] = { 8,  0, 2150 };   // 08:00 -> 21.5
+    arr[1] = { 23, 0, 2200 };   // 23:00 -> 22.0
+    arr[2] = { 6,  0, 2400 };   // 06:00 -> 24.0
+    arr[3] = { 17, 0, 2500 };   // 17:00 -> 25.0
+    return th::ScheduleEntryRecord{0, 0, 0};
+}
+
+const int16_t kSpMin = 1000;   // 10.00 °C
+const int16_t kSpMax = 3000;   // 30.00 °C
+
+} // namespace
+
+// Точки нормализуются: только допустимые, по возрастанию времени суток.
+static void test_schedule_normalize_sorts_and_keeps_valid(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    const uint8_t n = th::sched::normalize(arr, 4, kSpMin, kSpMax);
+    TEST_ASSERT_EQUAL_UINT8(4, n);
+    TEST_ASSERT_EQUAL_UINT8(6,  arr[0].hour);
+    TEST_ASSERT_EQUAL_UINT8(8,  arr[1].hour);
+    TEST_ASSERT_EQUAL_UINT8(17, arr[2].hour);
+    TEST_ASSERT_EQUAL_UINT8(23, arr[3].hour);
+    TEST_ASSERT_EQUAL_INT16(2400, arr[0].setpointCenti);
+}
+
+// Недопустимая точка отбрасывается, а не чинится: молчаливое «приведение к
+// границе» превратило бы опечатку в другое расписание, о котором пользователь
+// не знает.
+static void test_schedule_drops_out_of_range(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    arr[0] = { 24, 0, 2100 };   // час 24 не существует
+    arr[1] = { 6,  0, 2100 };
+    arr[2] = { 7,  0, 9900 };   // уставка вне диапазона
+    arr[3] = { 8,  0, 2200 };
+    const uint8_t n = th::sched::normalize(arr, 4, kSpMin, kSpMax);
+    TEST_ASSERT_EQUAL_UINT8(2, n);
+    TEST_ASSERT_EQUAL_UINT8(6, arr[0].hour);
+    TEST_ASSERT_EQUAL_UINT8(8, arr[1].hour);
+}
+
+// Две точки на одно время — разные мнения о том, что должно быть в этот
+// момент. Оставляется первая; выбор «правильной» нечем обосновать, поэтому
+// молча брать вторую означало бы подменять намерение пользователя.
+static void test_schedule_duplicate_minute_keeps_first(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    arr[0] = { 6, 0, 2400 };
+    arr[1] = { 6, 0, 1900 };
+    const uint8_t n = th::sched::normalize(arr, 2, kSpMin, kSpMax);
+    TEST_ASSERT_EQUAL_UINT8(1, n);
+    TEST_ASSERT_EQUAL_INT16(2400, arr[0].setpointCenti);
+}
+
+// Интервалы: уставка действует ОТ своей точки до следующей.
+static void test_schedule_active_interval(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    th::sched::normalize(arr, 4, kSpMin, kSpMax);
+
+    // После normalize() массив отсортирован: 06:00, 08:00, 17:00, 23:00.
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::indexForMinute(arr, 4, 6 * 60));        // 06:00
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::indexForMinute(arr, 4, 7 * 60 + 59));   // 07:59
+    TEST_ASSERT_EQUAL_UINT8(1, th::sched::indexForMinute(arr, 4, 8 * 60));        // 08:00
+    TEST_ASSERT_EQUAL_UINT8(1, th::sched::indexForMinute(arr, 4, 16 * 60 + 59));  // 16:59
+    TEST_ASSERT_EQUAL_UINT8(2, th::sched::indexForMinute(arr, 4, 17 * 60));       // 17:00
+    TEST_ASSERT_EQUAL_UINT8(3, th::sched::indexForMinute(arr, 4, 23 * 60));       // 23:00
+}
+
+// Переход через полночь. До первой точки действует ПОСЛЕДНЯЯ точка суток:
+// расписание замкнуто в сутки, а не начинается пустым промежутком, в котором
+// уставки нет вообще.
+static void test_schedule_wraps_around_midnight(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    th::sched::normalize(arr, 4, kSpMin, kSpMax);
+
+    TEST_ASSERT_EQUAL_UINT8(3, th::sched::indexForMinute(arr, 4, 23 * 60 + 59));
+    TEST_ASSERT_EQUAL_UINT8(3, th::sched::indexForMinute(arr, 4, 0));            // полночь
+    TEST_ASSERT_EQUAL_UINT8(3, th::sched::indexForMinute(arr, 4, 5 * 60 + 59));  // 05:59
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::indexForMinute(arr, 4, 6 * 60));       // 06:00
+}
+
+// Граница перехода: в 05:59 старая уставка, в 06:00 — новая. Ровно тот сценарий,
+// ради которого расписание и делалось, и «через минуту» вместо «в 06:00»
+// здесь означало бы сдвиг на минуту в худшую сторону.
+static void test_schedule_transition_exactly_at_point(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    th::sched::normalize(arr, 4, kSpMin, kSpMax);
+
+    const uint8_t before = th::sched::indexForMinute(arr, 4, 6 * 60 - 1);
+    const uint8_t after  = th::sched::indexForMinute(arr, 4, 6 * 60);
+    TEST_ASSERT_EQUAL_INT16(2200, arr[before].setpointCenti);  // 22.0 до 06:00
+    TEST_ASSERT_EQUAL_INT16(2400, arr[after].setpointCenti);   // 24.0 с 06:00
+}
+
+// Ближайшая смена — СТРОГО позже текущей минуты. Возврат текущей точки сломал
+// бы подпись «следующая смена»: она совпала бы с тем, что уже действует.
+static void test_schedule_next_change_is_strictly_later(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    th::sched::normalize(arr, 4, kSpMin, kSpMax);
+
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::nextIndexAfter(arr, 4, 5 * 60 + 30));
+    TEST_ASSERT_EQUAL_UINT8(1, th::sched::nextIndexAfter(arr, 4, 6 * 60));      // ровно в точке
+    TEST_ASSERT_EQUAL_UINT8(1, th::sched::nextIndexAfter(arr, 4, 6 * 60 + 1));
+    // После последней точки — первая суток, то есть ЗАВТРА.
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::nextIndexAfter(arr, 4, 23 * 60));
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::nextIndexAfter(arr, 4, 23 * 60 + 59));
+}
+
+// Момент следующей смены в Unix-времени. Проверяются три вещи сразу: учёт
+// СМЕЩЕНИЯ (точка «06:00» — это местные шесть, а не гринвичские), округление
+// к началу минуты и переход через полночь (смена ЗАВТРА, то есть epoch больше
+// текущего более чем на 23 часа).
+static void test_schedule_next_change_epoch_uses_local_time(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    th::sched::normalize(arr, 4, kSpMin, kSpMax);
+
+    const int32_t  off = 180;   // UTC+3
+    // 2026-10-02T02:37:11Z = 05:37:11 местных. Ближайшая точка — 06:00.
+    const int64_t  now = 1790908631LL;
+    const uint32_t next = th::sched::nextChangeEpoch(now, off, arr, 4);
+    TEST_ASSERT_TRUE(next != 0);
+    // Проверка по СОДЕРЖИМОМУ, а не по разности с «now»: смена обязана
+    // совпасть с началом минуты 06:00 МЕСТНОГО времени. Эпоха 03:00Z — это
+    // ровно 06:00 при смещении +3, и никакой другой интервал сюда не
+    // подставляется: проверка на конкретное время ловит и ошибку смещения,
+    // и ошибку округления, и пропуск перехода через полночь.
+    th::ds3231::DateTime dt;
+    th::ds3231::dateTimeFromEpoch((int64_t)next, dt);
+    TEST_ASSERT_EQUAL_UINT16(2026, dt.year);
+    TEST_ASSERT_EQUAL_UINT8(10,  dt.month);
+    TEST_ASSERT_EQUAL_UINT8(2,   dt.day);
+    TEST_ASSERT_EQUAL_UINT8(3,   dt.hour);      // 06:00 местных = 03:00Z
+    TEST_ASSERT_EQUAL_UINT8(0,   dt.minute);
+    TEST_ASSERT_EQUAL_UINT8(0,   dt.second);
+    // Смена впереди, но не дальше суток: расписание суточное.
+    TEST_ASSERT_TRUE((int64_t)next > now);
+    TEST_ASSERT_TRUE((int64_t)next - now <= 24 * 3600LL);
+}
+
+// Смена после 23:59 должна быть ЗАВТРА, а не «уже прошла». Ошибка здесь дала
+// бы в интерфейсе момент смены в прошлом и смену уставки задним числом.
+static void test_schedule_next_change_after_midnight_is_tomorrow(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    th::sched::normalize(arr, 4, kSpMin, kSpMax);
+
+    const int64_t  now = 1790985599LL;   // 2026-10-02T23:59:59Z
+    const uint32_t next = th::sched::nextChangeEpoch(now, 0, arr, 4);
+    TEST_ASSERT_TRUE(next > (uint32_t)now);
+    // До 06:00 не больше шести часов. С запасом на минуту: «сейчас» округляется
+    // к началу минуты, и при 23:59:59 разница в секундах даёт ровно 6 ч 0 мин 1 с.
+    TEST_ASSERT_TRUE((int64_t)next - now <= 6 * 3600LL + 60);
+    th::ds3231::DateTime dt;
+    th::ds3231::dateTimeFromEpoch((int64_t)next, dt);
+    TEST_ASSERT_EQUAL_UINT8(3, dt.day);
+    TEST_ASSERT_EQUAL_UINT8(6, dt.hour);
+}
+
+// Пустое расписание — законное состояние, а не деление на ноль.
+static void test_schedule_empty_is_safe(void) {
+    th::ScheduleEntryRecord arr[TH_SCHEDULE_MAX_POINTS];
+    makeDaySchedule(arr);
+    TEST_ASSERT_EQUAL_UINT8(th::sched::kNone,
+                            th::sched::indexForMinute(arr, 0, 100));
+    TEST_ASSERT_EQUAL_UINT8(th::sched::kNone,
+                            th::sched::nextIndexAfter(arr, 0, 100));
+    TEST_ASSERT_EQUAL_UINT32(0u, th::sched::nextChangeEpoch(1790985599LL, 0, arr, 0));
+    TEST_ASSERT_EQUAL_UINT32(0u, th::sched::nextChangeEpoch(0, 0, arr, 4));
+}
+
+// [v3] Оба разбора вынесены в чистый заголовок после НАЙДЕННЫХ НА СТЕНДЕ
+// дефектов, и оба проверяются здесь — иначе они вернутся ровно тем же
+// тихим способом.
+
+// (uint8_t)360 == 104. Точка «06:00» превращалась в «01:44», устройство
+// отвечало «ok», и единственным следом был неверный nextChange.
+static void test_schedule_split_minute_of_day(void) {
+    uint8_t h = 0xFF, m = 0xFF;
+    th::sched::splitMinuteOfDay(0, h, m);
+    TEST_ASSERT_EQUAL_UINT8(0, h);
+    TEST_ASSERT_EQUAL_UINT8(0, m);
+    th::sched::splitMinuteOfDay(360, h, m);
+    TEST_ASSERT_EQUAL_UINT8(6, h);
+    TEST_ASSERT_EQUAL_UINT8(0, m);
+    th::sched::splitMinuteOfDay(1439, h, m);
+    TEST_ASSERT_EQUAL_UINT8(23, h);
+    TEST_ASSERT_EQUAL_UINT8(59, m);
+    th::sched::splitMinuteOfDay(104, h, m);
+    TEST_ASSERT_EQUAL_UINT8(1, h);
+    TEST_ASSERT_EQUAL_UINT8(44, m);
+}
+
+// Разбор плоского массива. Регрессия: брал РОВНО ОДИН элемент, потому что
+// после успешного чтения указатель оставался на запятой, и следующая
+// итерация разбирала запятую. Расписание из 4 точек сохранялось как одна.
+static void test_parse_float_array_reads_all_elements(void) {
+    const char* s = "{\"minutes\":[360,480,1020,1380],\"x\":1}";
+    float out[TH_SCHEDULE_MAX_POINTS];
+    const uint8_t n = th::sched::parseFloatArray(s, s + strlen(s), out,
+                                                 TH_SCHEDULE_MAX_POINTS);
+    TEST_ASSERT_EQUAL_UINT8(4, n);
+    TEST_ASSERT_EQUAL_FLOAT(360.0f,  out[0]);
+    TEST_ASSERT_EQUAL_FLOAT(480.0f,  out[1]);
+    TEST_ASSERT_EQUAL_FLOAT(1020.0f, out[2]);
+    TEST_ASSERT_EQUAL_FLOAT(1380.0f, out[3]);
+}
+
+// Разбор с дробными и со знаком — уставки приходят как «21.5» и «-1e1».
+static void test_parse_float_array_with_floats_and_signs(void) {
+    const char* s = "[-0.0, 24.0 ,21.5,-1e1]";
+    float out[TH_SCHEDULE_MAX_POINTS];
+    const uint8_t n = th::sched::parseFloatArray(s, s + strlen(s), out,
+                                                 TH_SCHEDULE_MAX_POINTS);
+    TEST_ASSERT_EQUAL_UINT8(4, n);
+    TEST_ASSERT_EQUAL_FLOAT(24.0f, out[1]);
+    TEST_ASSERT_EQUAL_FLOAT(21.5f, out[2]);
+    TEST_ASSERT_EQUAL_FLOAT(-10.0f, out[3]);
+}
+
+// Пустой массив и отсутствие массива — разные вещи, и оба должны давать 0.
+static void test_parse_float_array_empty_and_absent(void) {
+    const char* e1 = "{\"minutes\":[]}";
+    const char* e2 = "{\"minutes\":123}";
+    float out[TH_SCHEDULE_MAX_POINTS];
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::parseFloatArray(e1, e1 + strlen(e1), out,
+                                                          TH_SCHEDULE_MAX_POINTS));
+    TEST_ASSERT_EQUAL_UINT8(0, th::sched::parseFloatArray(e2, e2 + strlen(e2), out,
+                                                          TH_SCHEDULE_MAX_POINTS));
+}
+
+// Разбор числа: мусор отвергается, экспонента и знак допускаются.
+static void test_schedule_parse_number(void) {
+    float f = 0.0f;
+    const char* a = "25.0}";
+    TEST_ASSERT_TRUE(th::sched::parseNumber(a, strlen(a), &f));
+    TEST_ASSERT_EQUAL_FLOAT(25.0f, f);
+    const char* b = "25abc";
+    TEST_ASSERT_FALSE(th::sched::parseNumber(b, strlen(b), &f));
+    const char* c = "-1e1]";
+    TEST_ASSERT_TRUE(th::sched::parseNumber(c, strlen(c), &f));
+    TEST_ASSERT_EQUAL_FLOAT(-10.0f, f);
+    const char* d = ",";
+    TEST_ASSERT_FALSE(th::sched::parseNumber(d, strlen(d), &f));
+}
+
+// Переполнение массива. Найдено на стенде: 9 точек на хранилище в 8
+// читались как корректные восемь, клиент получал «ok», а девятая точка
+// исчезала молча.
+static void test_parse_float_array_reports_overflow(void) {
+    const char* s = "[1,2,3,4,5,6,7,8,9]";
+    float out[TH_SCHEDULE_MAX_POINTS];
+    bool over = false;
+    const uint8_t n = th::sched::parseFloatArray(s, s + strlen(s), out,
+                                                 TH_SCHEDULE_MAX_POINTS, &over);
+    TEST_ASSERT_EQUAL_UINT8(TH_SCHEDULE_MAX_POINTS, n);
+    TEST_ASSERT_TRUE(over);
+
+    // Ровно восемь — переполнения нет.
+    const char* ok = "[1,2,3,4,5,6,7,8]";
+    over = true;
+    const uint8_t m = th::sched::parseFloatArray(ok, ok + strlen(ok), out,
+                                                 TH_SCHEDULE_MAX_POINTS, &over);
+    TEST_ASSERT_EQUAL_UINT8(TH_SCHEDULE_MAX_POINTS, m);
+    TEST_ASSERT_FALSE(over);
+
+    // Признак обязан обнуляться на каждом вызове: иначе «переполнение» из
+    // ПРЕДЫДУЩЕГО разбора прилипло бы к следующему запросу.
+    const char* small = "[1]";
+    over = true;
+    (void)th::sched::parseFloatArray(small, small + strlen(small), out,
+                                     TH_SCHEDULE_MAX_POINTS, &over);
+    TEST_ASSERT_FALSE(over);
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -2037,5 +2329,23 @@ int main(int, char**) {
     RUN_TEST(test_clock_epoch_roundtrip);
     RUN_TEST(test_clock_format_local);
     RUN_TEST(test_utc_offset_clamp);
+    // [v3] Расписание уставки.
+    RUN_TEST(test_schedule_normalize_sorts_and_keeps_valid);
+    RUN_TEST(test_schedule_drops_out_of_range);
+    RUN_TEST(test_schedule_duplicate_minute_keeps_first);
+    RUN_TEST(test_schedule_active_interval);
+    RUN_TEST(test_schedule_wraps_around_midnight);
+    RUN_TEST(test_schedule_transition_exactly_at_point);
+    RUN_TEST(test_schedule_next_change_is_strictly_later);
+    RUN_TEST(test_schedule_next_change_epoch_uses_local_time);
+    RUN_TEST(test_schedule_next_change_after_midnight_is_tomorrow);
+    RUN_TEST(test_schedule_empty_is_safe);
+    // Разбор JSON расписания (оба дефекта найдены на стенде).
+    RUN_TEST(test_schedule_split_minute_of_day);
+    RUN_TEST(test_parse_float_array_reads_all_elements);
+    RUN_TEST(test_parse_float_array_with_floats_and_signs);
+    RUN_TEST(test_parse_float_array_empty_and_absent);
+    RUN_TEST(test_schedule_parse_number);
+    RUN_TEST(test_parse_float_array_reports_overflow);
     return UNITY_END();
 }

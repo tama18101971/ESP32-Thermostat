@@ -17,6 +17,7 @@
 #include <Arduino.h>
 #include "config.h"
 #include "thermostat/thermostat.h"
+#include "schedule/schedule_logic.h"
 
 namespace th {
 
@@ -178,6 +179,52 @@ struct StatusSnapshot {
     // ось настоящими часами, а не «N ч назад»).
     bool        graphTimeKnown   = false;
     uint32_t    graphBaseEpochHour = 0;
+    // [v3] Последние события с часами. Даты источника без них неполны:
+    // «NTP» без момента последней синхронизации — это «когда-то».
+    uint32_t    clockLastNtpSync  = 0;
+    uint32_t    clockLastRtcCheck = 0;
+    uint32_t    clockLastRtcWrite = 0;
+    int32_t     clockLastCorrection = 0;
+
+    // --- расписание [v3] ---
+    //
+    // Ручная и действующая уставки разнесены НАМЕРЕННО, а не дублируют друг
+    // друга. setpoint выше — это ручная настройка; activeSetpoint — то, что
+    // реально применяет регулятор сейчас. Когда расписание выключено, они
+    // совпадают, и это нормально: совпадение — тоже утверждение, которое
+    // интерфейс должен уметь показать, а не молчаливо выводить одно вместо
+    // другого.
+    float       activeSetpoint   = 0.0f;
+    bool        scheduleEnabled  = false;
+    uint8_t     scheduleCount    = 0;
+    // 0 = выключено, 1 = действует, 2 = включено, но времени нет.
+    uint8_t     scheduleState    = 0;
+    uint8_t     scheduleActiveIndex = 0xFF;
+    uint32_t    scheduleNextChange  = 0;   // epoch UTC, 0 = неизвестно
+    bool        scheduleDirty    = false;
+    uint32_t    scheduleSaveCount= 0;
+    uint32_t    scheduleChanges  = 0;
+};
+
+// ---------------------------------------------------------------------------
+//  Разобранное расписание из PUT /api/schedule
+// ---------------------------------------------------------------------------
+//
+// Разбор идёт в ThermostatApi по тем же правилам, что и настройки (без внешних
+// библиотек), а ПРОВЕРКА значений — в самом расписании. Разделение не
+// формальное: парсер отвечает за «это вообще расписание», а модуль — за
+// «эти точки допустимы». Соединить проверку с парсером значило бы завести
+// второе место, где живёт правило «час 0..23».
+struct ParsedSchedule {
+    bool  hasEnabled = false;
+    bool  enabled    = false;
+    // Ключ «minutes» в теле. Отличать «прислали пустой массив» (осознанная
+    // очистка расписания) от «ключа не было вовсе» (запрос только про
+    // включение) ОБЯЗАТЕЛЬНО: во втором случае стирать точки нельзя, иначе
+    // запрос {"enabled":true} стирал бы всё расписание целиком.
+    bool  hasPoints  = false;
+    uint8_t count    = 0;
+    ScheduleEntryRecord e[TH_SCHEDULE_MAX_POINTS];
 };
 
 // ---------------------------------------------------------------------------
@@ -223,6 +270,10 @@ public:
     void setAutoMode(bool on);
     /** Смещение часов относительно UTC, минуты (нормализуется внутри). */
     void setUtcOffsetMin(int32_t minutes);
+    // --- расписание (только ОЗУ + отложенная запись) ---
+    void setScheduleEnabled(bool on);
+    /** @return false с текстом в err, если набор недопустим. */
+    bool setSchedule(const ParsedSchedule& p, char* err, size_t errLen);
     void setWifi(const char* ssid, const char* pass, const char* hostname,
                  uint8_t staChannel = 0);
 
@@ -238,6 +289,8 @@ public:
     // --- разбор JSON (без внешних библиотек) ---
     static bool parseSettingsJson(const char* body, size_t len,
                                   ParsedSettings& out, char* err, size_t errLen);
+    static bool parseScheduleJson(const char* body, size_t len,
+                                  ParsedSchedule& out, char* err, size_t errLen);
 
     // --- сеть (заполняется модулем web) ---
     void setNetworkInfo(bool connected, int8_t rssi, const char* ip, const char* mac);

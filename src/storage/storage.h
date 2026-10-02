@@ -60,6 +60,10 @@
 #include <Arduino.h>
 #include <stdint.h>
 #include "config.h"
+// Заголовок чистой логики: он Arduino не тянет, а объявление точки
+// расписания нужно здесь для записи в Flash. Ставится ДО открытия
+// #pragma pack(push, 1), чтобы упаковка не задела чужие объявления.
+#include "schedule/schedule_logic.h"
 
 namespace th {
 
@@ -109,7 +113,18 @@ enum RecordType : uint16_t {
     REC_GRAPH_P5     = 12,
     REC_GRAPH_P6     = 13,
     REC_GRAPH_P7     = 14,  // страница 7 (самая свежая)
-    REC_TYPE_MAX     = 14
+
+    // Расписание уставки. Тип добавлен ПОСЛЕ страниц графика, а не перед
+    // ними, и это осознанное решение: вставка сдвинула бы нумерацию
+    // REC_GRAPH_P0..P7 на единицу, и уже записанные страницы графика стали бы
+    // читаться как соседние (у них та же длина 184 байта, поэтому проверка по
+    // длине их бы не отбросила) — то есть история за неделю тихо сдвинулась
+    // бы на час. Расписание для этого не стоит.
+    //
+    // По той же причине тип кэшируется явно (см. Storage::cacheIndex()).
+    REC_SCHEDULE    = 15,  // суточное расписание: точки и признак «включено»
+
+    REC_TYPE_MAX     = 15
 };
 
 // Максимальный размер полезной нагрузки одной записи.
@@ -175,12 +190,53 @@ struct SensorAddrsPayload { // 49 байт: 32 + 4 + 9 + 4
     uint32_t structureVersion;  // = 2
 };
 
-struct CycleHistoryPayload { // 48 байт
+// История циклов, версия 2.
+//
+// [v3] К каждому циклу добавлен МОМЕНТ ОКОНЧАНИЯ в Unix-времени. Начало не
+// хранится: оно восстанавливается как endEpoch - seconds, а лишнее поле в
+// записи стоило бы пяти лишних uint32 (20 байт) на оба типа циклов.
+//
+// Важно: массивы heating/cooling ОСТАЛИСЬ в точности такими же, потому что
+// на них завязан SENSOR_BACKUP (взвешенная оценка длительности фазы) и
+// lastHeating()/lastCooling(). Время — ДОПОЛНЕНИЕ к истории, а не замена
+// длительности: подменить duration эпохой значило бы убрать из резерва
+// единственный источник, которым он пользуется.
+//
+// structureVersion = 2. Записи версии 1 (48 байт) отбрасываются целиком
+// при чтении: Storage::read() сверяет длину, поэтому миграция не нужна и
+// безопасна — теряется только история циклов, но не уставка и не сеть.
+struct CycleHistoryPayload { // 88 байт
     uint32_t heating[CYCLE_HISTORY_SIZE];
     uint32_t cooling[CYCLE_HISTORY_SIZE];
+    uint32_t heatingEnd[CYCLE_HISTORY_SIZE];  // epoch UTC окончания, 0 = неизвестно
+    uint32_t coolingEnd[CYCLE_HISTORY_SIZE];
     uint8_t  heatingCount;
     uint8_t  coolingCount;
     uint8_t  reserved[2];
+    uint32_t structureVersion;
+};
+
+// Точка суточного расписания объявлена в schedule/schedule_logic.h и
+// включается отсюда: это одновременно формат записи в Flash и входные данные
+// чистой логики расписания. Держать копию структуры в двух заголовках
+// означало бы, что они разъедутся (и отформатируются по-разному), а
+// обнаружится это только по испорченному расписанию в поле.
+//
+// Уставка хранится ЦЕЛЫМИ СОТЫМИ, а не float: ровно так же, как температуры
+// в GraphHour, и по той же причине — float в записи округляется при каждом
+// чтении, а значение расписания должно возвращаться ровно тем, каким его
+// ввели.
+//
+// Расписание уставки (тип REC_SCHEDULE). 44 байта.
+//
+// Порядок записи: enabled/count/reserved, затем точки, затем версия.
+// Версия в конце — как у всех остальных записей журнала: прерванная запись
+// не пройдёт проверку длины/CRC, и читается предыдущая целая.
+struct SchedulePayload {      // 40 байт: 4 + 8*4 + 4
+    uint8_t  enabled;
+    uint8_t  count;            // сколько точек заполнено, 0..TH_SCHEDULE_MAX_POINTS
+    uint8_t  reserved[2];
+    ScheduleEntryRecord e[TH_SCHEDULE_MAX_POINTS];
     uint32_t structureVersion;
 };
 
@@ -261,6 +317,25 @@ static inline uint16_t graphPageType(uint8_t page) {
 
 
 
+// Версии записей. Поднимаются ТОЛЬКО при смене формата: поля добавляются
+// без них нельзя, потому что отбраковка идёт по длине, а не по версии.
+#define CYCLE_HISTORY_VERSION   2u
+#define SCHEDULE_VERSION        1u
+
+static_assert(sizeof(ScheduleEntryRecord) == 4,
+              "ScheduleEntryRecord must stay 4 bytes (Flash layout)");
+static_assert(sizeof(SchedulePayload) == 40,
+              "SchedulePayload must stay 40 bytes (Flash layout)");
+static_assert(sizeof(SchedulePayload) <= STORAGE_MAX_PAYLOAD,
+              "SchedulePayload must fit into STORAGE_MAX_PAYLOAD");
+// [v3] История циклов выросла с 48 до 88 байт. Проверка обязательна: при
+// нехватке места в записи отбраковка по длине отбросила бы историю целиком,
+// то есть SENSOR_BACKUP остался бы без данных тихо.
+static_assert(sizeof(CycleHistoryPayload) == 88,
+              "CycleHistoryPayload must stay 88 bytes (v2, with timestamps)");
+static_assert(sizeof(CycleHistoryPayload) <= STORAGE_MAX_PAYLOAD,
+              "CycleHistoryPayload must fit into STORAGE_MAX_PAYLOAD");
+
 static_assert(sizeof(RecordHeader) == 20, "RecordHeader must stay 20 bytes (4-byte aligned)");
 static_assert(sizeof(SlotHeader)  == 16, "SlotHeader must stay 16 bytes (4-byte aligned)");
 
@@ -309,7 +384,21 @@ private:
     // Поэтому восемь страниц графика (REC_GRAPH_P0..P7) в кэш НЕ входят:
     // они читаются из Flash напрямую через readUncached(). Выигрыш
     // ~1.6 КБ ОЗУ возвращает стек к рабочему объёму.
-    static bool cacheable(uint16_t type) { return type < REC_GRAPH_P0; }
+    //
+    // [v3] Расписание кэшируется, хотя его номер 15 и формально он не меньше
+    // REC_GRAPH_P0. Правило «кэшируются типы до страниц графика» оказалось
+    // слишком узким: rotate() переносит некешируемый тип, читая его как
+    // GraphPage, то есть расписание молча потерялось бы при первом же
+    // обороте кольца слотов (раз в несколько дней). Теперь решение вынесено
+    // в одну функцию, а не размазано по вызывающим.
+    //
+    // Индекс в массив cache_ — НЕ номер типа: у 15-го типа ячейка 7.
+    static uint8_t cacheIndex(uint16_t type) {
+        if (type < REC_GRAPH_P0) return (uint8_t)type;      // 0..6: базовые
+        if (type == REC_SCHEDULE) return REC_GRAPH_P0;       // 15 -> ячейка 7
+        return 0xFF;                                         // страницы графика
+    }
+    static bool cacheable(uint16_t type) { return cacheIndex(type) != 0xFF; }
 
     struct Cache {
         uint8_t  data[STORAGE_MAX_PAYLOAD];
@@ -357,16 +446,22 @@ private:
     // Страницы графика (REC_GRAPH_P0..P7) сюда не входят: они читаются
     // из Flash напрямую, см. cacheable().
     //
-    // Массив занимает REC_GRAPH_P0 * sizeof(Cache). Именно отказ от кэша
+    // Массив занимает (REC_GRAPH_P0 + 1) * sizeof(Cache). Именно отказ от кэша
     // страниц графика (экономия ~1.6 КБ) вернул стек к рабочему объёму и
     // вывел ESP из бесконечного WDT — поэтому расширять кэш нужно с
-    // осторожностью. REC_AUTH_TOKEN = 6 добавил ровно одну ячейку (+196 Б).
+    // осторожностью. REC_AUTH_TOKEN = 6 добавил ровно одну ячейку (+196 Б),
+    // [v3] добавил ещё одну (+196 Б) на расписание. Это доли процента от
+    // свободной кучи, но следующая ячейка будет стоить того же, поэтому новые
+    // типы по-прежнему стоит держать НЕкешируемыми, если их не нужно читать
+    // на каждом HTTP-запросе.
     bool     ready_ = false;
     uint32_t base_ = 0;      // MAPPED-адрес начала области NVS
     uint32_t nextSeq_ = 1;
     int16_t  active_ = -1;
     SlotInfo slots_[TH_NVS_SLOT_COUNT];
-    Cache    cache_[REC_GRAPH_P0];   // типы 0..6, страницы графика не хранятся
+    // Ячейка 0..6 — базовые типы, ячейка 7 — расписание (REC_SCHEDULE).
+    // Страницы графика не хранятся: читаются из Flash напрямую.
+    Cache    cache_[REC_GRAPH_P0 + 1];
 
     uint32_t statWrites_ = 0;
     uint32_t statErases_ = 0;

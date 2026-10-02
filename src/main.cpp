@@ -34,6 +34,7 @@
 #include "thermostat/thermostat.h"
 #include "thermostat/api.h"
 #include "clock/clock.h"
+#include "schedule/schedule.h"
 #include "auth/auth.h"
 #include "web/web.h"
 
@@ -174,6 +175,13 @@ void setup() {
     // а если нет и сети, устройство честно живёт без часов.
     th::clock().begin();
 
+    // [v3] Расписание. ОБЯЗАТЕЛЬНО после часов: оно спрашивает у них время и
+    // само выбирает, действовать ли ему, — при выключенных часах первая же
+    // загрузка дала бы состояние «расписание включено, времени нет».
+    // И ОБЯЗАТЕЛЬНО до термостата: core() на старте берёт действующую уставку
+    // у расписания, и до его begin() отвечать некому.
+    th::schedule().begin();
+
     const uint32_t now = millis();
     th::thermostat().begin(now);
     th::api().begin();
@@ -181,6 +189,17 @@ void setup() {
     logPrint(tlog::LVL_INFO, "Setpoint: %.2f", (double)th::settings().setpoint());
     logPrint(tlog::LVL_INFO, "Hysteresis: %.2f", (double)th::settings().hysteresis());
     logPrint(tlog::LVL_INFO, "K: %.2f", (double)th::settings().k());
+    // [v3] Расписание печатается на старте отдельной строкой. Причина не в
+    // красоте: «отопление не переключается по расписанию» — это первые слова
+    // владельца при неисправности, и в журнале должно быть видно, действует
+    // расписание сейчас, выключено ли оно, и — главное — есть ли время.
+    {
+        th::ScheduleInfo si;
+        th::schedule().info(si);
+        logPrint(tlog::LVL_INFO, "Schedule: state=%s enabled=%d points=%u active=%.2f",
+                 th::scheduleStateName((th::ScheduleState)si.state),
+                 (int)si.enabled, (unsigned)si.count, (double)si.activeSetpoint);
+    }
     logPrint(tlog::LVL_INFO, "Mode: %s", th::thermostatModeName(th::thermostat().mode()));
 
     printAuthToken();
@@ -247,6 +266,13 @@ void loop() {
     //    известного времени зависит граница часового агрегата графика.
     s_loopStage = "часы";
     th::clock().tick(now);
+
+    // 2.1) Расписание. Сразу ПОСЛЕ часов и по той же причине: пересчёт
+    //      уставки опирается на то, что часы только что обновились. До
+    //      записи Flash — потому что само расписание в этот же проход может
+    //      дописаться в NVS по своему отложенному таймауту.
+    s_loopStage = "расписание";
+    th::schedule().tick(now);
 
     // 3) Отложенные записи в Flash (debounce 5 с, циклы — по факту).
     s_loopStage = "запись Flash";

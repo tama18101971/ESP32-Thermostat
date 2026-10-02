@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -9,7 +9,7 @@
 <!-- ВЕРСИИ ?v= ОБЯЗАТЕЛЬНО поднимать при любом изменении style.css/app.js:
      сервер отдаёт версионные URL с долгим кэшем (immutable), и без смены
      номера браузер продолжит показывать старую копию. -->
-<link rel="stylesheet" href="/style.css?v=1.0.7">
+<link rel="stylesheet" href="/style.css?v=1.0.18">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#127777;</text></svg>">
 </head>
 <body>
@@ -110,6 +110,60 @@
     </div>
 
     <div class="row small" id="saveState">Изменения сохраняются в Flash через 5 с после последнего изменения.</div>
+    <!-- [v3] Ползунок задаёт РУЧНУЮ уставку. Когда действует расписание,
+         регулятор применяет другую — и молчать об этом нельзя: иначе
+         двигаешь ползунок, а отопление не меняется, и это выглядит как
+         поломка. -->
+    <div class="row small" id="setpointActiveNote" hidden></div>
+  </section>
+
+  <!-- ================= ВРЕМЯ ================= -->
+  <!-- [v3] Часы и их источник. Отдельная карточка, а не строка в System:
+       источник времени отвечает на вопрос «можно ли верить дате в журнале и на
+       графике», и прятать его в общем списке означало бы искать его именно
+       тогда, когда часы ушли. -->
+  <section class="card" id="timeCard">
+    <h2>Время</h2>
+    <div class="value" id="clockNow">—</div>
+    <div class="row small" id="clockSource">источник: —</div>
+    <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
+    <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
+    <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
+    <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
+    <!-- Проблема со временем обязана быть видна СРАЗУ, а не в списке: без
+         часов не работает расписание, и молчание устройства выглядело бы как
+         «отопление само выключилось». -->
+    <div class="row small warn" id="clockWarn" hidden></div>
+  </section>
+
+  <!-- ================= РАСПИСАНИЕ ================= -->
+  <!-- [v3] Расписание меняет ТОЛЬКО уставку; решение о реле принимает штатный
+       регулятор. Поэтому здесь нет ни одной кнопки управления реле. -->
+  <section class="card" id="schedCard">
+    <h2>Расписание</h2>
+
+    <div class="ctrl switch">
+      <label for="schedEnabled">Расписание включено</label>
+      <input type="checkbox" id="schedEnabled" class="toggle">
+    </div>
+
+    <div class="grid2">
+      <div><div class="label">Ручная уставка</div><div class="value sm" id="schedManual">—</div></div>
+      <div><div class="label">Действующая уставка</div><div class="value sm" id="schedActive">—</div></div>
+    </div>
+
+    <div class="row small" id="schedState">—</div>
+    <div class="row small" id="schedNext">—</div>
+
+    <div id="schedPoints" class="sched-pts"></div>
+
+    <div class="row">
+      <button id="btnSchedAdd" class="btn" type="button">Добавить точку</button>
+      <button id="btnSchedSave" class="btn" type="button">Сохранить расписание</button>
+    </div>
+    <div class="row small" id="schedSaveState">
+      Изменения применяются сразу и записываются во Flash через 5 с без изменений.
+    </div>
   </section>
 
   <!-- ================= ГРАФИК ================= -->
@@ -150,6 +204,23 @@
         <ol id="coolingList" class="cyc-list"><li class="empty">нет данных</li></ol>
       </div>
     </div>
+
+    <!-- [v3] Журнал циклов с КАЛЕНДАРНЫМИ датами. Длительности выше
+         показывают то же самое, но без времени: два столбца «нагрев 8 мин»
+         и «остывание 22 мин» не отвечают на вопрос «когда это было», а
+         именно его задаёт журнал. -->
+    <h3>Журнал циклов</h3>
+    <div class="tbl-wrap">
+      <table class="tbl" id="cycTable">
+        <thead>
+          <tr><th>Дата</th><th>Начало</th><th>Тип</th><th>Длительность</th></tr>
+        </thead>
+        <tbody id="cycTableBody">
+          <tr class="empty"><td colspan="4">нет данных</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="row small" id="cycTableNote" hidden></div>
     <div class="row small" id="interrupted" hidden></div>
     <!-- [8.3 п.6] Время, потерянное на аварийных переходах за текущую
          сессию. Отдельная строка от id="interrupted": та относится к
@@ -334,7 +405,7 @@
      1.0.9 — Service: четыре кнопки разложены по две в ряд, «Обновить
      прошивку» стала кнопкой; Danger zone: высота кнопок выровнена
      (.btn обнуляет margin-bottom, который протекал из класса-плашки .warn). -->
-<script src="/app.js?v=1.0.16"></script>
+<script src="/app.js?v=1.0.19"></script>
 </body>
 </html>
 
