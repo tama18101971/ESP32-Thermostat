@@ -60,6 +60,7 @@
 // [AUD-07] Арифметика оценки длительности фазы: тоже чистая и тоже из
 // прошивки. Ошибка в ней означала бы до двух часов работы реле вслепую.
 #include "history/cycle_estimate.h"
+#include "clock/ds3231_codec.h"
 
 #include <string.h>
 
@@ -582,6 +583,212 @@ static void test_settings_clamp_infinity(void) {
 // «эпизод не начат» и снимал исключение. Расхождение в 2–3 °C — самый частый
 // случай — при этом не влияло ни на что, то есть проверка молча ничего не
 // делала. Тест ниже фиксирует именно это поведение.
+// [v2] Часы: кодировка DS3231, календарь и нормализация смещения.
+//
+// Здесь проверяется ровно тот код, что работает в прошивке (ds3231_codec.h —
+// чистый заголовок без Arduino.h), потому что на стенде нет ни RTC, ни SNTP,
+// и иначе единственной проверкой была бы «посмотрели в лог».
+//
+// Ошибка в разборе регистров опаснее отсутствия часов: она даёт правдоподобное
+// время вместо честного «время неизвестно».
+
+static void test_ds3231_bcd(void) {
+    // Тетрада ниже 10 обязана читаться как число, а не как код символа.
+    TEST_ASSERT_EQUAL_UINT8(0u,  th::ds3231::bcdToBin(0x00u));
+    TEST_ASSERT_EQUAL_UINT8(9u,  th::ds3231::bcdToBin(0x09u));
+    TEST_ASSERT_EQUAL_UINT8(10u, th::ds3231::bcdToBin(0x10u));
+    TEST_ASSERT_EQUAL_UINT8(59u, th::ds3231::bcdToBin(0x59u));
+    TEST_ASSERT_EQUAL_UINT8(0x23u, th::ds3231::binToBcd(23u));
+    TEST_ASSERT_EQUAL_UINT8(0x59u, th::ds3231::binToBcd(59u));
+
+    // 0x5A не является числом: каждая тетрада должна быть цифрой.
+    TEST_ASSERT_TRUE(th::ds3231::bcdValid(0x59u));
+    TEST_ASSERT_FALSE(th::ds3231::bcdValid(0x5Au));
+    TEST_ASSERT_FALSE(th::ds3231::bcdValid(0xA5u));
+}
+
+static void test_ds3231_decode_24h(void) {
+    // 23:59:59 31.12.2026, день недели = 4, формат 24 часа.
+    const uint8_t regs[8] = {0x59u, 0x59u, 0x23u, 0x04u, 0x31u, 0x12u, 0x26u, 0x00u};
+    th::ds3231::DateTime dt;
+    TEST_ASSERT_TRUE(th::ds3231::decode(regs, dt));
+    TEST_ASSERT_EQUAL_UINT16(2026u, dt.year);
+    TEST_ASSERT_EQUAL_UINT8(12u, dt.month);
+    TEST_ASSERT_EQUAL_UINT8(31u, dt.day);
+    TEST_ASSERT_EQUAL_UINT8(23u, dt.hour);
+    TEST_ASSERT_EQUAL_UINT8(59u, dt.minute);
+    TEST_ASSERT_EQUAL_UINT8(59u, dt.second);
+}
+
+static void test_ds3231_decode_12h(void) {
+    // 12-часовой формат: 0x42 = 12 AM (полночь), 0x62 = 12 PM (полдень).
+    // Ошибка «12 AM = полдень» сдвинула бы всё суточное расписание на 12 часов
+    // и осталась бы незаметной по одному показанию.
+    // В 12-часовом регистре бит 5 — это признак PM, а сам час лежит в
+    // младших пяти битах. Поэтому «12 AM» = 0x52, а не 0x42: в 0x42 час
+    // равен двум, и проверка на «12» обошлась бы — то есть молча приняла
+    // бы неверное показание.
+    uint8_t regs[8] = {0x00u, 0x00u, 0x52u, 0x01u, 0x01u, 0x01u, 0x20u, 0x00u};
+    th::ds3231::DateTime dt;
+    TEST_ASSERT_TRUE(th::ds3231::decode(regs, dt));
+    TEST_ASSERT_EQUAL_UINT8(0u, dt.hour);
+    TEST_ASSERT_EQUAL_UINT8(0u, dt.minute);
+
+    regs[2] = 0x72u;   // 12 PM -> полдень
+    TEST_ASSERT_TRUE(th::ds3231::decode(regs, dt));
+    TEST_ASSERT_EQUAL_UINT8(12u, dt.hour);
+
+    regs[2] = 0x61u;   // 1 PM -> 13
+    TEST_ASSERT_TRUE(th::ds3231::decode(regs, dt));
+    TEST_ASSERT_EQUAL_UINT8(13u, dt.hour);
+
+    regs[2] = 0x41u;   // 1 AM -> 1
+    TEST_ASSERT_TRUE(th::ds3231::decode(regs, dt));
+    TEST_ASSERT_EQUAL_UINT8(1u, dt.hour);
+
+    regs[2] = 0x60u;   // час 0 в 12-часовом режиме невозможен
+    TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+}
+
+static void test_ds3231_decode_rejects_garbage(void) {
+    th::ds3231::DateTime dt;
+    // Год вне диапазона 2000..2099. Век лежит НЕ в регистре года, а в бите 5
+    // регистра месяца: 0x21 в месяце при 0x99 в году даёт 2199-й год.
+    // Проверка обязана ловить и это: DS3231 такого года не хранит, и принять
+    // его значило бы поверить часам, стоящим с завода изделия.
+    uint8_t regs[8] = {0x00u, 0x00u, 0x00u, 0x01u, 0x01u, 0x21u, 0x99u, 0x00u};
+    TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+    // Тетрада не-цифра: 0x5A — это не «часы», а мусор.
+    regs[6] = 0x5Au;
+    TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+    // Год 2000 внутри диапазона и принят: граница снизу не «не ноль».
+    // Век в месяце при этом снят — иначе получился бы 2100-й год.
+    regs[6] = 0x00u; regs[5] = 0x01u;
+    TEST_ASSERT_TRUE(th::ds3231::decode(regs, dt));
+    TEST_ASSERT_EQUAL_UINT16(2000u, dt.year);
+
+    // Месяц 13 и 0, день 32 и 0, час 24, минута 60 — всё невозможно.
+    regs[5] = 0x13u;  TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+    regs[5] = 0x00u;  TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+    regs[5] = 0x12u; regs[4] = 0x32u; TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+    regs[4] = 0x00u; regs[2] = 0x24u; TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+    regs[2] = 0x23u; regs[1] = 0x60u; TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+
+    // 31 февраля 2026 не существует: проверка длины месяца обязана быть, иначе
+    // такая дата молча превратилась бы в 2 марта при вычислении эпохи.
+    regs[1] = 0x00u; regs[2] = 0x00u; regs[4] = 0x31u; regs[5] = 0x02u;
+    regs[6] = 0x26u;
+    TEST_ASSERT_FALSE(th::ds3231::decode(regs, dt));
+}
+
+static void test_ds3231_encode_roundtrip(void) {
+    th::ds3231::DateTime in;
+    in.year = 2026; in.month = 10; in.day = 2;
+    in.hour = 13; in.minute = 5; in.second = 9;
+
+    uint8_t regs[8];
+    th::ds3231::encode(in, regs);
+    // 24-часовой формат и век 2000-х обязательны: устройство не нуждается в
+    // 12-часовом виде, а DS3231 читает 12-часовые часы иначе.
+    TEST_ASSERT_EQUAL_UINT8(0x13u, regs[2]);
+    TEST_ASSERT_EQUAL_UINT8(0x26u, regs[6]);
+    TEST_ASSERT_EQUAL_UINT8(0u, regs[5] & th::ds3231::MONTH_CENTURY);
+
+    th::ds3231::DateTime out;
+    TEST_ASSERT_TRUE(th::ds3231::decode(regs, out));
+    TEST_ASSERT_EQUAL_UINT16(in.year, out.year);
+    TEST_ASSERT_EQUAL_UINT8(in.month, out.month);
+    TEST_ASSERT_EQUAL_UINT8(in.day, out.day);
+    TEST_ASSERT_EQUAL_UINT8(in.hour, out.hour);
+    TEST_ASSERT_EQUAL_UINT8(in.minute, out.minute);
+    TEST_ASSERT_EQUAL_UINT8(in.second, out.second);
+}
+
+static void test_clock_epoch_roundtrip(void) {
+    // Эпоха — то, чем всё остальное пользуется: журнал, привязка графика,
+    // JSON. Ошибка на единицу дня здесь даёт дату, выглядящую правдоподобно.
+    th::ds3231::DateTime dt;
+    dt.year = 2026; dt.month = 10; dt.day = 2;
+    dt.hour = 13; dt.minute = 5; dt.second = 9;
+    const int64_t epoch = th::ds3231::epochFromUtc(dt);
+    // TEST_ASSERT_EQUAL_INT64 недоступен: 64-битная поддержка Unity в этом
+    // окружении выключена, поэтому сравнение честное, но через ==.
+    TEST_ASSERT_TRUE(epoch == 1790946309LL);
+
+    th::ds3231::DateTime back;
+    TEST_ASSERT_TRUE(th::ds3231::dateTimeFromEpoch(epoch, back));
+    TEST_ASSERT_EQUAL_UINT16(dt.year, back.year);
+    TEST_ASSERT_EQUAL_UINT8(dt.month, back.month);
+    TEST_ASSERT_EQUAL_UINT8(dt.day, back.day);
+    TEST_ASSERT_EQUAL_UINT8(dt.hour, back.hour);
+    TEST_ASSERT_EQUAL_UINT8(dt.minute, back.minute);
+    TEST_ASSERT_EQUAL_UINT8(dt.second, back.second);
+
+    // Начало эпохи и календарные границы.
+    th::ds3231::DateTime zero;
+    TEST_ASSERT_TRUE(th::ds3231::dateTimeFromEpoch(0LL, zero));
+    TEST_ASSERT_EQUAL_UINT16(1970u, zero.year);
+    TEST_ASSERT_EQUAL_UINT8(1u, zero.month);
+    TEST_ASSERT_EQUAL_UINT8(1u, zero.day);
+
+    // 2000-02-29: високосный год, и 29 февраля 2000 года существует.
+    th::ds3231::DateTime leap;
+    leap.year = 2000; leap.month = 2; leap.day = 28;
+    leap.hour = 23; leap.minute = 59; leap.second = 59;
+    const int64_t leapNext = th::ds3231::epochFromUtc(leap) + 1;
+    th::ds3231::DateTime leapOut;
+    TEST_ASSERT_TRUE(th::ds3231::dateTimeFromEpoch(leapNext, leapOut));
+    TEST_ASSERT_EQUAL_UINT16(2000u, leapOut.year);
+    TEST_ASSERT_EQUAL_UINT8(2u, leapOut.month);
+    TEST_ASSERT_EQUAL_UINT8(29u, leapOut.day);
+    TEST_ASSERT_EQUAL_UINT8(0u, leapOut.hour);
+
+    // 2026-02-29 не существует, и проверка обязана это видеть.
+    th::ds3231::DateTime bad;
+    bad.year = 2026; bad.month = 2; bad.day = 29;
+    bad.hour = 0; bad.minute = 0; bad.second = 0;
+    TEST_ASSERT_FALSE(th::ds3231::dateTimeValid(bad));
+    // 2024-02-29 существует: 2024 делится на 4 и не на 100.
+    bad.year = 2024;
+    TEST_ASSERT_TRUE(th::ds3231::dateTimeValid(bad));
+}
+
+static void test_clock_format_local(void) {
+    char buf[20];
+    // Смещение +180: 13:05:09 UTC -> 16:05:09 местного.
+    th::ds3231::formatLocal(1790946309LL, 180, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("2026-10-02 16:05:09", buf);
+
+    // Отрицательное смещение переходит через границу суток: UTC 23:30 при
+    // смещении -480 (UTC-8) — это 15:30 ПРЕДЫДУЩЕГО дня. Здесь проверяется
+    // именно знак: без него зимнее время уходило бы на сутки вперёд.
+    th::ds3231::formatLocal(1790946309LL, -480, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("2026-10-02 05:05:09", buf);
+
+    // Смещение 0 — законное значение (Гринвич), а не «не задано».
+    th::ds3231::formatLocal(1790946309LL, 0, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("2026-10-02 13:05:09", buf);
+
+    // Час местного времени: номер часа для привязки графика.
+    const int64_t local = th::ds3231::localSeconds(1790946309LL, 180);
+    TEST_ASSERT_TRUE(local == (1790946309LL + 180LL * 60LL));
+    TEST_ASSERT_EQUAL_INT32(16, (int32_t)((local / 3600LL) % 24LL));
+    TEST_ASSERT_EQUAL_INT32(5 * 60LL + 9LL, (int32_t)(local % 3600LL));
+}
+
+static void test_utc_offset_clamp(void) {
+    // Границы настоящих часовых поясов (UTC-12 … UTC+14).
+    TEST_ASSERT_EQUAL_INT32(TH_UTC_OFFSET_MIN, th::sclamp::utcOffsetMin(-10000));
+    TEST_ASSERT_EQUAL_INT32(TH_UTC_OFFSET_MAX, th::sclamp::utcOffsetMin(10000));
+    // Внутри диапазона значение проходит без изменений, включая 0:
+    // 0 — это полноценное смещение, и сбрасывать его в GMT по умолчанию
+    // было бы подменой введённого значения.
+    TEST_ASSERT_EQUAL_INT32(0,   th::sclamp::utcOffsetMin(0));
+    TEST_ASSERT_EQUAL_INT32(180, th::sclamp::utcOffsetMin(180));
+    TEST_ASSERT_EQUAL_INT32(-300, th::sclamp::utcOffsetMin(-300));
+    TEST_ASSERT_EQUAL_INT32(330, th::sclamp::utcOffsetMin(330));
+}
+
 static void test_sensor_divergence(void) {
     const float    MAXC   = 2.0f;    // порог расхождения
     const float    CLEARC = 1.0f;    // порог снятия
@@ -1822,5 +2029,13 @@ int main(int, char**) {
     RUN_TEST(test_cycle_estimate_all_outliers_returns_median);
     RUN_TEST(test_cycle_estimate_empty);
     RUN_TEST(test_cycle_estimate_weights_newest);
+    RUN_TEST(test_ds3231_bcd);
+    RUN_TEST(test_ds3231_decode_24h);
+    RUN_TEST(test_ds3231_decode_12h);
+    RUN_TEST(test_ds3231_decode_rejects_garbage);
+    RUN_TEST(test_ds3231_encode_roundtrip);
+    RUN_TEST(test_clock_epoch_roundtrip);
+    RUN_TEST(test_clock_format_local);
+    RUN_TEST(test_utc_offset_clamp);
     return UNITY_END();
 }

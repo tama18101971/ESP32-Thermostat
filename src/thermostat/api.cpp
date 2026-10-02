@@ -7,6 +7,7 @@
 #include "temperature/temperature.h"
 #include "safety/safety.h"
 #include "storage/storage.h"
+#include "clock/clock.h"
 #include "log.h"
 #include <stdlib.h>
 #include <string.h>
@@ -143,6 +144,28 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.noReadingTicks    = t.noReadingTicks();          // [8.3 п.2]
     o.lostCycleSeconds  = t.lostCycleSeconds();        // [8.3 п.6]
     o.interruptedCycleSeconds = t.interruptedSeconds();
+
+    // --- часы ---
+    // Снимок берёт готовые значения модуля часов: Web не должен ни читать
+    // RTC, ни разбирать источник времени — это ядро, а у ядра один вход.
+    ClockInfo ci;
+    clock().info(ci);
+    o.clockValid          = ci.valid;
+    o.clockSource         = clockSourceName(ci.source);
+    o.clockEpochUtc       = ci.epochUtc;
+    o.clockUtcOffsetMin   = ci.utcOffsetMin;
+    o.clockRtcPresent     = ci.rtcPresent;
+    o.clockRtcBadData     = ci.rtcBadData;
+    o.clockRtcOscStopped  = ci.rtcOscStopped;
+    o.clockDriftValid     = ci.rtcDriftValid;
+    o.clockRtcDriftSeconds = ci.rtcDriftSeconds;
+    o.clockRtcReads       = ci.rtcReads;
+    o.clockRtcErrors      = ci.rtcErrors;
+    o.clockRtcWrites      = ci.rtcWrites;
+    o.clockSntpAttempts   = ci.sntpAttempts;
+    o.clockSntpSets       = ci.sntpSets;
+    o.graphTimeKnown      = ci.graphTimeKnown;
+    o.graphBaseEpochHour  = ci.graphBaseEpochHour;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +175,7 @@ void ThermostatApi::setSetpoint(float v)   { settings().setSetpoint(v); }
 void ThermostatApi::setHysteresis(float v) { settings().setHysteresis(v); }
 void ThermostatApi::setK(float v)          { settings().setK(v); }
 void ThermostatApi::setAutoMode(bool on)   { settings().setAutoMode(on); }
+void ThermostatApi::setUtcOffsetMin(int32_t minutes) { settings().setUtcOffsetMin(minutes); }
 
 void ThermostatApi::setWifi(const char* ssid, const char* pass, const char* hostname,
                            uint8_t staChannel) {
@@ -351,6 +375,20 @@ bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
         else if (v[0] == 'f' || v[0] == '0') { out.autoMode = false; out.hasAutoMode = true; }
     }
 
+    // Смещение часов относительно UTC, минуты. Ключ целый, поэтому и разбор
+    // целый: клиент может прислать 180 или 180.0, и второе — тоже законное
+    // представление того же числа. Дробная часть отбрасывается молча, и это
+    // единственное место, где такое допустимо: часовой пояс не может иметь
+    // половины минуты, а значение всё равно приводится к границам.
+    v = findKey(body, len, "utcOffsetMin");
+    if (v) {
+        float mins = 0.0f;
+        if (parseNumber(v, len - (size_t)(v - body), &mins)) {
+            out.utcOffsetMin = (int32_t)mins;
+            out.hasUtcOffset = true;
+        }
+    }
+
     // Канал выбранной сети. Нужен ESP8266, чтобы держать точку доступа
     // и подключение к роутеру на одном канале, иначе связь рвётся.
     v = findKey(body, len, "staChannel");
@@ -383,7 +421,7 @@ bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
 
     if (err && errLen) err[0] = '\0';
     if (!out.hasSetpoint && !out.hasHysteresis && !out.hasK &&
-        !out.hasAutoMode && !out.hasWifi) {
+        !out.hasAutoMode && !out.hasUtcOffset && !out.hasWifi) {
         if (err && errLen) strncpy(err, "no known fields", errLen - 1);
         return false;
     }

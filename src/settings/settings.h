@@ -24,6 +24,14 @@ struct Settings {
     float    hysteresis = TH_DEFAULT_HYSTERESIS; // [ORIGINAL] 0.50
     float    k          = TH_DEFAULT_K;          // [ORIGINAL] 0.5
     bool     autoMode   = true;                  // автоматическое регулирование
+    // Смещение часов относительно UTC, минуты. Хранится здесь, а не в
+    // прошивке, потому что устройство ездит между владельцами и странами, а
+    // пересобирать прошивку ради часового пояса нельзя.
+    //
+    // В NVS лежит в поле reserved записи настроек (см. SettingsPayload),
+    // поэтому размер записи и её версия не изменились и уже сохранённые
+    // уставки не теряются при переходе на прошивку с часами.
+    int16_t  utcOffsetMin = TH_DEFAULT_UTC_OFFSET_MIN;
 };
 
 class SettingsStore {
@@ -37,6 +45,8 @@ public:
     float hysteresis() const { return s_.hysteresis; }
     float k()          const { return s_.k; }
     bool  autoMode()   const { return s_.autoMode; }
+    /** Смещение часов относительно UTC, минуты (уже нормализованное). */
+    int16_t utcOffsetMin() const { return s_.utcOffsetMin; }
 
     Settings get() const { return s_; }
 
@@ -45,6 +55,7 @@ public:
     void setHysteresis(float v);
     void setK(float v);
     void setAutoMode(bool on);
+    void setUtcOffsetMin(int32_t minutes);
 
     /** Отложенная запись. Вызывается из основного цикла. */
     void tick(uint32_t nowMs);
@@ -97,6 +108,7 @@ public:
     static float clampSetpoint(float v);
     static float clampHysteresis(float v);
     static float clampK(float v);
+    static int32_t clampUtcOffsetMin(int32_t v);
     static bool  isFinite(float v);
 
 private:

@@ -260,6 +260,26 @@ void GraphHistory::begin() {
              (unsigned)outCount_, (unsigned)flashCount_, (unsigned)pageFill_);
 }
 
+// [v2] Привязка hourIdx к календарю и совмещение границ агрегата с часами.
+void GraphHistory::anchorToClock(uint32_t epochHour, uint32_t msIntoHour, uint32_t nowMs) {
+    // hourIdx накапливаемого агрегата: столько уже закрыто, столько и есть
+    // номер следующего. Вычитание идёт из uint32, а hourIdx — uint16, и без
+    // приведения к общему типу номер часа ушёл бы в переполнение и «календарь»
+    // оказался бы в 2000 году.
+    baseEpochHour_ = epochHour - (uint32_t)((uint32_t)baseHourIdx_ + (uint32_t)pageFill_);
+    timeKnown_     = true;
+
+    // Совмещение границы — только пока она не задана. Иначе сдвиг часов в
+    // середине часа перебросил бы накопленные минуты в соседний агрегат.
+    if (hourStartMs_ == 0) {
+        hourStartMs_ = nowMs - msIntoHour;
+    }
+    logPrint(tlog::LVL_INFO,
+             "GraphHistory: anchored to calendar (baseEpochHour=%lu, hourIdx next=%u)",
+             (unsigned long)baseEpochHour_,
+             (unsigned)((uint32_t)baseHourIdx_ + (uint32_t)pageFill_));
+}
+
 // [AUD-06] Полный обход страниц: метаданные в ОЗУ + порядок по времени.
 //
 // Восемь чтений по 184 байта при старте — плата за то, что дальше

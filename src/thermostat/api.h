@@ -155,6 +155,29 @@ struct StatusSnapshot {
     // [8.3 п.2] Тики подряд без единого валидного измерения. Пока меньше
     // TH_SENSOR_LOSS_DEBOUNCE_TICKS, отключения не происходит.
     uint8_t     noReadingTicks   = 0;
+
+    // --- часы [v2] ---
+    // Время пришло из RTC или SNTP; до этого момента valid = false, и
+    // интерфейс обязан показать «время неизвестно», а не 1970 год: значение
+    // «правдоподобное, но выдуманное» хуже отсутствующего.
+    bool        clockValid       = false;
+    const char* clockSource      = "none";
+    uint32_t    clockEpochUtc    = 0;
+    int32_t     clockUtcOffsetMin = 0;
+    bool        clockRtcPresent  = false;
+    bool        clockRtcBadData  = false;
+    bool        clockRtcOscStopped = false;
+    bool        clockDriftValid  = false;
+    int32_t     clockRtcDriftSeconds = 0;
+    uint32_t    clockRtcReads    = 0;
+    uint32_t    clockRtcErrors   = 0;
+    uint32_t    clockRtcWrites   = 0;
+    uint32_t    clockSntpAttempts = 0;
+    uint32_t    clockSntpSets    = 0;
+    // Привязка hourIdx графика к календарю (нужна интерфейсу, чтобы подписать
+    // ось настоящими часами, а не «N ч назад»).
+    bool        graphTimeKnown   = false;
+    uint32_t    graphBaseEpochHour = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -169,6 +192,11 @@ struct ParsedSettings {
     float k             = 0.0f;
     bool  hasAutoMode   = false;
     bool  autoMode      = false;
+    // Смещение часов относительно UTC, минуты. hasUtcOffset отделён от
+    // самого значения: 0 — это полноценное смещение (Гринвич), и его нельзя
+    // было бы отличить от «ключа не было».
+    bool  hasUtcOffset  = false;
+    int32_t utcOffsetMin = 0;
     uint8_t staChannel  = 0;          // канал выбранной сети (1..13), 0 = неизвестен
 
     bool  hasWifi       = false;
@@ -193,6 +221,8 @@ public:
     void setHysteresis(float v);
     void setK(float v);
     void setAutoMode(bool on);
+    /** Смещение часов относительно UTC, минуты (нормализуется внутри). */
+    void setUtcOffsetMin(int32_t minutes);
     void setWifi(const char* ssid, const char* pass, const char* hostname,
                  uint8_t staChannel = 0);
 

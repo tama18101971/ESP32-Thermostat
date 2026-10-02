@@ -10,6 +10,7 @@
 #include "safety/safety.h"
 #include "thermostat/thermostat.h"
 #include "temperature/temperature.h"
+#include "clock/clock.h"
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
@@ -1190,6 +1191,13 @@ static void onWifiConnected() {
     }
     logPrint(tlog::LVL_INFO, "WiFi connected, IP: %s", g_ip);
 
+    // [v2] Сеть поднялась — часам пора запрашивать SNTP. Ставится именно
+    // здесь, а не по таймеру в clock: подъём сети это единственный момент,
+    // когда запрос заведомо имеет смысл, а ждать остаток шестичасового
+    // срока после перезагрузки означало бы остаться без времени там, где
+    // RTC может и отсутствовать.
+    clock().onNetworkUp();
+
     // Теперь известен РЕАЛЬНЫЙ канал роутера.
     g_staChannel = (uint8_t)WiFi.channel();
 
@@ -1222,6 +1230,10 @@ static void onWifiDisconnected() {
         g_mdnsStarted = false;
     }
     api().setNetworkInfo(false, 0, "", "");
+    // [v2] Сети нет — синхронизироваться не с чем. Время продолжает идти
+    // (RTC на батарейке либо уже выставленное системное), но новых запросов
+    // не будет, пока сеть не вернётся.
+    clock().onNetworkDown();
     logWarn(F("WiFi disconnected, thermostat keeps working"));
 }
 
@@ -1672,6 +1684,17 @@ static bool buildWsMessage(char* buf, size_t cap) {
     // переполнения буфера, и запрет подставлять ноль вместо отсутствующего.
     // Пять цифр стоят 10 байт кадра — в запасе g_wsBuf (448 при фактических 358).
     j.add(",\"hf\":%u",  (unsigned)s.freeHeap);
+    // [v2] Время в живом кадре. Два компактных поля: время известно ли
+    // (cv) и сколько секунд прошло с начала эпохи (ce). Признак обязателен
+    // отдельно от числа, потому что 0 при неизвестном времени — это не
+    // «полночь 1970 года», а отсутствие времени; без признака интерфейс
+    // показал бы владельцу дату, которой нет.
+    //
+    // Время НЕ выводится текстом: строка «ГГГГ-ММ-ДД ЧЧ:ММ:СС» стоила бы
+    // 22 байта против 15 у эпохи, а смену часа интерфейс и так видит по
+    // изменению ce.
+    j.add(",\"cv\":%u", s.clockValid ? 1u : 0u);
+    j.add(",\"ce\":%lu", (unsigned long)s.clockEpochUtc);
     j.add("}");
 
     // [A-L17] Переполнение g_wsBuf раньше не обнаруживалось: обрезанный
@@ -1785,11 +1808,17 @@ static void wifiScanTick(uint32_t nowMs) {
 // молча обрезало бы документ — а обрезанный /api/status внешне неотличим от
 // «поля просто нет».
 //
-// Буфер расширен до 2560 байт: кратно 512, что ESP8266WebServer
-// рекомендует для своих буферов, и оставляет запас примерно в 400 байт.
+// Буфер расширен до 3072 байт: кратно 512, что ESP8266WebServer
+// рекомендует для своих буферов, и оставляет запас примерно в 600 байт.
 // Проверка переполнения в обработчиках при этом не слабается — наоборот,
 // она теперь единственное, что защищает от молчаливого обрезания.
-static char g_jsonBuf[2560];
+//
+// [v2] Блок "clock" (источник времени, RTC, счётчики, привязка графика)
+// добавил около 350 байт к худшему случаю: при прежних 2560 запас был бы
+// около 110 байт, и следующее диагностическое поле молча обрезало бы весь
+// документ — а это значит, что интерфейс потерял бы ВСЁ, включая состояние
+// реле, из-за одного нового поля. Плата — 512 байт статической памяти.
+static char g_jsonBuf[3072];
 
 static void sendJson(const char* json) {
     g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -2149,6 +2178,51 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.kvU("fails", g_staFailCount);
     j.add("}");
 
+    // --- часы [v2] ---
+    //
+    // Отдельный блок, а не поля в "system": у часов своя природа. Источник
+    // времени — не «состояние системы», а ответ на вопрос «можно ли верить
+    // дате в журнале и на графике», и интерфейс обязан показывать его рядом
+    // с самой датой, а не прятать в общем списке.
+    //
+    // Пока времени нет, поля valid = false и epochUtc = 0, и это РАЗНЫЕ
+    // утверждения: «время неизвестно» и «время равно 1970-01-01» — не одно и
+    // то же. Подставлять вместо отсутствующей даты 0 нельзя: интерфейс напечатает
+    // правдоподобное число, и расхождение увидят не сразу.
+    j.add(",\"clock\":{");
+    j.kvB("valid", s.clockValid);
+    j.kvS("source", s.clockSource);
+    j.kvU("epochUtc", s.clockEpochUtc);
+    j.kv("utcOffsetMin", (int)s.clockUtcOffsetMin, 0);
+    {
+        // Дата-время текстом: интерфейсу и внешним скриптам не нужно самим
+        // считать календарь из epoch, а строка читается в логе и в ответе
+        // одинаково. При неизвестном времени здесь пусто, а не 1970 год.
+        char stamp[20];
+        if (s.clockValid) {
+            ds3231::formatLocal((int64_t)s.clockEpochUtc, s.clockUtcOffsetMin,
+                                stamp, sizeof(stamp));
+        } else {
+            stamp[0] = '\0';
+        }
+        j.kvS("local", stamp);
+    }
+    j.kvB("rtcPresent", s.clockRtcPresent);
+    j.kvB("rtcBadData", s.clockRtcBadData);
+    j.kvB("rtcOscStopped", s.clockRtcOscStopped);
+    j.kvB("driftValid", s.clockDriftValid);
+    j.kv("rtcDriftSeconds", (int)s.clockRtcDriftSeconds, 0);
+    j.kvU("rtcReads", s.clockRtcReads);
+    j.kvU("rtcErrors", s.clockRtcErrors);
+    j.kvU("rtcWrites", s.clockRtcWrites);
+    j.kvU("sntpAttempts", s.clockSntpAttempts);
+    j.kvU("sntpSets", s.clockSntpSets);
+    // Привязка оси графика к календарю: без неё интерфейс обязан подписывать
+    // ось относительными «N ч назад», а с ней может назвать настоящий час.
+    j.kvB("graphTimeKnown", s.graphTimeKnown);
+    j.kvU("graphBaseEpochHour", s.graphBaseEpochHour);
+    j.add("}");
+
     j.add("}");
 
     // [A-L18] Переполнение буфера раньше проглатывалось молча: клиент
@@ -2183,6 +2257,10 @@ static void handleGetSettings() {
     j.add(",\"hysteresis\":");   j.addF(s.hysteresis, 2);
     j.add(",\"k\":");            j.addF(s.k, 2);
     j.add(",\"autoMode\":");     j.raw(s.autoMode ? "true" : "false");
+    // [v2] Смещение часов. Отдаётся в настройках, а не в статусе: это
+    // редактируемое значение, и клиенту нужно знать текущее, чтобы не
+    // перетирать его своим.
+    j.add(",\"utcOffsetMin\":"); j.add("%d", (int)s.utcOffsetMin);
     j.add(",\"dirty\":");        j.raw(settings().dirty() ? "true" : "false");
     j.add(",\"limits\":{\"setpointMin\":");    j.addF(TH_SETPOINT_MIN, 2);
     j.add(",\"setpointMax\":");  j.addF(TH_SETPOINT_MAX, 2);
@@ -2271,6 +2349,10 @@ static void handlePutSettings() {
     if (p.hasHysteresis) api().setHysteresis(p.hysteresis);
     if (p.hasK)         api().setK(p.k);
     if (p.hasAutoMode)   api().setAutoMode(p.autoMode);
+    // [v2] Смещение часов. Применяется сразу, без записи во Flash: часы
+    // читают его каждый раз, когда печатают дату, а ждать пять секунд
+    // отложенной записи ради отображения было бы заметным лагом.
+    if (p.hasUtcOffset) api().setUtcOffsetMin(p.utcOffsetMin);
     // Ключ "password" в теле запроса означает «пароль задаём заново».
     // Его отсутствие — «оставить прежний»: UI не показывает сохранённый
     // пароль, иначе пустое поле затирало бы рабочий пароль в NVS.
@@ -2291,6 +2373,7 @@ static void handlePutSettings() {
     j.kv("hysteresis", settings().hysteresis(), 2);
     j.kv("k", settings().k(), 2);
     j.kvB("autoMode", settings().autoMode());
+    j.kv("utcOffsetMin", (int)settings().utcOffsetMin(), 0);
     j.add("},\"note\":\"saved to flash after 5 s of idle\"}");
     sendJson(j.c_str());
 

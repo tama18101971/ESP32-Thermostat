@@ -33,6 +33,7 @@
 #include "temperature/temperature.h"
 #include "thermostat/thermostat.h"
 #include "thermostat/api.h"
+#include "clock/clock.h"
 #include "auth/auth.h"
 #include "web/web.h"
 
@@ -167,6 +168,12 @@ void setup() {
     th::cycleHistory().begin();
     th::graphHistory().begin();
 
+    // [v2] Часы. Ставятся после настроек (смещение к местному приходит оттуда)
+    // и после истории графика (её привязка к календарю заполняется в первом
+    // же tick()). Отсутствие RTC не является отказом: время берётся по SNTP,
+    // а если нет и сети, устройство честно живёт без часов.
+    th::clock().begin();
+
     const uint32_t now = millis();
     th::thermostat().begin(now);
     th::api().begin();
@@ -235,7 +242,13 @@ void loop() {
     s_loopStage = "ядро регулятора";
     th::thermostat().update(now);
 
-    // 2) Отложенные записи в Flash (debounce 5 с, циклы — по факту).
+    // 2) Часы: сверка RTC (раз в минуту) и запуск синхронизации SNTP.
+    //    Идёт ДО записи Flash и ДО graphHistory().tick(), потому что от
+    //    известного времени зависит граница часового агрегата графика.
+    s_loopStage = "часы";
+    th::clock().tick(now);
+
+    // 3) Отложенные записи в Flash (debounce 5 с, циклы — по факту).
     s_loopStage = "запись Flash";
     th::settings().tick(now);
     th::cycleHistory().tick(now);
@@ -243,16 +256,16 @@ void loop() {
     // на 18 часов, износ пренебрежимо мал [SPEC §13, §17].
     th::graphHistory().tick(now);
 
-    // 3) Отложенные опасные операции (reboot / factory reset).
+    // 4) Отложенные опасные операции (reboot / factory reset).
     s_loopStage = "отложенные операции";
     th::api().service();
 
-    // 4) LEVEL 2 — интерфейс. Может блокировать, поэтому watchdog уже
+    // 5) LEVEL 2 — интерфейс. Может блокировать, поэтому watchdog уже
     //    отработал выше.
     s_loopStage = "веб-интерфейс";
     th::web::loop();
 
-    // 5) Диагностика.
+    // 6) Диагностика.
     s_loopStage = "диагностика";
     heartbeat(now);
 

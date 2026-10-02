@@ -25,6 +25,7 @@ bool SettingsStore::isFinite(float v) {
 float SettingsStore::clampSetpoint(float v)    { return sclamp::setpoint(v); }
 float SettingsStore::clampHysteresis(float v)  { return sclamp::hysteresis(v); }
 float SettingsStore::clampK(float v)           { return sclamp::k(v); }
+int32_t SettingsStore::clampUtcOffsetMin(int32_t v) { return sclamp::utcOffsetMin(v); }
 
 // ---------------------------------------------------------------------------
 //  Загрузка
@@ -48,7 +49,16 @@ void SettingsStore::begin() {
         s_.setpoint   = clampSetpoint(p.setpoint);
         s_.hysteresis = clampHysteresis(p.hysteresis);
         s_.k          = clampK(p.k);
-        s_.autoMode   = (p.flags & 0x1u) != 0;
+        s_.autoMode   = (p.flags & SETTINGS_FLAG_AUTO_MODE) != 0;
+        // Смещение часов лежит в бывшем reserved и помечено битом 1 в flags.
+        // Записи, сделанные прошивкой без часов, этого бита не содержат: для
+        // них смещение не задано, и берётся значение по умолчанию из
+        // config.h. Именно признак, а не само число: 0 это и «Гринвич», и
+        // «не задано», и по одному числу их не различить — пришлось бы
+        // запретить честное UTC+0.
+        if (p.flags & SETTINGS_FLAG_UTC_OFFSET) {
+            s_.utcOffsetMin = (int16_t)clampUtcOffsetMin((int32_t)(int16_t)(uint16_t)p.reserved);
+        }
         loaded_ = true;
         logInfo(F("Settings: loaded from NVS"));
     } else {
@@ -169,6 +179,13 @@ void SettingsStore::setAutoMode(bool on) {
     markDirty(millis());
 }
 
+void SettingsStore::setUtcOffsetMin(int32_t minutes) {
+    const int32_t nv = clampUtcOffsetMin(minutes);
+    if (nv == (int32_t)s_.utcOffsetMin) return;
+    s_.utcOffsetMin = (int16_t)nv;
+    markDirty(millis());
+}
+
 // ---------------------------------------------------------------------------
 //  Отложенное сохранение
 // ---------------------------------------------------------------------------
@@ -186,7 +203,9 @@ bool SettingsStore::persist() {
     p.setpoint         = s_.setpoint;
     p.hysteresis       = s_.hysteresis;
     p.k                = s_.k;
-    p.flags            = s_.autoMode ? 0x1u : 0x0u;
+    p.flags            = (s_.autoMode ? SETTINGS_FLAG_AUTO_MODE : 0u)
+                       | SETTINGS_FLAG_UTC_OFFSET;
+    p.reserved         = (uint32_t)(uint16_t)(int16_t)s_.utcOffsetMin;
     p.structureVersion = 1;
 
     if (!storage().write(REC_SETTINGS, &p, sizeof(p))) {
@@ -218,8 +237,11 @@ bool SettingsStore::persist() {
     saveCount_++;
     saveRetryMs_ = SETTINGS_SAVE_DELAY;
 
-    logPrint(tlog::LVL_INFO, "Settings saved: setpoint=%.2f hysteresis=%.2f k=%.2f auto=%d",
-             (double)s_.setpoint, (double)s_.hysteresis, (double)s_.k, (int)s_.autoMode);
+    logPrint(tlog::LVL_INFO,
+             "Settings saved: setpoint=%.2f hysteresis=%.2f k=%.2f auto=%d"
+             " utcOffset=%+d min",
+             (double)s_.setpoint, (double)s_.hysteresis, (double)s_.k,
+             (int)s_.autoMode, (int)s_.utcOffsetMin);
     return true;
 }
 
