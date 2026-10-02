@@ -36,7 +36,10 @@ param(
   [int]$Seconds = 1800,
   [string]$OutDir = "$env:TEMP\kilo\watch",
   [int]$MaxRelayLines = 120,
-  [int]$MaxOtherLines = 400
+  [int]$MaxOtherLines = 400,
+  # [BUG-047] Сколько секунд тишины считать потерей порта. Устройство печатает
+  # [HB] раз в 60 с, поэтому 180 с молчания — не спокойный интервал.
+  [int]$StallSec = 180
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,14 +62,50 @@ $sigPatterns = @(
 $rxSig = ($sigPatterns | ForEach-Object { [regex]::Escape($_) }) -join '|'
 
 function Get-StampedLines {
-  param($sp, $sw, [ref]$remain)
+  param($sp, $sw, [ref]$remain, [ref]$stalled, [ref]$stallMsg)
   $out = New-Object System.Collections.ArrayList
   $buf = New-Object byte[] 4096
+
+  # [BUG-047] Чтение опрашивает BytesToRead, а НЕ вызывает блокирующий Read().
+  #
+  # Наблюдение 01-02.10.2026: два прогона подряд теряли интервалы так, что
+  # скрипт не печатал НИЧЕГО. Защита на Open() (добавлена ранее) не помогала,
+  # потому что порт открывался успешно, а повисала сама петля чтения:
+  # ReadTimeout=250 у этого USB-серийного драйвера не всегда соблюдается, и
+  # Read() может не вернуться. Процесс висел до внешнего таймаута, который его
+  # убивал, — а убитый процесс не печатает ни результата, ни причины.
+  #
+  # BytesToRead — неблокирующий запрос, поэтому цикл всегда возвращает
+  # управление и может сам решить, что порт замолчал. Это единственный способ
+  # превратить зависание в диагностируемый частичный захват.
+  $lastDataMs = [Environment]::TickCount
   while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
-    try {
-      $n = $sp.Read($buf, 0, $buf.Length)
-      if ($n -gt 0) { $remain.Value += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n) }
-    } catch { }
+    $avail = 0
+    try { $avail = $sp.BytesToRead } catch { break }
+
+    if ($avail -gt 0) {
+      $want = [int][Math]::Min($buf.Length, $avail)
+      $n = 0
+      try { $n = $sp.Read($buf, 0, $want) } catch { $n = 0 }
+      if ($n -gt 0) {
+        $remain.Value += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        $lastDataMs = [Environment]::TickCount
+      }
+    } else {
+      # Устройство печатает [HB] раз в 60 с, плюс строки HTTP. Тишина дольше
+      # StallSec секунд — это не «спокойный интервал», а потерянный порт.
+      if (([Environment]::TickCount - $lastDataMs) / 1000 -gt $StallSec) {
+        $stalled.Value = $true
+        # Сообщение возвращается через [ref], а не печатается отсюда: вызов
+        # функции перехватывает её вывод, и Write-Output внутри попал бы в
+        # СПИСОК СЧИТАННЫХ СТРОК, а в raw-лог. Сообщение обязано идти в stdout.
+        $stallMsg.Value = ("STALL: no data from {0} for more than {1} s at +{2}s - keeping what was collected" -f `
+          $Port, $StallSec, [int]$sw.Elapsed.TotalSeconds)
+        break
+      }
+      Start-Sleep -Milliseconds 50
+    }
+
     if ($remain.Value -notmatch "[\r\n]") { continue }
     $parts = $remain.Value -split "`r?`n"
     $remain.Value = $parts[$parts.Count - 1]
@@ -100,13 +139,16 @@ $sp = $null
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $remain = ''
 $all = @()
+$stalled = $false
+$stallMsg = ''
 try {
   $sp = New-Object System.IO.Ports.SerialPort $Port, $Baud, None, 8, one
   $sp.ReadTimeout = 250
   $sp.DtrEnable = $false
   $sp.RtsEnable = $false
   $sp.Open()
-  $all = Get-StampedLines -sp $sp -sw $sw -remain ([ref]$remain)
+  $all = Get-StampedLines -sp $sp -sw $sw -remain ([ref]$remain) `
+                            -stalled ([ref]$stalled) -stallMsg ([ref]$stallMsg)
 } catch {
   Write-Output ("FAIL: cannot capture {0}: {1}" -f $Port, $_.Exception.Message)
   Write-Output ("HINT: if the message mentions access denied or 'in use', another process holds {0}." -f $Port)
@@ -117,6 +159,9 @@ try {
 try { $sp.Close() } catch {
   Write-Output ("WARN: port close failed: {0} - data below is still valid" -f $_.Exception.Message)
 }
+# [BUG-047] Сообщение о зависании печатается ЗДЕСЬ, а не внутри функции чтения:
+# вызов перехватывает вывод функции, и сообщение уехало бы в список строк.
+if ($stallMsg) { Write-Output $stallMsg }
 
 $total = $all.Count
 $relay = New-Object System.Collections.ArrayList
@@ -230,6 +275,11 @@ $digPath = Join-Path $OutDir ("digest_{0}.txt" -f $stamp)
 
 $d = New-Object System.Text.StringBuilder
 [void]$d.AppendLine(("=== WATCH {0}, {1} s ===" -f $stamp, [int]$sw.Elapsed.TotalSeconds))
+if ($stalled) {
+  # [BUG-047] Частичный захват обязан выглядеть частичным. Иначе агент посчитает
+  # его полноценным интервалом и сделает вывод по данным, которых нет.
+  [void]$d.AppendLine('STALLED=yes   port went silent mid-capture, the interval is INCOMPLETE')
+}
 [void]$d.AppendLine(("total={0} relay={1} hb={2} sig={3} http_noise={4}" -f $total, $relay.Count, $nHb, $nSig, $nHttp))
 [void]$d.AppendLine(("VERDICT relay_max_per_10min={0} (at {1}) fresh0={2} temp_min={3} temp_max={4}" -f `
   $maxWin, `
