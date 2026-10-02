@@ -23,7 +23,14 @@ const $ = (id) => document.getElementById(id);
 //         настоящей кнопкой вместо ссылки.
 // 1.1.0 — [v3] Карточки «Время» и «Расписание», журнал циклов с календарными
 //         датами, ось графика по реальному времени вместо «N ч назад».
-const UI_VERSION = '1.1.0';
+// 1.1.1 — Убрана дублирующая строка источника в карточке «Время», размер
+//         даты приведён к температуре датчиков, поля расписания переведены
+//         на цвета темы, добавлен color-scheme для нативных виджетов и
+//         исправлено мигание строки про действующую уставку.
+// 1.1.2 — [телефон] Кнопка «Сохранить», строка датчиков сведена к «Исправно
+//         N» (счётчики остаются, но только при ненулевых), колонки истории
+//         циклов больше не складываются в одну на узких экранах.
+const UI_VERSION = '1.1.2';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -633,6 +640,26 @@ const state = {
 };
 
 // ================================================================ РЕНДЕР
+// Действующая уставка. КЛЮЧЕВОЕ МЕСТО, где живёт разница «ручная против
+// действующей», поэтому и разбор источника здесь, а не в двух местах по
+// раз.
+//
+// Раньше читалось только s.activeSetpoint — поле, которое есть лишь в
+// объекте, собранном из живого кадра WebSocket. Полный снимок /api/status
+// кладёт ту же величину в schedule.activeSetpoint. Отсюда мигание: раз в
+// 30 с refreshStatus() заменял state.last снимком, величина становилась
+// undefined, строка про действующую уставку скрывалась — а через секунду
+// приходил кадр и строка возвращалась. Всё, что ниже строки, прыгало
+// вместе с ней. Оба источника равноправны, поэтому берётся любой
+// присутствующий.
+function activeSetpointOf(s) {
+  if (!s) return null;
+  if (typeof s.activeSetpoint === 'number') return s.activeSetpoint;
+  const sc = s.schedule;
+  if (sc && typeof sc.activeSetpoint === 'number') return sc.activeSetpoint;
+  return null;
+}
+
 function renderStatus(s) {
   state.last = s;
 
@@ -675,7 +702,7 @@ function renderStatus(s) {
   // то же, что и на ползунке» была бы шумом.
   const spNote = $('setpointActiveNote');
   const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
-  const active = (typeof s.activeSetpoint === 'number') ? s.activeSetpoint : null;
+  const active = activeSetpointOf(s);
   if (manual !== null && active !== null && Math.abs(active - manual) > 0.005) {
     spNote.hidden = false;
     spNote.textContent =
@@ -868,33 +895,54 @@ function renderStatus(s) {
   // строка диагностики показывала нули даже при неисправности. Ровно тот
   // класс дефекта, что и с надписью «нет адреса» у датчиков: подстановка
   // значения по умолчанию вместо признака «данных нет».
+  // [v3, телефон] Владельцу нужно одно: датчики работают или нет. Четыре
+  // счётчика он не читает и пересказать не может, а строка из них занимала
+  // половину экрана. Поэтому в обычном состоянии показывается «Исправно N».
+  //
+  // Счётчики НЕ УДАЛЕНЫ, а убраны в состояние, где они что-то значат: они
+  // появляются, когда хотя бы один ненулевой. Обоснование не в том, что «цифры
+  // красивее», а в том, что нули не несут информации, а ненулевые несут —
+  // и молча спрятать их значило бы потерять единственный способ узнать, что
+  // шина «дёргалась», из отчёта владельца. В /api/status.system.diagnostics
+  // они лежат всегда.
+  //
+  // «Исправен» — ровно то же условие, по которому у датчика горит OK:
+  // online && valid. Иначе строка в System могла бы говорить «Исправно 1» при
+  // двух зелёных плашках OK над ней.
   const ds = s.system?.diagnostics || s.diagnostics || {};
-  // Счётчики живут только в ОЗУ и обнуляются каждой перезагрузкой. Для
-  // разбора инцидента это существенно, поэтому подпись говорит об этом
-  // прямо, а не даёт считать нули «ошибок не было никогда».
-  const hasDiag = ds.crcErrors !== undefined || ds.busErrors !== undefined;
-  const diagParts = hasDiag
-    ? [
-        `CRC: ${ds.crcErrors ?? 0}`,
-        `обрыв: ${ds.busErrors ?? 0}`,
-        `перезапуск: ${ds.powerOnResets ?? 0}`,
-        `залипаний: ${ds.stuckTrips ?? 0}`,
-      ]
-    // Снимок не пришёл или пришёл битым. «0» здесь означало бы «ошибок не
-    // было» — то есть молчащее враньё. Показываем отсутствие данных.
-    : ['нет данных'];
-  if ((ds.stuckFalseAlarms ?? 0) > 0) {
-    diagParts.push(`ложных тревог: ${ds.stuckFalseAlarms}`);
+  const hasSen = typeof sen.online0 === 'boolean';
+  const healthy = hasSen
+    ? [0, 1].filter((i) => sen['online' + i] && sen['valid' + i]).length
+    : null;
+
+  const crc   = ds.crcErrors ?? 0;
+  const bus   = ds.busErrors ?? 0;
+  const resets = ds.powerOnResets ?? 0;
+  const stuck = ds.stuckTrips ?? 0;
+  const faults = (crc + bus + resets + stuck);
+
+  let diagText;
+  if (!hasSen) {
+    // Снимок не пришёл или пришёл без датчиков. «Исправно 0» означало бы
+    // «оба сломаны», а это не то же самое, что «данных нет».
+    diagText = 'нет данных';
+  } else {
+    diagText = `Исправно ${healthy}`;
+    if (faults > 0) {
+      diagText += ` · CRC: ${crc} · обрыв: ${bus} · перезапуск: ${resets}` +
+                  ` · залипаний: ${stuck} (с перезагрузки)`;
+    }
+    if ((ds.stuckFalseAlarms ?? 0) > 0) {
+      diagText += ` · ложных тревог: ${ds.stuckFalseAlarms}`;
+    }
   }
   const diagEl = $('sensorDiag');
-  diagEl.textContent = diagParts.join(' · ') + (hasDiag ? ' (с перезагрузки)' : '');
-  // Ненулевая неисправность должна бросаться в глаза, иначе строка из четырёх
-  // нулей просто не читается. Отсутствие данных — не «ошибка», но и не
-  // «всё в порядке», поэтому выделяется иначе.
-  const hasFault = hasDiag && ((ds.crcErrors ?? 0) + (ds.busErrors ?? 0) +
-                                 (ds.powerOnResets ?? 0) + (ds.stuckTrips ?? 0)) > 0;
-  diagEl.classList.toggle('diag-bad', hasFault);
-  diagEl.classList.toggle('diag-none', !hasDiag);
+  diagEl.textContent = diagText;
+  // Красным — только когда датчик не работает СЕЙЧАС: это то, с чем надо
+  // действовать. Неповреждённый, но «дёргавшийся» датчик жёлтым не красится
+  // иначе авария превращается в фоновый шум, который игнорируют.
+  diagEl.classList.toggle('diag-bad', hasSen && healthy < 2);
+  diagEl.classList.toggle('diag-none', !hasSen);
 
   $('wifiState').textContent = wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено';
 
@@ -1184,7 +1232,6 @@ function renderClock(c) {
   $('clockNow').textContent = state.clock.epoch
     ? dateTimeStr(state.clock.epoch)
     : '— время неизвестно —';
-  $('clockSource').textContent = 'источник: ' + (CLOCK_SOURCE_NAME[c.source] || c.source);
 
   $('clockSrcName').textContent = CLOCK_SOURCE_NAME[c.source] || (c.source || '—');
 
@@ -1421,11 +1468,11 @@ function drawChart() {
     }
     // Живая точка справа
     if (state.last) {
-      const sp = (state.last.activeSetpoint !== undefined)
-        ? state.last.activeSetpoint : state.last.setpoint;
+      const sp = activeSetpointOf(state.last);
       const x = useEpoch ? state.clock.epoch : up;
       pts.push([x, state.last.temperature * 100, state.last.filteredTemperature * 100,
-                sp * 100, state.last.relay ? 1 : 0, 1]);
+                (sp === null ? state.last.setpoint : sp) * 100,
+                state.last.relay ? 1 : 0, 1]);
     }
   }
   if (pts.length < 2) {

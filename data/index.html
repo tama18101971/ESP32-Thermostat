@@ -9,7 +9,7 @@
 <!-- ВЕРСИИ ?v= ОБЯЗАТЕЛЬНО поднимать при любом изменении style.css/app.js:
      сервер отдаёт версионные URL с долгим кэшем (immutable), и без смены
      номера браузер продолжит показывать старую копию. -->
-<link rel="stylesheet" href="/style.css?v=1.0.18">
+<link rel="stylesheet" href="/style.css?v=1.0.20">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#127777;</text></svg>">
 </head>
 <body>
@@ -125,7 +125,6 @@
   <section class="card" id="timeCard">
     <h2>Время</h2>
     <div class="value" id="clockNow">—</div>
-    <div class="row small" id="clockSource">источник: —</div>
     <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
     <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
     <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
@@ -159,7 +158,7 @@
 
     <div class="row">
       <button id="btnSchedAdd" class="btn" type="button">Добавить точку</button>
-      <button id="btnSchedSave" class="btn" type="button">Сохранить расписание</button>
+      <button id="btnSchedSave" class="btn" type="button">Сохранить</button>
     </div>
     <div class="row small" id="schedSaveState">
       Изменения применяются сразу и записываются во Flash через 5 с без изменений.
@@ -405,7 +404,7 @@
      1.0.9 — Service: четыре кнопки разложены по две в ряд, «Обновить
      прошивку» стала кнопкой; Danger zone: высота кнопок выровнена
      (.btn обнуляет margin-bottom, который протекал из класса-плашки .warn). -->
-<script src="/app.js?v=1.0.19"></script>
+<script src="/app.js?v=1.0.21"></script>
 </body>
 </html>
 

@@ -16,6 +16,12 @@ const check = (name, cond) => {
 const js = read('data/app.js');
 const html = read('data/index.html');
 const css = read('data/style.css');
+// CSS без комментариев. Тот же приём, что для исходников прошивки, и по той
+// же причине: проверка «в файле нет зашитого цвета» иначе находит его в
+// ПОЯСНЕНИИ, что именно этот цвет и был неправ — то есть ругается на
+// комментарий, который объясняет ошибку. Объяснение в коде обязано быть
+// возможным, поэтому проверяется код, а не текст.
+const cssCode = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
 // --- 1. Символы, которые раньше терялись при перекодировке ----------------
 check('arrow in apInfo (escaped)', js.includes('\\u2192'));
@@ -227,6 +233,58 @@ check('schedule never touches the relay pin',
 // Расписание обязано переживать перезагрузку: flush() перед ребутом — тот же
 // приём, что у настроек, иначе правка, ожидающая debounce, пропадала бы.
 check('schedule is flushed before reboot', /schedule\(\)\.flush\(\);/.test(read('src/thermostat/api.cpp')));
+
+// --- 12. [v3] Темы и отсутствие мигания [BUG, найден на стенде] ---------
+//
+// Четыре дефекта, каждый найден на живом устройстве, и каждый из них молчал:
+//
+//  * строка про действующую уставку мигала раз в 30 с и прыгала вёрстка —
+//    величина читалась из поля, которое есть только в живом кадре
+//    WebSocket, а снимок /api/status кладёт её в schedule.activeSetpoint;
+//  * поля расписания были зашитым тёмным цветом и в светлой теме показывали
+//    тёмный текст на тёмном фоне — цифр не видно вообще;
+//  * нативные виджеты (поле времени) рисовались в теме ОС, а не страницы;
+//  * кегль даты был 46 px — размером с героическую температуру, хотя дата
+//    information второго ранга.
+check('active setpoint is read through one helper',
+      /function activeSetpointOf\(s\)/.test(js) &&
+      js.indexOf('s.activeSetpoint') >= 0 &&
+      /s\.schedule;/.test(js));
+check('schedule inputs use theme variables, not hardcoded colours',
+      /\.sched-pt input\[type=time\]/.test(cssCode) &&
+      /\.sched-pt input\[type=time\][^{]*\{[^}]*var\(--bg-inner\)/.test(cssCode) &&
+      !/\.sched-pt input[^{]*\{[^}]*#12161c/.test(cssCode));
+check('native widgets follow the page theme',
+      /color-scheme: dark;/.test(cssCode) && /color-scheme: light;/.test(cssCode));
+check('date is not sized like the hero temperature',
+      /#clockNow \{ font-size: 21px/.test(cssCode));
+check('time card has no duplicate source line',
+      !html.includes('id="clockSource"') && !js.includes('clockSource'));
+
+// --- 13. [телефон] Интерфейс на узком экране [найдено владельцем] ------
+//
+// Три правки, каждая из которых выглядит «мелочью», пока не посмотришь на
+// телефон:
+//
+//  * текст кнопки «Сохранить расписание» не влезал и переносился;
+//  * строка датчиков из четырёх счётчиков занимала половину экрана и
+//    владелец не мог её пересказать — нужно «Исправно N»;
+//  * колонки истории циклов складывались в одну до 520 px, хотя содержимое
+//    («08 min (480 s)») в две колонки помещается с запасом на 360 px.
+check('schedule save button text fits a phone',
+      /id="btnSchedSave"[^>]*>Сохранить<\/button>/.test(html) &&
+      !/>Сохранить расписание</.test(html));
+check('sensor line is reduced to a plain verdict',
+      /Исправно \$\{healthy\}/.test(js) &&
+      // счётчики НЕ удалены, а спрятаны за ненулевым: иначе владелец
+      // теряет единственный способ узнать о «дёрганьях» шины
+      /faults > 0/.test(js) && /crcErrors/.test(js));
+check('healthy verdict agrees with the per-sensor OK pill',
+      /sen\['online' \+ i\] && sen\['valid' \+ i\]/.test(js));
+check('cycle history columns stay side by side on a phone',
+      /\.cycles \{[^}]*grid-template-columns: 1fr 1fr/.test(cssCode) &&
+      !/max-width: 5\d\dpx[^}]*\.cycles[^}]*1fr;/.test(cssCode) &&
+      /max-width: 360px[^}]*\.cycles[^}]*grid-template-columns: 1fr;/.test(cssCode));
 
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nAll UI checks passed');
 process.exit(failed ? 1 : 0);
