@@ -11,6 +11,8 @@
  */
 #include "clock.h"
 
+#include <string.h>
+
 #include <Wire.h>
 #include <time.h>
 #include <sys/time.h>
@@ -85,12 +87,12 @@ static bool i2cReadRegs(uint8_t reg, uint8_t* buf, size_t len) {
         logPrint(tlog::LVL_DEBUG, "RTC: write addr failed (err=%u)", (unsigned)sent);
         return false;
     }
-    // Приведение к uint8_t для всех трёх аргументов обязательно: в Wire есть
-// перегруки requestFrom(uint8_t, size_t, bool) и requestFrom(uint8_t,
-// uint8_t, uint8_t), и без явных приведений вызов неоднозначен (предупреждение
-// ISO C++ об этом прямо говорит).
-const size_t got = Wire.requestFrom((uint8_t)TH_RTC_I2C_ADDR, (uint8_t)len,
-                                     /*sendStop*/ (uint8_t)true);
+// Приведение к uint8_t для всех трёх аргументов обязательно: в Wire есть
+    // перегруки requestFrom(uint8_t, size_t, bool) и requestFrom(uint8_t,
+    // uint8_t, uint8_t), и без явных приведений вызов неоднозначен (предупреждение
+    // ISO C++ об этом прямо говорит).
+    const size_t got = Wire.requestFrom((uint8_t)TH_RTC_I2C_ADDR, (uint8_t)len,
+                                        /*sendStop*/ (uint8_t)true);
     if (got != len) {
         logPrint(tlog::LVL_DEBUG, "RTC: short read %u of %u bytes", (unsigned)got, (unsigned)len);
         return false;
@@ -122,8 +124,25 @@ Clock::RtcRead Clock::rtcRead(ds3231::DateTime& out) {
 }
 
 bool Clock::rtcWrite(const ds3231::DateTime& dt) {
+    // [D-10] Запись НЕ атомарна: восемь регистров пишутся одной транзакцией I2C,
+    // а пропадание питания может оборвать её на любом байте. Часть времени при
+    // этом остаётся от прошлой записи, а часть — новая, и такая смесь
+    // «23:59 → 12:59» ПРОХОДИТ проверку как календарное время: неправдоподобной
+    // дату отбросил бы декодер, а правдоподобную — нет. Пришлось бы год гадать,
+    // откуда взялось время.
+    //
+    // Поэтому запись двухфазовая: сначала осознанно НЕГОДНОЕ состояние
+    // (месяц 0 — такого месяца не бывает), затем настоящее время. Оборванная
+    // запись оставляет модуль с заведомо нечитаемыми показаниями, которые
+    // декодер отбросит, а следующая запись (не позже чем через
+    // TH_RTC_RETRY_MS, потому что bad-data повторяется часто) вернёт часы в
+    // строй. Неверное время при этом никогда не будет принято за прочитанное.
     uint8_t regs[8];
     ds3231::encode(dt, regs);
+    uint8_t poison[8];
+    memcpy(poison, regs, sizeof(poison));
+    poison[5] = 0x00u;          // месяц 0: decode() обязан отвергнуть
+    if (!i2cWriteRegs(ds3231::REG_SECOND, poison, sizeof(poison))) return false;
     if (!i2cWriteRegs(ds3231::REG_SECOND, regs, sizeof(regs))) return false;
 
     // Управляющий регистр: снять «осциллятор выключен». Бит выставляют
@@ -161,7 +180,16 @@ void Clock::begin() {
     Wire.setClockStretchLimit(TH_I2C_STRETCH_LIMIT_US);
 
     ds3231::DateTime dt;
-    if (rtcRead(dt) == RtcRead::kOk) {
+    const RtcRead boot = rtcRead(dt);
+    if (boot == RtcRead::kBadData) {
+        // [D-12] Модуль отвечает, а дата негодна — это надо сказать сразу, а не
+        // через минуту, когда флаг выставит первый опрос. Иначе загрузка
+        // выглядит так, будто RTC вовсе нет, и владелец ищет обрыв провода
+        // вместо неверных показаний.
+        rtcPresent_  = true;
+        rtcBadData_  = true;
+        logWarn(F("Clock: DS3231 answers at boot but holds an impossible date"));
+    } else if (boot == RtcRead::kOk) {
         rtcPresent_ = true;
         const int64_t epoch = ds3231::epochFromUtc(dt);
         // [v3] Успешное чтение при загрузке — тоже чтение: иначе после
@@ -199,7 +227,13 @@ void Clock::begin() {
             logPrint(tlog::LVL_INFO, "Clock: time from RTC, %s (utcOffset=%+d min)",
                      stamp, (int)settings().utcOffsetMin());
         } else {
-            logWarn(F("Clock: RTC holds an impossible date, time NOT taken from it"));
+            // Дата календарная, но вне 2020..2100: модуль без батарейки мог
+            // стоять десятилетия. Показания не принимаются, и признак виден
+            // в интерфейсе, а не только в этом сообщении.
+            rtcBadData_ = true;
+            logPrint(tlog::LVL_WARN,
+                     "Clock: RTC date %04u-%02u-%02u is out of range, time NOT taken",
+                     (unsigned)dt.year, (unsigned)dt.month, (unsigned)dt.day);
         }
     } else {
         // Модуля может не быть вовсе — это не поломка устройства: без него
@@ -250,13 +284,14 @@ void Clock::tick(uint32_t nowMs) {
     }
     lastCheckMs_ = nowMs;
 
-    // --- 2) привязка графика, если время появилось, а привязки ещё нет ---
+    // --- 2) привязка графика ---
     //
-    // Отдельно от onSystemTime(), потому что при загрузке с работающим RTC
-    // время выставляется в begin(), до того как graphHistory::begin() сбросил
-    // привязку. Без этой проверки календарная подпись оси осталась бы
-    // недоступной ровно в том случае, когда часы есть, — то есть всегда.
-    if (valid_ && !graphHistory().timeKnown()) {
+    // Привязка нужна, когда время появилось впервые, и ещё когда сменилось
+    // смещение к местному: подписи оси считаются в местном времени, и после
+    // переезда устройства они обязаны пересчитаться, а не ждать следующей
+    // правки часов [D-05].
+    if (valid_ && (!graphHistory().timeKnown() ||
+                   graphAnchorOffset_ != (int32_t)settings().utcOffsetMin())) {
         anchorGraph((int64_t)epochUtc_, nowMs);
     }
 
@@ -485,25 +520,28 @@ void Clock::sntpService(uint32_t nowMs) {
     // Срок до следующей попытки выбирается по ТРЁМ состояниям, а не по двум.
     //
     //   времени нет            -> часто: это единственный способ его получить;
-    //   время есть, попытка
-    //   не подтвердилась       -> TH_SNTP_CONFIRM_RETRY_MS;
+    //   время есть, но подтверждения ещё не было
+    //                          -> TH_SNTP_CONFIRM_RETRY_MS;
     //   время есть и есть
     //   успешная синхронизация -> раз в TH_SNTP_SYNC_PERIOD_MS.
     //
     // [v3] Найдено на стенде: варианта «время есть» раньше не было, поэтому
     // промах SNTP при живом RTC означал следующую попытку через 6 часов —
     // устройство оставалось на точности RTC до конца суток. Признак
-    // «попытка не подтвердилась» — это sntpRequests_ без единого
+    // «попытка не подтвердилась» — это sntpPending_ без единого
     // sntpSets_: configTime() не сообщает о провале, молчит и не отвечает.
+    //
+    // [D-01] «Ещё не было подтверждения» — это не только sntpPending_. ПЕРВАЯ
+    // попытка после загрузки тоже ещё не подтверждена, и её промах стоил 6 часов
+    // вместо пяти минут: sntpPending_ в этот момент ещё false, а lastNtpSyncUtc_
+    // равен нулю. То есть ровно та конфигурация, ради которой всё это писалось
+    // (живой RTC, сеть поднялась сразу, NTP-сервер в эту секунду не ответил),
+    // синхронизировалась медленнее всех остальных.
     uint32_t delayMs;
     if (!valid_) {
         delayMs = TH_SNTP_RETRY_MS;
-    } else if (sntpPending_) {
-        // Ответа от предыдущей попытки так и не было: configTime() о провале
-        // не сообщает — он молчит. Поэтому «ждём» означает ровно «syntPending_,
-        // а сбрасывается флаг только в onSystemTime(), то есть по факту
-        // пришедшего времени.
-        //
+    } else if (sntpPending_ || lastNtpSyncUtc_ == 0u) {
+        // Ответа пока нет: configTime() о провале не сообщает — он молчит.
         // Сравнение счётчиков (attempts > sets) здесь НЕ годилось: при
         // ПЕРВОЙ попытке оба нулевые, и флаг выдавал 6 часов — то есть ровно
         // тот дефект, ради устранения которого код и написан. Признак
@@ -539,10 +577,8 @@ void Clock::sntpService(uint32_t nowMs) {
 
 void Clock::anchorGraph(int64_t epochUtc, uint32_t nowMs) {
     const int32_t offsetMin = sclamp::utcOffsetMin(settings().utcOffsetMin());
-    const int64_t localSec = ds3231::localSeconds(epochUtc, offsetMin);
-    graphHistory().anchorToClock((uint32_t)(localSec / 3600LL),
-                                 (uint32_t)((localSec % 3600LL) * 1000LL),
-                                 nowMs);
+    graphHistory().anchorToClock(epochUtc, offsetMin, nowMs);
+    graphAnchorOffset_ = offsetMin;
 }
 
 void Clock::onNetworkUp() {

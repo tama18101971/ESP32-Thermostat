@@ -210,9 +210,24 @@ check('live frame carries schedule state', /j\.add\(",\\"sc\\":%u"/.test(web));
 check('live frame carries next change', /j\.add\(",\\"nc\\":%lu"/.test(web));
 check('app.js merges live active setpoint', /activeSetpoint:\s*d\.as/.test(js));
 check('app.js merges live schedule state',
-      /state: d\.sc === 0 \? 'off' : \(d\.sc === 2 \? 'no-time' : 'active'\)/.test(js));
+      /state: d\.sc === 0 \? 'off'/.test(js) && /'unverified-time'/.test(js) &&
+      /d\.sc === 3 \? 'unverified-time'/.test(js));
 check('no-time schedule state is told apart from off',
       /'no-time'/.test(js) && /'active'/.test(js) && /Расписание включено, но ВРЕМЕНИ НЕТ/.test(js));
+// [D-02] Неподтверждённое время — третье утверждение, а не синоним «времени
+// нет»: лечатся случаи противоположно (NTP против батарейки в RTC). Если это
+// состояние опять сольётся с no-time, интерфейс снова будет слать владельца
+// менять сервер времени вместо батарейки.
+check('unverified time is told apart from no-time',
+      /Время НЕ ПОДТВЕРЖДЕНО/.test(js) &&
+      /SCHED_UNVERIFIED = 3/.test(read('src/schedule/schedule.h')) &&
+      /timeTrusted\(\)/.test(read('src/schedule/schedule.cpp')));
+// [D-07] Начало цикла хранится, а не вычисляется: правка часов посреди цикла
+// иначе сдвинула бы дату начала на величину этой правки.
+check('cycle start is stored, not derived from duration',
+      /uint32_t heatingStart\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
+      /static_assert\(sizeof\(CycleHistoryPayload\) == 128/.test(read('src/storage/storage.h')) &&
+      /cycleStartEpoch_/.test(read('src/thermostat/thermostat.cpp')));
 check('absent time is rendered as absent, not as 1970',
       /if \(!epoch\) return '—'/.test(js) && /время неизвестно/.test(js));
 check('cycle table with calendar dates present',
@@ -220,7 +235,7 @@ check('cycle table with calendar dates present',
 check('cycle timestamps are added BESIDE durations, not instead of them',
       /uint32_t heating\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
       /uint32_t heatingEnd\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
-      /static_assert\(sizeof\(CycleHistoryPayload\) == 88/.test(read('src/storage/storage.h')));
+      /static_assert\(sizeof\(CycleHistoryPayload\) == 128/.test(read('src/storage/storage.h')));
 // SENSOR_BACKUP кормится ДЛИТЕЛЬНОСТЯМИ. Время — дополнение, и проверяется
 // здесь именно это: оценка фазы по-прежнему считается по массиву секунд.
 check('SENSOR_BACKUP still estimates from durations only',

@@ -20,6 +20,7 @@
  */
 
 #include <stdint.h>
+#include <stddef.h>
 
 namespace th {
 namespace gagg {
@@ -105,6 +106,39 @@ inline uint16_t hourIndex(uint16_t baseHourIdx, uint16_t pageFill) {
 inline bool hourDue(uint32_t startMs, uint32_t nowMs, uint32_t hourMs) {
     if (startMs == 0) return false;
     return (uint32_t)(nowMs - startMs) >= hourMs;
+}
+
+/** [D-04] Календарный час, соответствующий hourIdx = 0.
+ *
+ *  localSec     — местное время (UTC + смещение) в момент привязки, сек;
+ *  bucketAgeSec — сколько секунд накапливается ТЕКУЩИЙ агрегат.
+ *  hourIdx = 0 соответствует не текущему часу календаря, а началу того
+ *  агрегата, который накапливается прямо сейчас.
+ *
+ *  Почему нельзя проще («текущий час минус номер»). Границы агрегатов не
+ *  обязаны совпадать с границами часов календаря: если время появилось не с
+ *  первой секунды работы (нет RTC, SNTP ответил через минуту — или через
+ *  час), границы остаются от момента включения питания. Тогда «текущий час
+ *  минус hourIdx» подписал бы все точки неверно, причём ОДИНАКОВО и
+ *  неверно: смещение постоянное, и глаз его не ловит.
+ *
+ *  Поэтому фаза учитывается явно: начало накапливаемого агрегата по
+ *  календарю = localSec − bucketAgeSec, и база отсчитывается от него.
+ *
+ *  @return Unix-час начала отсчёта (как и hourIdx, уходит в uint32).
+ */
+inline uint32_t anchorBaseEpochHour(int64_t localSec, uint32_t bucketAgeSec,
+                                    uint16_t baseHourIdx, uint8_t pageFill) {
+    int64_t bucketStart = localSec - (int64_t)bucketAgeSec;
+    if (bucketStart < 0) bucketStart = 0;
+    const uint32_t bucketStartHour = (uint32_t)(bucketStart / 3600);
+    const uint32_t nextIdx = (uint32_t)baseHourIdx + (uint32_t)pageFill;
+    // Вычитание беззнаковое и намеренно без «защиты»: nextIdx ограничен
+    // uint16 (не больше 65535), а Unix-час сегодняшнего дня — около 5·10^5,
+    // то есть поделённая отрицательным числом база невозможна. Если формат
+    // hourIdx когда-нибудь расширят, здесь появится ошибка — и это правильно:
+    // молчаливый переход к 2000 году заметен, а переполнение — нет.
+    return bucketStartHour - nextIdx;
 }
 
 /** [A-M2] Сортировка пары «ключ → индекс» по ключу.

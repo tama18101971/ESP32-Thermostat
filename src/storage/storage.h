@@ -192,24 +192,47 @@ struct SensorAddrsPayload { // 49 байт: 32 + 4 + 9 + 4
 
 // История циклов, версия 2.
 //
-// [v3] К каждому циклу добавлен МОМЕНТ ОКОНЧАНИЯ в Unix-времени. Начало не
-// хранится: оно восстанавливается как endEpoch - seconds, а лишнее поле в
-// записи стоило бы пяти лишних uint32 (20 байт) на оба типа циклов.
+// [v3] К каждому циклу был добавлен МОМЕНТ ОКОНЧАНИЯ в Unix-времени.
+//
+// [D-07] Прошлая версия записи (88 байт, CYCLE_HISTORY_VERSION = 2): начало
+// не хранилось и восстанавливалось как endEpoch − seconds. При правке часов
+// посреди цикла (SNTP выставил время с расхождением в минуты) дата начала
+// уезжала ровно на величину правки: цикл длиной 20 минут выглядел как идущий
+// с 19:56 до 20:14. Начало теперь хранится явно, а вычисление осталось
+// запасным путём для записей прежней версии.
+//
+// Миграция построчная: запись прежней версии читается в отдельную структуру
+// (Storage::read() сверяет длину, поэтому в одну структуру обе не влезают), а
+// отсутствующие начала остаются нулями — то есть «начало неизвестно», и
+// подставляется расчётное значение. Уставка, сеть и датчики лежат в других
+// записях и не страдают в любом случае.
 //
 // Важно: массивы heating/cooling ОСТАЛИСЬ в точности такими же, потому что
 // на них завязан SENSOR_BACKUP (взвешенная оценка длительности фазы) и
 // lastHeating()/lastCooling(). Время — ДОПОЛНЕНИЕ к истории, а не замена
 // длительности: подменить duration эпохой значило бы убрать из резерва
 // единственный источник, которым он пользуется.
-//
-// structureVersion = 2. Записи версии 1 (48 байт) отбрасываются целиком
-// при чтении: Storage::read() сверяет длину, поэтому миграция не нужна и
-// безопасна — теряется только история циклов, но не уставка и не сеть.
-struct CycleHistoryPayload { // 88 байт
+struct CycleHistoryPayloadV2 { // 88 байт, версия 2 — только для чтения
     uint32_t heating[CYCLE_HISTORY_SIZE];
     uint32_t cooling[CYCLE_HISTORY_SIZE];
     uint32_t heatingEnd[CYCLE_HISTORY_SIZE];  // epoch UTC окончания, 0 = неизвестно
     uint32_t coolingEnd[CYCLE_HISTORY_SIZE];
+    uint8_t  heatingCount;
+    uint8_t  coolingCount;
+    uint8_t  reserved[2];
+    uint32_t structureVersion;
+};
+
+struct CycleHistoryPayload { // 128 байт, версия 3
+    uint32_t heating[CYCLE_HISTORY_SIZE];
+    uint32_t cooling[CYCLE_HISTORY_SIZE];
+    uint32_t heatingEnd[CYCLE_HISTORY_SIZE];  // epoch UTC окончания, 0 = неизвестно
+    uint32_t coolingEnd[CYCLE_HISTORY_SIZE];
+    // [D-07] epoch UTC НАЧАЛА, 0 = неизвестно (запись прежней версии, либо
+    // время тогда ещё не было известно — например, цикл начался до первой
+    // синхронизации).
+    uint32_t heatingStart[CYCLE_HISTORY_SIZE];
+    uint32_t coolingStart[CYCLE_HISTORY_SIZE];
     uint8_t  heatingCount;
     uint8_t  coolingCount;
     uint8_t  reserved[2];
@@ -263,7 +286,10 @@ struct RuntimePayload {     // 16 байт
     uint8_t  reserved[3];
     uint32_t cycleSeconds;  // длительность незавершённого цикла
     uint32_t structureVersion;
-    uint32_t reserved2;
+    // [D-07] Момент включения реле, epoch UTC, 0 = время тогда ещё не знали.
+    // Занимает бывший reserved2: размер записи и версия не изменились, а в
+    // записях прежней прошивки здесь ноль — то есть ровно «начало неизвестно».
+    uint32_t cycleStartEpoch;
 };
 
 // Секрет аутентификации REST API [BUG-003]. 21 байт.
@@ -319,7 +345,7 @@ static inline uint16_t graphPageType(uint8_t page) {
 
 // Версии записей. Поднимаются ТОЛЬКО при смене формата: поля добавляются
 // без них нельзя, потому что отбраковка идёт по длине, а не по версии.
-#define CYCLE_HISTORY_VERSION   2u
+#define CYCLE_HISTORY_VERSION   3u
 #define SCHEDULE_VERSION        1u
 
 static_assert(sizeof(ScheduleEntryRecord) == 4,
@@ -331,8 +357,11 @@ static_assert(sizeof(SchedulePayload) <= STORAGE_MAX_PAYLOAD,
 // [v3] История циклов выросла с 48 до 88 байт. Проверка обязательна: при
 // нехватке места в записи отбраковка по длине отбросила бы историю целиком,
 // то есть SENSOR_BACKUP остался бы без данных тихо.
-static_assert(sizeof(CycleHistoryPayload) == 88,
-              "CycleHistoryPayload must stay 88 bytes (v2, with timestamps)");
+// [D-07] Версия 3 добавила начала циклов: 88 -> 128 байт.
+static_assert(sizeof(CycleHistoryPayloadV2) == 88,
+              "CycleHistoryPayloadV2 must stay 88 bytes (v2 layout, read-only)");
+static_assert(sizeof(CycleHistoryPayload) == 128,
+              "CycleHistoryPayload must stay 128 bytes (v3, with cycle starts)");
 static_assert(sizeof(CycleHistoryPayload) <= STORAGE_MAX_PAYLOAD,
               "CycleHistoryPayload must fit into STORAGE_MAX_PAYLOAD");
 

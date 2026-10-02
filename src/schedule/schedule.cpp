@@ -23,9 +23,10 @@ ScheduleManager& schedule() {
 
 const char* scheduleStateName(ScheduleState s) {
     switch (s) {
-        case SCHED_ACTIVE:  return "active";
-        case SCHED_NO_TIME: return "no-time";
-        default:            return "off";
+        case SCHED_ACTIVE:     return "active";
+        case SCHED_NO_TIME:    return "no-time";
+        case SCHED_UNVERIFIED: return "unverified-time";
+        default:               return "off";
     }
 }
 
@@ -71,7 +72,7 @@ void ScheduleManager::begin() {
 
     dirty_        = false;
     lastMinute_   = 0xFFFF;
-    timeWasKnown_ = false;
+    timeWasTrusted_ = clock().timeTrusted();
     recompute();
 }
 
@@ -86,17 +87,22 @@ void ScheduleManager::recompute() {
     if (!enabled_ || count_ == 0) {
         // Расписание выключено или пусто: действует ручная уставка. Это
         // штатное состояние, а не отказ.
-        timeWasKnown_ = false;
+        timeWasTrusted_ = clock().timeTrusted();
         return;
     }
 
-    if (!clock().timeValid()) {
-        // Времени нет: ни RTC, ни сети. Выдумывать дату нельзя, поэтому
-        // расписание ЗАМОЛКАЕТ и управление идёт по ручной уставке. Владелец
-        // об этом узнаёт из интерфейса (state = no-time), а не из того, что
-        // утром не включилось отопление.
-        state_       = SCHED_NO_TIME;
-        timeWasKnown_ = false;
+    if (!clock().timeTrusted()) {
+        // Времени нет либо оно есть, но не подтверждено ничем. Выдумывать
+        // дату нельзя, поэтому расписание ЗАМОЛКАЕТ и управление идёт по ручной
+        // уставке. Владелец узнаёт об этом из интерфейса (state = no-time или
+        // unverified-time), а не из того, что утром не включилось отопление.
+        //
+        // [D-02] Различить «нет времени» и «время есть, но RTC стоял без
+        // батарейки» обязательно: лечатся эти случаи противоположно — в первом
+        // нужен NTP или живой RTC, во втором батарейка в модуле. Объединять их
+        // значит слать владельца не туда.
+        state_ = clock().timeValid() ? SCHED_UNVERIFIED : SCHED_NO_TIME;
+        timeWasTrusted_ = false;
         return;
     }
 
@@ -114,7 +120,7 @@ void ScheduleManager::recompute() {
     state_      = SCHED_ACTIVE;
     nextChange_ = sched::nextChangeEpoch(epochUtc, offsetMin, entries_, count_);
     lastMinute_ = minute;
-    timeWasKnown_ = true;
+    timeWasTrusted_ = true;
 }
 
 float ScheduleManager::activeSetpoint(float manual) const {
@@ -138,27 +144,28 @@ void ScheduleManager::tick(uint32_t nowMs) {
     if (lastTickMs_ != 0 && (uint32_t)(nowMs - lastTickMs_) < 1000UL) return;
     lastTickMs_ = nowMs;
 
-    const bool known = clock().timeValid();
+    const bool trusted = clock().timeTrusted();
 
     if (enabled_ && count_ > 0) {
-        // Время могло появиться (NTP) или пропасть — оба случая обязаны
-        // приводить к пересчёту, иначе расписание осталось бы в состоянии,
-        // которое уже не соответствует часам.
-        const uint16_t minuteNow = known
+        // Время могло появиться (NTP) или пропасть, а доверие к нему могло
+        // смениться — все три случая обязаны приводить к пересчёту, иначе
+        // расписание осталось бы в состоянии, которое уже не соответствует
+        // часам.
+        const uint16_t minuteNow = trusted
             ? (uint16_t)(((int64_t)clock().epochUtc() +
                           (int64_t)settings().utcOffsetMin() * 60LL) / 60LL % 1440LL)
             : 0xFFFF;
 
         const bool minuteChanged   = (minuteNow != lastMinute_);
-        const bool validityChanged = (known != timeWasKnown_);
+        const bool trustChanged    = (trusted != timeWasTrusted_);
 
-        if (minuteChanged || validityChanged) {
+        if (minuteChanged || trustChanged) {
             const float before = activeSetpoint(settings().setpoint());
             const uint8_t beforeIdx = activeIdx_;
             recompute();
             const float after = activeSetpoint(settings().setpoint());
 
-            if (validityChanged || beforeIdx != activeIdx_ || before != after) {
+            if (trustChanged || beforeIdx != activeIdx_ || before != after) {
                 if (state_ == SCHED_ACTIVE) {
                     changes_++;
                     char stamp[20];
@@ -168,10 +175,11 @@ void ScheduleManager::tick(uint32_t nowMs) {
                              "Schedule: setpoint %.2f -> %.2f at %s (point %u of %u)",
                              (double)before, (double)after, stamp,
                              (unsigned)activeIdx_, (unsigned)count_);
-                } else if (validityChanged) {
+                } else if (trustChanged) {
                     // Смена состояния без смены уставки тоже заслуживает строки:
-                    // «расписание включено, но времени нет» — это отказ,
-                    // который иначе видно только в интерфейсе.
+                    // «расписание включено, но времени нет» и «время не
+                    // подтверждено» — это отказы, которые иначе видны только
+                    // в интерфейсе.
                     logPrint(tlog::LVL_WARN,
                              "Schedule: state is now \"%s\", manual setpoint %.2f in use",
                              scheduleStateName(state_), (double)after);
@@ -188,7 +196,7 @@ void ScheduleManager::tick(uint32_t nowMs) {
         activeIdx_    = 0xFF;
         nextChange_   = 0;
         lastMinute_   = 0xFFFF;
-        timeWasKnown_ = known;
+        timeWasTrusted_ = trusted;
     }
 
     // Отложенная запись. Тот же приём, что у настроек: правка из интерфейса
@@ -320,12 +328,13 @@ void ScheduleManager::info(ScheduleInfo& out) const {
     out.activeSetpoint = activeSetpoint(out.manualSetpoint);
     out.nextChangeEpoch = nextChange_;
     out.timeKnown      = clock().timeValid();
+    out.timeTrusted    = clock().timeTrusted();
     out.dirty          = dirty_;
     out.saveCount      = saveCount_;
     out.changes        = changes_;
 
     out.nextChangeIndex = 0xFF;
-    if (out.timeKnown && state_ == SCHED_ACTIVE) {
+    if (out.timeTrusted && state_ == SCHED_ACTIVE) {
         const int64_t  epochUtc  = (int64_t)clock().epochUtc();
         const int32_t  offsetMin = settings().utcOffsetMin();
         const uint16_t minute = (uint16_t)(((epochUtc + (int64_t)offsetMin * 60LL) / 60LL) % 1440LL);

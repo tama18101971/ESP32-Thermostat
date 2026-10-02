@@ -1,4 +1,4 @@
-﻿/**
+/**
  * history.cpp — история циклов и буфер графика.
  */
 #include "history.h"
@@ -23,6 +23,8 @@ void CycleHistory::begin() {
     memset(cooling_,  0, sizeof(cooling_));
     memset(heatingEnd_, 0, sizeof(heatingEnd_));
     memset(coolingEnd_,  0, sizeof(coolingEnd_));
+    memset(heatingStart_, 0, sizeof(heatingStart_));
+    memset(coolingStart_,  0, sizeof(coolingStart_));
     heatingCount_ = 0;
     coolingCount_  = 0;
     dirty_         = false;
@@ -36,34 +38,69 @@ void CycleHistory::begin() {
     // [BUG-018] Версия проверяется наравне с длиной, иначе изменение
     // разметки CycleHistoryPayload прошло бы незаметно.
     //
-    // [v3] Версия записи поднята до 2 (добавлены моменты окончания циклов).
-    // Запись версии 1 короче, поэтому Storage::read() отбросит её по длине и
-    // история начнётся заново. Отличить этот случай от «записи не было» можно
-    // только через exists(), и различать их обязательно: молчаливый сброс
-    // истории выглядел бы как «устройство забыло данные», а на деле их
-    // формат поменялся. Уставка, гистерезис, k и сеть при этом целы — они
-    // лежат в других записях.
+    // [D-07] Версия записи поднята до 3 (добавлены моменты НАЧАЛА циклов).
+    // Запись версии 2 короче, поэтому Storage::read() отбросила бы её по
+    // длине и история началась бы с нуля — а этого не хочется: длительности
+    // и моменты окончания в ней ценны, и SENSOR_BACKUP на них завязан.
+    // Поэтому версия 2 читается ОТДЕЛЬНОЙ структурой и переносится построчно,
+    // а отсутствующие начала остаются нулями, то есть «начало неизвестно» и
+    // подставляется расчётное значение. Запись версии 1 (48 байт) по-прежнему
+    // отбрасывается целиком: её отличают только этими же правилами.
+    //
+    // [SPEC §18] историю циклов НЕ сбрасываем при перезагрузке.
     if (storage().read(REC_CYCLE_HISTORY, &p, sizeof(p)) &&
         p.structureVersion == CYCLE_HISTORY_VERSION) {
-        // [SPEC §18] историю циклов НЕ сбрасываем при перезагрузке.
         heatingCount_ = p.heatingCount;
         coolingCount_  = p.coolingCount;
         if (heatingCount_ > CYCLE_HISTORY_SIZE) heatingCount_ = CYCLE_HISTORY_SIZE;
-        if (coolingCount_  > CYCLE_HISTORY_SIZE) coolingCount_  = CYCLE_HISTORY_SIZE;
+        if (coolingCount_  > CYCLE_HISTORY_SIZE) coolingCount_ = CYCLE_HISTORY_SIZE;
         for (uint8_t i = 0; i < heatingCount_; i++) {
-            heating_[i]    = p.heating[i];
-            heatingEnd_[i] = p.heatingEnd[i];
+            heating_[i]      = p.heating[i];
+            heatingEnd_[i]   = p.heatingEnd[i];
+            heatingStart_[i] = p.heatingStart[i];
         }
         for (uint8_t i = 0; i < coolingCount_; i++) {
-            cooling_[i]    = p.cooling[i];
-            coolingEnd_[i] = p.coolingEnd[i];
+            cooling_[i]      = p.cooling[i];
+            coolingEnd_[i]   = p.coolingEnd[i];
+            coolingStart_[i] = p.coolingStart[i];
         }
         logPrint(tlog::LVL_INFO, "Cycle history: heating=%u cooling=%u",
                  (unsigned)heatingCount_, (unsigned)coolingCount_);
-    } else if (storage().exists(REC_CYCLE_HISTORY)) {
-        logWarn(F("Cycle history: old record format, history restarted"));
     } else {
-        logWarn(F("Cycle history: not found in NVS"));
+        // [D-07] Запись прежней версии (88 байт, начало вычислялось как
+        // endEpoch минус длительность). Миграция построчная: длительности и
+        // окончания переносятся, начала остаются нулями, то есть для них
+        // продолжает работать расчётный путь.
+        CycleHistoryPayloadV2 old;
+        memset(&old, 0, sizeof(old));
+        if (storage().read(REC_CYCLE_HISTORY, &old, sizeof(old)) &&
+            old.structureVersion == 2u) {
+            heatingCount_ = old.heatingCount > CYCLE_HISTORY_SIZE
+                                ? CYCLE_HISTORY_SIZE : old.heatingCount;
+            coolingCount_ = old.coolingCount  > CYCLE_HISTORY_SIZE
+                                ? CYCLE_HISTORY_SIZE : old.coolingCount;
+            for (uint8_t i = 0; i < heatingCount_; i++) {
+                heating_[i]    = old.heating[i];
+                heatingEnd_[i] = old.heatingEnd[i];
+            }
+            for (uint8_t i = 0; i < coolingCount_; i++) {
+                cooling_[i]    = old.cooling[i];
+                coolingEnd_[i] = old.coolingEnd[i];
+            }
+            // Начал в старой записи нет, поэтому переписываем её сразу: иначе
+            // миграция повторялась бы при каждой загрузке. Запись одна, а не
+            // пять: циклы живут в памяти, формат у них общий.
+            dirty_ = true;
+            save();
+            logPrint(tlog::LVL_INFO,
+                     "Cycle history: migrated v2 record, heating=%u cooling=%u"
+                     " (starts computed until rewritten)",
+                     (unsigned)heatingCount_, (unsigned)coolingCount_);
+        } else if (storage().exists(REC_CYCLE_HISTORY)) {
+            logWarn(F("Cycle history: old record format, history restarted"));
+        } else {
+            logWarn(F("Cycle history: not found in NVS"));
+        }
     }
 
     lastSaveMs_ = millis();
@@ -73,29 +110,36 @@ bool CycleHistory::isPlausible(uint32_t seconds) {
     return seconds >= TH_MIN_CYCLE_SECONDS && seconds <= TH_MAX_CYCLE_SECONDS;
 }
 
-// [v3] Добавить цикл в пару массивов: длительность и метку времени.
+// [v3] Добавить цикл в три массива: длительность, начало и конец.
 //
-// Сдвиг делается один раз и для обоих массивов. Это не оптимизация, а
-// требование корректности: индекс i обязан означать один и тот же цикл в
-// обоих массивах, иначе в интерфейсе у duration и у даты разъедутся цифры.
-void CycleHistory::pushCycle(uint32_t* arr, uint32_t* stamps,
-                             uint8_t& count, uint32_t seconds, uint32_t stamp) {
+// [D-07] Массивов стало три, и сдвиг обязан быть один: индекс i должен
+// означать один и тот же цикл во всех трёх, иначе в интерфейсе у duration
+// разъедутся с датой начала и датой конца. Сдвигать по очереди нельзя —
+// промежуточное состояние с рассогласованием попало бы в ту же функцию
+// оценки фазы, если бы она была вызвана между шагами.
+void CycleHistory::pushCycle(uint32_t* arr, uint32_t* starts, uint32_t* stamps,
+                             uint8_t& count, uint32_t seconds,
+                             uint32_t startStamp, uint32_t stamp) {
     if (count < CYCLE_HISTORY_SIZE) {
-        arr[count]    = seconds;
-        stamps[count] = stamp;
+        arr[count]     = seconds;
+        starts[count]  = startStamp;
+        stamps[count]  = stamp;
         count++;
     } else {
         // Сдвигаем: индекс 0 — самый старый.
         for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE - 1; i++) {
-            arr[i]    = arr[i + 1];
-            stamps[i] = stamps[i + 1];
+            arr[i]     = arr[i + 1];
+            starts[i]  = starts[i + 1];
+            stamps[i]  = stamps[i + 1];
         }
-        arr[CYCLE_HISTORY_SIZE - 1]    = seconds;
+        arr[CYCLE_HISTORY_SIZE - 1]     = seconds;
+        starts[CYCLE_HISTORY_SIZE - 1] = startStamp;
         stamps[CYCLE_HISTORY_SIZE - 1] = stamp;
     }
 }
 
-bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc) {
+bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc,
+                              uint32_t startEpochUtc) {
     // Защита от дребезга реле: не чаще, чем раз в TH_CYCLE_SAVE_MIN_GAP_MS.
     if (lastAcceptedMs_ != 0 && (uint32_t)(nowMs - lastAcceptedMs_) < TH_CYCLE_SAVE_MIN_GAP_MS) {
         rejected_++;
@@ -109,7 +153,8 @@ bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
     // Длительность и её метка времени двигаются ВМЕСТЕ, одной операцией.
     // Две отдельные вставки сдвинули бы массивы неодинаково (и счётчик пришлось
     // бы двигать дважды), то есть рано или поздно расписались бы индексы.
-    pushCycle(heating_, heatingEnd_, heatingCount_, seconds, endEpochUtc);
+    pushCycle(heating_, heatingStart_, heatingEnd_, heatingCount_, seconds,
+              startEpochUtc, endEpochUtc);
     dirty_ = true;
     lastAcceptedMs_ = nowMs;
     // [AUD-07] Цикл честно записан, но автоматика всё равно не сможет его
@@ -126,7 +171,8 @@ bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
     return true;
 }
 
-bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc) {
+bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc,
+                              uint32_t startEpochUtc) {
     if (lastAcceptedMs_ != 0 && (uint32_t)(nowMs - lastAcceptedMs_) < TH_CYCLE_SAVE_MIN_GAP_MS) {
         rejected_++;
         return false;
@@ -136,7 +182,8 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
         logPrint(tlog::LVL_WARN, "Cycle history: reject cooling cycle of %u s", (unsigned)seconds);
         return false;
     }
-    pushCycle(cooling_, coolingEnd_, coolingCount_, seconds, endEpochUtc);
+    pushCycle(cooling_, coolingStart_, coolingEnd_, coolingCount_, seconds,
+              startEpochUtc, endEpochUtc);
     dirty_ = true;
     lastAcceptedMs_ = nowMs;
     // [AUD-07] См. addHeating(): цикл длиннее потолка автоматики сохранён,
@@ -187,10 +234,12 @@ bool CycleHistory::save() {
     p.coolingCount  = coolingCount_;
     p.structureVersion = CYCLE_HISTORY_VERSION;
     for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
-        p.heating[i]    = heating_[i];
-        p.cooling[i]    = cooling_[i];
-        p.heatingEnd[i] = heatingEnd_[i];
-        p.coolingEnd[i] = coolingEnd_[i];
+        p.heating[i]      = heating_[i];
+        p.cooling[i]      = cooling_[i];
+        p.heatingEnd[i]   = heatingEnd_[i];
+        p.coolingEnd[i]   = coolingEnd_[i];
+        p.heatingStart[i] = heatingStart_[i];
+        p.coolingStart[i] = coolingStart_[i];
     }
 
     if (!storage().write(REC_CYCLE_HISTORY, &p, sizeof(p))) {
@@ -208,6 +257,8 @@ void CycleHistory::factoryReset() {
     memset(cooling_,  0, sizeof(cooling_));
     memset(heatingEnd_, 0, sizeof(heatingEnd_));
     memset(coolingEnd_,  0, sizeof(coolingEnd_));
+    memset(heatingStart_, 0, sizeof(heatingStart_));
+    memset(coolingStart_,  0, sizeof(coolingStart_));
     heatingCount_ = 0;
     coolingCount_  = 0;
     dirty_ = true;
@@ -297,24 +348,43 @@ void GraphHistory::begin() {
              (unsigned)outCount_, (unsigned)flashCount_, (unsigned)pageFill_);
 }
 
-// [v2] Привязка hourIdx к календарю и совмещение границ агрегата с часами.
-void GraphHistory::anchorToClock(uint32_t epochHour, uint32_t msIntoHour, uint32_t nowMs) {
-    // hourIdx накапливаемого агрегата: столько уже закрыто, столько и есть
-    // номер следующего. Вычитание идёт из uint32, а hourIdx — uint16, и без
-    // приведения к общему типу номер часа ушёл бы в переполнение и «календарь»
-    // оказался бы в 2000 году.
-    baseEpochHour_ = epochHour - (uint32_t)((uint32_t)baseHourIdx_ + (uint32_t)pageFill_);
+// [v2] Привязка hourIdx к календарю. [D-04] — с учётом фазы границы.
+void GraphHistory::anchorToClock(int64_t epochUtc, int32_t offsetMin, uint32_t nowMs) {
+    const int64_t localSec = epochUtc + (int64_t)offsetMin * 60LL;
+
+    // Совмещение границы агрегата с границей часа календаря — только пока
+    // граница ещё не задана. Позже сдвигать её нельзя: накопленные минуты
+    // переехали бы в соседний агрегат.
+    //
+    // [D-04] Раньше граница выравнивалась по «прошло времени с начала часа»,
+    // а база считалась как «текущий час минус номер». Эти два числа
+    // согласуются только если выравнивание состоялось. Когда время
+    // появлялось позже первой секунды работы (нет RTC, SNTP ответил через
+    // минуту или через час), границы оставались от момента питания, а база
+    // считалась по календарю — и все подписи оси уезжали на эту самую фазу.
+    // Теперь база отсчитывается от фактического начала накапливаемого
+    // агрегата, поэтому неверной может быть только граница (и она верна по
+    // построению), а соответствие hourIdx ↔ календарь верно всегда.
+    if (hourStartMs_ == 0) {
+        int64_t intoHour = localSec % 3600LL;
+        if (intoHour < 0) intoHour += 3600LL;
+        hourStartMs_ = nowMs - (uint32_t)(intoHour * 1000LL);
+    }
+
+    // Возраст накапливаемого агрегата: граница уже задана (иначе выровнена
+    // только что), а nowMs — текущий момент.
+    const uint32_t bucketAgeSec = (nowMs - hourStartMs_) / 1000UL;
+
+    baseEpochHour_ = gagg::anchorBaseEpochHour(localSec, bucketAgeSec,
+                                               baseHourIdx_, pageFill_);
     timeKnown_     = true;
 
-    // Совмещение границы — только пока она не задана. Иначе сдвиг часов в
-    // середине часа перебросил бы накопленные минуты в соседний агрегат.
-    if (hourStartMs_ == 0) {
-        hourStartMs_ = nowMs - msIntoHour;
-    }
     logPrint(tlog::LVL_INFO,
-             "GraphHistory: anchored to calendar (baseEpochHour=%lu, hourIdx next=%u)",
+             "GraphHistory: anchored to calendar (baseEpochHour=%lu, hourIdx next=%u,"
+             " bucket age %u s)",
              (unsigned long)baseEpochHour_,
-             (unsigned)((uint32_t)baseHourIdx_ + (uint32_t)pageFill_));
+             (unsigned)((uint32_t)baseHourIdx_ + (uint32_t)pageFill_),
+             (unsigned)bucketAgeSec);
 }
 
 // [AUD-06] Полный обход страниц: метаданные в ОЗУ + порядок по времени.
@@ -598,6 +668,35 @@ void GraphHistory::loadPersisted() {
         return;
     }
 
+    // [D-06] Переполнение hourIdx. Счётчик часов — uint16, то есть через
+    // 65536 часов (7 лет 6 месяцев непрерывной работы) он возвращается к
+    // нулю. Пока этого не случилось, порядок страниц по убыванию номера часа
+    // совпадает с порядком по времени; после переполнения — перестаёт, и
+    // интерфейс нарисовал бы шестисуточную историю в перепутанном порядке.
+    //
+    // Разбираться с этим «умно» нечем: восстановить hourIdx старых агрегатов
+    // после переполнения невозможно (индекс 17 может быть и 17-м часом первой
+    // страницы, и 65 553-м часом седьмой), а выдумывать продолжение нельзя —
+    // это выдуманная история в графике.
+    //
+    // Поэтому единственное честное поведение при переполнении — начать
+    // суточные агрегаты заново, сказав об этом вслух. Теряются максимум
+    // шесть суток агрегатов (их всё равно не показывают), уставка, датчики,
+    // настройки, расписание и история циклов не страдают: они лежат в других
+    // записях.
+    if (pageOrderCount_ >= 2) {
+        const uint16_t newestBase = pages_[pageOrder_[0]].baseHourIdx;
+        const uint16_t oldestBase = pages_[pageOrder_[pageOrderCount_ - 1]].baseHourIdx;
+        if (newestBase < oldestBase) {
+            logWarn(F("Graph: hourIdx wrapped, hourly aggregates restarted from scratch"));
+            forgetPersistedPages();
+            writePage_   = 0;
+            baseHourIdx_ = 0;
+            haveBase_    = false;
+            return;
+        }
+    }
+
     // Самая свежая страница — pageOrder_[0], самая старая —
     // pageOrder_[pageOrderCount_ - 1]. Следующая запись идёт поверх
     // самой старой, hourIdx продолжается с конца самой свежей.
@@ -613,6 +712,18 @@ void GraphHistory::loadPersisted() {
     logPrint(tlog::LVL_INFO, "Graph: %u persisted hours, newest base=%u, next page %u",
              (unsigned)flashCount_, (unsigned)pages_[newest].baseHourIdx,
              (unsigned)writePage_);
+}
+
+void GraphHistory::forgetPersistedPages() {
+    for (uint8_t p = 0; p < TH_GRAPH_PAGE_COUNT; p++) {
+        pages_[p].baseHourIdx = 0;
+        pages_[p].count       = 0;
+    }
+    pageOrderCount_ = 0;
+    flashCount_     = 0;
+    outCount_       = 0;
+    pageFill_       = 0;
+    lastHourValid_  = false;
 }
 
 // [BUG-026] clearPersisted() была написана, но не вызывалась ниоткуда:

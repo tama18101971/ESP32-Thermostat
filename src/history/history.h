@@ -77,8 +77,16 @@ public:
      * держится SENSOR_BACKUP) не читает и не изменит этот параметр: цикл без
      * времени останется в истории ровно так же полноценным, как цикл с ним.
      */
-    bool addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc);
-    bool addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc);
+/**
+ * [D-07] Завершённый цикл: длительность из millis(), начало и конец по
+ * календарю. Начало передаётся отдельно, а не вычисляется из длительности:
+ * правка часов посреди цикла сдвинула бы вычисленное начало на величину этой
+ * правки.
+ */
+bool addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc,
+                uint32_t startEpochUtc);
+bool addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc,
+                uint32_t startEpochUtc);
 
     bool hasEnoughForBackup() const {
         return heatingCount_ >= TH_MIN_CYCLES_FOR_BACKUP
@@ -98,25 +106,42 @@ public:
     const uint32_t* heating() const { return heating_; }
     const uint32_t* cooling()  const { return cooling_;  }
 
-    /**
-     * [v3] Момент окончания i-го цикла, epoch UTC. 0 = время на тот момент
-     * было неизвестно (устройство работало без RTC и без сети).
-     *
-     * Отдельные массивы, а не поля в структуре цикла: массивы длительностей
-     * heating_/cooling_ читает взвешенная оценка фазы, и менять их тип
-     * означало бы тронуть код, на котором держится SENSOR_BACKUP. Время
-     * добавлено рядом и ничего в них не меняет.
-     */
-    const uint32_t* heatingEnd() const { return heatingEnd_; }
-    const uint32_t* coolingEnd()  const { return coolingEnd_;  }
+/**
+ * [v3] Момент окончания i-го цикла, epoch UTC. 0 = время на тот момент
+ * было неизвестно (устройство работало без RTC и без сети).
+ *
+ * Отдельные массивы, а не поля в структуре цикла: массивы длительностей
+ * heating_/cooling_ читает взвешенная оценка фазы, и менять их тип
+ * означало бы тронуть код, на котором держится SENSOR_BACKUP. Время
+ * добавлено рядом и ничего в них не меняет.
+ */
+const uint32_t* heatingEnd() const { return heatingEnd_; }
+const uint32_t* coolingEnd()  const { return coolingEnd_;  }
 
-    /** Начало i-го цикла, epoch UTC. 0, если время неизвестно. */
-    uint32_t heatingStart(uint8_t idx) const {
-        return startEpoch(heating_, heatingEnd_, idx);
-    }
-    uint32_t coolingStart(uint8_t idx) const {
-        return startEpoch(cooling_, coolingEnd_, idx);
-    }
+/**
+ * [D-07] Момент НАЧАЛА i-го цикла, epoch UTC.
+ *
+ * Хранится отдельно, а не вычисляется как «конец минус длительность»: между
+ * включением реле и его выключением часы могли быть поправлены (SNTP с
+ * расхождением в минуты), и вычисление сдвинуло бы дату начала ровно на
+ * величину правки — цикл длиной 20 минут выглядел бы как идущий с 19:56 до
+ * 20:14. Записывается в момент включения реле, переживает пропадание питания
+ * вместе с RuntimePayload и лежит в той же записи NVS, что длительности.
+ *
+ * Ноль означает «начало неизвестно»: так у записей прежней версии (миграция
+ * построчная) и у циклов, начавшихся до первой синхронизации. Для них
+ * действует расчётный путь, а интерфейс показывает прочерк там, где его нет.
+ */
+uint32_t heatingStart(uint8_t idx) const {
+    if (idx >= CYCLE_HISTORY_SIZE) return 0u;
+    if (heatingStart_[idx] != 0u) return heatingStart_[idx];
+    return startEpoch(heating_, heatingEnd_, idx);
+}
+uint32_t coolingStart(uint8_t idx) const {
+    if (idx >= CYCLE_HISTORY_SIZE) return 0u;
+    if (coolingStart_[idx] != 0u) return coolingStart_[idx];
+    return startEpoch(cooling_, coolingEnd_, idx);
+}
 
     /** Отложенная запись в NVS. Вызывается из основного цикла. */
     void tick(uint32_t nowMs);
@@ -130,11 +155,13 @@ public:
     uint32_t rejected() const { return rejected_; }
 
 private:
-    static void  pushCycle(uint32_t* arr, uint32_t* stamps, uint8_t& count,
-                           uint32_t seconds, uint32_t stamp);
+    static void  pushCycle(uint32_t* arr, uint32_t* starts, uint32_t* stamps,
+                           uint8_t& count, uint32_t seconds,
+                           uint32_t startStamp, uint32_t stamp);
     static uint32_t estimate(const uint32_t* arr, uint8_t count);
     static bool  isPlausible(uint32_t seconds);
-    /** Начало цикла = конец минус длительность. 0, если время неизвестно. */
+    /** Расчётное начало цикла = конец минус длительность. Запасной путь для
+     *  записей прежней версии и для циклов без записанного начала. */
     static uint32_t startEpoch(const uint32_t* lenArr,
                                const uint32_t* endArr, uint8_t idx) {
         if (idx >= CYCLE_HISTORY_SIZE) return 0u;
@@ -149,6 +176,10 @@ private:
     // [v3] Моменты окончания в Unix-времени, параллельно массивам выше.
     uint32_t heatingEnd_[CYCLE_HISTORY_SIZE] = {0};
     uint32_t coolingEnd_[CYCLE_HISTORY_SIZE]  = {0};
+    // [D-07] Моменты начала. Параллельны остальным и двигаются вместе с ними:
+    // рассинхронизация индексов здесь дала бы в истории дату чужого цикла.
+    uint32_t heatingStart_[CYCLE_HISTORY_SIZE] = {0};
+    uint32_t coolingStart_[CYCLE_HISTORY_SIZE]  = {0};
     uint8_t  heatingCount_ = 0;
     uint8_t  coolingCount_  = 0;
 
@@ -244,17 +275,16 @@ public:
 
     /** [v2] Привязать hourIdx к календарю.
      *
-     *  epochHour — календарный час МЕСТНОГО времени, в который попадает
-     *  накапливаемый сейчас агрегат; msIntoHour — сколько миллисекунд этого
-     *  часа уже прошло. Задаёт соответствие
+     *  epochUtc — системное время UTC, offsetMin — смещение к местному.
+     *  Задаёт соответствие
      *      календарный час = baseEpochHour() + hourIdx
-     *  и совмещает границу агрегата с границей часа календаря.
+     *  и, пока граница агрегата ещё не задана, совмещает её с границей часа
+     *  календаря.
      *
-     *  Зачем второе: пока часов не было, границы агрегатов шли от момента
-     *  включения питания, и календарная подпись была бы сдвинута на
-     *  произвольное число часов (до целого часа). Совмещение выполняется
-     *  один раз — при первом обращении, когда граница ещё не задана: сдвигать
-     *  её позже означало бы перенести уже накопленные данные.
+     *  Фаза учитывается явно [D-04]: база отсчитывается от начала
+     *  НАКАПЛИВАЕМОГО агрегата, а не от текущего часа. Иначе при появлении
+     *  времени не на первой секунде работы (нет RTC, SNTP ответил позже) все
+     *  подписи оси уехали бы ровно на ту фазу, с которой шли границы агрегатов.
      *
      *  Привязка не пишется в NVS намеренно: hourIdx и так переживает
      *  перезагрузку, а при каждом старте привязка восстанавливается заново из
@@ -262,7 +292,7 @@ public:
      *  перезагрузку ради значения, которое восстанавливается бесплатно,
      *  противоречит [SPEC §16].
      */
-    void anchorToClock(uint32_t epochHour, uint32_t msIntoHour, uint32_t nowMs);
+    void anchorToClock(int64_t epochUtc, int32_t offsetMin, uint32_t nowMs);
 
     /** Число агрегатов, доступных для чтения (из Flash + текущая страница). */
     uint16_t persistedCount() const { return outCount_; }
@@ -314,6 +344,11 @@ private:
     uint8_t    pageOrderCount_ = 0;
     /** Пересобрать pages_/pageOrder_/outCount_ из Flash. */
     void scanPages();
+    /** [D-06] Забыть сохранённые агрегаты: применяется при переполнении
+     *  hourIdx, когда порядок страниц перестаёт означать порядок по времени.
+     *  Только ОЗУ — перезапись слотов в Flash здесь была бы восемью лишними
+     *  циклами стирания; слоты и так перезапишутся за 6 суток работы. */
+    void forgetPersistedPages();
     /** Вставить страницу в pageOrder_ по убыванию часа. */
     void orderPage(uint8_t p);
 

@@ -103,6 +103,14 @@ void Thermostat::saveRuntimeState(uint32_t nowMs) {
     memset(&rp, 0, sizeof(rp));
     rp.relayOn          = relay_ ? 1 : 0;
     rp.cycleSeconds     = seconds_;
+    // [D-07] Момент, когда реле было включено, — отдельная величина, а не
+    // вычисляемое «конец минус длительность». Правка часов посреди цикла
+    // (SNTP выставил время с расхождением в минуты) сдвинула бы вычисленное
+    // начало на величину правки, и в истории появился бы цикл, который
+    // длится 20 минут, а на часах идёт с 19:56 до 20:14. Поле занимает
+    // бывший reserved2: размер записи и её версия не изменились, а в
+    // записях прежней прошивки там ноль, что и означает «начало неизвестно».
+    rp.cycleStartEpoch  = cycleStartEpoch_;
     rp.structureVersion = 1;
     storage().write(REC_RUNTIME, &rp, sizeof(rp));
     lastRuntimeSaveMs_ = nowMs;
@@ -127,6 +135,10 @@ void Thermostat::loadRuntimeState() {    RuntimePayload rp;
     // при несовпадении просто начинаем с нуля.
     if (storage().read(REC_RUNTIME, &rp, sizeof(rp)) && rp.structureVersion == 1) {
         interrupted_ = rp.cycleSeconds;
+        // Начало прерванного нагрева, если прошивка его записала. Дальше оно
+        // не используется напрямую, но сохраняется: прерванный цикл в
+        // статистику не идёт, и подменять ему ничего нельзя.
+        cycleStartEpoch_ = rp.relayOn ? rp.cycleStartEpoch : 0u;
         if (rp.relayOn) {
             // [SPEC §4] Незавершённый цикл НЕ учитывается в истории.
             // Только информируем: нагрев был прерван перезагрузкой.
@@ -536,6 +548,19 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     digitalWrite(TH_RELAY_PIN, on ? HIGH : LOW);
     relayChanges_++;
 
+    // [D-07] Начало нагрева фиксируется здесь, в момент включения реле, и
+    // переживает пропадание питания вместе с RuntimePayload. Записать его
+    // вычислением «конец минус длительность» нельзя: правка часов посреди
+    // цикла (SNTP с расхождением в минуты) сдвинула бы дату начала на
+    // величину правки, и цикл длиной 20 минут в истории выглядел бы как
+    // идущий с 19:56 до 20:14.
+    //
+    // Читается ДО записи цикла в историю и сбрасывается после неё: метка
+    // принадлежит циклу, а не реле.
+    if (on) {
+        cycleStartEpoch_ = clock().timeValid() ? clock().epochUtc() : 0u;
+    }
+
     // [SPEC §4] Записываем ТОЛЬКО завершённые циклы, измеренные в NORMAL.
     // Оценочные фазы SENSOR_BACKUP в статистику не попадают, иначе
     // история постепенно засорилась бы оценками вместо измерений.
@@ -552,17 +577,25 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
         // чем выдуманная: SENSOR_BACKUP от длительности не зависит, и
         // выдуманная дата была бы единственным, что сломало бы ему работу.
         const uint32_t endEpoch = clock().timeValid() ? clock().epochUtc() : 0u;
+        // [D-07] Начало — из момента включения реле, а не «конец минус
+        // длительность»: правка часов посреди цикла иначе сдвинула бы дату
+        // начала на величину этой правки.
+        const uint32_t startEpoch = cycleStartEpoch_;
         if (wasOn) {
             lastHeating_ = seconds_;
-            cycleHistory().addHeating(seconds_, nowMs, endEpoch);
+            cycleHistory().addHeating(seconds_, nowMs, endEpoch, startEpoch);
         } else {
             lastCooling_ = seconds_;
-            cycleHistory().addCooling(seconds_, nowMs, endEpoch);
+            cycleHistory().addCooling(seconds_, nowMs, endEpoch, startEpoch);
         }
     }
 
     // [ORIGINAL] seconds = 0 при смене состояния реле.
     seconds_ = 0;
+    // [D-07] Метка начала принадлежала циклу: цикл только что записан, и
+    // держать её дальше незачем. До следующего включения она всё равно была бы
+    // перезаписана.
+    if (!on) cycleStartEpoch_ = 0u;
 
     // [BUG-023] Смена направления — тоже повод сохранить состояние: если
     // питание пропадёт сразу после включения нагрева, в NVS уже будет

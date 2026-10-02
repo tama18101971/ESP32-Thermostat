@@ -390,6 +390,65 @@ static void test_graph_hour_skips_invalid_samples(void) {
     TEST_ASSERT_EQUAL(2, a.samples);
 }
 
+// [D-04] Привязка hourIdx к календарю с учётом ФАЗЫ границы агрегата.
+//
+// Проверяется настоящий код src/history/graph_agg.h. Смысл: соответствие
+// «календарный час = baseEpochHour + hourIdx» обязано выполняться и тогда,
+// когда границы агрегатов не совпадают с границами часов календаря — а они
+// не совпадают, если время появилось не в первую секунду работы (нет RTC,
+// SNTP ответил через минуту). Прежний расчёт «текущий час минус номер» в этом
+// случае давал постоянную ошибку, одинаковую для всех точек, то есть
+// невидимую глазом.
+static void test_graph_anchor_respects_bucket_phase(void) {
+    // Привязка в 2026-10-02T13:10:00Z (epoch 1790946600), накопленный агрегат
+    // идёт уже 720 с — то есть начался в 12:58, МИНУТУ до границы часа.
+    // Границы агрегатов привязаны к фазе включения питания, а не к часам
+    // календаря: такой случай — норма, а не экзотика (нет RTC, SNTP ответил
+    // через минуту после загрузки).
+    const int64_t localSec = 1790946600LL;
+    const uint32_t age     = 720u;
+    const uint32_t base = th::gagg::anchorBaseEpochHour(localSec, age, 3u, 7u);
+
+    // hourIdx следующего агрегата = 10, значит он соответствует часу начала
+    // агрегата (12:58 UTC, то есть час 12) за вычетом 10 часов. Проверяем
+    // обратным соответствием и часом суток.
+    TEST_ASSERT_TRUE((base + 10u) == 497484u);
+    TEST_ASSERT_EQUAL_UINT32(12u, (base + 10u) % 24u);   // 12:00 UTC
+
+    // Прежний расчёт «текущий час минус номер» дал бы здесь 497475, то есть
+    // ошибку ровно в час — и одинаковую для всех точек, то есть невидимую.
+    const uint32_t naive = (uint32_t)(localSec / 3600) - 10u;
+    TEST_ASSERT_TRUE(naive != base);
+}
+
+static void test_graph_anchor_phase_zero_matches_plain_hour(void) {
+    const int64_t onHour = 1790946000LL;    // 13:00:00Z ровно на границе
+
+    // Возраст агрегата ноль — границы совпадают с часами календаря, и
+    // результат обязан совпасть с простым «текущий час минус номер».
+    TEST_ASSERT_TRUE(th::gagg::anchorBaseEpochHour(onHour, 0u, 3u, 7u) ==
+                     ((uint32_t)(onHour / 3600) - 10u));
+
+    // Агрегат начался ровно час назад (в 13:00, тоже граница часа): база та же.
+    TEST_ASSERT_TRUE(th::gagg::anchorBaseEpochHour(onHour + 3600, 3600u, 3u, 7u) ==
+                     ((uint32_t)(onHour / 3600) - 10u));
+
+    // Агрегат начался 600 с назад, то есть в 12:50, — за границей часа.
+    // Час начала на один меньше, и это обязано отражаться в базе.
+    TEST_ASSERT_TRUE(th::gagg::anchorBaseEpochHour(onHour + 600, 600u, 3u, 7u) ==
+                     ((uint32_t)(onHour / 3600) - 10u));
+}
+
+static void test_graph_anchor_large_age_stays_sane(void) {
+    // Возраст агрегата больше часа возможен, если привязка случилась сразу
+    // после долгого простоя границы (например, tick() не вызывался). Значение
+    // должно остаться правдоподобным, а не уехать в 1970 год.
+    const int64_t localSec = 1790946600LL;
+    const uint32_t base = th::gagg::anchorBaseEpochHour(localSec, 7200u, 0u, 0u);
+    TEST_ASSERT_TRUE(base > 400000u);          // не 1970-й и не 2000-й год
+    TEST_ASSERT_TRUE(base < 500000u);
+}
+
 static void test_graph_hour_empty_marks_no_data(void) {
     Accum a;                            // ни одного достоверного измерения
     int16_t mn, mx, avg;
@@ -2258,6 +2317,9 @@ int main(int, char**) {
     RUN_TEST(test_relay_starts_off);
     RUN_TEST(test_graph_hour_min_max_avg);
     RUN_TEST(test_graph_hour_skips_invalid_samples);
+    RUN_TEST(test_graph_anchor_respects_bucket_phase);
+    RUN_TEST(test_graph_anchor_phase_zero_matches_plain_hour);
+    RUN_TEST(test_graph_anchor_large_age_stays_sane);
     RUN_TEST(test_graph_hour_empty_marks_no_data);
     RUN_TEST(test_graph_hour_relay_time_accumulates);
     RUN_TEST(test_graph_hour_idx_is_monotonic);
