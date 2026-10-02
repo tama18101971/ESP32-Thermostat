@@ -30,7 +30,7 @@ const $ = (id) => document.getElementById(id);
 // 1.1.2 — [телефон] Кнопка «Сохранить», строка датчиков сведена к «Исправно
 //         N» (счётчики остаются, но только при ненулевых), колонки истории
 //         циклов больше не складываются в одну на узких экранах.
-const UI_VERSION = '1.1.3';
+const UI_VERSION = '1.1.4';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -232,6 +232,81 @@ function authHeaders(extra) {
 // получить 401 одновременно. Без этого на два диалога открывалось два окна
 // друг над другом, и после нажатия ОК проявлялось второе.
 let tokenAskPending = null;
+
+/**
+ * Диалог подтверждения опасного действия.
+ *
+ * Зачем он, а не confirm(): подтверждение обязано НАЗВАТЬ то, что удаляют.
+ * Точек в расписании восемь, и «Удалить точку 06:00 → 24.0 °C» снимает вопрос
+ * «какую именно», который при confirm('Удалить точку?') остаётся открытым и
+ * приводит к тому, что человек жмёт «ОК» не глядя. Раньше кнопка удаления
+ * вообще ничего не спрашивала: точка исчезала из списка молча, и заметить это
+ * можно было только на графике уставки через полчаса.
+ *
+ * Почему не confirm(): он останавливает поток событий, в некоторых встроенных
+ * обозревателях (в том числе в приложениях, открывающих эту страницу на
+ * телефоне) подавляется вовсе, и тогда нажатие снова удалило бы точку молча —
+ * то есть исчезает ровно то, ради чего диалог нужен.
+ *
+ * Возвращает Promise<boolean>. Пока диалог открыт, повторные запросы
+ * отбрасываются: двойное нажатие «удалить» не должно открывать два окна и
+ * удалять две соседние точки.
+ */
+let confirmPending = null;
+
+function askConfirm(opts) {
+  if (confirmPending) return confirmPending;
+
+  const o = opts || {};
+  confirmPending = new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+
+    const box = document.createElement('div');
+    box.className = 'modal';
+
+    const h = document.createElement('h3');
+    h.textContent = o.title || 'Подтвердите действие';
+
+    const p = document.createElement('p');
+    p.className = 'modal-hint';
+    p.textContent = o.text || '';
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    const ok = document.createElement('button');
+    ok.className = 'btn';
+    ok.textContent = o.okText || 'Удалить';
+    const cancel = document.createElement('button');
+    cancel.className = 'btn ghost';
+    cancel.textContent = 'Отмена';
+    row.append(ok, cancel);
+
+    box.append(h, p, row);
+    back.append(box);
+    document.body.appendChild(back);
+
+    function finish(v) {
+      back.remove();
+      confirmPending = null;
+      resolve(!!v);
+    }
+
+    ok.addEventListener('click', () => finish(true));
+    cancel.addEventListener('click', () => finish(false));
+    back.addEventListener('click', (ev) => { if (ev.target === back) finish(false); });
+    document.addEventListener('keydown', function onKey(ev) {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      document.removeEventListener('keydown', onKey);
+      finish(false);
+    });
+    // Фокус на «Отмена»: действие по умолчанию должно быть безопасным, а
+    // Enter на подсвеченной кнопке отменял бы удаление.
+    cancel.focus();
+  });
+  return confirmPending;
+}
 
 function askToken() {
   if (tokenAskPending) return tokenAskPending;
@@ -1923,11 +1998,28 @@ function bindSettings() {
     }
     markScheduleDirty();
   });
-  $('schedPoints').addEventListener('click', (ev) => {
+  // Удаление точки. Спрашиваем, и спрашиваем с указанием КАКОЙ именно точки:
+  // восемь похожих строк, и вопрос без названия приводит к нажатию «ОК» не
+  // глядя. Двойное нажатие не удалит две соседние точки — askConfirm()
+  // возвращает тот же промис, пока окно открыто.
+  $('schedPoints').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-del]');
     if (!btn) return;
     const i = parseInt(btn.dataset.del, 10);
-    if (isNaN(i)) return;
+    if (isNaN(i) || !state.sched.points[i]) return;
+    const p = state.sched.points[i];
+    const last = state.sched.points.length <= 1;
+    const ok = await askConfirm({
+      title: 'Удалить точку расписания?',
+      text: `${minStr(p.minute)} — уставка ${(p.setpoint / 100).toFixed(2)} °C. `
+          + (last
+              ? 'Это последняя точка: расписание станет пустым, и до нового '
+                + 'сохранения действует ручная уставка.'
+              : 'Изменение попадёт на устройство только после нажатия '
+                + '«Сохранить расписание».'),
+      okText: 'Удалить',
+    });
+    if (!ok) return;
     state.sched.points.splice(i, 1);
     markScheduleDirty();
     renderScheduleEditor();

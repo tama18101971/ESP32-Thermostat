@@ -202,7 +202,20 @@ const api = read('src/thermostat/api.h');
 check('time card present', html.includes('id="clockNow"'));
 check('schedule card present', html.includes('id="schedCard"'));
 check('schedule points editor present', html.includes('id="schedPoints"'));
-check('manual vs active setpoint shown separately',
+// Удаление точки обязано спрашивать. Проверяется именно ПОРЯДОК: splice после
+// await askConfirm, а не до него — иначе отмена диалога ничего не вернёт, а
+// проверка на наличие askConfirm() рядом продолжала бы зелёнить.
+const delHandler = /addEventListener\('click', async \(ev\) => \{[\s\S]*?data-del[\s\S]*?\}\)[\s\S]{0,900}?\n  \}\);/;
+const delBlock = delHandler.test(js) ? js.match(delHandler)[0] : '';
+check('deleting a schedule point asks for confirmation',
+      /askConfirm\(\{/.test(delBlock) &&
+      delBlock.indexOf('await askConfirm') < delBlock.indexOf('splice'));
+check('confirmation names the point being deleted',
+      /minStr\(p\.minute\)/.test(delBlock) && /p\.setpoint \/ 100/.test(delBlock));
+check('confirmation dialog is styled, not a native confirm()',
+      /function askConfirm/.test(js) && /modal-back/.test(js) &&
+      /cancel\.focus\(\)/.test(js));
+check('schedule card warns about the manual vs active setpoint',
       html.includes('id="schedManual"') && html.includes('id="schedActive"') &&
       /manualSetpoint/.test(web) && /activeSetpoint/.test(web));
 check('live frame carries active setpoint', /j\.add\(",\\"as\\":"\)/.test(web));
