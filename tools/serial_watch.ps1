@@ -57,7 +57,12 @@ $sigPatterns = @(
   'not found', 'DS18B20:', 'line dropped', 'Previous session',
   'Sensors stable', 'Sensor recovery started', 'loop stalled', 'LOW HEAP',
   'THERMOSTAT START', 'Self-test', 'AP fallback', 'WebSocket:',
-  'Heating cycle', 'reject', 'Mode:', 'SETPOINT', 'Firmware:', 'Device:'
+  'Heating cycle', 'reject', 'Mode:', 'SETPOINT', 'Firmware:', 'Device:',
+  # [BUG-046/048] Sentinels of a broken HTTP stream. Counted separately below
+  # and printed as SENTINEL= in the digest header, so the agent cannot miss
+  # them by not grepping the right section. The path in the message tells which
+  # endpoint: "graph" is /api/graph (24 h), "graph-hist" is /api/graph/history.
+  'document terminator was never written', 'final chunk not sent'
 )
 $rxSig = ($sigPatterns | ForEach-Object { [regex]::Escape($_) }) -join '|'
 
@@ -171,6 +176,9 @@ $hbKept = New-Object System.Collections.ArrayList
 $other = New-Object System.Collections.ArrayList
 $hbSamples = New-Object System.Collections.ArrayList
 $nHttp = 0; $nHb = 0; $nSig = 0; $nFresh0 = 0
+# [BUG-046/048] Broken-stream counters. A number in the digest header cannot be
+# overlooked the way a buried log line can.
+$nTrunc = 0; $nChunk = 0
 $prevSig = ''
 $tMin = [double]::PositiveInfinity
 $tMax = [double]::NegativeInfinity
@@ -202,6 +210,8 @@ foreach ($l in $all) {
     $prevSig = $sig
     continue
   }
+  if ($l -match 'document terminator was never written') { $nTrunc++ }
+  if ($l -match 'final chunk not sent') { $nChunk++ }
   if ($l -match $rxSig) { $nSig++ }
   [void]$other.Add($l)
 }
@@ -295,6 +305,10 @@ $chatter = ($maxWin -gt 4)
 [void]$d.AppendLine(('RATE heat={0} | cool={1}' -f `
   (Fmt-Rate $heatRate $heatSec $heatN), `
   (Fmt-Rate $coolRate $coolSec $coolN)))
+# [BUG-046/048] Both numbers MUST stay at 0 for the whole run. Any non-zero
+# value means a streamed response was delivered broken.
+[void]$d.AppendLine(('SENTINEL trunc={0} chunk={1}   both must stay 0: trunc=document terminator never written (body truncated), chunk=final chunk not sent (connection aborted)' -f `
+  $nTrunc, $nChunk))
 [void]$d.AppendLine('')
 
 [void]$d.AppendLine(("--- RELAY EVENTS: {0} ---" -f $relay.Count))
