@@ -87,15 +87,36 @@ function Get-StampedLines {
   return $out
 }
 
-$sp = New-Object System.IO.Ports.SerialPort $Port, $Baud, None, 8, one
-$sp.ReadTimeout = 250
-$sp.DtrEnable = $false
-$sp.RtsEnable = $false
-$sp.Open()
+# Port lifetime. Every step is guarded, because $ErrorActionPreference is 'Stop'
+# and an unguarded throw kills the script BEFORE any file is written. That is
+# what a night watch must never do: a capture that fails has to SAY so.
+#
+# Observed on 01.10.2026: five consecutive 30-min captures produced no digest,
+# no raw file and no output at all, while the device kept running normally. A
+# silent death is indistinguishable from "port busy, do not retry" for the agent
+# driving the watch, so it stopped and the 6-hour run became 3.5 hours. The
+# usual cause is the port being held by another process; the message now says so.
+$sp = $null
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $remain = ''
-$all = Get-StampedLines -sp $sp -sw $sw -remain ([ref]$remain)
-$sp.Close()
+$all = @()
+try {
+  $sp = New-Object System.IO.Ports.SerialPort $Port, $Baud, None, 8, one
+  $sp.ReadTimeout = 250
+  $sp.DtrEnable = $false
+  $sp.RtsEnable = $false
+  $sp.Open()
+  $all = Get-StampedLines -sp $sp -sw $sw -remain ([ref]$remain)
+} catch {
+  Write-Output ("FAIL: cannot capture {0}: {1}" -f $Port, $_.Exception.Message)
+  Write-Output ("HINT: if the message mentions access denied or 'in use', another process holds {0}." -f $Port)
+  Write-Output ("HINT: close it (stale powershell, IDE serial monitor) and rerun this chunk.")
+  if ($null -ne $sp) { try { $sp.Close() } catch { } }
+  exit 1
+}
+try { $sp.Close() } catch {
+  Write-Output ("WARN: port close failed: {0} - data below is still valid" -f $_.Exception.Message)
+}
 
 $total = $all.Count
 $relay = New-Object System.Collections.ArrayList
