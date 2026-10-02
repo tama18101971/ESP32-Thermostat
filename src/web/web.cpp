@@ -307,6 +307,23 @@ static struct {
     // Источник исчерпан, осталось дослать накопленное и закрыть поток.
     bool       closing   = false;
 
+    // [BUG-048] Терминатор документа уже дописан.
+    //
+    // Шаг потока вызывается на каждом проходе петли, а закрытие растянуто на
+    // несколько проходов: после exhausting источника остаётся дослать
+    // накопитель, и streamFinish() зовётся только когда он пуст. Значит шаг
+    // входит и после exhausting, и любой дописываемый им хвост должен
+    // дописываться РОВНО ОДИН РАЗ.
+    //
+    // Раньше шаги графиков писали "]}" при каждом вызове, и хвост успевал
+    // уйти не весь (окно сокета меньше остатка накопителя — обычное
+    // противодавление), после чего следующий проход дописывал "]}" ещё раз.
+    // Клиент получал «валидный JSON, а потом мусор» и ронял график с
+    // «Unexpected non-whitespace character after JSON». Это НЕ тот же механизм,
+    // что [BUG-046] (неотправленный завершающий кадр), хотя симптом совпадал
+    // в точности, из-за чего дефект и приняли за уже закрытый.
+    bool       tailWritten = false;
+
     // Экспорт: снимок берётся ОДИН раз и переживает несколько проходов.
     // Иначе поля менялись бы посреди выгрузки и документ вышел бы
     // внутренне противоречивым (нагрев есть, а uptime уже другой).
@@ -501,6 +518,9 @@ static void streamBegin(StreamKind kind) {
     g_stream.stalled = false;
     g_stream.ovf     = false;
     g_stream.closing = false;
+    // [BUG-048] Новый поток начинается без терминатора, иначе первый же
+    // повторный вызов шага после exhausting посчитал бы хвост уже написанным.
+    g_stream.tailWritten = false;
     txReset();
     // [AUD-03] Страховка на случай, когда сокет отчитался о свободном месте,
     // а запись всё-таки встала. Решения об обрыве по нему НЕ принимается —
@@ -602,9 +622,28 @@ static void streamAbort();
  * отправляется последним и тоже может потребовать отдельного прохода.
  */
 static void streamFinish() {
+    // [BUG-048] Страховка на тот же класс дефекта с другой стороны. Терминатор
+    // документа дописывает шаг, а закрытие растянуто на несколько проходов, и
+    // если бы он по какой-то причине не был дописан ни разу, клиент получил бы
+    // ОБРЕЗАННЫЙ, а не испорченный JSON — и тот симптом выглядит совсем иначе
+    // («неожиданный конец ввода»), поэтому заметить его трудно. Проверка
+    // ловит это на устройстве, а не в интерфейсе.
+    //
+    // Проверка ДО обнуления kind: дальше он уже STREAM_NONE и условие не
+    // сработает никогда.
+    const bool isGraph = (g_stream.kind == STREAM_GRAPH ||
+                          g_stream.kind == STREAM_GRAPH_HISTORY);
+    const bool tailOk = g_stream.tailWritten;
+
     g_stream.kind = STREAM_NONE;
     g_stream.file.close();
     g_server.client().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
+
+    if (isGraph && !tailOk) {
+        logPrint(tlog::LVL_ERROR,
+                 "HTTP: %s: document terminator was never written - response is truncated",
+                 g_stream.path);
+    }
     // Завершающий пустой кадр пишем сами (см. разбор выше): sendContent_P()
     // ядра при _chunked == false не делает ничего, а полагаться на
     // _finalizeResponse() нельзя — он отработал ещё в обработчике.
@@ -686,7 +725,13 @@ static void streamGraphStep() {
     // 255, и при uint8_t индекс переполнялся бы на 256-м шаге и цикл отдачи
     // не закончился бы никогда.
     const size_t item = 32;   // "[4294967295,-32768,-32768,32767,1,1]"
-    const uint16_t total = graphHistory().count();
+    // [BUG-048] Число элементов ФИКСИРУЕТСЯ при старте потока, а не
+    // перечитывается из живого кольца на каждом проходе. Иначе новая
+    // 5-минутная точка, доехавшая посреди отдачи, продлевала бы массив уже
+    // ПОСЛЕ написанного "]}" — и клиент получал точку после конца документа.
+    // Для STREAM_GRAPH_HISTORY так уже сделано, здесь это было второй половиной
+    // того же дефекта.
+    const uint16_t total = g_stream.total;
     while (g_stream.index < total && streamBudgetLeft()) {
         if (!streamRoomFor(item)) return;   // повторим в следующем проходе
         GraphPoint p;
@@ -704,7 +749,14 @@ static void streamGraphStep() {
         g_stream.first = false;
         g_stream.index++;
     }
-    if (g_stream.index >= total && streamRoomFor(2)) txAdd("]}");
+    // [BUG-048] Терминатор дописывается ОДИН раз за поток. Шаг входит и после
+    // exhausting источника (закрытие растянуто на несколько проходов), и раньше
+    // он дописывал "]}" на каждом таком проходе, то есть столько раз, сколько
+    // хвост не уходил целиком за один flush.
+    if (!g_stream.tailWritten && g_stream.index >= total && streamRoomFor(2)) {
+        txAdd("]}");
+        g_stream.tailWritten = true;
+    }
 }
 
 /** /api/graph/history: часовые агрегаты, до TH_GRAPH_PERSIST_HOURS (144) из Flash. */
@@ -745,7 +797,12 @@ static void streamGraphHistoryStep() {
         g_stream.first = false;
         g_stream.index++;
     }
-    if (g_stream.index >= g_stream.total && streamRoomFor(2)) txAdd("]}");
+    // [BUG-048] Как и в streamGraphStep(): терминатор документа дописывается
+    // один раз за поток, а не на каждом проходе после exhausting источника.
+    if (!g_stream.tailWritten && g_stream.index >= g_stream.total && streamRoomFor(2)) {
+        txAdd("]}");
+        g_stream.tailWritten = true;
+    }
 }
 
 
@@ -903,7 +960,10 @@ static void streamFileStep() {
 /** Исчерпан ли источник данных потока (не накопитель — он может быть полон). */
 static bool sourceExhausted() {
     switch (g_stream.kind) {
-        case STREAM_GRAPH:         return g_stream.index >= graphHistory().count();
+        // [BUG-048] График сверяется с ЗАФИКСИРОВАННЫМ числом элементов, как и
+        // отдаёт их. Живое count() здесь означало бы, что точка, доехавшая
+        // посреди отдачи, снова продлит поток — уже после терминатора.
+        case STREAM_GRAPH:         return g_stream.index >= g_stream.total;
         case STREAM_GRAPH_HISTORY: return g_stream.index >= g_stream.total;
         case STREAM_EXPORT:        return g_stream.step > (uint8_t)EXP_DIVERGED;
         case STREAM_FILE:          return g_stream.remain == 0;
@@ -2405,6 +2465,12 @@ static void handleGraph() {
         // Первый проход отдачи делает web::loop() сразу после handleClient()
         // вернётся: обработчик не имеет права блокировать петлю даже на одну
         // порцию. Ничего здесь не отдаём намеренно.
+        //
+        // [BUG-048] Число точек фиксируется ЗДЕСЬ, после streamBegin(), который
+        // обнуляет состояние потока. Шаг отдачи и sourceExhausted() читают
+        // именно его, поэтому кольцо, доехавшее посреди отдачи, не продлит
+        // массив после терминатора.
+        g_stream.total = graphHistory().count();
     }
 }
 
