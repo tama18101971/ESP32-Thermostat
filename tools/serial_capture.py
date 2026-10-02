@@ -56,11 +56,27 @@ def main():
         s.dtr = True
 
     deadline = time.time() + secs
+    t0 = time.monotonic()
+    # Отметка секунд от старта чтения. В журнале прошивки меток времени нет,
+    # а без них нельзя сказать, КУДА уходит boot: «устройство 17 секунд не
+    # отвечает» — это факт, а «Wi-Fi поднимается 10 секунд, самопроверка 4»
+    # — это диагноз с решением.
+    buf = ''
     while time.time() < deadline:
         data = s.read(4096)
-        if data:
-            sys.stdout.write(data.decode('utf-8', 'replace'))
+        if not data:
+            continue
+        text = data.decode('utf-8', 'replace')
+        buf += text
+        while '\n' in buf:
+            line, buf = buf.split('\n', 1)
+            line = line.rstrip('\r')
+            if not line:
+                continue
+            sys.stdout.write('[%6.2fs] %s\n' % (time.monotonic() - t0, line))
             sys.stdout.flush()
+    if buf.strip():
+        sys.stdout.write('[%6.2fs] %s\n' % (time.monotonic() - t0, buf.strip()))
     s.close()
 
 
