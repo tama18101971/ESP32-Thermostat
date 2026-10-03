@@ -2,6 +2,7 @@
  * web.cpp — Уровень 2: Wi-Fi + mDNS + REST API + WebSocket + Web UI.
  */
 #include "web.h"
+#include "command_queue.h"
 #include "config.h"
 #include "log.h"
 #include "thermostat/api.h"
@@ -1351,9 +1352,16 @@ static void selfTestTick(uint32_t nowMs) {
 static void collectRequestHeaders();
 
 // ---------------------------------------------------------------------------
-static void startApFallback(const __FlashStringHelper* reason) {
-    if (g_apActive) return;
-
+/** Вычислить SSID и пароль точки доступа. Никаких побочных эффектов.
+ *
+ *  ВЫДЕЛЕНО ИЗ startApFallback() ОТДЕЛЬНО ПО ОДНОЙ ПРИЧИНЕ: обработчик
+ *  POST /api/ap/enable обязан показать клиенту SSID и пароль, иначе к точке
+ *  доступа не подключиться. Но поднимать точку доступа из сетевого обработчика
+ *  на ESP32 нельзя (чужой поток), а вместе с подъёмом уходит и пересоздание
+ *  серверов. Значит вычисление обязано быть отдельным шагом: чистым и
+ *  безопасным из обработчика, тогда как подъём - только из loop().
+ */
+static void computeApCredentials() {
     // SSID строим из трёх последних октетов MAC-адреса без разделителей:
     // "02:00:00:01:02:03" -> "Thermostat-010203".
     // Двоеточия в SSID допустимы, но мешают вводить имя вручную с телефона.
@@ -1385,6 +1393,12 @@ static void startApFallback(const __FlashStringHelper* reason) {
     // Теперь пароль уникален для каждой микросхемы,
     // не извлекается из прошивки и печатается в Serial.
     auth::apPassword(g_apPassword, sizeof(g_apPassword));
+}
+
+static void startApFallback(const __FlashStringHelper* reason) {
+    if (g_apActive) return;
+
+    computeApCredentials();
 
     // ВАЖЕН ПОРЯДОК: softAPConfig() ДО softAP(). При обратном порядке
     // точка доступа поднимается со старым IP, а адрес меняется уже после,
@@ -1952,8 +1966,17 @@ static void handleWifiScan() {
     // Нет свежего результата и скан не идёт -> ставим ЗАПРОС на запуск.
     // Сам запуск выполнит wifiScanTick() на следующем проходе loop(),
     // то есть уже ПОСЛЕ того, как этот ответ уйдёт клиенту.
+    //
+    // Флаг ставится ЧЕРЕЗ ОЧЕРЕДЬ, а не напрямую: на ESP32 обработчик идёт в
+    // задаче AsyncTCP, и запись в g_scanRequested оттуда была бы гонкой с
+    // читающим его wifiScanTick(). Ответ при этом не меняется ни на байт —
+    // он и раньше описывал запрос, а не результат.
     if (g_scanState == SCAN_IDLE && !g_resultFresh) {
-        g_scanRequested = true;
+        if (!postCommand(Command{Cmd::kScanWifiRequest, 0})) {
+            g_server.res().send(503, "application/json",
+                                "{\"ok\":false,\"error\":\"queue busy\"}");
+            return;
+        }
 
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
@@ -3202,7 +3225,14 @@ static void handleReboot() {
     // мог идти по локальной сети.
     if (!requireAuth()) return;
     logRequest(g_server.req().uri().c_str());
-    api().requestReboot();
+    // Через очередь: на ESP32 обработчик идёт в задаче AsyncTCP, а
+    // requestReboot() перезагружает устройство и обязан выполняться из loop().
+    // Ответ клиенту не меняется - он и раньше обещал «pending».
+    if (!postCommand(Command{Cmd::kReboot, 0})) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
+        return;
+    }
     g_server.res().send(202, "application/json", "{\"ok\":true,\"action\":\"reboot\",\"pending\":true}");
 }
 
@@ -3219,9 +3249,17 @@ static void handleApEnable() {
     if (!requireAuth()) return;
     logRequest(g_server.req().uri().c_str());
 
-    g_apForced = true;
-    g_apForcedSinceMs = millis();
-    startApFallback(F("requested by user to change network"));
+    // Реквизиты точки доступа вычисляются ЗДЕСЬ, в обработчике, а не в
+    // serviceCommands(): клиент обязан получить SSID и пароль в этом ответе,
+    // иначе к точке доступа не подключиться. Вычисление чистое, побочных
+    // эффектов не имеет, поэтому из сетевого обработчика безопасно.
+    // Сам подъём - уже через очередь.
+    computeApCredentials();
+    if (!postCommand(Command{Cmd::kApEnable, 0})) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
+        return;
+    }
 
     // Показываем адрес и пароль: без них к точке доступа не подключиться.
     // [A-L6] Раньше здесь стояло j.add(g_apSsid) — значение передавалось
@@ -3231,7 +3269,14 @@ static void handleApEnable() {
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"ok\":true,\"apActive\":");
-    j.raw(g_apActive ? "true" : "false");
+    // apActive теперь всегда true, и это НЕ упрощение ответа, а его уточнение:
+    // команда поставлена в очередь, то есть подъём гарантированно произойдёт
+    // на следующем проходе loop(). Раньше здесь читалось g_apActive, и на ПЕРВОМ
+    // вызове — до переноса — это было осмысленно только потому, что подъём
+    // делался прямо здесь же. Теперь читать было бы нельзя: точка доступа ещё
+    // не поднята, и интерфейс показал бы «точка доступа выключена» сразу после
+    // успешного запроса на её включение.
+    j.raw("true");
     j.add(",\"apSsid\":");
     j.str(g_apSsid);
     j.add(",\"apIp\":");
@@ -3252,7 +3297,13 @@ static void handleFactoryReset() {
     // запрос требует и сам токен.
     if (!requireAuth()) return;
     logRequest(g_server.req().uri().c_str());
-    api().requestFactoryReset();
+    // Через очередь по той же причине, что и reboot: сброс стирает NVS и
+    // перезагружает устройство, то есть обязан выполняться из loop().
+    if (!postCommand(Command{Cmd::kFactoryReset, 0})) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
+        return;
+    }
     g_server.res().send(202, "application/json", "{\"ok\":true,\"action\":\"factory-reset\",\"pending\":true}");
 }
 
@@ -3655,6 +3706,48 @@ bool begin() {
 // ===========================================================================
 //  Обслуживание
 // ===========================================================================
+
+// Команды, оставленные сетевыми обработчиками. Выполняются здесь, а не в самом
+// обработчике, потому что на ESP32 обработчики идут в задаче AsyncTCP.
+//
+// Порядок внутри команды тот же, что был до переноса, - перенесено ТОЛЬКО
+// место выполнения. Ни одна команда не меняет ответ клиенту: либо она
+// описывает намерение (скан запустится следующим проходом и раньше), либо её
+// результат клиенту не показывают вовсе (перезагрузка, сброс).
+void serviceCommands() {
+    Command c;
+    uint8_t done = 0;
+
+    // Ограничение на проход нужно: команда может положить новую (сейчас не
+    // может, но ограничение стоит уже), и без него петля не завершится.
+    while (done < 4 && popCommand(c)) {
+        ++done;
+        switch (c.kind) {
+            case Cmd::kScanWifiRequest:
+                g_scanRequested = true;
+                break;
+
+            case Cmd::kReboot:
+                api().requestReboot();
+                break;
+
+            case Cmd::kFactoryReset:
+                api().requestFactoryReset();
+                break;
+
+            case Cmd::kApEnable:
+                g_apForced = true;
+                g_apForcedSinceMs = millis();
+                startApFallback(F("requested by user to change network"));
+                break;
+
+            case Cmd::kNone:
+            default:
+                break;
+        }
+    }
+}
+
 void loop() {
     const uint32_t now = millis();
 
