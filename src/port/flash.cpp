@@ -40,11 +40,20 @@ bool FlashJournal::begin() {
     const uint32_t mapBase = TH_FLASH_MAP_BASE;
     const uint32_t chipSize = ESP.getFlashChipSize();
 
+    // Размер блока эрэйза задаётся ДО любой арифметики по нему: дальше он
+    // используется и в need, и в проверке номера сектора, а blockSize_ —
+    // член класса, и до присваивания он равен нулю (см. начальный
+    // инициализатор в flash.h). Деление на blockSize() при ещё не
+    // установленном blockSize_ — это деление на ноль, то есть
+    // аппаратная ловушка на Xtensa и перезагрузка до первого лога.
+    blockSize_ = TH_FLASH_ERASE_BLOCK;
+    const uint32_t blockSz = blockSize_;
+
     // Смещение области относительно окна Flash: ESP.flash* работает именно
     // в этих координатах, и передавать memory-mapped адрес нельзя — получится
     // выход за пределы микросхемы.
     const uint32_t relBase = TH_NVS_BASE_ADDR - mapBase;
-    const uint32_t need    = TH_NVS_SLOT_COUNT * blockSize();
+    const uint32_t need    = TH_NVS_SLOT_COUNT * blockSz;
 
     // 1) NVS не должен начинаться раньше конца файловой системы.
     //    FS_end берётся из ld-скрипта, поэтому при смене разметки
@@ -55,13 +64,13 @@ bool FlashJournal::begin() {
     // 3) NVS должен помещаться в физическую микросхему.
     if (relBase + need > chipSize) return false;
     // 4) Номер сектора должен помещаться в uint16_t, который принимает
-    //    spi_flash_erase_sector(): (relBase + need)/4096 <= 0xFFFF.
-    if (((relBase + need) / blockSize()) > 0xFFFFu) return false;
+    //    spi_flash_erase_sector(): (relBase + need)/blockSz <= 0xFFFF.
+    if (blockSz == 0) return false;
+    if (((relBase + need) / blockSz) > 0xFFFFu) return false;
 
     base_      = TH_NVS_BASE_ADDR;
     offset_    = relBase;
-    blockSize_ = TH_FLASH_ERASE_BLOCK;
-    capacity_  = TH_NVS_SLOT_COUNT * blockSize_;
+    capacity_  = TH_NVS_SLOT_COUNT * blockSz;
     ready_     = true;
     return true;
 }
