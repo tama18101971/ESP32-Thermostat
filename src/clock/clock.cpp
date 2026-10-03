@@ -13,13 +13,16 @@
 
 #include <string.h>
 
-#include <Wire.h>
+// Системное время и NTP приходят через слой порта: на ESP8266 и ESP32 это
+// разные API (configTime с тремя серверами против esp_sntp с одним), и
+// различие не должно попадать в логику часов. Шина I2C — тоже через порт,
+// потому что предел растяжения тактовой есть только у программного I2C
+// ESP8266. Подробности в port/time.h и port/i2c.h.
+
+#include "port/time.h"
+#include "port/i2c.h"
+
 #include <time.h>
-#include <sys/time.h>
-// sntp_get_current_timestamp() — из SDK-заголовка tools/sdk/include/sntp.h;
-// time.h его не подтягивает. Объявление «легаси-NOS-SDK», в lwip2 его нет,
-// поэтому включается именно этот заголовок, а не lwip/apps/sntp.h.
-#include <sntp.h>
 
 #include "log.h"
 #include "settings/clamp.h"
@@ -79,35 +82,24 @@ const char* clockSourceName(ClockSource s) {
 // Транзакции короткие и с явной проверкой каждого результата. Никаких
 // «повторим пару раз молча»: молчащий отказ I2C выглядел бы как «RTC не
 // найден», а это разные неисправности — обрыв шины и отсутствующий модуль.
+//
+// Транспорт вынесен в port::i2c.h: у ESP8266 он программный и предохраняется
+// пределом растяжения тактовой, у ESP32 аппаратный и предохраняется таймаутом
+// транзакции. Здесь остаётся только различение «не ответил» и «ответил
+// негодным», потому что чинить эти два случая надо по-разному.
 static bool i2cReadRegs(uint8_t reg, uint8_t* buf, size_t len) {
-    Wire.beginTransmission(TH_RTC_I2C_ADDR);
-    Wire.write(reg);
-    const uint8_t sent = Wire.endTransmission(/*stop*/ (uint8_t)false);
-    if (sent != 0) {
-        logPrint(tlog::LVL_DEBUG, "RTC: write addr failed (err=%u)", (unsigned)sent);
+    if (!port::i2cReadRegs(TH_RTC_I2C_ADDR, reg, buf, len)) {
+        logPrint(tlog::LVL_DEBUG, "RTC: I2C read of %u bytes failed (addr or bus)",
+                 (unsigned)len);
         return false;
     }
-// Приведение к uint8_t для всех трёх аргументов обязательно: в Wire есть
-    // перегруки requestFrom(uint8_t, size_t, bool) и requestFrom(uint8_t,
-    // uint8_t, uint8_t), и без явных приведений вызов неоднозначен (предупреждение
-    // ISO C++ об этом прямо говорит).
-    const size_t got = Wire.requestFrom((uint8_t)TH_RTC_I2C_ADDR, (uint8_t)len,
-                                        /*sendStop*/ (uint8_t)true);
-    if (got != len) {
-        logPrint(tlog::LVL_DEBUG, "RTC: short read %u of %u bytes", (unsigned)got, (unsigned)len);
-        return false;
-    }
-    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)Wire.read();
     return true;
 }
 
 static bool i2cWriteRegs(uint8_t reg, const uint8_t* buf, size_t len) {
-    Wire.beginTransmission(TH_RTC_I2C_ADDR);
-    Wire.write(reg);
-    for (size_t i = 0; i < len; i++) Wire.write(buf[i]);
-    const uint8_t sent = Wire.endTransmission(/*stop*/ (uint8_t)true);
-    if (sent != 0) {
-        logPrint(tlog::LVL_DEBUG, "RTC: write failed (err=%u)", (unsigned)sent);
+    if (!port::i2cWriteRegs(TH_RTC_I2C_ADDR, reg, buf, len)) {
+        logPrint(tlog::LVL_DEBUG, "RTC: I2C write of %u bytes failed (addr or bus)",
+                 (unsigned)len);
         return false;
     }
     return true;
@@ -175,9 +167,7 @@ bool Clock::rtcWrite(const ds3231::DateTime& dt) {
 //  begin()
 // ---------------------------------------------------------------------------
 void Clock::begin() {
-    Wire.begin(TH_RTC_SDA_PIN, TH_RTC_SCL_PIN);
-    Wire.setClock(TH_I2C_CLOCK_HZ);
-    Wire.setClockStretchLimit(TH_I2C_STRETCH_LIMIT_US);
+    port::i2cBegin(TH_RTC_SDA_PIN, TH_RTC_SCL_PIN, TH_I2C_CLOCK_HZ);
 
     ds3231::DateTime dt;
     const RtcRead boot = rtcRead(dt);
@@ -205,17 +195,14 @@ void Clock::begin() {
                       " время считается недоверенным до синхронизации"));
         }
 
-        // Часы ESP8266 приводятся к показаниям RTC сразу: дальше по петле
+        // Часы приводятся к показаниям RTC сразу: дальше по петле
         // идут журнал, график и REST API, и им время нужно на первом же тике.
         // Если RTC остановился без батарейки, год в регистрах может быть
         // 2000-м — такое значение проверяется порогом и отбрасывается, а
         // подставлять его в часы нельзя: 2001 год правдоподобнее 1970-го,
         // но это всё равно не текущее время.
         if (epochLooksValid(epoch)) {
-            struct timeval tv;
-            tv.tv_sec  = (time_t)epoch;
-            tv.tv_usec = 0;
-            settimeofday(&tv, nullptr);
+            port::timeSetSystem(epoch);
             valid_    = true;
             source_   = ClockSource::kRtc;
             epochUtc_ = (uint32_t)epoch;
@@ -316,7 +303,7 @@ void Clock::tick(uint32_t nowMs) {
     // заголовке SDK написано «GMT+8» — это неверно) и что оно меняется при
     // каждом ответе.
     if (sntpPending_ && valid_) {
-        const uint32_t stamp = sntp_get_current_timestamp();
+        const uint32_t stamp = port::timeSntpStamp();
         if (!epochLooksValid((int64_t)stamp)) {
             // Сервер ответил неправдоподобной датой — такой ответ хуже
             // отсутствия ответа, и принимать его нельзя. Остаёмся в ожидании.
@@ -557,19 +544,18 @@ void Clock::sntpService(uint32_t nowMs) {
     // Отметка для сравнения: ответом считается значение, ОТЛИЧАЮЩЕЕСЯ от
     // этого. Само lwip подставляет полученное время и в системные часы, так
     // что сравнение с системным временем дало бы «равно» всегда.
-    sntpStampAtRequest_ = sntp_get_current_timestamp();
+    sntpStampAtRequest_ = port::timeSntpStamp();
 
-    // configTime() в ядре 3.1.2 останавливает прежний клиент SNTP, задаёт
-    // серверы и запускает новый. Ожидания внутри нет: обмен идёт в фоне,
-    // а результат обнаруживается в tick() по тому, что системное время
-    // разошлось с ходом millis() больше чем на TH_CLOCK_JUMP_TOLERANCE_SEC.
-    //
-    // Второй аргумент (смещение) намеренно 0: ядро применяет его к
-    // localtime(), а местное время в проекте считается самостоятельно из
-    // настройки utcOffsetMin. Если бы здесь стояло смещение, часы и
-    // настройка разошлись бы на глаз: в /api/status было бы одно, в
-    // localtime() другое.
-    configTime(0, 0, TH_NTP_SERVER_1, TH_NTP_SERVER_2, TH_NTP_SERVER_3);
+    // Запрос уходит в фон: ожидания внутри нет, а результат обнаруживается в
+    // tick() по тому, что измеренная сервером метка отличается от метки
+    // момента запроса. Список серверов и порядок перебора живут в порту,
+    // потому что на ESP32 configTime() умеет только один сервер, а отказоустойчивость
+    // из трёх нужна и там — см. port/time.h.
+    static const char* const kServers[] = {
+        TH_NTP_SERVER_1, TH_NTP_SERVER_2, TH_NTP_SERVER_3
+    };
+    port::timeRequestSntp(kServers, sizeof(kServers) / sizeof(kServers[0]));
+
     logPrint(tlog::LVL_INFO, "Clock: SNTP requested (%u), next in %lu s, stamp now %lu",
              (unsigned)sntpAttempts_, (unsigned long)(delayMs / 1000UL),
              (unsigned long)sntpStampAtRequest_);

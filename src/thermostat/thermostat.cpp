@@ -27,6 +27,7 @@
 #include "clock/clock.h"
 #include "schedule/schedule.h"
 #include "log.h"
+#include "port/board.h"
 
 namespace th {
 
@@ -54,7 +55,7 @@ bool Thermostat::begin(uint32_t nowMs) {
     // [SPEC §7] ШАГ 1: реле выключено. Пином управляет safety до вызова
     // begin(), здесь состояние лишь подтверждается.
     relay_ = false;
-    digitalWrite(TH_RELAY_PIN, LOW);
+    port::boardSetRelay(false);
 
     // ШАГ 2: параметры регулятора из NVS.
     //
@@ -545,7 +546,7 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
 
     const bool wasOn = relay_;
     relay_ = on;
-    digitalWrite(TH_RELAY_PIN, on ? HIGH : LOW);
+    port::boardSetRelay(on);
     relayChanges_++;
 
     // [D-07] Начало нагрева фиксируется здесь, в момент включения реле, и

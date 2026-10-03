@@ -3,6 +3,7 @@
  */
 #include "safety.h"
 #include "log.h"
+#include "port/board.h"
 #include <Arduino.h>
 
 namespace th {
@@ -34,18 +35,15 @@ bool begin() {
     // Это единственное место, где пин пишется напрямую: Thermostat ещё
     // не существует. Сразу после этого его relay_ тоже выставляется в
     // false в Thermostat::begin(), так что состояния согласованы.
-    pinMode(TH_RELAY_PIN, OUTPUT);
-    digitalWrite(TH_RELAY_PIN, LOW);
-
-    // Компиляционная проверка выбора пина: GPIO0/2/15 участвуют
-    // в процедуре загрузки ESP8266 и не должны управлять реле.
-    static_assert(TH_RELAY_PIN == 16,
-                  "RELAY_PIN must be GPIO16: the only pin unused by the ESP8266 "
-                  "boot strap. GPIO0/2/15 must never drive a heating relay.");
-#if TH_STATUS_LED_USE
-    pinMode(TH_STATUS_LED_PIN, OUTPUT);
-    digitalWrite(TH_STATUS_LED_PIN, LOW);
-#endif
+    //
+    // boardInit() переводит выводы и выключает реле, а также проверяет
+    // компиляцией, что пин реле не является бут-страпингом ЭТОЙ платформы.
+    // Раньше здесь стоял static_assert(TH_RELAY_PIN == 16, "... ESP8266
+    // boot strap ..."): он называл конкретные пины ESP8266 и срабатывал при
+    // любой смене платы. Теперь проверка живёт в port/board.h и спрашивает
+    // список страпингов платформы, поэтому та же гарантия выполняется и на
+    // ESP32, и на ESP32-C3 — но по их собственным спискам.
+    port::boardInit();
 
     s_lastFeedMs  = millis();
     s_armed       = true;
@@ -53,7 +51,8 @@ bool begin() {
     s_otaLock     = false;
     s_otaLockUntil = 0;
     s_forcedCount = 0;
-    logInfo(F("Safety: relay forced OFF at boot (GPIO16)"));
+    logPrint(tlog::LVL_INFO, "Safety: relay forced OFF at boot (GPIO%d, %s)",
+             (int)TH_RELAY_PIN, port::kPlatformName);
     return true;
 }
 

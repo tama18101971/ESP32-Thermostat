@@ -36,6 +36,8 @@
 #include "clock/clock.h"
 #include "schedule/schedule.h"
 #include "auth/auth.h"
+#include "port/board.h"
+#include "port/sys.h"
 #include "web/web.h"
 
 // ---------------------------------------------------------------------------
@@ -73,7 +75,7 @@ static void heartbeat(uint32_t nowMs) {
              (double)t.measured(), (double)t.filtered(),
              (int)t.measuredFresh(),
              (unsigned)t.currentCycleSeconds(),
-             (unsigned)ESP.getFreeHeap(),
+             (unsigned)port::sysFreeHeap(),
              th::web::wifiConnected() ? "up" : "down",
              th::safety::locked() ? " LOCKED" : "");
 
@@ -101,8 +103,9 @@ static void heartbeat(uint32_t nowMs) {
     // Ниже 15 КБ деградация начинает быть заметной — это уже не «мало
     // свободно», а предвестник неудачной аллокации при следующем же
     // подключении браузера или разборе JSON.
-    if (ESP.getFreeHeap() < TH_HEAP_LOW_WARN) {
-        logPrint(tlog::LVL_WARN, "[HB] LOW HEAP: %u bytes free", (unsigned)ESP.getFreeHeap());
+    if (port::sysFreeHeap() < TH_HEAP_LOW_WARN) {
+        logPrint(tlog::LVL_WARN, "[HB] LOW HEAP: %u bytes free",
+                 (unsigned)port::sysFreeHeap());
     }
 }
 

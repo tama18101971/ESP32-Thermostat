@@ -8,10 +8,11 @@
 // накапливается по часу).
 #include "record_pick.h"
 #include "log.h"
-// Даёт макросы FS_start/FS_end/EEPROM_start — значения из ld-скрипта.
-// Используем FS_end, чтобы проверка диапазона NVS автоматически
-// соответствовала реальной разметке Flash.
-#include <flash_hal.h>
+// Доступ к области флеша, в которой живёт журнал. Раньше здесь стоял
+// #include <flash_hal.h> (ради FS_end) и прямые вызовы ESP.flash* —
+// то есть платформа была вплетена в алгоритм журнала. Теперь всё платформенное
+// живёт в src/port/flash.cpp, а здесь остаётся только арифметика слотов.
+#include "port/flash.h"
 
 namespace th {
 
@@ -61,49 +62,61 @@ uint32_t Storage::crc32(const void* data, size_t len) {
 
 // ---------------------------------------------------------------------------
 //  Низкий уровень: SPI Flash
+//
+//  Смещения здесь — от начала области журнала (не физические адреса).
+//  Где область физически, решает port::FlashJournal; снабжено проверкой
+//  границ, чтобы сбой в slotAddr() не оказался записью поверх файловой
+//  системы или чужого раздела.
 // ---------------------------------------------------------------------------
-bool Storage::flashRead(uint32_t addr, void* dst, size_t len) const {
-    return ESP.flashRead(addr, static_cast<uint8_t*>(dst), len);
+bool Storage::flashRead(uint32_t off, void* dst, size_t len) const {
+    return port::flashJournal().read(off, dst, len);
 }
 
-bool Storage::flashWrite(uint32_t addr, const void* src, size_t len) {
+bool Storage::flashWrite(uint32_t off, const void* src, size_t len) {
     if (len == 0) return true;
-    return ESP.flashWrite(addr, static_cast<const uint8_t*>(src), len);
+    return port::flashJournal().write(off, src, len);
 }
 
 bool Storage::flashEraseSlot(uint32_t slot) {
-    // ESP.flashEraseSector() принимает НОМЕР сектора, а не адрес.
-    return ESP.flashEraseSector(slotAddr(slot) / TH_NVS_SECTOR_SIZE);
+    // Стирается блок по индексу от начала области, а не сектор по адресу.
+    return port::flashJournal().eraseBlock(slot);
 }
 
 // ---------------------------------------------------------------------------
 //  Проверка диапазона NVS
 //
-//  ВАЖНО: ESP8266 API Flash принимает смещения ОТНОСИТЕЛЬНО 0x40200000
-//  (это следует из того, что spi_flash_erase_sector() принимает uint16_t
-//  номер сектора, а штатный EEPROM считает его как
-//  (EEPROM_start - 0x40200000) / 4096). Поэтому все проверки идут
-//  в относительных смещениях.
+//  ВАЖНО: смысл проверки сохранён — не дать журналу выйти за пределы своей
+//  области, — но выражена она через границу самой области (inRange), а не
+//  сравнением с TH_NVS_FORBIDDEN_FROM и размером микросхемы.
+//
+//  Почему так. Те сравнения с адресами были проверкой «не залезть в rfcal/wifi»,
+//  то есть привязкой к адресному пространству ESP8266. На ESP32 такого
+//  пространства нет: там есть раздел, и записать за его пределы нельзя в
+//  принципе. Оставив проверку, мы потеряли бы возможность указать в коде
+//  TH_FLASH_ERASE_BLOCK как единственный размер, который реально нужно знать
+//  алгоритму.
+//
+//  begin() у FlashJournal дополнительно проверяет, что область найдена и что
+//  её хватает на все слоты; здесь проверяется, что слоты не выходят за её
+//  границы, что даёт то же самое для ESP8266 (область начинается там же и
+//  кончается до запрещённых секторов).
 // ---------------------------------------------------------------------------
 bool Storage::validateRange() const {
-    if (base_ < TH_FLASH_MAP_BASE) return false;
+    port::FlashJournal& fj = port::flashJournal();
+    if (!fj.ready()) return false;
 
-    const uint32_t relBase   = base_ - TH_FLASH_MAP_BASE;
-    const uint32_t need      = TH_NVS_SLOT_COUNT * TH_NVS_SECTOR_SIZE;
-    const uint32_t chipSize  = ESP.getFlashChipSize();
+    const uint32_t blockSize = fj.blockSize();
+    if (blockSize == 0) return false;
 
-    // 1) NVS не должен начинаться раньше конца файловой системы.
-    //    FS_end берётся из ld-скрипта, поэтому при смене разметки
-    //    Flash проверка остаётся верной автоматически.
-    if (relBase < (FS_end - TH_FLASH_MAP_BASE)) return false;
-    // 2) NVS не должен перекрывать служебные секторы rfcal/wifi.
-    if (relBase + need > (TH_NVS_FORBIDDEN_FROM - TH_FLASH_MAP_BASE)) return false;
-    // 3) NVS должен помещаться в физическую микросхему.
-    if (relBase + need > chipSize) return false;
-    // 4) Номер сектора должен помещаться в uint16_t, который принимает
-    //    spi_flash_erase_sector(): (relBase + need)/4096 <= 0xFFFF.
-    if (((relBase + need) / TH_NVS_SECTOR_SIZE) > 0xFFFFu) return false;
-    return true;
+    // Слот обязан целиком помещаться в область.
+    const uint32_t need = TH_NVS_SLOT_COUNT * TH_NVS_SECTOR_SIZE;
+    if (TH_NVS_SECTOR_SIZE != blockSize) {
+        // Алгоритм разметки завязан на TH_NVS_SECTOR_SIZE, а бэкенд стирает
+        // блоками по blockSize(). Расхождение означало бы, что эрэйз одного
+        // слота задевает соседний, — это порча данных, а не ошибка сборки.
+        return false;
+    }
+    return need <= fj.capacityBytes();
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +411,6 @@ bool Storage::rotate(uint16_t skipType) {
 // ---------------------------------------------------------------------------
 bool Storage::begin() {
     ready_ = false;
-    base_  = TH_NVS_BASE_ADDR;
     nextSeq_ = 1;
     active_ = -1;
     statWrites_ = statErases_ = statRotations_ = 0;
@@ -406,12 +418,31 @@ bool Storage::begin() {
 
     memset(cache_, 0, sizeof(cache_));
 
-    if (!validateRange()) {
+    // Найти область флеша и проверить её размер. Здесь же выясняется,
+    // достаточно ли места: capacityBytes() сопоставляется с числом слотов
+    // в validateRange() ниже.
+    if (!port::flashJournal().begin()) {
         logPrint(tlog::LVL_ERROR,
-                 "NVS: invalid range base=0x%08X (rel=0x%06X) slots=%u chip=%u FS_end=0x%08X",
-                 (unsigned)base_, (unsigned)(base_ - TH_FLASH_MAP_BASE),
-                 (unsigned)TH_NVS_SLOT_COUNT, (unsigned)ESP.getFlashChipSize(),
-                 (unsigned)FS_end);
+                 "NVS: journal area unavailable (see earlier message). "
+                 "slots=%u sector=%u",
+                 (unsigned)TH_NVS_SLOT_COUNT,
+                 (unsigned)TH_FLASH_ERASE_BLOCK);
+        lastError_ = ERR_BAD_RANGE;
+        return false;
+    }
+
+    base_ = port::flashJournal().regionBase();
+
+    if (!validateRange()) {
+        port::FlashJournal& fj = port::flashJournal();
+        logPrint(tlog::LVL_ERROR,
+                 "NVS: invalid range base=0x%08X slots=%u sector=%u capacity=%u "
+                 "need=%u",
+                 (unsigned)base_,
+                 (unsigned)TH_NVS_SLOT_COUNT,
+                 (unsigned)fj.blockSize(),
+                 (unsigned)fj.capacityBytes(),
+                 (unsigned)(TH_NVS_SLOT_COUNT * TH_NVS_SECTOR_SIZE));
         lastError_ = ERR_BAD_RANGE;
         return false;
     }
@@ -431,11 +462,15 @@ bool Storage::begin() {
     nextSeq_ = globalMax + 1;
 
     ready_ = true;
+    // Смещение первого слота внутри области и сама область — разные вещи,
+    // поэтому в журнал выводятся обе величины.
     logPrint(tlog::LVL_INFO,
-             "NVS: base=0x%08X (rel=0x%06X) slots=%u sector=%u active=%d nextSeq=%u erases=%u",
-             (unsigned)base_, (unsigned)(base_ - TH_FLASH_MAP_BASE),
+             "NVS: base=0x%08X slot0@+0x%06X slots=%u sector=%u capacity=%u "
+             "active=%d nextSeq=%u erases=%u",
+             (unsigned)base_, (unsigned)slotAddr(0),
              (unsigned)TH_NVS_SLOT_COUNT,
-             (unsigned)((base_ - TH_FLASH_MAP_BASE) / TH_NVS_SECTOR_SIZE),
+             (unsigned)TH_NVS_SECTOR_SIZE,
+             (unsigned)port::flashJournal().capacityBytes(),
              (int)active_, (unsigned)nextSeq_, (unsigned)statErases_);
     return true;
 }

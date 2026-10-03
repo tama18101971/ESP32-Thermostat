@@ -18,7 +18,7 @@
 #define TH_WEBSOCKET_H
 
 #include <Arduino.h>
-#include <ESP8266WiFi.h>
+#include "port/net_headers.h"
 
 namespace th {
 

@@ -1,0 +1,51 @@
+# Flash partitions for ESP32 and ESP32-C3 (4 MB total).
+#
+# THIS FILE MUST STAY PURE ASCII.
+# PlatformIO's post-build step (_parse_partitions in
+# platforms/espressif32/builder/main.py) opens this file with the locale's
+# default encoding (cp1251 on a Russian Windows install), not UTF-8. Cyrillic
+# comments therefore crash the build with UnicodeDecodeError AFTER a
+# successful compile and link. A machine-read file keeps its prose in ASCII.
+# The Russian explanation of this table lives in the header comment of
+# platformio.ini and in .kilo/plans/.
+#
+# Why this table exists at all (the ESP8266 equivalent is a linker script):
+#   ESP8266  the LittleFS end address and the NVS base are fixed addresses
+#            baked into ld/eagle.flash.4m.ld; storage reaches them through
+#            ESP.flash* with offsets relative to 0x40200000.
+#   ESP32    there are no fixed flash addresses. Memory is described by this
+#            table, and the project journal lives in a NAMED partition
+#            (TH_NVS_PARTITION in build_flags) reached via esp_partition_*.
+#
+# Requirements this table satisfies:
+#   * otadata - mandatory for OTA on ESP32. Without it the bootloader does not
+#               know which of the two app images is the running one.
+#               See espressif/arduino-esp32 issue #3182.
+#   * app0 + app1 - TWO app partitions. OTA writes into the inactive one, so a
+#               single app partition leaves the firmware nowhere to go.
+#   * thnvs   - the project's own NVS journal partition. It deliberately does
+#               NOT reuse the system "nvs" partition: the project journal has
+#               its own format (SlotHeader / RecordHeader / CRC32 / slot ring,
+#               see src/storage) which is incompatible with ESP-IDF NVS.
+#
+# Sizes:
+#   thnvs    64 KB, of which the journal uses 8 slots * 4096 B = 32 KB - the
+#            same 32 KB as on ESP8266 (TH_NVS_SLOT_COUNT=8,
+#            TH_FLASH_ERASE_BLOCK=4096), so the on-disk format is identical and
+#            data is portable between boards. The rest is headroom so that
+#            raising TH_GRAPH_PAGE_COUNT does not immediately run out of room.
+#   littlefs 1.625 MB for the Web UI (data/) with its gzip copies. ESP8266 has
+#            2 MB available; the difference is spent on the second app
+#            partition, and the remainder goes to littlefs so the filesystem
+#            image does not have to be rebuilt as graphs grow.
+#
+# Sum: 0x9000 + 0x5000 + 0x2000 + 0x120000 + 0x120000 + 0x1A0000 + 0x10000
+#    = 0x400000 exactly. Verified programmatically: no gaps, no overlaps.
+
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xE000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x120000,
+app1,     app,  ota_1,   0x130000, 0x120000,
+littlefs, data, spiffs,  0x250000, 0x1A0000,
+thnvs,    data, nvs,     0x3F0000, 0x10000,

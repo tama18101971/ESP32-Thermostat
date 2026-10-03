@@ -5,8 +5,8 @@
 #include "config.h"
 #include "log.h"
 
-#include <base64.h>
-#include <Hash.h>
+#include "port/crypto.h"
+#include "port/net_headers.h"
 #include <string.h>
 
 namespace th {
@@ -170,8 +170,16 @@ bool WebSocketServer::handshake(uint8_t i) {
     memcpy(concat + keyLen, WS_GUID, WS_GUID_LEN);
 
     uint8_t digest[20];
-    sha1(reinterpret_cast<const uint8_t*>(concat), (size_t)keyLen + WS_GUID_LEN, digest);
-    const String accept = base64::encode(digest, 20, false);
+    port::sha1(concat, (size_t)keyLen + WS_GUID_LEN, digest);
+
+    // base64 вручную, без переводов строк: рукопожатие требует одну строку.
+    // Раньше здесь был base64::encode() из ядра ESP8266, которого на ESP32
+    // нет; своя реализация нужна в любом случае, потому что ядерная умеет
+    // переводы строк. Размер: 20 байт -> 28 символов.
+    char accept[32];
+    if (port::base64Encode(digest, sizeof(digest), accept, sizeof(accept)) == 0) {
+        return false;
+    }
 
     String resp;
     resp.reserve(160);

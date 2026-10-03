@@ -456,15 +456,19 @@ private:
     bool     readUncached(uint16_t type, void* out, size_t len);
 
     // --- низкий уровень ---
-    bool     flashRead(uint32_t addr, void* dst, size_t len) const;
-    bool     flashWrite(uint32_t addr, const void* src, size_t len);
+    // Всё обращение к флешу идёт через port::flashJournal(), который адресует
+    // область журнала СМЕЩЕНИЯМИ ОТ ЕЁ НАЧАЛА, а не физическими адресами.
+    // Поэтому slotAddr() — это просто арифметика слотов, одинаковая на всех
+    // платформах; где физически лежит область, решает реализация в src/port/.
+    // Раньше здесь был вычет TH_FLASH_MAP_BASE, потому что ESP.flash* на
+    // ESP8266 принимают смещения относительно 0x40200000. Этот вычет переехал
+    // в port::FlashJournal для ESP8266 и для ESP32 был бы бессмыслен.
+    bool     flashRead(uint32_t off, void* dst, size_t len) const;
+    bool     flashWrite(uint32_t off, const void* src, size_t len);
     bool     flashEraseSlot(uint32_t slot);
-    /** Смещение слота ОТНОСИТЕЛЬНО базы окна Flash 0x40200000.
-     *  Именно такие смещения принимают ESP.flashRead/Write/EraseSector
-     *  на ESP8266: SDK сам прибавляет базу. Передавать memory-mapped
-     *  адрес нельзя — получится выход за пределы микросхемы. */
+    /** Смещение слота ОТ НАЧАЛА ОБЛАСТИ ЖУРНАЛА. */
     uint32_t slotAddr(uint32_t slot) const {
-        return (base_ - TH_FLASH_MAP_BASE) + slot * TH_NVS_SECTOR_SIZE;
+        return slot * TH_NVS_SECTOR_SIZE;
     }
 
     static uint32_t crc32(const void* data, size_t len);
@@ -484,7 +488,7 @@ private:
     // типы по-прежнему стоит держать НЕкешируемыми, если их не нужно читать
     // на каждом HTTP-запросе.
     bool     ready_ = false;
-    uint32_t base_ = 0;      // MAPPED-адрес начала области NVS
+    uint32_t base_ = 0;      // физический баз области NVS (только для журнала)
     uint32_t nextSeq_ = 1;
     int16_t  active_ = -1;
     SlotInfo slots_[TH_NVS_SLOT_COUNT];

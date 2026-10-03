@@ -1,4 +1,4 @@
-/**
+﻿/**
  * web.cpp — Уровень 2: Wi-Fi + mDNS + REST API + WebSocket + Web UI.
  */
 #include "web.h"
@@ -12,11 +12,13 @@
 #include "temperature/temperature.h"
 #include "clock/clock.h"
 #include "schedule/schedule.h"
-
-#include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
-#include <ESP8266mDNS.h>
-#include <Updater.h>
+#include "port/board.h"
+#include "port/http.h"
+#include "port/sys.h"
+// Сетевой стек, файловая система и OTA. Заголовки платформенные, и подставляет
+// их src/port/net_headers.h — чтобы #if по платформе жил только в src/port/,
+// а web.cpp получал уже готовый набор.
+#include "port/net_headers.h"
 #include <LittleFS.h>
 
 #include "auth/auth.h"
@@ -32,7 +34,10 @@ namespace web {
 // ===========================================================================
 //  Объекты
 // ===========================================================================
-static ESP8266WebServer  g_server(TH_MDNS_DEFAULT_PORT);
+// Тип сервера выровнен в src/port/net_headers.h: ESP8266WebServer на ESP8266,
+// WebServer на ESP32. Ядро ESP32 называет его иначе, но здесь важен факт
+// «это тот же сервер, что и раньше», а не имя класса.
+static port::HttpServer   g_server(TH_MDNS_DEFAULT_PORT);
 static WebSocketServer   g_ws;
 static bool     g_fsMounted   = false;
 
@@ -252,7 +257,7 @@ private:
 //  именно он сбрасывает внутренний флаг _chunked сервера.
 // ---------------------------------------------------------------------------
 static bool writeChunked(const char* data, size_t len) {
-    WiFiClient& cl = g_server.client();
+    WiFiClient& cl = port::httpRawClient(g_server);
     if (!cl.connected()) return false;
     if (cl.printf("%zx\r\n", len) <= 0) return false;
     // WiFiClient::write() сам крутится до полной записи или таймаута;
@@ -397,7 +402,7 @@ static void txReset() { g_txLen = 0; }
  * 0 = писать нечего: сокет переполнен или клиент отвалился.
  */
 static size_t streamChunkRoom() {
-    WiFiClient& cl = g_server.client();
+    WiFiClient& cl = port::httpRawClient(g_server);
     if (!cl.connected()) return 0;
     const int avail = cl.availableForWrite();
     // Запас 8 байт — на «%x\r\n» и «\r\n». Ниже 128 байт кадр не пишем:
@@ -615,7 +620,7 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
                   "Connection: close\r\n"
                   "\r\n");
 
-    WiFiClient& cl = g_server.client();
+    WiFiClient& cl = port::httpRawClient(g_server);
     // [BUG-040] Тот же молчаливый обрыв, что и в pumpStream(): клиент уже
     // отвалился к моменту ответа. Логируем, иначе в логе не остаётся следов.
     if (!cl.connected()) {
@@ -1144,7 +1149,11 @@ static void ledTick(uint32_t nowMs) {
         g_ledMode = mode;
         g_ledOn   = (mode == TH_LED_MODE_LOCKED);
         g_ledMs   = nowMs;
-        digitalWrite(TH_STATUS_LED_PIN, g_ledOn ? LOW : HIGH);
+        // Логика говорит «горит/не горит», уровень выбирает port::boardSetLed
+        // по TH_STATUS_LED_ACTIVE_LOW. Раньше здесь стояло
+        // digitalWrite(pin, g_ledOn ? LOW : HIGH), то есть активный уровень
+        // был зашит и под плату с активным высоким светодиодом не подошёл бы.
+        port::boardSetLed(g_ledOn);
     }
 
     if (mode == TH_LED_MODE_OFF || mode == TH_LED_MODE_LOCKED) return;
@@ -1158,14 +1167,14 @@ static void ledTick(uint32_t nowMs) {
         if (since >= TH_LED_FLASH_MS) {
             g_ledOn = false;
             g_ledMs = nowMs;
-            digitalWrite(TH_STATUS_LED_PIN, HIGH);
+            port::boardSetLed(false);
         }
     } else {
         // Пауза до следующей вспышки.
         if (since >= period) {
             g_ledOn = true;
             g_ledMs = nowMs;
-            digitalWrite(TH_STATUS_LED_PIN, LOW);
+            port::boardSetLed(true);
         }
     }
 #else
@@ -1972,7 +1981,7 @@ static void handleWifiScan() {
         j.add("{\"ssid\":");
         j.str(WiFi.SSID(i).c_str());
         j.add(",\"rssi\":%d,\"secure\":%d,\"channel\":%d}", (int)WiFi.RSSI(i),
-              (WiFi.encryptionType(i) != ENC_TYPE_NONE) ? 1 : 0,
+              (port::wifiScanSecurity(i) != port::WifiSecurity::kOpen) ? 1 : 0,
               (i < 16) ? (int)g_resultCh[i] : (int)WiFi.channel(i));
     }
     j.add("]}");
@@ -3090,7 +3099,7 @@ static void handleUpdatePost() {
             logError(F("OTA: settings NOT saved before restart (storage error)"));
         }
         delay(200);
-        ESP.restart();
+        port::sysRestart();
     }
 
     // [BUG-016] При отказе устройство НЕ перезагружается, значит блокировка
@@ -3105,7 +3114,7 @@ static void handleUpdatePost() {
     logWarn(F("OTA: relay lock released after failed update"));
 
     logError(F("OTA: update failed"));
-    const String err = Update.getErrorString();
+    const String err = port::otaErrorString();
     g_server.send(200, "text/html; charset=utf-8",
                   String(F("<h3>Ошибка обновления</h3><p>"))
                   + (err.length() ? err : F("загрузка отклонена или прервана"))
@@ -3527,7 +3536,7 @@ bool begin() {
                     // Запись при неудачном begin() идёт «в никуда», а
                     // Update.end(true) рапортует об успехе.
                     logPrint(tlog::LVL_ERROR, "OTA: Update.begin failed: %s",
-                             Update.getErrorString().c_str());
+                             port::otaErrorString());
                     g_otaActive = false;
                     return;
                 }
@@ -3542,7 +3551,7 @@ bool begin() {
                 if (!g_otaActive) return;
                 if (Update.write(up.buf, up.currentSize) != up.currentSize) {
                     logPrint(tlog::LVL_ERROR, "OTA: write failed: %s",
-                             Update.getErrorString().c_str());
+                             port::otaErrorString());
                     Update.end();
                     g_otaActive = false;
                 }
@@ -3556,7 +3565,7 @@ bool begin() {
                              (unsigned)Update.size());
                 } else {
                     logPrint(tlog::LVL_ERROR, "OTA: Update.end failed: %s",
-                             Update.getErrorString().c_str());
+                             port::otaErrorString());
                     g_otaActive = false;
                 }
             }
@@ -3641,7 +3650,7 @@ void loop() {
     ensureServers();
     selfTestTick(now);
 
-    if (api().networkConnected()) MDNS.update();
+    if (api().networkConnected()) port::mdnsPoll();
 
     // [AUD-03] Пока идёт потоковая отдача, handleClient() не вызывается:
     // сервер обслуживает одно соединение, и разбор нового запроса посреди

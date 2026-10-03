@@ -62,6 +62,11 @@
 #include "history/cycle_estimate.h"
 #include "clock/ds3231_codec.h"
 #include "schedule/schedule_logic.h"
+// SHA-1 и base64 рукопожатия WebSocket. Проверяются здесь, потому что ошибка
+// в них не даёт видимого отказа: соединение просто не открывается, и в журнале
+// не остаётся следов причины. Эталонные векторы — из FIPS 180-2 (SHA-1) и
+// RFC 4648 (base64).
+#include "port/crypto_portable.h"
 
 #include <string.h>
 
@@ -2296,6 +2301,153 @@ static void test_parse_float_array_reports_overflow(void) {
     TEST_ASSERT_FALSE(over);
 }
 
+// ===========================================================================
+//  SHA-1 и base64 рукопожатия WebSocket (RFC 6455)
+// ===========================================================================
+// Эталоны взяты не из документации проекта, а из стандартов:
+//   SHA-1  — FIPS 180-2, Appendix A, опубликованные тестовые значения;
+//   base64 — RFC 4648, Section 10.
+
+static void digestToHex(const uint8_t d[20], char* out) {
+    static const char* kHex = "0123456789abcdef";
+    for (uint32_t i = 0; i < 20; i++) {
+        out[i * 2]     = kHex[(d[i] >> 4) & 0x0F];
+        out[i * 2 + 1] = kHex[d[i] & 0x0F];
+    }
+    out[40] = '\0';
+}
+
+static void test_sha1_fips_vectors(void) {
+    char hex[41];
+    uint8_t d[20];
+
+    // FIPS 180-2 A.1: SHA1("abc")
+    port::portable::sha1("abc", 3, d);
+    digestToHex(d, hex);
+    TEST_ASSERT_EQUAL_STRING("a9993e364706816aba3e25717850c26c9cd0d89d", hex);
+
+    // FIPS 180-2 A.2: SHA1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    const char* long56 =
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    port::portable::sha1(long56, strlen(long56), d);
+    digestToHex(d, hex);
+    TEST_ASSERT_EQUAL_STRING("84983e441c3bd26ebaae4aa1f95129e5e54670f1", hex);
+
+    // Пустая строка — крайний случай, на котором ломается дописывание
+    // 0x80 при нулевом остатке.
+    port::portable::sha1("", 0, d);
+    digestToHex(d, hex);
+    TEST_ASSERT_EQUAL_STRING("da39a3ee5e6b4b0d3255bfef95601890afd80709", hex);
+}
+
+// Граница блоков: 55 байт помещаются в один блок с дописыванием,
+// 56 требуют второго. Именно на этой границе ошибаются дописывающие длину.
+// Проверяем не эталонный хеш (он зависит от данных), а то, что длины
+// различаются и ни одна не «съедает» хвост соседней.
+static void test_sha1_block_boundary(void) {
+    uint8_t data[128];
+    for (uint32_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)i;
+
+    uint8_t d55[20], d56[20], d63[20], d64[20];
+    port::portable::sha1(data, 55, d55);
+    port::portable::sha1(data, 56, d56);
+    port::portable::sha1(data, 63, d63);
+    port::portable::sha1(data, 64, d64);
+
+    // 55 против 56: ровно та граница, на которой длина перестаёт помещаться
+    // в первый блок. Совпадение означало бы, что 0x80 или длина записаны не туда.
+    TEST_ASSERT_FALSE(memcmp(d55, d56, 20) == 0);
+    // 63 против 64: полный блок без дописывания против неполного с дописыванием.
+    TEST_ASSERT_FALSE(memcmp(d63, d64, 20) == 0);
+    // Длина обязана входить в хеш: одинаковые первые 63 байта при разной длине
+    // дают разный результат, то есть длина не игнорируется.
+    TEST_ASSERT_FALSE(memcmp(d55, d63, 20) == 0);
+
+    // Больше одного блока целиком: 127 и 128 байт. 128 — ровно два блока,
+    // и хвоста для дописывания не остаётся вовсе.
+    uint8_t big[160];
+    for (uint32_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 7u);
+    uint8_t e127[20], e128[20];
+    port::portable::sha1(big, 127, e127);
+    port::portable::sha1(big, 128, e128);
+    TEST_ASSERT_FALSE(memcmp(e127, e128, 20) == 0);
+}
+
+// Ключ из RFC 6455 плюс GUID обязан дать ровно такой accept.
+// Это сквозной вектор: он проверяет и SHA-1, и склейку, и base64 вместе,
+// то есть ровно то вычисление, которое делает рукопожатие.
+static void test_websocket_accept_rfc6455(void) {
+    const char* key = "dGhlIHNhbXBsZSBub25jZQ==";   // RFC 6455, раздел 1.3
+    const char* guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    char concat[64];
+    const size_t n = strlen(key);
+    memcpy(concat, key, n);
+    memcpy(concat + n, guid, strlen(guid));
+
+    uint8_t d[20];
+    port::portable::sha1(concat, n + strlen(guid), d);
+
+    char accept[64];
+    const size_t outLen = port::portable::base64Encode(d, 20, accept, sizeof(accept));
+    TEST_ASSERT_EQUAL_size_t(28u, outLen);
+    // Значение из RFC 6455, раздел 1.3.
+    TEST_ASSERT_EQUAL_STRING("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept);
+}
+
+static void test_base64_rfc4648_vectors(void) {
+    char out[64];
+
+    // RFC 4648, раздел 10 — все длины, включая хвост из 1 и 2 байт.
+    // Пустой вход даёт ПУСТОЙ выход (0 символов), а не 4: наивная формула
+    // ((len+2)/3)*4 дала бы 0 здесь, и это правильный результат.
+    TEST_ASSERT_EQUAL_size_t(0u,
+        port::portable::base64Encode((const uint8_t*)"", 0, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("", out);
+
+    TEST_ASSERT_EQUAL_size_t(4u,
+        port::portable::base64Encode((const uint8_t*)"f", 1, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("Zg==", out);
+
+    TEST_ASSERT_EQUAL_size_t(4u,
+        port::portable::base64Encode((const uint8_t*)"fo", 2, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("Zm8=", out);
+
+    TEST_ASSERT_EQUAL_size_t(4u,
+        port::portable::base64Encode((const uint8_t*)"foo", 3, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("Zm9v", out);
+
+    TEST_ASSERT_EQUAL_size_t(8u,
+        port::portable::base64Encode((const uint8_t*)"foob", 4, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("Zm9vYg==", out);
+
+    TEST_ASSERT_EQUAL_size_t(8u,
+        port::portable::base64Encode((const uint8_t*)"fooba", 5, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("Zm9vYmE=", out);
+
+    TEST_ASSERT_EQUAL_size_t(8u,
+        port::portable::base64Encode((const uint8_t*)"foobar", 6, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("Zm9vYmFy", out);
+}
+
+// Символ + и / из таблицы, на которых ошибаются укороченные таблицы.
+static void test_base64_all_symbols_reachable(void) {
+    const uint8_t src[3] = { 0xFB, 0xFF, 0xBF };
+    char out[16];
+    TEST_ASSERT_EQUAL_size_t(4u,
+        port::portable::base64Encode(src, 3, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("+/+/", out);
+}
+
+// Буфер меньше нужного обязан дать отказ, а не обрезанную строку:
+// обрезанный Sec-WebSocket-Accept выглядит как «сервер не понял ключ».
+static void test_base64_refuses_short_buffer(void) {
+    const uint8_t src[20] = {0};
+    char tiny[8];
+    TEST_ASSERT_EQUAL_size_t(0u,
+        port::portable::base64Encode(src, 20, tiny, sizeof(tiny)));
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -2409,5 +2561,12 @@ int main(int, char**) {
     RUN_TEST(test_parse_float_array_empty_and_absent);
     RUN_TEST(test_schedule_parse_number);
     RUN_TEST(test_parse_float_array_reports_overflow);
+    // Рукопожатие WebSocket: SHA-1 + base64 (FIPS 180-2, RFC 4648, RFC 6455).
+    RUN_TEST(test_sha1_fips_vectors);
+    RUN_TEST(test_sha1_block_boundary);
+    RUN_TEST(test_websocket_accept_rfc6455);
+    RUN_TEST(test_base64_rfc4648_vectors);
+    RUN_TEST(test_base64_all_symbols_reachable);
+    RUN_TEST(test_base64_refuses_short_buffer);
     return UNITY_END();
 }

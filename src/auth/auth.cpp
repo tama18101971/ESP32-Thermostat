@@ -20,7 +20,10 @@
 #include "auth.h"
 #include "storage/storage.h"
 #include "log.h"
-#include <ESP8266WiFi.h>
+#include "port/board.h"
+// Wi-Fi нужен здесь ради одного вызова — WiFi.macAddress() в генераторе токена.
+// Сам заголовок платформенный, поэтому берётся через порт.
+#include "port/net_headers.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -45,12 +48,12 @@ static uint32_t fnv1a(const uint8_t* data, size_t len, uint32_t seed) {
 }
 
 static void generateToken(char* out, size_t outLen) {
+    // Идентификатор микросхемы приходит через слой порта: на ESP8266 это
+    // ESP.getChipId(), на ESP32 — байты MAC-адреса STA. Арифметика токена
+    // (FNV-1a с солью, ротация, склейка двух 32-битных слов) от платформы
+    // не зависит и остаётся здесь без изменений.
     uint8_t chip[4];
-    uint32_t id = ESP.getChipId();
-    chip[0] = (uint8_t)(id & 0xFF);
-    chip[1] = (uint8_t)((id >> 8) & 0xFF);
-    chip[2] = (uint8_t)((id >> 16) & 0xFF);
-    chip[3] = (uint8_t)((id >> 24) & 0xFF);
+    port::boardChipId(chip);
 
     uint8_t mac[6] = {0};
     WiFi.macAddress(mac);
@@ -116,6 +119,9 @@ bool begin() {
         generateToken(s_token, sizeof(s_token));
         s_regenerated = true;
 
+        uint8_t chipForLog[4];
+        port::boardChipId(chipForLog);
+
         memset(&p, 0, sizeof(p));
         p.structureVersion = TH_AUTH_TOKEN_STRUCT_VERSION;
         strncpy(p.token, s_token, sizeof(p.token) - 1);
@@ -124,8 +130,9 @@ bool begin() {
             // после — будет сгенерирован новый. Сообщаем честно.
             logError(F("Auth: token generated but NVS write failed"));
         }
-        logPrint(tlog::LVL_WARN, "Auth: new API token generated (chip %08X)",
-                 (unsigned)ESP.getChipId());
+        logPrint(tlog::LVL_WARN, "Auth: new API token generated (chip %08X",
+                 (unsigned)((uint32_t)chipForLog[0] | ((uint32_t)chipForLog[1] << 8) |
+                            ((uint32_t)chipForLog[2] << 16) | ((uint32_t)chipForLog[3] << 24)));
     }
 
     s_ready = (s_token[0] != '\0');
@@ -251,8 +258,14 @@ bool csrfOk(const char* origin, const char* host) {
 
 void apPassword(char* out, size_t outLen) {
     if (!out || outLen < 9) return;
-    const uint32_t id = ESP.getChipId();
-    // 8 символов: 'th' + 6 hex из chip ID. Ровно минимум WPA2.
+    // Тот же идентификатор, что и у токена (port::boardChipId), поэтому
+    // пароль точки доступа и токен API связаны с одной и той же микросхемой.
+    // Берём младшие 24 бита: 8 символов 'th' + 6 hex — ровно минимум WPA2.
+    uint8_t chip[4];
+    port::boardChipId(chip);
+    const uint32_t id = (uint32_t)chip[0]
+                      | ((uint32_t)chip[1] << 8)
+                      | ((uint32_t)chip[2] << 16);
     snprintf(out, outLen, "th%06x", (unsigned)(id & 0xFFFFFFu));
 }
 

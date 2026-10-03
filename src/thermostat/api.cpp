@@ -10,6 +10,7 @@
 #include "clock/clock.h"
 #include "schedule/schedule.h"
 #include "log.h"
+#include "port/sys.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -124,7 +125,7 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
 
     // --- система ---
     o.uptimeSeconds  = t.uptimeSeconds();
-    o.freeHeap       = ESP.getFreeHeap();
+    o.freeHeap       = port::sysFreeHeap();
     o.nvsHealthy     = storage().ready();
     o.nvsDropped     = settings().dropped();
     o.nvsWrites      = storage().writes();
@@ -257,7 +258,7 @@ void ThermostatApi::service() {
         schedule().factoryReset();
         logWarn(F("Factory reset complete, restarting"));
         delay(100);
-        ESP.restart();
+        port::sysRestart();
     }
 
     if (rebootRequested_) {
@@ -289,7 +290,7 @@ void ThermostatApi::service() {
             logError(F("Reboot: settings NOT saved (storage error), proceeding anyway"));
         }
         delay(100);
-        ESP.restart();
+        port::sysRestart();
     }
 }
 
