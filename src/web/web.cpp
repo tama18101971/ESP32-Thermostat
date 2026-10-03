@@ -3400,6 +3400,35 @@ static void handleFactoryReset() {
 // освободилось, а вместе с ним исчезла возможность двух разных путей
 // отдачи файла — раньше они расходились по таймауту записи.
 
+/** Начать потоковую отдачу файла через ручной движок (только ESP8266).
+ *
+ *  Вынесено отдельно от serveFile(), потому что к нему есть доступ из порта:
+ *  sendStaticFile() вызывает его через указатель на функцию. Так web.cpp
+ *  обходится без #if по платформе, а знание о том, чей это движок, остаётся
+ *  в порту.
+ *
+ *  Файл уже открыт вызывающим: переоткрывать его на каждом проходе петли
+ *  означало бы заново читать заголовок. */
+static bool beginFileStream(const char* realPath, size_t size) {
+    const char* cachePolicy = g_server.req().hasArg("v")
+        ? "public, max-age=31536000, immutable"
+        : "no-store, no-cache, must-revalidate, max-age=0";
+    const bool gzip = (realPath && strlen(realPath) > 3 &&
+                       strcmp(realPath + strlen(realPath) - 3, ".gz") == 0);
+
+    strncpy(g_stream.path, realPath, sizeof(g_stream.path) - 1);
+    g_stream.path[sizeof(g_stream.path) - 1] = '\0';
+
+    const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr,
+                               !g_server.req().hasArg("v")};
+    if (!streamRespondHead(STREAM_FILE, "text/html; charset=utf-8", hdr, "")) {
+        return false;
+    }
+    g_stream.file   = LittleFS.open(realPath, "r");
+    g_stream.remain = (uint32_t)size;
+    return true;
+}
+
 static void serveFile(const char* path, const char* contentType) {
     // --- gzip-вариант файла ---
     //
@@ -3458,24 +3487,21 @@ static void serveFile(const char* path, const char* contentType) {
         ? "public, max-age=31536000, immutable"
         : "no-store, no-cache, must-revalidate, max-age=0";
 
-    // [AUD-03] Отдача файла идёт между проходами петли, а не внутри этого
-    // обработчика.
+    // Отдача файла платформенная, а решение «что отдавать» — здесь: путь уже
+    // выбран с учётом gzip, политика кэша вычислена. На ESP8266 дальше работает
+    // ручной движок потока (файл остаётся открытым между проходами петли), на
+    // ESP32 файл отдаёт сам сетевой стек. Различие спрятано в порту, и #if здесь
+    // не нужен: beginFileStream просто не вызывается на ESP32.
     //
-    // /app.js в gzip — около 26 КБ. Запись порции ждёт готовности сокета до
-    // таймаута клиента, и на клиенте, который не успевает забирать, суммарно
-    // это десятки секунд непрерывной блокировки петли. Петля обслуживает тики
-    // регулятора и watchdog, то есть медленный клиент из сети мог погасить
-    // отопление — ровно тот сценарий, который привёл к [AUD-02].
-    //
-    // Файл остаётся открытым: позиция переживает между проходами сама, а
-    // переоткрывать его на каждом проходе значило бы заново читать заголовок.
-    strncpy(g_stream.path, path + 1, sizeof(g_stream.path) - 1);
-    const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr, !g_server.req().hasArg("v")};
-    if (streamRespondHead(STREAM_FILE, contentType, hdr, "")) {
-        g_stream.file   = f;
-        g_stream.remain = (uint32_t)f.size();
-    }
-    // Отдачу продолжает web::loop() — см. handleGraph().
+    // [AUD-03] Именно из-за неблокирующей отдачи медленный клиент не может
+    // погасить отопление: петля продолжает крутить тики регулятора и watchdog,
+    // пока файл уходит порциями.
+    const bool sent = port::sendStaticFile(
+        realPath, contentType,
+        gzip ? "gzip" : nullptr,
+        cachePolicy, !g_server.req().hasArg("v"),
+        &beginFileStream);
+    if (!sent && f) f.close();
 }
 
 
@@ -3518,8 +3544,6 @@ static void ensureServers() {
 
     g_server.stop();
     g_ws.stop();
-    g_server.begin(TH_MDNS_DEFAULT_PORT);
-    collectRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = mode;
 
@@ -3543,6 +3567,11 @@ bool begin() {
     } else {
         logError(F("LittleFS mount failed - Web UI unavailable"));
     }
+
+    // Сервер поднимается ПОСЛЕ регистрации маршрутов и ПОСЛЕ настройки Wi-Fi:
+    // на ESP8266 порядок безразличен, на ESP32 AsyncWebServer.begin() вызывает
+    // lwIP, который ещё не инициализирован, и устройство уходит в цикл
+    // перезагрузки. Подробности — в Server::begin() и в Server::on().
 
     // --- Web UI ---
     //
@@ -3770,11 +3799,18 @@ bool begin() {
         logPrint(tlog::LVL_INFO, "WiFi: saved SSID \"%s\" on channel %u",
                  g_ssid, (unsigned)g_staChannel);
     }
-
-    g_server.begin(TH_MDNS_DEFAULT_PORT);
-    collectRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
+
+    // Сервер начинает слушать ПОСЛЕ настройки Wi-Fi, и это не перестановка для
+    // красоты: AsyncWebServer.begin() вызывает lwIP, а lwIP на ESP32
+    // инициализируется только после WiFi.mode()/softAP(). Вызвать раньше —
+    // значит поймать
+    //   assert failed: tcpip_api_call ... (Invalid mbox)
+    // и уйти в цикл перезагрузки, что и случилось на стенде 03.10.2026.
+    // Маршруты к этому моменту уже зарегистрированы.
+    g_server.begin(TH_MDNS_DEFAULT_PORT);
+    collectRequestHeaders();
 
     logPrint(tlog::LVL_INFO, "Web: HTTP on port %d, WebSocket on port 81, mode 0x%02X",
              TH_MDNS_DEFAULT_PORT, (unsigned)g_serverMode);

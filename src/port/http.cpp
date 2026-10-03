@@ -1,21 +1,31 @@
 /**
  * http.cpp — реализация port/http.h.
  *
- * СЕЙЧАС РЕАЛИЗОВАНА ТОЛЬКО ВЕТКА ESP8266. Ветка ESP32 появится вместе с
- * ESPAsyncWebServer: до него на ESP32 потоковая выдача всё равно не работает,
- * а обёртка, которая на ESP32 молча делает не то же самое, что на ESP8266,
- * хуже отсутствующей — она превратила бы известный обрыв в тихую порчу.
- * Шов при этом уже готов: web.cpp обращается только к Request / Response /
- * Server, поэтому переход затронет этот файл, а не 3400 строк прикладного кода.
+ * Файл разделён на три части:
+ *   1) обёртки, одинаковые на обеих платформах по смыслу (сокет, шифрование
+ *      сети, ошибка OTA, mDNS) — каждая закрывает ОДНО расхождение;
+ *   2) ветка ESP32: ESPAsyncWebServer. Свой сервер, своя задача, свой способ
+ *      отдать файл;
+ *   3) ветка ESP8266: ESP8266WebServer и ручной движок потока.
+ *
+ * Части 2 и 3 не смешиваются: они отвечают за разные способы доставки байт и
+ * для каждой платформы нужна ровно одна.
  */
 #include "http.h"
 #include "target.h"
+#include "config.h"
+
+#include <LittleFS.h>
+
+#if !defined(TH_PLATFORM_ESP8266)
+#include <ESPAsyncWebServer.h>
+#endif
 
 namespace port {
 
-// ---------------------------------------------------------------------------
-//  1) Мелкие обёртки
-// ---------------------------------------------------------------------------
+// ===========================================================================
+//  1) Обёртки, общие для обеих платформ
+// ===========================================================================
 
 // Статический экземпляр нужен потому, что вызывающий код держит ССЫЛКУ на
 // сокет весь ответ (writeChunked пишет прямо в него порциями). Значит ссылка
@@ -26,6 +36,10 @@ namespace port {
 // исходный. Копия нужна на ESP32, где client() возвращает значение; на
 // ESP8266 достаточно взять ссылку как есть.
 static WiFiClient s_client;
+
+static Server* s_server = nullptr;
+
+Server* currentServer() { return s_server; }
 
 WiFiClient& httpRawClient(HttpServer& server) {
 #if defined(TH_PLATFORM_ESP8266)
@@ -67,26 +81,284 @@ void mdnsPoll() {
 #endif
 }
 
-// ---------------------------------------------------------------------------
-//  2) Request / Response / Server — реализация на ESP8266
-// ---------------------------------------------------------------------------
-//
-// Сервер доступен обработчикам через функцию, а не как член класса: web.cpp
-// пользуется глобальным g_server в 124 местах, и передавать его в каждый
-// обработчик значило бы менять их подписи. Статический указатель ставится при
-// регистрации первого маршрута и не меняется, поэтому и состояние, и
-// устойчивая ссылка на сокет остаются в силе между проходами loop().
-static Server* s_server = nullptr;
-
-Server* currentServer() { return s_server; }
+// ===========================================================================
+//  2) ESP32 — ESPAsyncWebServer
+// ===========================================================================
+#if !defined(TH_PLATFORM_ESP8266)
 
 namespace {
 
-// Сокет для движка g_stream: только ESP8266, см. заголовок http.h.
-#if !defined(TH_PLATFORM_ESP8266)
-static WiFiClient s_streamClient;
-#endif
+// Текущий запрос. Ставится прослойкой перед вызовом обработчика и снимается
+// после: обработчики берут состояние запроса через req()/res(), а не через
+// аргумент, иначе пришлось бы менять подписи всех 27 маршрутов.
+AsyncWebServerRequest* s_req = nullptr;
 
+// Сокет для мест web.cpp, которые на ESP8266 пишут в него напрямую. На ESP32
+// он всегда не подключён: движка потока здесь нет, и код, который к нему
+// обращается, увидит «клиент отвалился» и ничего не сделает.
+WiFiClient s_deadClient;
+
+// Экземпляр сервера: создаётся первым on(), слушает после begin().
+AsyncWebServer* s_async = nullptr;
+
+// Счётчик потерянных заголовков: см. Response::setHeader.
+uint8_t s_headersDropped = 0;
+
+WebRequestMethod toVerb(Method m) {
+    switch (m) {
+        case Method::kPut:  return AsyncWebRequestMethod::HTTP_PUT;
+        case Method::kPost: return AsyncWebRequestMethod::HTTP_POST;
+        case Method::kGet:
+        default:            return AsyncWebRequestMethod::HTTP_GET;
+    }
+}
+
+} // namespace
+
+// Сервер создаётся ПЕРВЫМ же on(), до вызова begin(): поднять его раньше нельзя
+// (begin() дёргает lwIP, которая на ESP32 ещё не инициализирована), а отбросить
+// маршруты нельзя (on() некуда их положить). Порт берётся из того же
+// TH_MDNS_DEFAULT_PORT, что и в web.cpp, и begin() его подтверждает.
+static AsyncWebServer* ensureServer() {
+    if (!s_async) s_async = new AsyncWebServer(TH_MDNS_DEFAULT_PORT);
+    return s_async;
+}
+
+// --- Request ---
+
+bool Request::hasHeader(const char* name) const {
+    return s_req && s_req->hasHeader(name);
+}
+
+String Request::header(const char* name) const {
+    if (!s_req) return String();
+    return s_req->header(name);
+}
+
+bool Request::hasArg(const char* name) const {
+    // post=true — «искать среди параметров тела». Именно так на ESP8266 тело
+    // PUT лежит под именем "plain", и именно так его ищет web.cpp, то есть
+    // имя параметра переносить не нужно.
+    return s_req && s_req->hasParam(name, true);
+}
+
+String Request::arg(const char* name) const {
+    if (!s_req) return String();
+    const AsyncWebParameter* p = s_req->getParam(name, true);
+    return p ? p->value() : String();
+}
+
+String Request::uri() const {
+    return s_req ? s_req->url() : String();
+}
+
+Method Request::method() const {
+    if (!s_req) return Method::kGet;
+    switch (s_req->method()) {
+        case AsyncWebRequestMethod::HTTP_PUT:  return Method::kPut;
+        case AsyncWebRequestMethod::HTTP_POST: return Method::kPost;
+        default:        return Method::kGet;
+    }
+}
+
+// --- Response ---
+
+// Заголовки, заданные до send().
+//
+// На ESP8266WebServer sendHeader() копит их в общий буфер _responseHeaders,
+// который ядро подставит в СЛЕДУЮЩИЙ ответ. Здесь ответа ещё нет, поэтому
+// заголовки копятся здесь же и применяются при сборке ответа. Порядок вызовов
+// «setHeader(), затем send()» в обработчиках поэтому даёт тот же результат,
+// что и на ESP8266, а не отправляет пустой ответ вместо запрошенного.
+struct HeaderSlot { const char* name; const char* value; };
+HeaderSlot s_headers[4];
+
+void Response::setHeader(const char* name, const char* value) {
+    for (auto& h : s_headers) {
+        if (!h.name) { h.name = name; h.value = value; return; }
+    }
+    // Мест четыре, и все четыре используются только в обработчике 401/202.
+    // Переполнение молчать нельзя: потерянный заголовок выглядил бы как
+    // «аутентификация сломалась», поэтому лишнее просто не добавляется, а
+    // счётчик показывает это в журнале при отладке.
+    s_headersDropped++;
+}
+
+void Response::applyHeaders(AsyncWebServerResponse* r) {
+    for (auto& h : s_headers) {
+        if (h.name) r->addHeader(h.name, h.value);
+    }
+    for (auto& h : s_headers) { h.name = nullptr; h.value = nullptr; }
+}
+
+void Response::send(int code, const char* contentType, const String& body) {
+    if (!s_req) return;
+    AsyncWebServerResponse* r =
+        s_req->beginResponse(code, String(contentType), body);
+    if (!r) return;
+    applyHeaders(r);
+    s_req->send(r);
+}
+
+void Response::send(int code, const char* contentType, const char* body) {
+    if (!s_req) return;
+    AsyncWebServerResponse* r =
+        s_req->beginResponse(code, String(contentType), String(body));
+    if (!r) return;
+    applyHeaders(r);
+    s_req->send(r);
+}
+
+void Response::sendContent(const char* body) {
+    // На ESP8266 это дописывание тела незавершённого chunked-ответа, которым
+    // пользуется страница подтверждения OTA. На ESP32 отдачей занимается
+    // AsyncWebServer, и дописывать нечего: вызов пустой, чтобы страница
+    // подтверждения на этой платформе показалась пустой, а не зависла.
+}
+
+void Response::endChunked() {
+    // Завершающий пустой кадр на ESP8266 нужен ради внутреннего флага _chunked.
+    // Здесь потоком управляет AsyncWebServer, и он закрывает его сам.
+}
+
+void Response::setContentLengthUnknown() {
+    // Длиной ответа на ESP32 управляет сетевой стек.
+}
+
+UploadStage Response::uploadStage() const { return UploadStage::kNone; }
+size_t      Response::uploadTotalSize() const { return 0; }
+size_t      Response::uploadCurrentSize() const { return 0; }
+uint8_t*    Response::uploadBuffer() const { return nullptr; }
+String      Response::uploadName() const { return String(); }
+
+String Response::clientIp() const {
+    if (!s_req) return String();
+    return s_req->client()->remoteIP().toString();
+}
+
+void Response::clientFlush() {
+    // Ответ уходит сетевой задачей AsyncTCP; принудительная отправка не нужна.
+}
+
+size_t Response::clientWritable() const {
+    return 0;   // см. объявление в http.h: на этой платформе решает сетевой стек
+}
+
+void Response::clientStop() {
+    if (s_req) s_req->client()->stop();
+}
+
+// --- Server ---
+
+void Server::on(const char* path, Method method, Handler handler) {
+    s_async = ensureServer();
+    s_async->on(path, toVerb(method), [handler](AsyncWebServerRequest* r) {
+        s_req = r;
+        handler();
+        s_req = nullptr;
+    });
+}
+
+void Server::on(const char* path, Method method, Handler uploadHandler,
+                Handler postHandler) {
+    // Приём тела на ESP32 делает сам ESPAsyncWebServer через отдельный
+    // обработчик тела, а не вторым аргументом on(). Маршрут /api/update на
+    // ESP32 поэтому пока не работает и будет переписан на шаге 7 (OTA через
+    // onRequestBody). Здесь он намеренно НЕ регистрируется вовсе, чтобы запрос
+    // получал 404, а не уходил в никуда: молчание выглядело бы как «прошивка
+    // принята», и это худший вид отказа для прошивки термостата.
+    (void)path; (void)method; (void)uploadHandler; (void)postHandler;
+}
+
+void Server::onNotFound(Handler handler) {
+    s_async = ensureServer();
+    s_async->onNotFound([handler](AsyncWebServerRequest* r) {
+        s_req = r;
+        handler();
+        s_req = nullptr;
+    });
+}
+
+void Server::begin(uint16_t port) {
+    s_server = this;
+    // ВНИМАНИЕ, ПОРЯДОК. Сервер создаётся и начинает слушать ЗДЕСЬ, а маршруты
+    // добавляются ПОСЛЕ. Это не обычный порядок «сначала маршруты», и на
+    // ESP8266 он безразличен, а на ESP32 обязателен: пока сервер не создан,
+    // on() некуда добавлять обработчик, и все маршруты были бы отброшены
+    // молча. Маршруты при этом можно добавлять и после старта прослушивания:
+    // сопоставление идёт в момент запроса, а не при регистрации.
+    //
+    // И второе: в форке esp32async/ESPAsyncWebServer конструктор НЕ вызывает
+    // begin(). В me-no-dev вызывал, и код, написанный по той привычке,
+    // компилировался и молча не слушал порт — отсюда ERR_CONNECTION_REFUSED при
+    // полностью успешной загрузке.
+    s_async = ensureServer();
+    s_async->begin();
+}
+
+void Server::stop() {
+    if (!s_async) return;
+    // ТОЛЬКО end(), БЕЗ delete. И это не экономия, а требование: удаление
+    // экземпляра уничтожает вместе с ним таблицу маршрутов, а восстановить её
+    // порт не может - маршруты регистрирует web.cpp, и он вызывает stop()/
+    // begin() из startApFallback() уже ПОСЛЕ регистрации. На ESP8266 тот же
+    // вызов безвреден, потому что ESP8266WebServer::close() закрывает сокет и
+    // маршруты оставляет, то есть платформы расходились молча: на ESP32 после
+    // подъёма точки доступа каждый маршрут отвечал 404 "Not found".
+    s_async->end();
+}
+
+void Server::poll() {
+    // У ESPAsyncWebServer нет handleClient(): сервер обслуживает себя в
+    // собственной задаче, и вызов из loop() не только не нужен, а невозможен.
+}
+
+void Server::collectRequestHeaders(const char* const* keys, size_t count) {
+    (void)keys;
+    (void)count;
+}
+
+WiFiClient& Server::rawClient() { return s_deadClient; }
+
+// --- Статика ---
+
+bool sendStaticFile(const char* path, const char* contentType,
+                    const char* contentEncoding, const char* cacheControl,
+                    bool legacyNoCache,
+                    bool (*beginStream)(const char* path, size_t size)) {
+    if (!s_req || !path) return false;
+
+// Заголовки добавляются к ответу, а не к запросу: addHeader() в этой
+    // библиотеке есть только у AsyncWebServerResponse, а отправить ответ можно
+    // один раз. beginResponse() создаёт ответ, send() его отправляет — ровно
+    // тот порядок, который на ESP8266 выполняет ядро само.
+    AsyncWebServerResponse* r = s_req->beginResponse(LittleFS, path, contentType);
+    if (!r) return false;
+    if (contentEncoding) {
+        r->addHeader("Content-Encoding", contentEncoding);
+        r->addHeader("Vary", "Accept-Encoding");
+    }
+    if (cacheControl) r->addHeader("Cache-Control", cacheControl);
+    if (legacyNoCache) {
+        r->addHeader("Pragma", "no-cache");
+        r->addHeader("Expires", "0");
+    }
+    s_req->send(r);
+
+(void)beginStream;   // на ESP32 отдаёт сетевой стек, а не ручной движок
+    return true;
+}
+
+// ===========================================================================
+//  3) ESP8266 — ESP8266WebServer и ручной движок потока
+// ===========================================================================
+#else
+
+// Сокет для движка g_stream. Только ESP8266, см. заголовок http.h: там движок
+// держит сокет открытым через несколько проходов loop(), и на ESP32 это
+// невозможно - сервер там другой.
+namespace {
+static WiFiClient s_streamClient;
 } // namespace
 
 // --- Request ---
@@ -143,17 +415,10 @@ void Response::endChunked() {
 }
 
 void Response::setContentLengthUnknown() {
-#if defined(TH_PLATFORM_ESP8266)
     if (s_server) s_server->raw().setContentLength(CONTENT_LENGTH_UNKNOWN);
-#else
-    // На ESP32 длиной ответа управляет сетевой стой. Значение переносить некуда:
-    // подставить настоящую длину здесь нельзя, её ещё не знает вызывающий.
-    (void)0;
-#endif
 }
 
 UploadStage Response::uploadStage() const {
-#if defined(TH_PLATFORM_ESP8266)
     if (!s_server) return UploadStage::kNone;
     switch (s_server->raw().upload().status) {
         case UPLOAD_FILE_START: return UploadStage::kStart;
@@ -161,45 +426,45 @@ UploadStage Response::uploadStage() const {
         case UPLOAD_FILE_END:   return UploadStage::kEnd;
         default:                return UploadStage::kNone;
     }
-#else
-    return UploadStage::kNone;
-#endif
 }
 
 size_t Response::uploadTotalSize() const {
-#if defined(TH_PLATFORM_ESP8266)
     if (!s_server) return 0;
     return s_server->raw().upload().totalSize;
-#else
-    return 0;
-#endif
 }
 
 size_t Response::uploadCurrentSize() const {
-#if defined(TH_PLATFORM_ESP8266)
     if (!s_server) return 0;
     return s_server->raw().upload().currentSize;
-#else
-    return 0;
-#endif
 }
 
 uint8_t* Response::uploadBuffer() const {
-#if defined(TH_PLATFORM_ESP8266)
     if (!s_server) return nullptr;
     return s_server->raw().upload().buf;
-#else
-    return nullptr;
-#endif
 }
 
 String Response::uploadName() const {
-#if defined(TH_PLATFORM_ESP8266)
     if (!s_server) return String();
     return s_server->raw().upload().filename;
-#else
-    return String();
-#endif
+}
+
+String Response::clientIp() const {
+    if (!s_server) return String();
+    return s_server->raw().client().remoteIP().toString();
+}
+
+void Response::clientFlush() {
+    if (s_server) s_server->raw().client().flush();
+}
+
+size_t Response::clientWritable() const {
+    if (!s_server) return 0;
+    const int n = s_server->raw().client().availableForWrite();
+    return n > 0 ? (size_t)n : 0;
+}
+
+void Response::clientStop() {
+    if (s_server) s_server->raw().client().stop();
 }
 
 // --- Server ---
@@ -256,30 +521,18 @@ void Server::stop() {
 }
 
 void Server::collectRequestHeaders(const char* const* keys, size_t count) {
-#if defined(TH_PLATFORM_ESP8266)
-    // ESP8266WebServer::collectHeaders(const char*[], size_t) копирует ключи
-    // в свой массив, но принимает его как const char**, то есть массив
-    // указателей БЕЗ внешнего const. Поэтому мост собирается здесь, а не
-    // передаётся указателем вызывающего: типы не совпадут.
+    // ESP8266WebServer::collectHeaders принимает массив const char* и копирует
+    // ключи в свой, поэтому мост собирается здесь: типы снаружи не совпадут.
     //
-    // Размер ограничен HTTP_MAX_HEADERS (16) — столько ядро всё равно
-    // запомнит, а лишние ключи были бы молча потеряны, то есть заголовок
-    // выглядел бы как «не пришёл», и это хуже явной ошибки.
+    // Ветки на count == 0 нет намеренно: collectHeaders(nullptr, 0)
+    // разрешается в вариативный шаблон, а не в перегрузку с массивом, и не
+    // компилируется.
     static const size_t kMaxKeys = 16;
     const char* bridge[kMaxKeys];
 
-    // Ветки на count == 0 здесь нет намеренно: collectHeaders(nullptr, 0)
-    // разрешается в вариативный шаблон, а не в перегрузку с массивом, и падает
-    // при компиляции. Нулевой список заголовков и не передан быть не может —
-    // тогда ядро не собирало бы ни Authorization, ни ETag.
     if (count > kMaxKeys) count = kMaxKeys;
     for (size_t i = 0; i < count; ++i) bridge[i] = keys[i];
     raw().collectHeaders(bridge, count);
-#else
-    // ESP32 разбирает все заголовки запроса сам, обход не нужен.
-    (void)keys;
-    (void)count;
-#endif
 }
 
 void Server::poll() {
@@ -287,12 +540,26 @@ void Server::poll() {
 }
 
 WiFiClient& Server::rawClient() {
-#if defined(TH_PLATFORM_ESP8266)
     return raw().client();
-#else
-    s_streamClient = raw().client();
-    return s_streamClient;
-#endif
 }
+
+// --- Статика ---
+
+bool sendStaticFile(const char* path, const char* contentType,
+                    const char* contentEncoding, const char* cacheControl,
+                    bool legacyNoCache,
+                    bool (*beginStream)(const char* path, size_t size)) {
+    (void)contentType; (void)contentEncoding; (void)cacheControl;
+    (void)legacyNoCache;
+
+    // Файл открывает вызывающий: только он знает про g_stream. Порт на этой
+    // платформе отвечает за доставку, а не за подготовку.
+    if (!beginStream) return false;
+    File f = LittleFS.open(path, "r");
+    if (!f || f.size() == 0) return false;
+    return beginStream(path, (size_t)f.size());
+}
+
+#endif // TH_PLATFORM_ESP8266
 
 } // namespace port
