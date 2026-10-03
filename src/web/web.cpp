@@ -19,7 +19,7 @@
 // их src/port/net_headers.h — чтобы #if по платформе жил только в src/port/,
 // а web.cpp получал уже готовый набор.
 #include "port/net_headers.h"
-#include <LittleFS.h>
+#include "port/fs.h"
 
 #include "auth/auth.h"
 #include "websocket.h"
@@ -3394,7 +3394,10 @@ static void ensureServers() {
 // ===========================================================================
 bool begin() {
     // --- файловая система с Web UI ---
-    g_fsMounted = LittleFS.begin();
+    // Монтирование - через шов: на ESP8266 аргументов нет, на ESP32 ядру нужна
+    // метка раздела, иначе ищется "spiffs" и файловая система не находится.
+    // Подробности и история дефекта - в src/port/fs.h.
+    g_fsMounted = port::fsBegin();
     if (g_fsMounted) {
         logInfo(F("LittleFS mounted"));
         if (!LittleFS.exists("/index.html")) {

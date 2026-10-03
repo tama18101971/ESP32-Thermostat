@@ -39,6 +39,15 @@
 #            partition, and the remainder goes to littlefs so the filesystem
 #            image does not have to be rebuilt as graphs grow.
 #
+# The NAME of the littlefs row is load-bearing, not decoration. On ESP32 the
+# filesystem is looked up by partition LABEL, and LittleFS.begin() with no
+# arguments supplies "spiffs" as the default. If the row is renamed, the label
+# in src/port/fs.h (FS_PARTITION_LABEL) must change with it, otherwise the
+# mount fails with 'partition "spiffs" could not be found' and the Web UI is
+# never served while the firmware still looks healthy. Found on hardware
+# 2026-10-03. The SUBTYPE stays spiffs: that is what identifies a LittleFS
+# image to the PlatformIO image builder, and it is not the lookup key.
+#
 # Sum: 0x9000 + 0x5000 + 0x2000 + 0x120000 + 0x120000 + 0x1A0000 + 0x10000
 #    = 0x400000 exactly. Verified programmatically: no gaps, no overlaps.
 
