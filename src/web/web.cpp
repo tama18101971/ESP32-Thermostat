@@ -2487,37 +2487,73 @@ static void handlePutSettings() {
         return;
     }
 
-    // Всё изменение идёт ЧЕРЕЗ Thermostat API. Прямого доступа к
-    // внутренним переменным регулятора у Web-слоя нет.
-    if (p.hasSetpoint)   api().setSetpoint(p.setpoint);
-    if (p.hasHysteresis) api().setHysteresis(p.hysteresis);
-    if (p.hasK)         api().setK(p.k);
-    if (p.hasAutoMode)   api().setAutoMode(p.autoMode);
-    // [v2] Смещение часов. Применяется сразу, без записи во Flash: часы
-    // читают его каждый раз, когда печатают дату, а ждать пять секунд
-    // отложенной записи ради отображения было бы заметным лагом.
-    if (p.hasUtcOffset) api().setUtcOffsetMin(p.utcOffsetMin);
+    // Нормализация ЗДЕСЬ, в обработчике, а не в serviceCommands(). Зажим значений -
+    // чистая функция, безопасная из сетевого обработчика, и только так полезная
+    // нагрузка совпадает с тем, что реально применится: иначе проверка и
+    // применение смотрели бы на разные значения.
+    Payload pay{};
+    if (p.hasSetpoint) {
+        pay.settings.present |= kHasSetpoint;
+        pay.settings.setpoint = SettingsStore::clampSetpoint(p.setpoint);
+    }
+    if (p.hasHysteresis) {
+        pay.settings.present |= kHasHysteresis;
+        pay.settings.hysteresis = SettingsStore::clampHysteresis(p.hysteresis);
+    }
+    if (p.hasK) {
+        pay.settings.present |= kHasK;
+        pay.settings.k = SettingsStore::clampK(p.k);
+    }
+    if (p.hasAutoMode) {
+        pay.settings.present |= kHasAutoMode;
+        pay.settings.autoMode = p.autoMode;
+    }
+    if (p.hasUtcOffset) {
+        pay.settings.present |= kHasUtcOffset;
+        pay.settings.utcOffsetMin = SettingsStore::clampUtcOffsetMin(p.utcOffsetMin);
+    }
+
     // Ключ "password" в теле запроса означает «пароль задаём заново».
     // Его отсутствие — «оставить прежний»: UI не показывает сохранённый
     // пароль, иначе пустое поле затирало бы рабочий пароль в NVS.
-    if (p.hasWifi) {
-        api().setWifi(p.ssid, p.hasPassword ? p.password : nullptr,
-                      p.hostname, p.staChannel);
+    const bool hasNetwork = p.hasWifi;
+    if (hasNetwork) {
+        strncpy(pay.network.ssid, p.ssid, sizeof(pay.network.ssid) - 1);
+        strncpy(pay.network.host, p.hostname, sizeof(pay.network.host) - 1);
+        if (p.hasPassword) strncpy(pay.network.pass, p.password, sizeof(pay.network.pass) - 1);
+        pay.network.staChannel = p.staChannel;
     }
 
-    // [BUG-004] Ответ отправляем ДО переподключения. Раньше WiFi.disconnect()
-    // стоял выше по тексту, то есть соединение рвалось раньше, чем уходил
-    // ответ: клиент получал сетевую ошибку (таймаут), хотя настройки уже
-    // были применены. В UI это выглядело как «Ошибка сохранения» при
-    // фактически успешном сохранении.
+    // Применение - из loop(). На ESP32 обработчик идёт в задаче AsyncTCP, и
+    // запись в состояние термостата оттуда была бы гонкой с регулятором.
+    if (!postCommandWithPayload(
+            Command{p.hasWifi ? Cmd::kApplyNetwork : Cmd::kApplySettings, 0}, pay)) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
+        return;
+    }
+
+    // Ответ отправляем ДО применения. Раньше WiFi.disconnect() стоял выше по
+    // тексту, то есть соединение рвалось раньше, чем уходил ответ: клиент
+    // получал сетевую ошибку (таймаут), хотя настройки уже были применены. В UI
+    // это выглядело как «Ошибка сохранения» при фактически успешном.
+    //
+    // Значения в ответе — ИЗ ПОЛУЗНОЙ НАГРУЗКИ, то есть ровно те, что применит
+    // loop(). Читать settings() здесь нельзя: это состояние до применения.
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"ok\":true,\"settings\":{");
-    j.kv("setpoint", settings().setpoint(), 2);
-    j.kv("hysteresis", settings().hysteresis(), 2);
-    j.kv("k", settings().k(), 2);
-    j.kvB("autoMode", settings().autoMode());
-    j.kv("utcOffsetMin", (int)settings().utcOffsetMin(), 0);
+    j.add("{\"ok\":true,\"accepted\":true,\"settings\":{");
+    j.kv("setpoint", pay.settings.present & kHasSetpoint
+                       ? pay.settings.setpoint : settings().setpoint(), 2);
+    j.kv("hysteresis", pay.settings.present & kHasHysteresis
+                       ? pay.settings.hysteresis : settings().hysteresis(), 2);
+    j.kv("k", pay.settings.present & kHasK
+                       ? pay.settings.k : settings().k(), 2);
+    j.kvB("autoMode", pay.settings.present & kHasAutoMode
+                       ? pay.settings.autoMode : settings().autoMode());
+    j.kv("utcOffsetMin",
+         (int)(pay.settings.present & kHasUtcOffset
+                   ? pay.settings.utcOffsetMin : settings().utcOffsetMin()), 0);
     j.add("},\"note\":\"saved to flash after 5 s of idle\"}");
     sendJson(j.c_str());
 
@@ -2800,27 +2836,69 @@ static void handlePutSchedule() {
         return;
     }
 
-    // Валидация — в самом расписании, а не здесь: единственное место, где
-    // живёт правило «час 0..23, уставка в диапазоне, повторы запрещены».
-    if (!api().setSchedule(p, err, sizeof(err))) {
-        Json j;
-        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-        j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "rejected"); j.add("}");
-        g_server.res().send(400, "application/json", j.c_str());
+    // Валидация и нормализация - ЗДЕСЬ, в обработчике. sched::normalize() пишет
+    // в переданный буфер и зависит только от полезной нагрузки и границ
+    // уставки, то есть это чистая функция: результат можно получить в сетевом
+    // потоке, положить в очередь и применить из loop() без второго разбора.
+    // Повторная нормализация в setEntries() на этом шаге идемпотентна.
+    Payload pay{};
+    pay.schedule.enabled = p.enabled;
+
+    if (p.hasPoints) {
+        // Границы уставки — те же константы конфигурации, что и в
+        // ScheduleManager::setpointMinCenti()/MaxCenti(), только выраженные
+        // напрямую: методы приватные, а sched::normalize() принимает границы
+        // параметром именно для того, чтобы вызывающая сторона решала сама.
+        ScheduleEntryRecord tmp[TH_SCHEDULE_MAX_POINTS];
+        memset(tmp, 0, sizeof(tmp));
+        // Копия ВХОДА обязательна: sched::normalize() нормализует массив на
+        // месте, то есть читает arr[i] и тут же пишет уплотнённое обратно. Без
+        // копии на вход подаётся мусор, normalize() находит ноль допустимых
+        // точек, и расписание отвергается как пустое - то есть ошибка выглядит
+        // как «клиент прислал ерунду», хотя прислал правильные данные.
+        for (uint8_t i = 0; i < p.count && i < TH_SCHEDULE_MAX_POINTS; ++i) {
+            tmp[i] = p.e[i];
+        }
+        const uint8_t m = sched::normalize(
+            tmp, p.count,
+            (int16_t)(TH_SETPOINT_MIN * 100.0f),
+            (int16_t)(TH_SETPOINT_MAX * 100.0f));
+        if (m == 0) {
+            Json j;
+            j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+            j.add("{\"ok\":false,\"error\":\"no valid points\"}");
+            g_server.res().send(400, "application/json", j.c_str());
+            return;
+        }
+        pay.schedule.count = m;
+        for (uint8_t i = 0; i < m; ++i) {
+            pay.schedule.points[i].hour          = tmp[i].hour;
+            pay.schedule.points[i].minute        = tmp[i].minute;
+            pay.schedule.points[i].setpointCenti = tmp[i].setpointCenti;
+        }
+    }
+
+    // Порядок «сначала включение, потом точки» - как в ThermostatApi::setSchedule:
+    // обратный дал бы тонкое промежуточное состояние.
+    if (!postCommandWithPayload(Command{Cmd::kApplySchedule, 0}, pay)) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
         return;
     }
 
-    // Ответ отдаётся ДО записи во Flash — как и в PUT /api/settings: запись
-    // отложенная, и обещать её в ответе было бы враньём. Состояние dirty в
-    // ответе говорит ровно то, что происходит.
-    ScheduleInfo si;
-    schedule().info(si);
+    // Ответ отправляем ДО применения и ДО записи во Flash — как и в
+    // PUT /api/settings: запись отложенная, и обещать её в ответе было бы
+    // враньём. Состояние dirty в ответе говорит ровно то, что происходит.
+    //
+    // activeSetpoint и count здесь УЖЕ известны и точны: расписание нормализовано
+    // выше, а действующая уставка после нормализации не меняется - она та же
+    // самая точка, просто отсортированная. Состояние в ответе не отдаётся:
+    // истина - в GET /api/schedule, который интерфейс и так перезапрашивает.
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"ok\":true,\"enabled\":"); j.raw(si.enabled ? "true" : "false");
-    j.add(",\"count\":%u", (unsigned)si.count);
-    j.add(",\"activeSetpoint\":"); j.addF(si.activeSetpoint, 2);
-    j.add(",\"dirty\":"); j.raw(si.dirty ? "true" : "false");
+    j.add("{\"ok\":true,\"accepted\":true,\"enabled\":");
+    j.raw(pay.schedule.enabled ? "true" : "false");
+    j.add(",\"count\":%u", (unsigned)(p.hasPoints ? pay.schedule.count : p.count));
     j.add(",\"note\":\"saved to flash after 5 s of idle\"}");
     sendJson(j.c_str());
 }
@@ -3716,11 +3794,12 @@ bool begin() {
 // результат клиенту не показывают вовсе (перезагрузка, сброс).
 void serviceCommands() {
     Command c;
+    Payload p;
     uint8_t done = 0;
 
     // Ограничение на проход нужно: команда может положить новую (сейчас не
     // может, но ограничение стоит уже), и без него петля не завершится.
-    while (done < 4 && popCommand(c)) {
+    while (done < 4 && popCommand(c, p)) {
         ++done;
         switch (c.kind) {
             case Cmd::kScanWifiRequest:
@@ -3739,6 +3818,54 @@ void serviceCommands() {
                 g_apForced = true;
                 g_apForcedSinceMs = millis();
                 startApFallback(F("requested by user to change network"));
+                break;
+
+            // Настройки, расписание и смена сети. Данные пришли НОРМАЛИЗОВАННЫМИ
+            // и уже проверенными обработчиком - повторная проверка здесь не
+            // нужна и была бы вторым местом, где живут правила валидации.
+            case Cmd::kApplySettings:
+                if (p.settings.present & kHasSetpoint)
+                    api().setSetpoint(p.settings.setpoint);
+                if (p.settings.present & kHasHysteresis)
+                    api().setHysteresis(p.settings.hysteresis);
+                if (p.settings.present & kHasK)
+                    api().setK(p.settings.k);
+                if (p.settings.present & kHasAutoMode)
+                    api().setAutoMode(p.settings.autoMode);
+                // [v2] Смещение часов применяется сразу, без записи во Flash:
+                // часы читают его каждый раз, когда печатают дату.
+                if (p.settings.present & kHasUtcOffset)
+                    api().setUtcOffsetMin(p.settings.utcOffsetMin);
+                break;
+
+            case Cmd::kApplySchedule: {
+                ParsedSchedule ps;
+                ps.hasEnabled  = true;
+                ps.enabled     = p.schedule.enabled;
+                ps.hasPoints   = true;
+                ps.count       = p.schedule.count;
+                for (uint8_t i = 0; i < p.schedule.count; ++i) {
+                    ps.e[i].hour          = p.schedule.points[i].hour;
+                    ps.e[i].minute        = p.schedule.points[i].minute;
+                    ps.e[i].setpointCenti = p.schedule.points[i].setpointCenti;
+                }
+                char err[64] = {0};
+                if (!api().setSchedule(ps, err, sizeof(err))) {
+                    // Обработчик уже проверил те же данные, поэтому сюда можно
+                    // попасть только при изменении правил валидации после его
+                    // проверки. Молчать об этом нельзя: интерфейс показал бы
+                    // «сохранено», а устройство не применило.
+                    logPrint(tlog::LVL_ERROR, "queue: schedule rejected at apply: %s",
+                             err[0] ? err : "rejected");
+                }
+                break;
+            }
+
+            case Cmd::kApplyNetwork:
+                api().setWifi(p.network.ssid,
+                               p.network.pass[0] ? p.network.pass : nullptr,
+                               p.network.host[0] ? p.network.host : nullptr,
+                               p.network.staChannel);
                 break;
 
             case Cmd::kNone:

@@ -58,7 +58,63 @@ enum class Cmd : uint8_t {
     kScanWifiRequest,   ///< запустить скан сетей; результат асинхронный по определению
     kReboot,            ///< перезагрузка после ответа
     kFactoryReset,      ///< сброс к заводским после ответа
-    kApEnable           ///< поднять точку доступа для смены сети
+    kApEnable,          ///< поднять точку доступа для смены сети
+    kApplySettings,     ///< применить нормализованные настройки из payload
+    kApplySchedule,     ///< применить нормализованное расписание из payload
+    kApplyNetwork       ///< применить реквизиты сети из payload
+};
+
+/** Нормализованные настройки — ровно то, что уже проверено обработчиком.
+ *
+ *  Меняемое состояние намеренно: обработчик обязан НОРМАЛИЗОВАТЬ те же данные,
+ *  которые поедут в loop(), иначе проверка и применение разойдутся, и ошибка
+ *  проявится не в ответе, а через цикл петли на живом устройстве.
+ *
+ *  Маска present обязательна, а не избыточна. Тело PUT бывает частичным («меняю
+ *  только уставку»), и если бы в полезную нагрузку попадали значения всех полей,
+ *  loop() переустановил бы и неприсланные — а установщик помечает настройки
+ *  грязными, то есть каждый частичный PUT вызывал бы лишнюю запись во Flash. */
+enum : uint8_t {
+    kHasSetpoint   = 1 << 0,
+    kHasHysteresis = 1 << 1,
+    kHasK          = 1 << 2,
+    kHasAutoMode   = 1 << 3,
+    kHasUtcOffset  = 1 << 4
+};
+
+struct SettingsPayload {
+    uint8_t  present;
+    float    setpoint;
+    float    hysteresis;
+    float    k;
+    bool     autoMode;
+    int32_t  utcOffsetMin;
+};
+
+/** Точка расписания. 4 байта — та же упаковка, что и у ScheduleEntryRecord. */
+struct SchedulePoint {
+    uint8_t  hour;
+    uint8_t  minute;
+    int16_t  setpointCenti;
+};
+
+struct SchedulePayload {
+    uint8_t        count;
+    bool           enabled;
+    SchedulePoint  points[8];   ///< TH_SCHEDULE_MAX_POINTS == 8
+};
+
+struct NetworkPayload {
+    char    ssid[33];
+    char    pass[65];
+    char    host[33];
+    uint8_t staChannel;
+};
+
+struct Payload {
+    SettingsPayload settings;
+    SchedulePayload schedule;
+    NetworkPayload  network;
 };
 
 struct Command {
@@ -66,17 +122,28 @@ struct Command {
     uint8_t arg  = 0;
 };
 
-/** Положить команду в очередь.
- *  @return false, если очередь переполнена: команда НЕ выполнится, и вызывающий
- *          обязан сообщить об этом клиенту, а не молча её забыть. */
+/** Положить команду без полезной нагрузки. */
 bool postCommand(const Command& c);
+
+/** Положить команду С полезной нагрузкой.
+ *
+ *  Слот один на всю очередь, и это не экономия памяти, а запрет структурой:
+ *  второй PUT, пришедший до разбора очереди, получает false, то есть 503, а
+ *  не молча затирает первую запись. Кольцо на 8 команд того же не может -
+ *  там две команды с данными просто сели бы рядом.
+ */
+bool postCommandWithPayload(const Command& c, const Payload& p);
 
 /** Снять ближайшую команду. false, если очередь пуста.
  *
  *  Снятие живёт здесь, а выполнение — в web.cpp: исполнитель знает про
  *  внутренние переменные web.cpp (g_scanRequested, startApFallback), которых
- *  в этом файле быть не может. */
-bool popCommand(Command& out);
+ *  в этом файле быть не может.
+ *
+ *  Если команда была с полезной нагрузкой, она копируется в out и слот
+ *  освобождается. Копирование, а не выдача указателя: слот один, и следующий
+ *  PUT вправе занять его сразу же. */
+bool popCommand(Command& out, Payload& outPayload);
 
 /** Сколько команд ждут выполнения. Диагностика для heartbeat. */
 uint8_t pendingCommands();
