@@ -1,4 +1,4 @@
-﻿/**
+/**
  * web.cpp — Уровень 2: Wi-Fi + mDNS + REST API + WebSocket + Web UI.
  */
 #include "web.h"
@@ -37,7 +37,12 @@ namespace web {
 // Тип сервера выровнен в src/port/net_headers.h: ESP8266WebServer на ESP8266,
 // WebServer на ESP32. Ядро ESP32 называет его иначе, но здесь важен факт
 // «это тот же сервер, что и раньше», а не имя класса.
-static port::HttpServer   g_server(TH_MDNS_DEFAULT_PORT);
+// Сервер - через прослойку port::Server, а не через библиотеку: обработчики и
+// маршруты не должны знать, стоит ли за ними ESP8266WebServer или
+// ESPAsyncWebServer. Иначе пришлось бы держать две копии этого файла.
+// Ядро ESP32 называло сервер иначе, поэтому псевдоним HttpServer остался в
+// port/net_headers.h - но теперь им пользуется только сам порт.
+static port::Server        g_server;
 static WebSocketServer   g_ws;
 static bool     g_fsMounted   = false;
 
@@ -257,7 +262,7 @@ private:
 //  именно он сбрасывает внутренний флаг _chunked сервера.
 // ---------------------------------------------------------------------------
 static bool writeChunked(const char* data, size_t len) {
-    WiFiClient& cl = port::httpRawClient(g_server);
+    WiFiClient& cl = g_server.rawClient();
     if (!cl.connected()) return false;
     if (cl.printf("%zx\r\n", len) <= 0) return false;
     // WiFiClient::write() сам крутится до полной записи или таймаута;
@@ -402,7 +407,7 @@ static void txReset() { g_txLen = 0; }
  * 0 = писать нечего: сокет переполнен или клиент отвалился.
  */
 static size_t streamChunkRoom() {
-    WiFiClient& cl = port::httpRawClient(g_server);
+    WiFiClient& cl = g_server.rawClient();
     if (!cl.connected()) return 0;
     const int avail = cl.availableForWrite();
     // Запас 8 байт — на «%x\r\n» и «\r\n». Ниже 128 байт кадр не пишем:
@@ -533,8 +538,8 @@ static void streamAbort() {
     g_stream.stalled = false;
     g_stream.file.close();
     txReset();
-    g_server.client().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
-    g_server.client().stop();
+    g_server.rawClient().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
+    g_server.rawClient().stop();
 }
 
 static void streamBegin(StreamKind kind) {
@@ -556,7 +561,7 @@ static void streamBegin(StreamKind kind) {
     // обрыв по таймауту записи и есть тот дефект, который ломал отдачу на
     // телефоне по 2.4 ГГц. Client::setTimeout() на ESP8266 принимает
     // МИЛЛИСЕКУНДЫ (Stream.h), в отличие от Print::setTimeout().
-    g_server.client().setTimeout(TH_HTTP_STREAM_WRITE_MS);
+    g_server.rawClient().setTimeout(TH_HTTP_STREAM_WRITE_MS);
     g_stream.lastProgressMs = millis();
     //
     // Бюджет обнуляется НЕ здесь: это разрез на один проход петли, и его
@@ -620,7 +625,7 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
                   "Connection: close\r\n"
                   "\r\n");
 
-    WiFiClient& cl = port::httpRawClient(g_server);
+    WiFiClient& cl = g_server.rawClient();
     // [BUG-040] Тот же молчаливый обрыв, что и в pumpStream(): клиент уже
     // отвалился к моменту ответа. Логируем, иначе в логе не остаётся следов.
     if (!cl.connected()) {
@@ -666,7 +671,7 @@ static void streamFinish() {
 
     g_stream.kind = STREAM_NONE;
     g_stream.file.close();
-    g_server.client().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
+    g_server.rawClient().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
 
     if (isGraph && !tailOk) {
         logPrint(tlog::LVL_ERROR,
@@ -1057,7 +1062,7 @@ static void streamService() {
     // клиента это разные вещи: тело chunked обрывается, getJSON бросает
     // исключение, и график пропадает. Именно из-за этой немоты симптом
     // пришлось ловить по косвенным признакам. Теперь обрыв виден всегда.
-    if (!g_server.client().connected()) {
+    if (!g_server.rawClient().connected()) {
         logPrint(tlog::LVL_WARN,
                  "HTTP: client gone mid-stream (%s), delivered %u of %u items - response truncated",
                  g_stream.path, (unsigned)g_stream.index, (unsigned)g_stream.total);
@@ -1410,7 +1415,7 @@ static void startApFallback(const __FlashStringHelper* reason) {
     // но ни один TCP-порт не отвечает. Смена режима Wi-Fi пересоздаёт
     // сетевой стек, поэтому серверы должны быть подняты заново.
     g_server.stop();
-    g_server.begin();
+    g_server.begin(TH_MDNS_DEFAULT_PORT);
     collectRequestHeaders();
     g_ws.stop();
     g_ws.begin(WebSocketServer::WS_PORT);
@@ -1442,7 +1447,7 @@ static void stopApFallback() {
     logWarn(F("AP fallback OFF (connected to STA network)"));
 
     g_server.stop();
-    g_server.begin();
+    g_server.begin(TH_MDNS_DEFAULT_PORT);
     collectRequestHeaders();
     g_ws.stop();
     g_ws.begin(WebSocketServer::WS_PORT);
@@ -1891,9 +1896,9 @@ static void wifiScanTick(uint32_t nowMs) {
 static char g_jsonBuf[3584];
 
 static void sendJson(const char* json) {
-    g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-    g_server.sendHeader("Pragma", "no-cache");
-    g_server.send(200, "application/json; charset=utf-8", json);
+    g_server.res().setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    g_server.res().setHeader("Pragma", "no-cache");
+    g_server.res().send(200, "application/json; charset=utf-8", json);
 }
 
 static void logRequest(const char* uri);
@@ -1915,26 +1920,26 @@ static void logRequest(const char* uri);
 // диагностики (в том числе когда пользователь ещё не знает токен).
 // ===========================================================================
 static bool requireAuth() {
-    const bool ok = auth::authorized(g_server.hasHeader(TH_AUTH_HEADER)
-                                         ? g_server.header(TH_AUTH_HEADER).c_str()
+    const bool ok = auth::authorized(g_server.req().hasHeader(TH_AUTH_HEADER)
+                                         ? g_server.req().header(TH_AUTH_HEADER).c_str()
                                          : nullptr,
-                                     g_server.uri().c_str());
+                                     g_server.req().uri().c_str());
     if (!ok) {
-        g_server.sendHeader("WWW-Authenticate", "Token realm=\"Thermostat\"");
-        g_server.send(401, "application/json",
+        g_server.res().setHeader("WWW-Authenticate", "Token realm=\"Thermostat\"");
+        g_server.res().send(401, "application/json",
                       "{\"ok\":false,\"error\":\"unauthorized\","
                       "\"hint\":\"send X-Auth-Token header, see Serial log\"}");
         return false;
     }
 
-    if (!auth::csrfOk(g_server.hasHeader("Origin")
-                          ? g_server.header("Origin").c_str() : nullptr,
-                      g_server.hasHeader("Host")
-                          ? g_server.header("Host").c_str() : nullptr)) {
+    if (!auth::csrfOk(g_server.req().hasHeader("Origin")
+                          ? g_server.req().header("Origin").c_str() : nullptr,
+                      g_server.req().hasHeader("Host")
+                          ? g_server.req().header("Host").c_str() : nullptr)) {
         logPrint(tlog::LVL_WARN, "CSRF: rejected %s from Origin=%s",
-                 g_server.uri().c_str(),
-                 g_server.hasHeader("Origin") ? g_server.header("Origin").c_str() : "");
-        g_server.send(403, "application/json",
+                 g_server.req().uri().c_str(),
+                 g_server.req().hasHeader("Origin") ? g_server.req().header("Origin").c_str() : "");
+        g_server.res().send(403, "application/json",
                       "{\"ok\":false,\"error\":\"forbidden origin\"}");
         return false;
     }
@@ -1942,7 +1947,7 @@ static bool requireAuth() {
 }
 
 static void handleWifiScan() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
 
     // Нет свежего результата и скан не идёт -> ставим ЗАПРОС на запуск.
     // Сам запуск выполнит wifiScanTick() на следующем проходе loop(),
@@ -1953,7 +1958,7 @@ static void handleWifiScan() {
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
         j.add("{\"scanning\":true,\"started\":true}");
-        g_server.send(202, "application/json", j.c_str());
+        g_server.res().send(202, "application/json", j.c_str());
         return;
     }
 
@@ -1961,7 +1966,7 @@ static void handleWifiScan() {
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
         j.add("{\"scanning\":true,\"started\":false}");
-        g_server.send(202, "application/json", j.c_str());
+        g_server.res().send(202, "application/json", j.c_str());
         return;
     }
 
@@ -2007,13 +2012,13 @@ static void logRequest(const char* uri) {
     if (uri && strcmp(uri, "/api/status") == 0) return;
     if (uri && strcmp(uri, "/favicon.ico") == 0) return;
     logPrint(tlog::LVL_INFO, "HTTP %s from %s (mode=0x%02X)", uri,
-             g_server.client().remoteIP().toString().c_str(),
+             g_server.rawClient().remoteIP().toString().c_str(),
              (unsigned)WiFi.getMode());
 }
 
 // --- GET /api/ping: простейшая проверка доступности сервера ---
 static void handlePing() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"pong\":true,\"uptime\":%u,\"mode\":%u,\"ip\":\"%s\"}",
@@ -2356,7 +2361,7 @@ static bool buildStatusJson(char* out, size_t cap) {
 // --- GET /api/status ---
 static void handleStatus() {
     if (!buildStatusJson(g_jsonBuf, sizeof(g_jsonBuf))) {
-        g_server.send(503, "application/json",
+        g_server.res().send(503, "application/json",
                       "{\"ok\":false,\"error\":\"buffer\"}");
         return;
     }
@@ -2422,13 +2427,13 @@ static void handlePutSettings() {
     // неауторизованный запрос не должен ни доходить
     // до парсера, ни попадать в лог как обычный.
     if (!requireAuth()) return;
-    logRequest(g_server.uri().c_str());
-    if (!g_server.hasArg("plain")) {
+    logRequest(g_server.req().uri().c_str());
+    if (!g_server.req().hasArg("plain")) {
         // [BUG-012] Раньше здесь стояли ДВА ответа: sendJson() уже
-        // отправил 200 с телом, а следом g_server.send(400, ...) сал
+        // отправил 200 с телом, а следом g_server.res().send(400, ...) сал
         // второй статус и второе тело: клиент получал
         // испорченный HTTP-ответ. Теперь ответ ровно один.
-        g_server.send(400, "application/json",
+        g_server.res().send(400, "application/json",
                       "{\"ok\":false,\"error\":\"empty body\"}");
         return;
     }
@@ -2437,15 +2442,15 @@ static void handlePutSettings() {
     // `const String body` создавал ПОЛНУЮ копию тела в куче на каждый PUT —
     // то есть до 1 КБ временной памяти, которой на ESP8266 и так мало.
     // Тело разбирается ниже синхронно, аргумент живёт до конца обработчика.
-    const String& body = g_server.arg("plain");
+    const String& body = g_server.req().arg("plain");
     logPrint(tlog::LVL_DEBUG, "PUT /api/settings: declared %d, received %u bytes",
-             g_server.hasHeader("Content-Length")
-                 ? g_server.header("Content-Length").toInt() : -1,
+             g_server.req().hasHeader("Content-Length")
+                 ? g_server.req().header("Content-Length").toInt() : -1,
              (unsigned)body.length());
     if (body.length() > TH_HTTP_MAX_BODY) {
         logPrint(tlog::LVL_WARN, "PUT /api/settings: body %u bytes > %u, rejected",
                  (unsigned)body.length(), (unsigned)TH_HTTP_MAX_BODY);
-        g_server.send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
+        g_server.res().send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
         return;
     }
 
@@ -2455,7 +2460,7 @@ static void handlePutSettings() {
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
         j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "parse error"); j.add("}");
-        g_server.send(400, "application/json", j.c_str());
+        g_server.res().send(400, "application/json", j.c_str());
         return;
     }
 
@@ -2498,7 +2503,7 @@ static void handlePutSettings() {
         // Даём ответу уйти в сеть до разрыва. Тот же приём, что в коде
         // успешной прошивки: без паузы браузер показывает ошибку при заведомо
         // успешной операции. Здесь пауза меньше, потому что ответ уже мал.
-        g_server.client().flush();
+        g_server.rawClient().flush();
         delay(50);
 
         settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass), g_host, sizeof(g_host));
@@ -2529,7 +2534,7 @@ static void handlePutSettings() {
 
 // --- GET /api/sensors ---
 static void handleSensors() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     char t0[20], t1[20];
     fmtRom(t0, sizeof(t0), sensors().info(0).rom);
     fmtRom(t1, sizeof(t1), sensors().info(1).rom);
@@ -2623,7 +2628,7 @@ static void addCycleEntry(Json& j, uint32_t seconds,
 
 // --- GET /api/history ---
 static void handleHistory() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     const CycleHistory& h = cycleHistory();
     char lh[20], lc[20], eh[20], ec[20];
     fmtDuration(lh, sizeof(lh), thermostat().lastHeatingSeconds());
@@ -2675,7 +2680,7 @@ static void handleHistory() {
     if (j.overflow()) {
         logPrint(tlog::LVL_ERROR, "history: JSON overflow (%u of %u bytes)",
                  (unsigned)j.size(), (unsigned)j.capacity());
-        g_server.send(503, "application/json",
+        g_server.res().send(503, "application/json",
                       "{\"ok\":false,\"error\":\"buffer\"}");
         return;
     }
@@ -2691,7 +2696,7 @@ static void handleHistory() {
 // настройки означало бы, что движение по полю времени переписывает запись
 // настроек — то есть износ Flash на каждый символ.
 static void handleGetSchedule() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     ScheduleInfo si;
     schedule().info(si);
 
@@ -2741,7 +2746,7 @@ static void handleGetSchedule() {
     if (j.overflow()) {
         logPrint(tlog::LVL_ERROR, "schedule: JSON overflow (%u of %u bytes)",
                  (unsigned)j.size(), (unsigned)j.capacity());
-        g_server.send(503, "application/json",
+        g_server.res().send(503, "application/json",
                       "{\"ok\":false,\"error\":\"buffer\"}");
         return;
     }
@@ -2750,15 +2755,15 @@ static void handleGetSchedule() {
 
 static void handlePutSchedule() {
     if (!requireAuth()) return;
-    logRequest(g_server.uri().c_str());
-    if (!g_server.hasArg("plain")) {
-        g_server.send(400, "application/json",
+    logRequest(g_server.req().uri().c_str());
+    if (!g_server.req().hasArg("plain")) {
+        g_server.res().send(400, "application/json",
                       "{\"ok\":false,\"error\":\"empty body\"}");
         return;
     }
-    const String& body = g_server.arg("plain");
+    const String& body = g_server.req().arg("plain");
     if (body.length() > TH_HTTP_MAX_BODY) {
-        g_server.send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
+        g_server.res().send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
         return;
     }
 
@@ -2768,7 +2773,7 @@ static void handlePutSchedule() {
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
         j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "parse error"); j.add("}");
-        g_server.send(400, "application/json", j.c_str());
+        g_server.res().send(400, "application/json", j.c_str());
         return;
     }
 
@@ -2778,7 +2783,7 @@ static void handlePutSchedule() {
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
         j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "rejected"); j.add("}");
-        g_server.send(400, "application/json", j.c_str());
+        g_server.res().send(400, "application/json", j.c_str());
         return;
     }
 
@@ -2799,7 +2804,7 @@ static void handlePutSchedule() {
 
 // --- GET /api/graph ---
 static void handleGraph() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     GraphHistory& g = graphHistory();
     // Точки отдаются компактными массивами: [uptime, raw*100, filt*100, setp*100, relay, mode]
     // Целочисленные сотые градуса экономят ~40% трафика.
@@ -2809,7 +2814,7 @@ static void handleGraph() {
           (unsigned)(TH_GRAPH_SAMPLE_MS / 1000UL), (unsigned)g.count(), (unsigned)g.capacity());
     if (j.overflow()) {
         logError(F("graph: head overflow"));
-        g_server.send(500, "application/json", "{\"error\":\"buffer\"}");
+        g_server.res().send(500, "application/json", "{\"error\":\"buffer\"}");
         return;
     }
 
@@ -2842,7 +2847,7 @@ static void handleGraph() {
 
 // --- GET /api/wifi ---
 static void handleWifi() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
 
     char mdnsUrl[64];
     snprintf(mdnsUrl, sizeof(mdnsUrl), "http://%s.local", g_host);
@@ -2881,7 +2886,7 @@ static void handleWifi() {
 // глубиной до TH_GRAPH_PERSIST_HOURS. Клиент сам решает, какой ряд
 // показать, и может переключать период без потери уже загруженного.
 static void handleGraphHistory() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     GraphHistory& g = graphHistory();
 
     // [AUD-06] Сортировка по hourIdx исчезла вместе с двумя статическими
@@ -2903,7 +2908,7 @@ static void handleGraphHistory() {
           (unsigned)g.persistCount());
     if (j.overflow()) {
         logError(F("graph/history: head overflow"));
-        g_server.send(500, "application/json", "{\"error\":\"buffer\"}");
+        g_server.res().send(500, "application/json", "{\"error\":\"buffer\"}");
         return;
     }
 
@@ -2973,7 +2978,7 @@ void otaUploadProgress() {
 }
 
 static void handleUpdatePage() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
 
     // [BUG-003] Даже открытие страницы обновления требует токена:
     // страница ставит блокировку реле, то есть влияет на отопление.
@@ -3042,11 +3047,11 @@ static void handleUpdatePage() {
     // отопление выключенным. Закрыть окно теперь снимает блокировку.
     page += F("</div></body></html>");
 
-    g_server.send(200, "text/html; charset=utf-8", page);
+    g_server.res().send(200, "text/html; charset=utf-8", page);
 }
 
 static void handleUpdatePost() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
 
     // [BUG-005] Условие успеха — результат Update.end(), а не отсутствие
     // ошибок в обработчике загрузки. Раньше здесь стояло
@@ -3063,26 +3068,29 @@ static void handleUpdatePost() {
         logWarn(F("OTA: update finished, restarting"));
         // Страница ответа собирается вручную: send() ждёт одну строку, а
         // макрос F() не допускает запятых внутри аргумента.
-        g_server.sendHeader("Connection", "close");
-        g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-        g_server.send(200, "text/html; charset=utf-8", "");
+        g_server.res().setHeader("Connection", "close");
+        g_server.res().setContentLengthUnknown();
+        g_server.res().send(200, "text/html; charset=utf-8", "");
         // [A-M7] Клиент мог перестать забирать предыдущие данные. Ждать
         // отправки бессмысленно: устройство всё равно перезагружается, и
         // браузер получит ответ самой страницы. Порог — «не забирает ничего».
-        if (g_server.client().availableForWrite() > 0) {
-            g_server.sendContent(F("<meta http-equiv=refresh content=8;url=/>"
-                                   "<h3>Прошивка установлена. Перезагрузка...</h3>"
-                                   "<p>Устройство перезагружается. Блокировка реле "
-                                   "снимется при старте, отопление вернётся в "
-                                   "обычный режим.</p>"));
-            g_server.sendContent_P("", 0);
+        if (g_server.rawClient().availableForWrite() > 0) {
+            // Литерал БЕЗ F(): Response::sendContent принимает const char*,
+            // а F() даёт тип, существующий только на ESP8266. Плата выигрывает
+            // ровно ноль байт: страница уходит один раз, перед перезагрузкой.
+            g_server.res().sendContent("<meta http-equiv=refresh content=8;url=/>"
+                                       "<h3>Прошивка установлена. Перезагрузка...</h3>"
+                                       "<p>Устройство перезагружается. Блокировка реле "
+                                       "снимется при старте, отопление вернётся в "
+                                       "обычный режим.</p>");
+            g_server.res().endChunked();
         } else {
             logWarn(F("OTA: client stalled on result page"));
         }
         // Отключаем клиент и перезагружаемся. delay(100) — единственное
         // исключение из правила «без delay»: без него ответ не успевает
         // уйти в сеть, и браузер покажет ошибку при успешной прошивке.
-        g_server.client().stop();
+        g_server.rawClient().stop();
 
         // [AUD-04] Перед перезагрузкой сбрасываем на Flash всё, что ещё
         // живёт только в ОЗУ. Здесь это не «вежливость»: смена прошивки —
@@ -3115,7 +3123,7 @@ static void handleUpdatePost() {
 
     logError(F("OTA: update failed"));
     const String err = port::otaErrorString();
-    g_server.send(200, "text/html; charset=utf-8",
+    g_server.res().send(200, "text/html; charset=utf-8",
                   String(F("<h3>Ошибка обновления</h3><p>"))
                   + (err.length() ? err : F("загрузка отклонена или прервана"))
                   + F("</p><p>Управление отоплением возвращено в обычный режим."
@@ -3127,7 +3135,7 @@ static void handleUpdatePost() {
 // должен явно подтвердить, что готов возобновить отопление.
 static void handleUpdateConfirm() {
     if (!requireAuth()) return;          // [BUG-003] снимает защиту реле
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
 
     g_otaRelayOff = false;
     g_otaActive   = false;
@@ -3165,7 +3173,7 @@ static void handleUpdateConfirm() {
 // Формат документа не менялся ни на байт: тем же пользуются уже сохранённые
 // выгрузки и внешние скрипты разбора.
 static void handleExport() {
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
 
     // Снимок и настройки берутся ОДИН раз и живут в g_stream до конца
     // выгрузки. Иначе поля менялись бы посреди документа и он вышел бы
@@ -3193,9 +3201,9 @@ static void handleReboot() {
     // отопленным серийом в радиусы, который до этого
     // мог идти по локальной сети.
     if (!requireAuth()) return;
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     api().requestReboot();
-    g_server.send(202, "application/json", "{\"ok\":true,\"action\":\"reboot\",\"pending\":true}");
+    g_server.res().send(202, "application/json", "{\"ok\":true,\"action\":\"reboot\",\"pending\":true}");
 }
 
 // --- POST /api/ap/enable ---
@@ -3209,7 +3217,7 @@ static void handleReboot() {
 // что устройство успешно подключается при старте и гасит точку снова.
 static void handleApEnable() {
     if (!requireAuth()) return;
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
 
     g_apForced = true;
     g_apForcedSinceMs = millis();
@@ -3243,9 +3251,9 @@ static void handleFactoryReset() {
     // датчиков и токеном аутентификации, поэтому
     // запрос требует и сам токен.
     if (!requireAuth()) return;
-    logRequest(g_server.uri().c_str());
+    logRequest(g_server.req().uri().c_str());
     api().requestFactoryReset();
-    g_server.send(202, "application/json", "{\"ok\":true,\"action\":\"factory-reset\",\"pending\":true}");
+    g_server.res().send(202, "application/json", "{\"ok\":true,\"action\":\"factory-reset\",\"pending\":true}");
 }
 
 // --- Отдача файла из LittleFS блоками (без полного чтения в ОЗУ) ---
@@ -3277,8 +3285,8 @@ static void serveFile(const char* path, const char* contentType) {
     realPath[sizeof(realPath) - 1] = '\0';
 
     bool gzip = false;
-    if (g_server.hasHeader("Accept-Encoding") &&
-        strstr(g_server.header("Accept-Encoding").c_str(), "gzip")) {
+    if (g_server.req().hasHeader("Accept-Encoding") &&
+        strstr(g_server.req().header("Accept-Encoding").c_str(), "gzip")) {
         char gzPath[36];
         snprintf(gzPath, sizeof(gzPath), "%s.gz", path);
         if (LittleFS.exists(gzPath)) {
@@ -3291,7 +3299,7 @@ static void serveFile(const char* path, const char* contentType) {
     File f = LittleFS.open(realPath, "r");
     if (!f || f.size() == 0) {
         if (f) f.close();
-        g_server.send(404, "text/plain", "not found");
+        g_server.res().send(404, "text/plain", "not found");
         return;
     }
 
@@ -3317,7 +3325,7 @@ static void serveFile(const char* path, const char* contentType) {
     // мимо ядра сервера, а sendHeader() копит их в общий буфер _responseHeaders,
     // который ядро подставило бы в СЛЕДУЮЩИЙ ответ. Для /api/status такое
     // выглядело бы как «у /app.js вдруг появился Content-Encoding».
-    const char* cachePolicy = g_server.hasArg("v")
+    const char* cachePolicy = g_server.req().hasArg("v")
         ? "public, max-age=31536000, immutable"
         : "no-store, no-cache, must-revalidate, max-age=0";
 
@@ -3333,7 +3341,7 @@ static void serveFile(const char* path, const char* contentType) {
     // Файл остаётся открытым: позиция переживает между проходами сама, а
     // переоткрывать его на каждом проходе значило бы заново читать заголовок.
     strncpy(g_stream.path, path + 1, sizeof(g_stream.path) - 1);
-    const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr, !g_server.hasArg("v")};
+    const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr, !g_server.req().hasArg("v")};
     if (streamRespondHead(STREAM_FILE, contentType, hdr, "")) {
         g_stream.file   = f;
         g_stream.remain = (uint32_t)f.size();
@@ -3361,7 +3369,7 @@ static void collectRequestHeaders() {
     // gzip-вариант статики (app.js.gz и т.п.).
     static const char* keys[] = {TH_AUTH_HEADER, "Origin", "Host", "Content-Length",
                                  "Accept-Encoding"};
-    g_server.collectHeaders(keys, sizeof(keys) / sizeof(keys[0]));
+    g_server.collectRequestHeaders(keys, sizeof(keys) / sizeof(keys[0]));
 }
 
 static void ensureServers() {
@@ -3381,7 +3389,7 @@ static void ensureServers() {
 
     g_server.stop();
     g_ws.stop();
-    g_server.begin();
+    g_server.begin(TH_MDNS_DEFAULT_PORT);
     collectRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = mode;
@@ -3420,14 +3428,14 @@ bool begin() {
     //   * маршруты API не могут быть перекрыты никогда;
     //   * наружу не торчит ничего, кроме трёх файлов интерфейса.
     if (g_fsMounted) {
-        g_server.on("/",           HTTP_GET, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
-        g_server.on("/index.html", HTTP_GET, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
-        g_server.on("/style.css",   HTTP_GET, []() { serveFile("/style.css",  "text/css; charset=utf-8"); });
-        g_server.on("/app.js",      HTTP_GET, []() { serveFile("/app.js",     "application/javascript; charset=utf-8"); });
+        g_server.on("/", port::Method::kGet, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
+        g_server.on("/index.html", port::Method::kGet, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
+        g_server.on("/style.css", port::Method::kGet, []() { serveFile("/style.css",  "text/css; charset=utf-8"); });
+        g_server.on("/app.js", port::Method::kGet, []() { serveFile("/app.js",     "application/javascript; charset=utf-8"); });
     } else {
         // Файловой системы нет — отдаём минимальную страницу, чтобы
         // устройство было видно в сети и не выглядело «мёртвым».
-        g_server.on("/", HTTP_GET, []() {
+        g_server.on("/", port::Method::kGet, []() {
             String page;
             page.reserve(1400);
             page += F("<!doctype html><meta charset=utf-8>"
@@ -3449,36 +3457,36 @@ bool begin() {
                       "<a href=/api/sensors>/api/sensors</a>, "
                       "<a href=/api/history>/api/history</a>.</p>"
                       "<p>Thermostat Core работает независимо от этой страницы.</p>");
-            g_server.send(200, "text/html; charset=utf-8", page);
+            g_server.res().send(200, "text/html; charset=utf-8", page);
         });
     }
 
     // --- REST API ---
-    g_server.on("/api/ping",    HTTP_GET,  handlePing);
-    g_server.on("/api/status",   HTTP_GET,  handleStatus);
-    g_server.on("/api/settings", HTTP_GET,  handleGetSettings);
-    g_server.on("/api/settings", HTTP_PUT,  handlePutSettings);
-    g_server.on("/api/settings", HTTP_POST, handlePutSettings);
-    g_server.on("/api/sensors",  HTTP_GET,  handleSensors);
-    g_server.on("/api/history",  HTTP_GET,  handleHistory);
+    g_server.on("/api/ping", port::Method::kGet,  handlePing);
+    g_server.on("/api/status", port::Method::kGet,  handleStatus);
+    g_server.on("/api/settings", port::Method::kGet,  handleGetSettings);
+    g_server.on("/api/settings", port::Method::kPut,  handlePutSettings);
+    g_server.on("/api/settings", port::Method::kPost, handlePutSettings);
+    g_server.on("/api/sensors", port::Method::kGet,  handleSensors);
+    g_server.on("/api/history", port::Method::kGet,  handleHistory);
     // [v3] Расписание: свой ресурс со своим отложенным таймаутом записи.
-    g_server.on("/api/schedule", HTTP_GET,  handleGetSchedule);
-    g_server.on("/api/schedule", HTTP_PUT,  handlePutSchedule);
-    g_server.on("/api/schedule", HTTP_POST, handlePutSchedule);
-    g_server.on("/api/graph",    HTTP_GET,  handleGraph);
-    g_server.on("/api/graph/history", HTTP_GET, handleGraphHistory);
-    g_server.on("/api/export",   HTTP_GET,  handleExport);
-    g_server.on("/api/wifi",     HTTP_GET,  handleWifi);
-    g_server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
-    g_server.on("/api/wifi/scan", HTTP_POST, handleWifiScan);
-    g_server.on("/api/reboot",        HTTP_POST, handleReboot);
-    g_server.on("/api/ap/enable",     HTTP_POST, handleApEnable);
-    g_server.on("/api/factory-reset", HTTP_POST, handleFactoryReset);
+    g_server.on("/api/schedule", port::Method::kGet,  handleGetSchedule);
+    g_server.on("/api/schedule", port::Method::kPut,  handlePutSchedule);
+    g_server.on("/api/schedule", port::Method::kPost, handlePutSchedule);
+    g_server.on("/api/graph", port::Method::kGet,  handleGraph);
+    g_server.on("/api/graph/history", port::Method::kGet, handleGraphHistory);
+    g_server.on("/api/export", port::Method::kGet,  handleExport);
+    g_server.on("/api/wifi", port::Method::kGet,  handleWifi);
+    g_server.on("/api/wifi/scan", port::Method::kGet, handleWifiScan);
+    g_server.on("/api/wifi/scan", port::Method::kPost, handleWifiScan);
+    g_server.on("/api/reboot", port::Method::kPost, handleReboot);
+    g_server.on("/api/ap/enable", port::Method::kPost, handleApEnable);
+    g_server.on("/api/factory-reset", port::Method::kPost, handleFactoryReset);
 
     // --- OTA [SPEC §25] ---
     // GET /update открывает форму и СРАЗУ гасит реле: пока пользователь
     // выбирает файл, отопление уже выключено, а не во время самой записи.
-    g_server.on("/update", HTTP_GET, []() {
+    g_server.on("/update", port::Method::kGet, []() {
         // [A-H2] Сначала токен, потом блокировка. Обратный порядок позволял
         // отключить отопление без токена: requireAuth() отвечал 401, но
         // otaPrepare() уже успевал заблокировать реле. Появление срока
@@ -3492,20 +3500,20 @@ bool begin() {
     // Потоковая загрузка: файл не хранится в ОЗУ целиком, что важно —
     // прошивка занимает ~400 КБ, а свободной кучи после HTTP-сервера
     // столько может не быть.
-    g_server.on("/api/update", HTTP_POST,
+    g_server.on("/api/update", port::Method::kPost,
         []() {
-            HTTPUpload& up = g_server.upload();
+            port::Response& res = g_server.res();
 
             // [BUG-005] Приём файла разрешён только после проверки токена.
             // Проверка стоит на первой же ветке: поток загрузки вызывается
             // обработчиком по мере поступления данных, и без проверки
             // злоумышленник успевает начать запись в Flash до того, как
             // основной обработчик что-то проверит.
-            if (up.status == UPLOAD_FILE_START) {
-                if (!auth::authorized(g_server.hasHeader(TH_AUTH_HEADER)
-                                         ? g_server.header(TH_AUTH_HEADER).c_str()
+            if (res.uploadStage() == port::UploadStage::kStart) {
+                if (!auth::authorized(g_server.req().hasHeader(TH_AUTH_HEADER)
+                                         ? g_server.req().header(TH_AUTH_HEADER).c_str()
                                          : nullptr,
-                                     g_server.uri().c_str())) {
+                                     g_server.req().uri().c_str())) {
                     logError(F("OTA: unauthorized upload attempt"));
                     // Ничего не начинаем: Update.begin() не вызывается,
                     // значит ни один байт не будет записан.
@@ -3521,10 +3529,11 @@ bool begin() {
                 // sketch-раздел обрывок файла и получить не загружающееся
                 // устройство — кирпич без возможности восстановления по
                 // сети.
-                if (up.totalSize < TH_OTA_MIN_SIZE || up.totalSize > TH_OTA_MAX_SIZE) {
+                const size_t total = res.uploadTotalSize();
+                if (total < TH_OTA_MIN_SIZE || total > TH_OTA_MAX_SIZE) {
                     logPrint(tlog::LVL_ERROR,
                              "OTA: rejected size %u bytes (expected %u..%u)",
-                             (unsigned)up.totalSize,
+                             (unsigned)total,
                              (unsigned)TH_OTA_MIN_SIZE,
                              (unsigned)TH_OTA_MAX_SIZE);
                     return;
@@ -3534,7 +3543,7 @@ bool begin() {
                 g_otaActive = true;
                 otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
 
-                if (!Update.begin((size_t)up.totalSize)) {
+                if (!Update.begin(total)) {
                     // [BUG-005] Раньше здесь был только logError без return.
                     // Запись при неудачном begin() идёт «в никуда», а
                     // Update.end(true) рапортует об успехе.
@@ -3545,20 +3554,21 @@ bool begin() {
                 }
 
                 logPrint(tlog::LVL_WARN, "OTA: receiving %s (%u bytes)",
-                         up.name.c_str(), (unsigned)up.totalSize);
-            } else if (up.status == UPLOAD_FILE_WRITE) {
+                         res.uploadName().c_str(), (unsigned)total);
+            } else if (res.uploadStage() == port::UploadStage::kWrite) {
                 // [A-H2] Продлеваем срок блокировки: идёт загрузка, значит
                 // пользователь на месте и снимать её рано.
                 otaUploadProgress();
                 // Запись только если begin() прошёл и клиент авторизован.
                 if (!g_otaActive) return;
-                if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+                const size_t chunk = res.uploadCurrentSize();
+                if (Update.write(res.uploadBuffer(), chunk) != chunk) {
                     logPrint(tlog::LVL_ERROR, "OTA: write failed: %s",
                              port::otaErrorString());
                     Update.end();
                     g_otaActive = false;
                 }
-            } else if (up.status == UPLOAD_FILE_END) {
+            } else if (res.uploadStage() == port::UploadStage::kEnd) {
                 if (!g_otaActive) return;
                 // [BUG-005] evenIfRemaining = false: не даём завершить
                 // запись, если файл пришёл не полностью. Именно этот флаг
@@ -3574,7 +3584,7 @@ bool begin() {
             }
         },
         handleUpdatePost);
-    g_server.on("/api/update/confirm", HTTP_POST, handleUpdateConfirm);
+    g_server.on("/api/update/confirm", port::Method::kPost, handleUpdateConfirm);
 
     // Перечень маршрутов — это диагностика при разборе лога, поэтому он
     // должен совпадать с реально зарегистрированными: забытый здесь маршрут
@@ -3593,12 +3603,12 @@ bool begin() {
         // Очень полезно для диагностики: сразу видно, КАКОЙ именно запрос
         // не совпал ни с одним маршрутом (метод, путь, откуда).
         logPrint(tlog::LVL_WARN, "404 no route: %s %s from %s",
-                 g_server.method() == HTTP_GET ? "GET" :
-                 g_server.method() == HTTP_POST ? "POST" :
-                 g_server.method() == HTTP_PUT ? "PUT" : "?",
-                 g_server.uri().c_str(),
-                 g_server.client().remoteIP().toString().c_str());
-        g_server.send(404, "application/json", "{\"ok\":false,\"error\":\"not found\"}");
+                 g_server.req().method() == port::Method::kGet  ? "GET" :
+                 g_server.req().method() == port::Method::kPost ? "POST" :
+                 g_server.req().method() == port::Method::kPut  ? "PUT" : "?",
+                 g_server.req().uri().c_str(),
+                 g_server.rawClient().remoteIP().toString().c_str());
+        g_server.res().send(404, "application/json", "{\"ok\":false,\"error\":\"not found\"}");
     });
 
     // --- Wi-Fi ---
@@ -3632,7 +3642,7 @@ bool begin() {
                  g_ssid, (unsigned)g_staChannel);
     }
 
-    g_server.begin();
+    g_server.begin(TH_MDNS_DEFAULT_PORT);
     collectRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
@@ -3666,7 +3676,7 @@ void loop() {
     if (g_stream.kind != STREAM_NONE) {
         streamService();
     } else {
-        g_server.handleClient();
+        g_server.poll();
         // Обработчик мог запустить поток, который не поместился в этот проход.
         streamService();
     }
