@@ -17,8 +17,23 @@ param(
   [int]$RcvBuf = 1024,
   [int]$Slice = 128,
   [int]$SliceMs = 300,
-  [int]$WaitSec = 120
+  [int]$WaitSec = 0
 )
+
+# WaitSec = 0 означает «ждать до самого конца, а не фиксированный срок».
+#
+# ПОЧЕМУ ЭТО ВАЖНО (04.10.2026). Клиент читает $Slice байт каждые $SliceMs, то
+# есть не больше $Slice/$SliceMs байт в секунду. Для /app.js это 46 096 байт в
+# gzip, и при 128 Б / 300 мс передача физически занимает около двух минут.
+# Прежний бюджет 120 с обрывал её на середине, и тест объявлял FAIL там, где
+# устройство вело себя правильно: на ESP32 сток отдаёт файл ровно, без единого
+# таймаута чтения, просто не успевает за 120 с.
+#
+# Корректный клиент вообще не нуждается в сроке: сервер закрывает соединение в
+# конце потока (Connection: close), и Read() вернёт 0 — это и есть признак
+# успеха. Срок нужен только как страховка от зависшего сервера, и страховка
+# здесь одна и достаточная: обрыв при отсутствии данных дольше 8 с.
+if ($WaitSec -le 0) { $WaitSec = 600 }
 
 $c = New-Object System.Net.Sockets.TcpClient
 $c.NoDelay = $true
@@ -59,14 +74,38 @@ for ($k = 3; $k -lt $data.Length; $k++) {
 }
 $head = if ($i -lt 0) { '' } else { [Text.Encoding]::ASCII.GetString($data, 0, $i) }
 $bodyLen = if ($i -lt 0) { 0 } else { $data.Length - $i }
+
+# КРИТЕРИЙ ПРИЁМКИ УЧИТЫВАЕТ ОБЕ ФОРМЫ ОТВЕТА (04.10.2026).
+#
+# Платформы отдают файл по-разному, и это не дефект, а следствие переноса:
+#   * ESP32 — размер известен заранее, поэтому AsyncWebServer отвечает
+#     `Content-Length: 46096` и тело идёт без разметки;
+#   * ESP8266 — размер ответа заранее неизвестен (файл переводится потоком),
+#     поэтому ручной движок отвечает `Transfer-Encoding: chunked`, и признак
+#     завершения — закрывающий член `0\r\n\r\n`.
+#
+# Прежняя проверка требовала ТОЛЬКО закрывающего члена, то есть объявляла
+# обрывом совершенно правильную передачу на ESP32: там закрывающего члена нет
+# по построению, и тест упал на полном файле в 46 096 байт.
+$declaredLen = 0
+if ($head -match '(?im)^Content-Length:\s*(\d+)') { $declaredLen = [int]$Matches[1] }
+$isChunked = $head -match '(?im)^Transfer-Encoding:\s*chunked'
+
 $terminated = $false
-if ($i -ge 0) {
+if ($i -ge 0 -and $isChunked) {
   $tail = [Text.Encoding]::ASCII.GetString($data, [Math]::Max($i, $data.Length - 8), [Math]::Min(8, $data.Length - $i))
   $terminated = $tail -match "0`r`n`r`n$"
 }
+# Ответ с известной длиной завершён, когда тело ровно этой длины.
+$lenOk = ($declaredLen -gt 0 -and $bodyLen -eq $declaredLen)
+
 $rate = if ($sw.Elapsed.TotalSeconds -gt 0) { [int]($bodyLen / $sw.Elapsed.TotalSeconds) } else { 0 }
 "received {0} body bytes in {1:N1}s ({2} B/s), read timeouts: {3}" -f $bodyLen, $sw.Elapsed.TotalSeconds, $rate, $stalls
+"response form: {0}, declared length: {1}" -f $(if ($isChunked) { 'chunked' } else { 'content-length' }), $declaredLen
 "terminating chunk present: {0}" -f $terminated
-if ($terminated) { "RESULT: PASS - transfer completed"; exit 0 }
-"RESULT: FAIL - stream truncated (no terminating chunk)"
+if ($terminated -or $lenOk) {
+  "RESULT: PASS - transfer completed ({0} of {1} bytes)" -f $bodyLen, $(if ($isChunked) { 'stream' } else { $declaredLen })
+  exit 0
+}
+"RESULT: FAIL - stream truncated ({0} of {1} bytes, no end marker)" -f $bodyLen, $(if ($isChunked) { 'stream' } else { $declaredLen })
 exit 1
