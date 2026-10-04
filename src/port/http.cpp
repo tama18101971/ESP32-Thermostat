@@ -367,6 +367,59 @@ void Response::setContentLengthUnknown() {
     // Длиной ответа на ESP32 управляет сетевой стек.
 }
 
+// ---------------------------------------------------------------------------
+//  Потоковая отдача через заполняющий обратный вызов
+// ---------------------------------------------------------------------------
+
+bool chunkedStreamAvailable() {
+#if defined(TH_PLATFORM_ESP8266)
+    return false;
+#else
+    return true;
+#endif
+}
+
+namespace {
+
+ContentProvider s_provider = nullptr;
+
+size_t onStreamContent(uint8_t* data, size_t len, size_t index) {
+    (void)index;   // смещение наполненного сервер ведёт сам
+    ContentProvider p = s_provider;
+    return p ? p(data, len) : 0;
+}
+
+} // namespace
+
+bool beginChunkedStream(int code, const char* contentType,
+                        const char* cacheControl, const char* contentEncoding,
+                        ContentProvider provider) {
+#if defined(TH_PLATFORM_ESP8266)
+    // На ESP8266 потоком управляет web.cpp из петли: ответ нельзя пережить
+    // границу обработчика средствами ядра, см. объявление в http.h.
+    (void)code; (void)contentType; (void)cacheControl; (void)contentEncoding;
+    (void)provider;
+    return false;
+#else
+    (void)code;
+    if (!s_req || !provider) return false;
+    s_provider = provider;
+    // len = 0 означает «длина неизвестна», то есть ответ уходит chunked'ом, а
+    // провайдер вызывается, пока не вернёт 0. Заголовки добавляются ДО send():
+    // после отправки ответ уже нельзя переделать.
+    AsyncWebServerResponse* r =
+        s_req->beginResponse(contentType, (size_t)0, onStreamContent);
+    if (!r) return false;
+    if (cacheControl) r->addHeader("Cache-Control", cacheControl);
+    if (contentEncoding) {
+        r->addHeader("Content-Encoding", contentEncoding);
+        r->addHeader("Vary", "Accept-Encoding");
+    }
+    s_req->send(r);
+    return true;
+#endif
+}
+
 UploadStage Response::uploadStage() const { return UploadStage::kNone; }
 size_t      Response::uploadTotalSize() const { return 0; }
 size_t      Response::uploadCurrentSize() const { return 0; }
@@ -685,6 +738,21 @@ void Server::onNotFound(Handler handler) {
 void Server::begin(uint16_t port) {
     s_server = this;
     raw().begin(port);
+}
+
+// На ESP8266 потоковой отдаче через обратный вызов нет и быть не может:
+// ответ здесь живёт в сокете, а сокет закрывает обработчик петли. Объявления
+// нужны лишь для того, чтобы web.cpp собирался одинаково на обеих
+// платформах; вызывающий код сначала спрашивает chunkedStreamAvailable() и
+// сюда не доходит.
+bool chunkedStreamAvailable() { return false; }
+
+bool beginChunkedStream(int code, const char* contentType,
+                        const char* cacheControl, const char* contentEncoding,
+                        ContentProvider provider) {
+    (void)code; (void)contentType; (void)cacheControl; (void)contentEncoding;
+    (void)provider;
+    return false;
 }
 
 void Server::stop() {

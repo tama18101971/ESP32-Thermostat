@@ -533,6 +533,15 @@ static void txAdd(const char* fmt, ...) {
 /** Начать поток: уменьшить таймаут записи сокета, обнулить счётчики. */
 static void streamBegin(StreamKind kind);
 
+/** Провайдер для платформ, где потоком управляет сетевой стек.
+ *  Определён ниже, вместе с телом, и объявлен здесь, потому что
+ *  streamRespondHead() — раньше по файлу — передаёт его в порт. */
+static size_t streamContentProvider(uint8_t* data, size_t len);
+
+/** Общая часть закрытия потока: сброс автомата и проверка терминатора.
+ *  Определена ниже вместе с streamFinish(). */
+static void streamFinishState();
+
 /** Оборвать поток: закрыть файл, сокет и сбросить состояние. */
 static void streamAbort() {
     g_stream.kind    = STREAM_NONE;
@@ -590,6 +599,25 @@ struct StreamHeaders {
 static bool streamRespondHead(StreamKind kind, const char* contentType,
                               const StreamHeaders& extra, const char* head) {
     streamBegin(kind);
+
+    // Начало документа — обычный текст. На ESP32 оно уходит в тот же
+    // накопитель, что и остальные порции, и забирает его провайдер. На ESP8266
+    // оно пишется в сокет сразу, отдельным вызовом ниже, — иначе было бы
+    // записано дважды.
+    if (port::chunkedStreamAvailable()) {
+        if (head && *head) txAdd("%s", head);
+        const char* cache = extra.cacheControl ? extra.cacheControl
+                                               : "no-store, no-cache, must-revalidate";
+        if (!port::beginChunkedStream(200, contentType, cache,
+                                      extra.contentEncoding,
+                                      streamContentProvider)) {
+            logPrint(tlog::LVL_WARN, "HTTP: %s: cannot open chunked response",
+                     g_stream.path);
+            streamAbort();
+            return false;
+        }
+        return true;
+    }
 
     char hdr[400];
     int n = snprintf(hdr, sizeof(hdr),
@@ -649,18 +677,14 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
 
 static void streamAbort();
 
-/**
- * Закрыть поток штатно.
- *
- * Вызывается ТОЛЬКО когда накопитель пуст: закрытие может растянуться на
- * несколько проходов, пока клиент заберёт остаток. Завершающий кадр
- * отправляется последним и тоже может потребовать отдельного прохода.
- */
-static void streamFinish() {
+/** Часть закрытия, общая для обеих платформ: сброс состояния автомата и
+ *  проверка терминатора документа. Сокетные действия — только ESP8266, на
+ *  ESP32 потоком управляет сетевой стек. */
+static void streamFinishState() {
     // [BUG-048] Страховка на тот же класс дефекта с другой стороны. Терминатор
     // документа дописывает шаг, а закрытие растянуто на несколько проходов, и
     // если бы он по какой-то причине не был дописан ни разу, клиент получил бы
-    // ОБРЕЗАННЫЙ, а не испорченный JSON — и тот симптом выглядит совсем иначе
+    // ОБРЕЗАННЫЙ, а не испорченный JSON — а тот симптом выглядит совсем иначе
     // («неожиданный конец ввода»), поэтому заметить его трудно. Проверка
     // ловит это на устройстве, а не в интерфейсе.
     //
@@ -672,13 +696,24 @@ static void streamFinish() {
 
     g_stream.kind = STREAM_NONE;
     g_stream.file.close();
-    g_server.rawClient().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
 
     if (isGraph && !tailOk) {
         logPrint(tlog::LVL_ERROR,
                  "HTTP: %s: document terminator was never written - response is truncated",
                  g_stream.path);
     }
+}
+
+/**
+ * Закрыть поток штатно.
+ *
+ * Вызывается ТОЛЬКО когда накопитель пуст: закрытие может растянуться на
+ * несколько проходов, пока клиент заберёт остаток. Завершающий кадр
+ * отправляется последним и тоже может потребовать отдельного прохода.
+ */
+static void streamFinish() {
+    streamFinishState();
+    g_server.rawClient().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
     // Завершающий пустой кадр пишем сами (см. разбор выше): sendContent_P()
     // ядра при _chunked == false не делает ничего, а полагаться на
     // _finalizeResponse() нельзя — он отработал ещё в обработчике.
@@ -1013,8 +1048,70 @@ static bool sourceExhausted() {
  * закрытии. Сокет нигде не ждёт, поэтому проход не может занять больше
  * обычного времени работы петли плюс одна запись.
  */
+// ---------------------------------------------------------------------------
+//  Поток на ESP32: тот же пошаговый механизм, но под управлением порта
+// ---------------------------------------------------------------------------
+//
+// Шаги потока выше не меняются ни на байт: они уже умеют накапливать данные
+// в g_txBuf, не блокируясь, и честно сообщать о переполнении и остановке.
+// Различается только ТО, КТО ДЕРГАЕТ ШАГ и КУДА УХОДИТ БАЙТ:
+//
+//   ESP8266  петля вызывает streamService() -> шаг -> txFlushSome() -> сокет
+//   ESP32    сетевой стек вызывает провайдер -> шаг -> копирование в буфер
+//           стека -> сокет
+//
+// Поэтому провайдер ниже это тот же конечный автомат, перевёрнутый источником:
+// сначала отдаём накопленное, и только когда оно кончилось — делаем шаг. Так
+// документ собирается теми же строками кода, что и на ESP8266, а не второй
+// копией, которая через месяц разойдётся с первой.
+//
+// Никакой блокировки здесь по-прежнему нет: провайдер возвращает столько,
+// сколько уже есть, и 0 означает «документ окончен» — порт закроет поток сам.
+// ---------------------------------------------------------------------------
+static size_t streamContentProvider(uint8_t* data, size_t len) {
+    if (g_stream.kind == STREAM_NONE) return 0;
+
+    if (g_stream.ovf || g_stream.stalled) {
+        // Причину уже залогировал тот, кто её установил: здесь только
+        // закрываем поток, иначе сетевой стек будет звать провайдер вечно.
+        streamFinishState();
+        return 0;
+    }
+
+    if (g_txLen == 0) {
+        switch (g_stream.kind) {
+            case STREAM_GRAPH:         streamGraphStep();        break;
+            case STREAM_GRAPH_HISTORY: streamGraphHistoryStep(); break;
+            case STREAM_EXPORT:        streamExportStep();       break;
+            case STREAM_FILE:          streamFileStep();         break;
+            default: return 0;
+        }
+        if (g_stream.ovf || g_stream.stalled) {
+            streamFinishState();
+            return 0;
+        }
+    }
+
+    const size_t n = (g_txLen < len) ? g_txLen : len;
+    if (n == 0) {
+        // Источник исчерпан и накопитель пуст: документ окончен. Замыкающий
+        // кадр и закрытие соединения делает порт по факту возврата нуля.
+        streamFinishState();
+        return 0;
+    }
+    memcpy(data, g_txBuf, n);
+    memmove(g_txBuf, g_txBuf + n, g_txLen - n);
+    g_txLen -= n;
+    g_stream.sent += (uint32_t)n;
+    return n;
+}
+
 static void streamService() {
     if (g_stream.kind == STREAM_NONE) return;
+    // На ESP32 потоком управляет порт: он и открывает ответ, и дёргает
+    // streamContentProvider() из своей задачи. Дёргать шаги отсюда значило бы
+    // мешать двум исполнителям одного и того же автомата.
+    if (port::chunkedStreamAvailable()) return;
 
     // ГРАНИЦА ПРОХОДА. Бюджет отсчитывается от начала КАЖДОГО прохода, а не
     // от начала потока: иначе через 50 мс отдача встала бы навсегда (см.
