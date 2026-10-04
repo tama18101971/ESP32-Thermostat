@@ -16,6 +16,11 @@
 #include "port/board.h"
 #include "port/http.h"
 #include "port/sys.h"
+// WebSocket — тоже через порт, и на двух платформах это РАЗНЫЕ реализации:
+// ESP8266 остался на своём RFC 6455 (шаг 2 плана признал ESP8266 + Async
+// NO-GO по памяти), ESP32 переведён на AsyncWebSocket. Причина, по которой
+// это не две копии web.cpp, — в src/port/ws.h.
+#include "port/ws.h"
 // Сетевой стек, файловая система и OTA. Заголовки платформенные, и подставляет
 // их src/port/net_headers.h — чтобы #if по платформе жил только в src/port/,
 // а web.cpp получал уже готовый набор.
@@ -23,7 +28,6 @@
 #include "port/fs.h"
 
 #include "auth/auth.h"
-#include "websocket.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -43,9 +47,9 @@ namespace web {
 // ESPAsyncWebServer. Иначе пришлось бы держать две копии этого файла.
 // Ядро ESP32 называло сервер иначе, поэтому псевдоним HttpServer остался в
 // port/net_headers.h - но теперь им пользуется только сам порт.
-static port::Server        g_server;
-static WebSocketServer   g_ws;
-static bool     g_fsMounted   = false;
+static port::Server   g_server;
+static port::WsServer g_ws;
+static bool           g_fsMounted = false;
 
 // --- OTA-обновление по локальной сети [SPEC §25: без облака] --------------
 //
@@ -1297,7 +1301,7 @@ static void restartServers();
 // Снятие прослушивания и подъём серверов по отдельности: между ними меняется
 // сеть, и порядок здесь обязателен (см. stopServers()).
 static void stopServers();
-static void startServers();
+static void startServers(bool scheduleVerify);
 // Точка доступа определяется ниже, а нужна здесь: при смене канала роутера
 // удерживаемую пользователем точку приходится пересоздать.
 static void startApFallback(const __FlashStringHelper* reason);
@@ -1385,18 +1389,20 @@ static void onWifiDisconnected() {
 // ---------------------------------------------------------------------------
 //  Самотест TCP-сервера
 //
-//  ВАЖНО: в режиме точки доступа такая проверка даёт ЛОЖНЫЙ ОТКАЗ.
-//  ESP8266 не маршрутизирует локальное соединение к собственному IP
-//  точки доступа, поэтому connect() к 192.168.4.1 изнутри всегда
-//  провалится, даже если сервер полностью работоспособен.
-//  Поэтому самотест запускается ТОЛЬКО при подключённой STA-сети, где
-//  соединение с самим собой обрабатывается корректно.
-//  В AP-режиме вместо самотеста достаточно смотреть журнал входящих
-//  запросов (см. logRequest).
+//  Проверка сделана ПОСЕДСТВИЕМ: устройство соединяется со своим же портом.
+//  Такой приём не везде возможен, и там, где невозможен, он даёт ЛОЖНЫЙ
+//  ОТКАЗ — то есть платформа объявляет исправный сервер неисправным.
+//  На ESP8266 так и есть: соединение с собственным адресом не устанавливается
+//  ни при 100 мс, ни при 2000 мс (стенд 04.10.2026, 192.0.2.109, HTTP с ПК
+//  при этом отвечал). Поэтому спрашиваем у порта, можно ли себя проверять, и
+//  если нельзя — не проверяем вовсе, а говорим об этом один раз и прямо.
+//  Иначе каждая загрузка ESP8266 начиналась с WARN о неисправности сервера,
+//  которого нет.
 // ---------------------------------------------------------------------------
 static WiFiClient g_selfClient;
 static bool      g_selfTestDone  = false;
 static bool      g_selfTestAsked = false;
+static bool      g_selfTestSkipped = false;
 static uint32_t  g_selfTestStartMs = 0;
 
 static void startSelfTest() {
@@ -1414,8 +1420,19 @@ static void startSelfTest() {
 }
 
 static void selfTestTick(uint32_t nowMs) {
-    // Самотест осмыслен только в STA-режиме: в AP-режиме он всегда
-    // «провалится» (см. комментарий выше) и только вводит в заблуждение.
+    // Самотест осмыслен только там, где соединение с самим собой вообще
+    // возможно. Иначе он всегда «провалится» (см. комментарий выше) и только
+    // вводит в заблуждение.
+    if (!port::serverSelfCheckPossible()) {
+        if (!g_selfTestSkipped) {
+            g_selfTestSkipped = true;
+            logInfo(F("Self-test: skipped, this platform cannot connect to itself"));
+        }
+        g_selfTestAsked = false;
+        g_selfTestDone  = true;
+        return;
+    }
+
     const bool staUp = (WiFi.getMode() == WIFI_STA || WiFi.getMode() == WIFI_AP_STA)
                        && WiFi.status() == WL_CONNECTED;
 
@@ -1538,7 +1555,7 @@ static void startApFallback(const __FlashStringHelper* reason) {
     // привязывается к сетевому интерфейсу точки (устройство пингуется, но ни
     // один TCP-порт не отвечает), а на ESP32 обратный порядок навсегда
     // оставляет порт занятым — обе причины описаны в stopServers().
-    startServers();
+    startServers(true);
 
     // mDNS в AP-режиме не рассчитываем: он работает в пределах одного
     // L2-сегмента, а AP — отдельный. В UI показываем IP явно.
@@ -1564,7 +1581,7 @@ static bool g_serverRestartPending = false;
 
 /** Остановить серверы ДО смены сети и поднять после. Определены ниже. */
 static void stopServers();
-static void startServers();
+static void startServers(bool scheduleVerify);
 
 /** Отложенная проверка того, что сервер слушает порт. Определена ниже. */
 static void scheduleServerVerify();
@@ -1574,9 +1591,15 @@ static void serviceServerVerify();
 /** Пересоздать серверы, дождавшись адреса у интерфейса. Определена ниже. */
 static void restartServers();
 
-static void restartServersNow() {
+/** @param scheduleVerify взвести ли проверку прослушивания после подъёма.
+ *
+ *  Отдельный параметр, а не «взводить всегда», потому что проверку зовёт в
+ *  том числе её собственный повтор при отказе. Если бы он перевзводил и её,
+ *  счётчик попыток обнулялся бы ровно тем действием, которое его исчерпало, и
+ *  перезапуск не заканчивался бы никогда (см. serviceServerVerify). */
+static void restartServersNow(bool scheduleVerify) {
     stopServers();
-    startServers();
+    startServers(scheduleVerify);
 }
 
 /** Остановить прослушивание, НЕ трогая сеть.
@@ -1607,7 +1630,7 @@ static void stopServers() {
     g_serverMode = (uint8_t)WiFi.getMode();
 }
 
-static void startServers() {
+static void startServers(bool scheduleVerify) {
     if (!port::serverRestartOnModeChange()) {
         // Сервер продолжает слушать с прежнего begin(): менять надо только
         // отметку о режиме, иначе ensureServers() решит, что режим не тот.
@@ -1616,9 +1639,9 @@ static void startServers() {
     }
     g_server.begin(TH_MDNS_DEFAULT_PORT);
     g_server.prepareRequestHeaders();
-    g_ws.begin(WebSocketServer::WS_PORT);
+    g_ws.begin(port::WsServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
-    scheduleServerVerify();
+    if (scheduleVerify) scheduleServerVerify();
 }
 
 /** Есть ли у текущего интерфейса адрес, на который можно слушать порт. */
@@ -1644,7 +1667,10 @@ static void restartServers() {
         return;
     }
     g_serverRestartPending = false;
-    restartServersNow();
+    // Проверку взводим именно здесь, а не внутри restartServersNow(): это
+    // подъём по смене сети, и проверка нужна, чтобы убедиться, что новый
+    // сокет действительно слушает.
+    restartServersNow(false);
     scheduleServerVerify();
 }
 
@@ -1653,20 +1679,32 @@ static void restartServers() {
 // ---------------------------------------------------------------------------
 //
 // begin() возвращает void. Узнать про ошибку bind по нему нельзя, а отказ
-// выглядит как «устройство подключилось, а страница не открывается» — при
-// живом пинге и работающем WebSocket. Поэтому результат проверяется
-// ПОСЛЕДСТВИЕМ: устройство делает TCP-соединение с собственным портом.
+// выглядит как «устройство подключилось, а страница не открывается». Поэтому
+// результат проверяется ПОСЛЕДСТВИЕМ: устройство делает TCP-соединение с
+// собственным портом.
 //
-// ГРАНИЦА ПРИМЕНИМОСТИ, и она не техническая, а принципиальная: в режиме
-// точки доступа такая проверка даёт ЛОЖНЫЙ ОТКАЗ (см. «Самотест TCP-сервера»:
-// ESP8266 не маршрутизирует локальное соединение к собственному IP точки
-// доступа). Поэтому проверка выполняется только при подключённой STA-сети, а в
-// режиме точки доступа остаётся единственный источник истины — входящие
-// запросы в журнале.
+// ГРАНИЦА ПРИМЕНИМОСТИ, и она не техническая, а принципиальная: там, где
+// платформа не умеет соединяться сама с собой, проверка даёт ЛОЖНЫЙ ОТКАЗ.
+// На ESP8266 — не умеет (измерено 04.10.2026: ни 100 мс, ни 2000 мс, при
+// живом сервере), поэтому там проверка не выполняется вовсе, а источник
+// истины — журнал входящих запросов (logRequest). Раньше платформа считалась
+// пригодной «при подключённой STA-сети», и это было неверно.
+//
+// ПОЧЕМУ ЛОЖНЫЙ ОТКАЗ ОПАСНЕЕ ОТСУТСТВИЯ ПРОВЕРКИ. Реакция на него —
+// перезапуск серверов, а перезапуск на ESP8266 сносит работающие сокеты.
+// При ложном отказе, длящемся вечно, это превращается в ежесекундный
+// пересоздание обоих listening-сокетов: рвётся всё, что держит соединение
+// (WebSocket, стриминг /api/graph, загрузка прошивки), а снаружи это видно
+// только как «панель не обновляется» и «свои 5 попыток». Именно так ESP8266
+// и вел себя 04.10.2026: wsClients всегда 0, а в журнале каждые 2 секунды
+// «Server is not listening, restart attempt 1/5».
 //
 // Повтор ограничен пятью попытками. Бесконечный повтор здесь хуже отказа:
 // устройство с включённым Wi-Fi, но без веба, выглядит как «подвисло», и
-// следующий перезапуск уже не сможет ничего исправить.
+// следующий перезапуск уже не сможет ничего исправить. Именно поэтому
+// перезапуск по итогам проверки НЕ перезапускает саму проверку заново: иначе
+// счётчик попыток обнулялся бы ровно тем действием, которое его и вызвало, и
+// «пять попыток» не означали бы ничего (см. scheduleServerVerify).
 // ---------------------------------------------------------------------------
 static uint8_t  g_serverVerifyAttempts = 0;
 static bool     g_serverVerifyPending  = false;
@@ -1696,13 +1734,12 @@ static void serviceServerVerify() {
         g_serverVerifyPending = false;
         return;
     }
-    // Проверка осмысленна только при живой STA-сети, см. границу выше.
-    const bool staUsable = (WiFi.status() == WL_CONNECTED) &&
-                           WiFi.localIP() != IPAddress(0, 0, 0, 0);
-    if (!staUsable) {
-        // В AP-режиме (или пока DHCP не завершён) источник истины другой —
-        // журнал входящих запросов, см. logRequest().
+    // И только там, где проверка вообще способна дать верный ответ.
+    if (!port::serverSelfCheckPossible()) {
         g_serverVerifyPending = false;
+        logPrint(tlog::LVL_DEBUG,
+                 "Server verify: skipped, this platform cannot connect to itself;"
+                 " incoming requests in the log are the source of truth");
         return;
     }
 
@@ -1734,7 +1771,12 @@ static void serviceServerVerify() {
     // Повтор идёт через stopServers() -> startServers(), а не через один
     // begin(). Порт мог быть занят предыдущим pcb: освободить его может только
     // close, а не повторный bind.
-    restartServersNow();
+    //
+    // scheduleServerVerify() здесь НЕ вызывается: перезапуск не должен
+    // обнулять счётчик попыток, который сам же вызвал. Иначе «пять попыток»
+    // не означали бы ничего, а ложный отказ превратился бы в бесконечный
+    // пересоздание сокетов.
+    restartServersNow(false);
     g_serverVerifyMs = millis();
 }
 
@@ -1743,7 +1785,7 @@ static void serviceServerRestart() {
     if (!g_serverRestartPending || !serverBindReady()) return;
     g_serverRestartPending = false;
     logWarn(F("Servers restarted: interface address is ready"));
-    restartServersNow();
+    restartServersNow(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1778,7 +1820,7 @@ static void stopApFallback() {
     WiFi.mode(WIFI_STA);
     logWarn(F("AP fallback OFF (connected to STA network)"));
 
-    startServers();
+    startServers(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2568,7 +2610,7 @@ static bool buildStatusJson(char* out, size_t cap) {
     // уходит в опрос, и по одному индикатору «polling» нельзя понять:
     // устройство занято или с ним что-то не так. Число снимает вопрос.
     j.kvU("wsClients", g_ws.clientCount());
-    j.kvU("wsSlots", WebSocketServer::MAX_CLIENTS);
+    j.kvU("wsSlots", port::WsServer::MAX_CLIENTS);
     j.kvU("relayChanges", s.relayChanges);
     j.kvB("nvsHealthy", s.nvsHealthy);
     j.kvU("nvsDropped", s.nvsDropped);
@@ -3759,7 +3801,8 @@ static void handleFactoryReset() {
  *
  *  Файл уже открыт вызывающим: переоткрывать его на каждом проходе петли
  *  означало бы заново читать заголовок. */
-static bool beginFileStream(const char* realPath, size_t size) {
+static bool beginFileStream(const char* realPath, size_t size,
+                            const char* contentType) {
     const char* cachePolicy = g_server.req().hasArg("v")
         ? "public, max-age=31536000, immutable"
         : "no-store, no-cache, must-revalidate, max-age=0";
@@ -3771,7 +3814,16 @@ static bool beginFileStream(const char* realPath, size_t size) {
 
     const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr,
                                !g_server.req().hasArg("v")};
-    if (!streamRespondHead(STREAM_FILE, "text/html; charset=utf-8", hdr, "")) {
+    // Тип содержимого — ИМЕННО ТОТ, который выбрал вызывающий (/style.css →
+    // text/css и так далее). Раньше здесь стоял «text/html; charset=utf-8» для
+    // любого файла, потому что движок потока пишет заголовки ответа сам, мимо
+    // ядра сервера, и тип просто никто не передавал. Браузер отвергает таблицу
+    // стилей с чужим типом: страница приходила текстом без оформления, а
+    // classic-скрипт с тем же типом выполнялся, и живые данные обновлялись —
+    // то есть поломка выглядела как «панель работает, но выглядит не так».
+    if (!streamRespondHead(STREAM_FILE,
+                           contentType ? contentType : "application/octet-stream",
+                           hdr, "")) {
         return false;
     }
     g_stream.file   = LittleFS.open(realPath, "r");
@@ -4156,7 +4208,7 @@ bool begin() {
         logPrint(tlog::LVL_INFO, "WiFi: saved SSID \"%s\" on channel %u",
                  g_ssid, (unsigned)g_staChannel);
     }
-    g_ws.begin(WebSocketServer::WS_PORT);
+    g_ws.begin(port::WsServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
 
     // Сервер начинает слушать ПОСЛЕ настройки Wi-Fi, и это не перестановка для
@@ -4301,7 +4353,7 @@ void loop() {
         // Обработчик мог запустить поток, который не поместился в этот проход.
         streamService();
     }
-    g_ws.loop();
+    g_ws.poll();
 
     // [5.1] После рукопожатия клиент получает указание обновить снимок.
     //

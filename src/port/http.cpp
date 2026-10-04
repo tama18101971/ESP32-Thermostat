@@ -20,8 +20,6 @@
 
 #if !defined(TH_PLATFORM_ESP8266)
 #include <ESPAsyncWebServer.h>
-// getsockopt/SO_SNDBUF для портрета окна отправки, см. wsSendWindow().
-#include <lwip/sockets.h>
 #endif
 
 namespace port {
@@ -33,6 +31,18 @@ bool serverRestartOnModeChange() {
     return true;
 #else
     return false;
+#endif
+}
+
+bool serverSelfCheckPossible() {
+#if defined(TH_PLATFORM_ESP8266)
+    // Измерено на стенде 04.10.2026: соединение с собственным адресом не
+    // устанавливается ни при 100 мс, ни при 2000 мс, при живом сервере.
+    // Проверять сервер изнутри на этой платформе нечем.
+    return false;
+#else
+    // Тот же стенд: `Self-test: TCP to self OK`.
+    return true;
 #endif
 }
 
@@ -124,34 +134,6 @@ const char* otaErrorString() {
 #else
     // errorString() возвращает const char*, поэтому копия не нужна.
     return Update.errorString();
-#endif
-}
-
-int wsSendWindow(WiFiClient& sock) {
-#if defined(TH_PLATFORM_ESP8266)
-    return sock.availableForWrite();
-#else
-    // lwIP этого ядра не отдаёт SO_SNDBUF для сокета WiFiClient (проверено
-    // на стенде 04.10.2026: getsockopt возвращает ошибку), поэтому берётся
-    // константа. Она НЕ «сколько свободно», а «сколько кадр может занять»:
-    // кадры тут по 32–400 Б, буфер lwIP — 5–8 КБ, то есть запас есть
-    // многократно. Клиент, переставший читать, приводит к неполной записи,
-    // а она в WebSocket считается испорченным потоком и рвёт соединение —
-    // ровно как на ESP8266.
-    static bool s_warned = false;
-    const int fd = sock.fd();
-    if (fd < 0) return 0;
-    int sndbuf = 0;
-    socklen_t len = sizeof(sndbuf);
-    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &len) != 0) {
-        if (!s_warned) {
-            s_warned = true;
-            logPrint(tlog::LVL_WARN, "ws: SO_SNDBUF unavailable, using %u B",
-                     (unsigned)TH_WS_SEND_WINDOW_FALLBACK);
-        }
-        return TH_WS_SEND_WINDOW_FALLBACK;
-    }
-    return (int)sndbuf;
 #endif
 }
 
@@ -669,7 +651,8 @@ WiFiClient& Server::rawClient() { return s_deadClient; }
 bool sendStaticFile(const char* path, const char* contentType,
                     const char* contentEncoding, const char* cacheControl,
                     bool legacyNoCache,
-                    bool (*beginStream)(const char* path, size_t size)) {
+                    bool (*beginStream)(const char* path, size_t size,
+                                        const char* contentType)) {
     if (!s_req || !path) return false;
 
 // Заголовки добавляются к ответу, а не к запросу: addHeader() в этой
@@ -918,16 +901,21 @@ WiFiClient& Server::rawClient() {
 bool sendStaticFile(const char* path, const char* contentType,
                     const char* contentEncoding, const char* cacheControl,
                     bool legacyNoCache,
-                    bool (*beginStream)(const char* path, size_t size)) {
-    (void)contentType; (void)contentEncoding; (void)cacheControl;
-    (void)legacyNoCache;
+                    bool (*beginStream)(const char* path, size_t size,
+                                        const char* contentType)) {
+    (void)contentEncoding; (void)cacheControl; (void)legacyNoCache;
 
     // Файл открывает вызывающий: только он знает про g_stream. Порт на этой
     // платформе отвечает за доставку, а не за подготовку.
+    //
+    // contentType уходит в обратный вызов, а не теряется: движок потока пишет
+    // заголовки ответа сам, мимо ядра сервера. Раньше он здесь игнорировался, и
+    // любой файл отдавался как «text/html; charset=utf-8» — браузер отвергал
+    // с такой меткой таблицу стилей, и страница приходила без оформления.
     if (!beginStream) return false;
     File f = LittleFS.open(path, "r");
     if (!f || f.size() == 0) return false;
-    return beginStream(path, (size_t)f.size());
+    return beginStream(path, (size_t)f.size(), contentType);
 }
 
 #endif // TH_PLATFORM_ESP8266

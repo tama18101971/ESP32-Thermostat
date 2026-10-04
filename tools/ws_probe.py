@@ -5,8 +5,12 @@
 длину кадра напрямую — это единственный способ узнать запас ДО того, как он
 исчерпан.
 
-Устройство только ОТПРАВЛЯЕТ кадры (websocket.cpp — исходящие), поэтому клиент
-ничего не шлёт, кроме рукопожатия.
+Устройство только ОТПРАВЛЯЕТ кадры (WebSocket исходящий, см. src/port/ws.h),
+поэтому клиент ничего не шлёт, кроме рукопожатия.
+
+Путь по умолчанию — «/», ровно как в панели (data/app.js: ws://host:81/).
+На ESP32 это не мелочь: AsyncWebSocket сопоставляет запрос по url(), и путь
+«/ws» получил бы 404 вместо рукопожатия.
 """
 import base64
 import os
@@ -15,7 +19,7 @@ import struct
 import sys
 
 
-def ws_connect(host, port, path='/ws'):
+def ws_connect(host, port, path='/'):
     s = socket.create_connection((host, port), timeout=10)
     key = base64.b64encode(os.urandom(16)).decode()
     req = (

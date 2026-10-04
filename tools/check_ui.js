@@ -76,10 +76,43 @@ check('app.js recovers latch from fo + mode in live frame',
       /relayForcedOff[\s\S]{0,160}SENSOR BACKUP/.test(js));
 
 // --- 7. [AUD-03] Потоковая отдача с бюджетом на проход петли ---------------
-// Отдача внутри обработчика держала петлю занято дольше порога watchdog'а,
+// Отдача внутри обработчика держала петлю занятую дольше порога watchdog'а,
 // и медленный клиент из сети гасил отопление. Проверяем, что бюджет есть и
 // что поток реально продолжается между проходами loop().
 const cfg = read('include/config.h');
+const portHttp = read('src/port/http.cpp');
+
+// [04.10.2026, стенд] Content-Type статики на ESP8266 терялся по дороге:
+// движок потока пишет заголовки ответа сам, мимо ядра сервера, а тип в него
+// не передавали — стояло `(void)contentType` в порту и «text/html» в
+// web.cpp. Итог был обманчивым: браузер ОТВЕРГАЕТ таблицу стилей с чужим
+// типом (страница приходит текстом без оформления), но classic-скрипт с тем
+// же типом выполняется — то есть «живые данные обновляются» и «стилей нет»
+// наблюдаются одновременно, и оба симптома выглядят не связанными.
+// Проверяем обе стороны: тип обязан доходить до ответа, и он обязан быть
+// разным у css и js.
+const staticTypes = web.match(/serveFile\([^)]*\)/g) || [];
+check('static routes declare distinct content types',
+      /serveFile\("\/style\.css",\s*"text\/css/.test(web) &&
+      /serveFile\("\/app\.js",\s*"application\/javascript/.test(web));
+// Проверка scoped к ТЕЛУ sendStaticFile(): (void)contentType в
+// beginChunkedStream() — законное и другое (там тип ставит сетевой сток).
+const sendStaticBodies =
+  portHttp.match(/bool sendStaticFile\([\s\S]*?^\}/gm) || [];
+check('port passes contentType to the stream callback',
+      sendStaticBodies.length > 0 &&
+      sendStaticBodies.every((p) => !/\(void\)contentType/.test(p)) &&
+      portHttp.includes('beginStream(path, (size_t)f.size(), contentType)'));
+check('file stream writes the caller content type, not a hardcoded one',
+      /beginFileStream\(const char\* realPath, size_t size,\s*const char\* contentType\)/.test(web) &&
+      /streamRespondHead\(STREAM_FILE,\s*\n?\s*contentType \? contentType/.test(web));
+check('file stream has no hardcoded text/html',
+      !/beginFileStream[\s\S]{0,600}streamRespondHead\(STREAM_FILE,\s*"text\/html/.test(web));
+check('callback signature carries content type',
+      /bool \(\*beginStream\)\(const char\* path, size_t size,\s*const char\* contentType\)/.test(
+        read('src/port/http.h')));
+check('static types declared', staticTypes.length > 0);
+
 check('config has stream budget (ms)', cfg.includes('TH_HTTP_STREAM_BUDGET_MS'));
 check('config has stream budget (bytes)', cfg.includes('TH_HTTP_STREAM_BUDGET_BYTES'));
 check('web.cpp limits stream by budget', web.includes('streamBudgetLeft'));
