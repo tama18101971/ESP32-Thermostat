@@ -489,7 +489,14 @@ uint8_t* Response::uploadBuffer() const { return s_upload.buffer; }
 
 String Response::clientIp() const {
     if (!s_req) return String();
-    return s_req->client()->remoteIP().toString();
+    AsyncClient* cl = s_req->client();
+    if (!cl) return String();
+    const uint32_t raw = cl->getRemoteAddress();
+    if (raw == 0) return String();   // соединение ещё не несёт адреса
+    return IPAddress((uint8_t)( raw        & 0xFF),
+                     (uint8_t)((raw >>  8) & 0xFF),
+                     (uint8_t)((raw >> 16) & 0xFF),
+                     (uint8_t)((raw >> 24) & 0xFF)).toString();
 }
 
 void Response::clientFlush() {

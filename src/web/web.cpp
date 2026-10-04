@@ -2382,8 +2382,13 @@ static void handleWifiScan() {
 static void logRequest(const char* uri) {
     if (uri && strcmp(uri, "/api/status") == 0) return;
     if (uri && strcmp(uri, "/favicon.ico") == 0) return;
+    // Адрес берётся через res().clientIp(), а НЕ через rawClient(). На ESP32
+    // rawClient() отдаёт мёртвый клиент, оставленный для ESP8266-движка потока,
+    // и его remoteIP() возвращает мусор: в журнал попадали 220.171.253.63,
+    // 32.137.253.63 и 0.0.0.255 вместо адреса телефона. На ответ клиенту это не
+    // влияло, но журнал с адресом — основной инструмент разбора «кто ходил».
     logPrint(tlog::LVL_INFO, "HTTP %s from %s (mode=0x%02X)", uri,
-             g_server.rawClient().remoteIP().toString().c_str(),
+             g_server.res().clientIp().c_str(),
              (unsigned)WiFi.getMode());
 }
 
