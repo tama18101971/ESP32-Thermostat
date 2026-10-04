@@ -1288,6 +1288,8 @@ static void ledTick(uint32_t nowMs) {
 static void onWifiDisconnected();
 // Определение — рядом с ensureServers(), где сервер поднимается заново.
 static void collectRequestHeaders();
+// Пересоздание серверов — тоже ниже по файлу, вместе с проверкой адреса.
+static void restartServers();
 // Точка доступа определяется ниже, а нужна здесь: при смене канала роутера
 // удерживаемую пользователем точку приходится пересоздать.
 static void startApFallback(const __FlashStringHelper* reason);
@@ -1525,15 +1527,80 @@ static void startApFallback(const __FlashStringHelper* reason) {
     // не привязывается к сетевому интерфейсу точки: устройство пингуется,
     // но ни один TCP-порт не отвечает. Смена режима Wi-Fi пересоздаёт
     // сетевой стек, поэтому серверы должны быть подняты заново.
+    restartServers();
+
+    // mDNS в AP-режиме не рассчитываем: он работает в пределах одного
+    // L2-сегмента, а AP — отдельный. В UI показываем IP явно.
+}
+
+// ---------------------------------------------------------------------------
+//  Пересоздание серверов при смене режима Wi-Fi
+// ---------------------------------------------------------------------------
+//
+// Серверы приходится пересоздавать: смена режима рвёт сетевой стек, и
+// поднятые ранее сокеты перестают принимать соединения.
+//
+// ГЛАВНОЕ ПРАВИЛО — НЕ ПЕРЕЗАПУСКАТЬ СЕРВЕР, ПОКА У ИНТЕРФЕЙСА НЕТ АДРЕСА.
+// bind() без адреса на ESP32 возвращает EADDRNOTAVAIL (-8), и порт не
+// поднимается НИКОГДА: begin() возвращает void, никто об ошибке не узнаёт,
+// повтора нет. На стенде это выглядело так: устройство пингуется по адресу,
+// который STA получила уже после повторного DHCP, а веб на нём не слушает —
+// «подключилось, но страницы нет». Повторялось не всегда: тот же самый код
+// после перезагрузки работал, то есть исход был не «всегда сломано», а
+// «иногда сломано» — худший вид отказа, потому что выглядит как «устройство
+// ещё переподключается».
+//
+// Поэтому перезапуск отложенный: пока адреса нет, взводится флаг, и
+// web::loop() повторяет попытку на каждом проходе. Точка доступа адрес имеет
+// сразу после softAP(), так что на ней ожидания не возникает.
+// ---------------------------------------------------------------------------
+static bool g_serverRestartPending = false;
+
+/** Пересоздать серверы, дождавшись адреса у интерфейса. Определена ниже. */
+static void restartServers();
+
+static void restartServersNow() {
     g_server.stop();
     g_server.begin(TH_MDNS_DEFAULT_PORT);
     collectRequestHeaders();
     g_ws.stop();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
+}
 
-    // mDNS в AP-режиме не рассчитываем: он работает в пределах одного
-    // L2-сегмента, а AP — отдельный. В UI показываем IP явно.
+/** Есть ли у текущего интерфейса адрес, на который можно слушать порт. */
+static bool serverBindReady() {
+    // Тип берётся из самого getMode(): имя типа режима у ESP8266 и ESP32
+    // различается (WiFiMode_t против wifi_mode_t), а перечисление значений
+    // общее.
+    const auto mode = WiFi.getMode();
+    if (mode == WIFI_AP || mode == WIFI_AP_STA) {
+        return WiFi.softAPIP() != IPAddress(0, 0, 0, 0);
+    }
+    if (mode == WIFI_STA) {
+        // Именно здесь ловилось EADDRNOTAVAIL: connected означает «есть assoc»,
+        // а не «есть адрес» — адрес появляется после DHCP, и в одном проходе
+        // петли это уже, в другом ещё нет.
+        return WiFi.localIP() != IPAddress(0, 0, 0, 0);
+    }
+    return true;
+}
+
+static void restartServers() {
+    if (!serverBindReady()) {
+        g_serverRestartPending = true;
+        return;
+    }
+    g_serverRestartPending = false;
+    restartServersNow();
+}
+
+/** Повторять отложенный перезапуск, пока у интерфейса не появится адрес. */
+static void serviceServerRestart() {
+    if (!g_serverRestartPending || !serverBindReady()) return;
+    g_serverRestartPending = false;
+    logWarn(F("Servers restarted: interface address is ready"));
+    restartServersNow();
 }
 
 // ---------------------------------------------------------------------------
@@ -1560,16 +1627,11 @@ static void stopApFallback() {
     if (!g_apActive) return;
     g_apActive = false;
 
-    WiFi.softAPdisconnect(false);
+WiFi.softAPdisconnect(false);
     WiFi.mode(WIFI_STA);
     logWarn(F("AP fallback OFF (connected to STA network)"));
 
-    g_server.stop();
-    g_server.begin(TH_MDNS_DEFAULT_PORT);
-    collectRequestHeaders();
-    g_ws.stop();
-    g_ws.begin(WebSocketServer::WS_PORT);
-    g_serverMode = (uint8_t)WiFi.getMode();
+    restartServers();
 }
 
 // ---------------------------------------------------------------------------
@@ -3685,10 +3747,13 @@ static void ensureServers() {
         txReset();
     }
 
-    g_server.stop();
-    g_ws.stop();
-    g_ws.begin(WebSocketServer::WS_PORT);
-    g_serverMode = mode;
+    // Именно restartServers(), а не голый stop(): прежний вариант ОСТАНАВЛИВАЛ
+    // сервер и забывал его поднять. Любая смена режима Wi-Fi, прошедшая не
+    // через stopApFallback(), то есть есть, закрывала порт 80 НАВСЕГДА —
+    // begin() не вызывался, и поднять сервер было уже нечем. На стенде это
+    // выглядело как «устройство подключилось к сети, а страница не
+    // открывается», при живом пинге.
+    restartServers();
 
     logPrint(tlog::LVL_WARN, "Servers restarted for WiFi mode 0x%02X", (unsigned)mode);
 }
@@ -4062,6 +4127,9 @@ void loop() {
     wifiTick(now);
     wifiScanTick(now);
     ensureServers();
+    // Повтор отложенного перезапуска серверов: пока у интерфейса нет адреса,
+    // bind() не пройдёт, а попытка была бы одноразовой.
+    serviceServerRestart();
     selfTestTick(now);
 
     if (api().networkConnected()) port::mdnsPoll();
