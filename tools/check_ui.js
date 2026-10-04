@@ -180,7 +180,12 @@ check('stream has a room helper', web.includes('streamChunkRoom'));
 // причины для обрыва не существует. Проверяется осмысленность сообщения, а не
 // сам факт обрыва по реально упавшей записи.
 check('no "client stopped reading" abort path', !code.includes('client stopped reading'));check('stall backstop is time based, not write based', web.includes('TH_HTTP_STREAM_STALL_MS'));
-check('disconnected client aborts at once', /!\s*g_server\.client\(\)\.connected\(\)/.test(code));
+// Синтаксис менялся вместе со слоем порта (17b8ad0): сокет берётся через
+// port::httpRawClient(g_server), а не g_server.client(). Проверка искала
+// прежнюю форму и падала на коде, который обрыв обрабатывает правильно,
+// то есть молчала о реальном дефекте, выдавая себя за зелёную.
+check('disconnected client aborts at once',
+      /!\s*(?:g_server\.client\(\)|cl)\.connected\(\)/.test(code));
 const writeMs = /#define\s+TH_HTTP_STREAM_WRITE_MS\s+(\d+)UL/.exec(cfg);
 check('write timeout is a backstop, not 500 ms',
       writeMs && parseInt(writeMs[1], 10) >= 1000);

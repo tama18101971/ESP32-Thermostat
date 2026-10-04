@@ -30,7 +30,7 @@ const $ = (id) => document.getElementById(id);
 // 1.1.2 — [телефон] Кнопка «Сохранить», строка датчиков сведена к «Исправно
 //         N» (счётчики остаются, но только при ненулевых), колонки истории
 //         циклов больше не складываются в одну на узких экранах.
-const UI_VERSION = '1.1.4';
+const UI_VERSION = '1.1.5';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -2464,9 +2464,14 @@ async function scanWifi() {
       const r = await getJSON('/api/wifi/scan');
       if (!r.scanning) {
         fillNetworks(r.networks || []);
-        box.textContent = r.error
-          ? 'Сеть не найдена: ' + r.error + ' (укажите имя вручную)'
-          : 'Найдено: ' + (r.networks || []).length;
+        // «scan failed» — это НЕ «сети нет»: чип отказал запускать скан
+        // (например, занятая точка доступа). Формулировка не должна
+        // подталкивать искать несуществующую сеть.
+        box.textContent = r.error === 'scan failed'
+          ? 'Скан не удался (чип не ответил) — укажите имя сети вручную'
+          : (r.error
+              ? 'Сеть не найдена: ' + r.error + ' (укажите имя вручную)'
+              : 'Найдено: ' + (r.networks || []).length);
         return;
       }
       lastErr = '';

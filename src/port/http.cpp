@@ -14,6 +14,7 @@
 #include "http.h"
 #include "target.h"
 #include "config.h"
+#include "log.h"
 
 #include <LittleFS.h>
 
@@ -59,6 +60,48 @@ WifiSecurity wifiScanSecurity(int index) {
              ? WifiSecurity::kSecured : WifiSecurity::kOpen;
 #endif
 }
+
+// Сканирование сетей. На ПЛАТФОРМЕ различается только то, что при отказе
+// esp_wifi_scan_start() ядро ESP32 НЕ ставит ни один бит состояния, то есть
+// следующий scanComplete() вернёт -2, а не «идёт». На ESP8266 тот же контракт
+// (-1 идёт / -2 отказ) задан макросами WIFI_SCAN_RUNNING/WIFI_SCAN_FAILED,
+// поэтому реализация одна; различается только то, что видно в журнале.
+//
+// [DEBUG] Код возврата печатается при каждом старте. Без него отказ чипа
+// неотличим от «сетей ноль»: предыдущая правка порта читала журнал и решила,
+// что скан на ESP32 «не завершается», хотя отказ по коду виден сразу.
+WifiScanState wifiScanBegin(unsigned maxMsPerChannel) {
+    WiFi.scanDelete();               // освобождаем память прошлого скана
+#if defined(TH_PLATFORM_ESP8266)
+    // У ESP8266 scanNetworks(bool async, bool show_hidden, channel, ssid) —
+    // параметра max_ms_per_chan в API НЕТ, и срок скана задаёт сам чип.
+    (void)maxMsPerChannel;
+    const int code = (int)WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false);
+#else
+    const int code = (int)WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false,
+                                            /*passive=*/false,
+                                            /*max_ms_per_chan=*/maxMsPerChannel);
+#endif
+    logPrint(tlog::LVL_INFO, "scan: begin code=%d mode=0x%02X", code,
+             (unsigned)WiFi.getMode());
+    return (code == WIFI_SCAN_FAILED) ? WifiScanState::kFailed
+                                      : WifiScanState::kRunning;
+}
+
+// Счётчик хранится здесь, а не перечитывается через scanComplete(): повторный
+// вызов после завершения на ESP32 вернул бы -2 (внутренний отсчёт времени
+// истёк), и число найденных сетей потерялось бы ровно там, где его читают.
+static int s_scanCount = 0;
+
+WifiScanState wifiScanPoll() {
+    const int code = (int)WiFi.scanComplete();
+    if (code == WIFI_SCAN_FAILED)  return WifiScanState::kFailed;
+    if (code == WIFI_SCAN_RUNNING) return WifiScanState::kRunning;
+    s_scanCount = code;
+    return WifiScanState::kDone;
+}
+
+int wifiScanCount() { return s_scanCount; }
 
 const char* otaErrorString() {
 #if defined(TH_PLATFORM_ESP8266)

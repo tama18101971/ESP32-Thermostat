@@ -1821,13 +1821,20 @@ static bool wsBroadcast(const char* msg) {
 //     точка доступа фактически не отвечает (чип перебирает каналы), и
 //     первый же опрос браузера может не дойти. Кэш позволяет отдать
 //     результат позднее, когда клиент снова свяжется с устройством.
+//
+//  3) ОТКАЗ — ЭТО НЕ НОЛЬ СЕТЕЙ, и это отдельное состояние (SCAN_FAILED).
+//     Ядра Arduino различают три кода: -1 «идёт», -2 «отказ»,
+//     >= 0 «найдено столько». Проверка `done >= 0` стирает различие, и
+//     отказ чипа (на ESP32 esp_wifi_scan_start() при поднятой точке
+//     доступа возвращает ошибку и НЕ ставит ни одного бита состояния)
+//     выглядит снаружи как «сетей ноль» — то есть как пустой дом. Отказ
+//     поэтому не кэшируется: следующий запрос повторяет скан.
 // ---------------------------------------------------------------------------
-enum ScanState : uint8_t { SCAN_IDLE = 0, SCAN_RUNNING, SCAN_DONE };
+enum ScanState : uint8_t { SCAN_IDLE = 0, SCAN_RUNNING, SCAN_DONE, SCAN_FAILED };
 static ScanState g_scanState   = SCAN_IDLE;
 static bool      g_scanRequested = false;   // ждёт старта в следующем loop()
 static uint32_t   g_scanStartMs = 0;
 static int        g_scanCount   = 0;
-static bool       g_scanTimeout = false;
 static bool       g_resultFresh = false;    // результат готов и ещё актуален
 static uint32_t   g_resultMs    = 0;
 static uint8_t    g_resultCh[16] = {0};     // каналы найденных сетей
@@ -1839,14 +1846,12 @@ static void wifiScanTick(uint32_t nowMs) {
     // ДО того, как радио уйдёт на сканирование.
     if (g_scanRequested && g_scanState == SCAN_IDLE) {
         g_scanRequested = false;
-        g_scanTimeout   = false;
         g_scanCount     = 0;
         g_resultFresh   = false;
-        g_scanState     = SCAN_RUNNING;
         g_scanStartMs   = nowMs;
-        WiFi.scanDelete();          // освобождаем память прошлого скана
-        logPrint(tlog::LVL_INFO, "WiFi scan started (mode=0x%02X)", (unsigned)WiFi.getMode());
-        WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false);
+        g_scanState     = (port::wifiScanBegin(TH_WIFI_SCAN_MAX_MS_PER_CHAN)
+                            == port::WifiScanState::kRunning)
+                            ? SCAN_RUNNING : SCAN_FAILED;
         return;
     }
 
@@ -1857,26 +1862,33 @@ static void wifiScanTick(uint32_t nowMs) {
 
     if (g_scanState != SCAN_RUNNING) return;
 
-    const int done = WiFi.scanComplete();
-    if (done >= 0) {
-        g_scanCount = done;
-        g_scanState = SCAN_DONE;
-        g_resultFresh = true;
-        g_resultMs    = nowMs;
-        for (int i = 0; i < done && i < 16; i++) g_resultCh[i] = (uint8_t)WiFi.channel(i);
-        logPrint(tlog::LVL_INFO, "WiFi scan done: %d network(s)", done);
-        return;
+    switch (port::wifiScanPoll()) {
+        case port::WifiScanState::kDone: {
+            const int done = port::wifiScanCount();
+            g_scanCount   = done;
+            g_scanState   = SCAN_DONE;
+            g_resultFresh = true;
+            g_resultMs    = nowMs;
+            for (int i = 0; i < done && i < 16; i++) g_resultCh[i] = (uint8_t)WiFi.channel(i);
+            logPrint(tlog::LVL_INFO, "WiFi scan done: %d network(s)", done);
+            return;
+        }
+        case port::WifiScanState::kFailed:
+            // Отказ чипа, а не пустой список. Кэш НЕ ставим: иначе все
+            // запросы до истечения TH_WIFI_SCAN_KEEP_MS видели бы «0 сетей».
+            logWarn(F("WiFi scan failed (radio refused)"));
+            g_scanState = SCAN_FAILED;
+            return;
+        case port::WifiScanState::kRunning:
+            break;
     }
+
     // Скан может «зависнуть»: при активной точке доступа чип переключает
     // канал, и если STA не видит ни одной сети, скан не завершается.
     if ((uint32_t)(nowMs - g_scanStartMs) > TH_WIFI_SCAN_TIMEOUT_MS) {
         WiFi.scanDelete();
-        g_scanCount   = 0;
-        g_scanTimeout = true;
-        g_scanState   = SCAN_DONE;
-        g_resultFresh = true;
-        g_resultMs    = nowMs;
         logWarn(F("WiFi scan timeout (AP may interfere)"));
+        g_scanState = SCAN_FAILED;
     }
 }
 
@@ -1993,16 +2005,27 @@ static void handleWifiScan() {
         return;
     }
 
+    // Отказ скана — НЕ результат «сетей ноль». Интерфейс обязан отличать
+    // «не нашлось сетей» от «чип не ответил»: второе приводит к решению
+    // владельца настроить несуществующую сеть. Поэтому error без networks[]
+    // и БЕЗ кэша — следующий запрос повторит попытку.
+    if (g_scanState == SCAN_FAILED) {
+        g_scanState = SCAN_IDLE;
+        Json j;
+        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+        j.add("{\"scanning\":false,\"count\":0,\"error\":\"scan failed\"}");
+        sendJson(j.c_str());
+        return;
+    }
+
     // Готов результат -> отдаём его. Результат остаётся в кэше на 30 с,
     // поэтому повторный запрос тоже получит данные, даже если первый
     // ответ потерялся из-за помех от сканирования.
-    const int  n       = g_scanTimeout ? 0 : g_scanCount;
-    const bool timeout = g_scanTimeout;
+    const int n = g_scanCount;
 
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"scanning\":false,\"count\":%d", n);
-    if (timeout) j.add(",\"error\":\"scan timeout\"");
     j.add(",\"networks\":[");
     for (int i = 0; i < n; i++) {
         if (i) j.ch(',');
