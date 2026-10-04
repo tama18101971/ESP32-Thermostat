@@ -115,6 +115,17 @@ check('static types declared', staticTypes.length > 0);
 
 check('config has stream budget (ms)', cfg.includes('TH_HTTP_STREAM_BUDGET_MS'));
 check('config has stream budget (bytes)', cfg.includes('TH_HTTP_STREAM_BUDGET_BYTES'));
+// [04.10.2026, стенд] Бюджет прохода обнуляет streamService(), а на платформе,
+// где потоком управляет сетевой сток, она выходит ДО обнуления. Значит
+// счётчики там вечно нулевые, и budget-охрана закрывает шаги намертво:
+// /api/graph и /api/graph/history отдавали начало документа без точки и без
+// "]}" — невалидный JSON, который роняет график в браузере. /api/export при
+// этом оставался целым (его шаг бюджет не спрашивает), и поэтому дефект не
+// видели проверки. Проверка ловит именно эту связь: раз стек ведёт поток сам,
+// охрана не должна его ограничивать.
+const budgetFn = (web.match(/static bool streamBudgetLeft\(\)[\s\S]*?\n\}/) || [''])[0];
+check('stream budget does not gate the stack-driven provider',
+      /chunkedStreamAvailable\(\)\)\s*return true;/.test(budgetFn));
 check('web.cpp limits stream by budget', web.includes('streamBudgetLeft'));
 check('web::loop continues stream',
       /if \(g_stream\.kind != STREAM_NONE\) \{\s*streamService\(\);/m.test(web));
