@@ -68,6 +68,11 @@ static bool     g_fsMounted   = false;
 // принудительное отключение реле ДО записи во Flash.
 static bool g_otaActive   = false;   // идёт прошивка
 static bool g_otaRelayOff = false;   // реле принудительно отключено на время OTA
+// Сколько байт прошивки фактически передано загрузчику. Считается здесь, а не
+// берётся из Update.size(): успешный end() сбрасывает состояние загрузчика, и
+// size() после него всегда 0 — на стенде журнал печатал «0 bytes written» при
+// удачной прошивке.
+static uint32_t g_otaWritten = 0;
 
 // --- Wi-Fi автомат ---------------------------------------------------------
 enum WifiState : uint8_t { WST_IDLE = 0, WST_CONNECTING, WST_CONNECTED };
@@ -1593,12 +1598,25 @@ static void restartServersNow() {
  *  она честно обнаружила отказ и пять раз повторила begin(), но повтор без
  *  stop() по существу бесполезен — удерживающий pcb уже потерян. */
 static void stopServers() {
+    if (!port::serverRestartOnModeChange()) {
+        // Платформа, где сокет переживает смену режима: останавливать его
+        // нельзя (см. port::serverRestartOnModeChange — на ESP32 попытка
+        // остановки навечно оставляет порт занятым).
+        g_serverMode = (uint8_t)WiFi.getMode();
+        return;
+    }
     g_server.stop();
     g_ws.stop();
     g_serverMode = (uint8_t)WiFi.getMode();
 }
 
 static void startServers() {
+    if (!port::serverRestartOnModeChange()) {
+        // Сервер продолжает слушать с прежнего begin(): менять надо только
+        // отметку о режиме, иначе ensureServers() решит, что режим не тот.
+        g_serverMode = (uint8_t)WiFi.getMode();
+        return;
+    }
     g_server.begin(TH_MDNS_DEFAULT_PORT);
     collectRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
@@ -1674,6 +1692,11 @@ static void scheduleServerVerify() {
 static void serviceServerVerify() {
     if (!g_serverVerifyPending) return;
     if ((uint32_t)(millis() - g_serverVerifyMs) < TH_SERVER_VERIFY_INTERVAL_MS) {
+        return;
+    }
+    // Перезапуск умеет помочь только там, где перезапуск вообще возможен.
+    if (!port::serverRestartOnModeChange()) {
+        g_serverVerifyPending = false;
         return;
     }
     // Проверка осмысленна только при живой STA-сети, см. границу выше.
@@ -4034,9 +4057,10 @@ bool begin() {
 
                 otaPrepare();
                 g_otaActive = true;
+                g_otaWritten = 0;
                 otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
 
-                if (!Update.begin(total)) {
+                if (!port::otaBegin(total)) {
                     // [BUG-005] Раньше здесь был только logError без return.
                     // Запись при неудачном begin() идёт «в никуда», а
                     // Update.end(true) рапортует об успехе.
@@ -4055,7 +4079,9 @@ bool begin() {
                 // Запись только если begin() прошёл и клиент авторизован.
                 if (!g_otaActive) return;
                 const size_t chunk = res.uploadCurrentSize();
-                if (Update.write(res.uploadBuffer(), chunk) != chunk) {
+                const size_t wrote = Update.write(res.uploadBuffer(), chunk);
+                g_otaWritten += wrote;
+                if (wrote != chunk) {
                     logPrint(tlog::LVL_ERROR, "OTA: write failed: %s",
                              port::otaErrorString());
                     Update.end();
@@ -4066,9 +4092,13 @@ bool begin() {
                 // [BUG-005] evenIfRemaining = false: не даём завершить
                 // запись, если файл пришёл не полностью. Именно этот флаг
                 // раньше превращал обрыв загрузки в «успешную» прошивку.
-                if (Update.end(false)) {
+                if (port::otaEnd()) {
+                    // Считаем САМИ, а не берём Update.size(): успешный end()
+                    // вызывает _reset(), и после него size() всегда ноль. На
+                    // стенде это печатало «0 bytes written» при удачной
+                    // прошивке — то есть журнал врал о главном событии.
                     logPrint(tlog::LVL_WARN, "OTA: %u bytes written",
-                             (unsigned)Update.size());
+                             (unsigned)g_otaWritten);
                 } else {
                     logPrint(tlog::LVL_ERROR, "OTA: Update.end failed: %s",
                              port::otaErrorString());

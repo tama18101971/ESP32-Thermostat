@@ -26,6 +26,17 @@
 
 namespace port {
 
+bool serverRestartOnModeChange() {
+#if defined(TH_PLATFORM_ESP8266)
+    // Только ESP8266: там listening-сокет не переживает смену режима Wi-Fi.
+    // На ESP32 перезапуск не нужен и actively вредит, см. объявление в http.h.
+    return true;
+#else
+    return false;
+#endif
+}
+
+
 // ===========================================================================
 //  1) Обёртки, общие для обеих платформ
 // ===========================================================================
@@ -141,6 +152,23 @@ int wsSendWindow(WiFiClient& sock) {
         return TH_WS_SEND_WINDOW_FALLBACK;
     }
     return (int)sndbuf;
+#endif
+}
+
+bool otaBegin(size_t sizeHint) {
+#if defined(TH_PLATFORM_ESP8266)
+    return Update.begin(sizeHint);
+#else
+    (void)sizeHint;
+    return Update.begin(UPDATE_SIZE_UNKNOWN);
+#endif
+}
+
+bool otaEnd() {
+#if defined(TH_PLATFORM_ESP8266)
+    return Update.end(false);
+#else
+    return Update.end(true);
 #endif
 }
 
@@ -420,11 +448,44 @@ bool beginChunkedStream(int code, const char* contentType,
 #endif
 }
 
-UploadStage Response::uploadStage() const { return UploadStage::kNone; }
-size_t      Response::uploadTotalSize() const { return 0; }
-size_t      Response::uploadCurrentSize() const { return 0; }
-uint8_t*    Response::uploadBuffer() const { return nullptr; }
-String      Response::uploadName() const { return String(); }
+// Состояние текущей порции загрузки.
+//
+// thread_local здесь уместен и обязателен: загрузка идёт в задаче AsyncTCP, и
+// два параллельных приёма не должны видеть чужую порцию. Размер структуры
+// намеренно мал (единицы байт на задачу) — про буфер на 1 КБ в стеке задачи
+// уже было сказано в onRequestBody(), и повторять ту ошибку нельзя.
+//
+// ESP8266WebServer отдаёт загрузку трёхшаговым протоколом (kStart, kWrite,
+// kEnd) и web.cpp написан ровно под него. ESPAsyncWebServer отдаёт её одним
+// обратным вызовом с параметрами (index, data, len, final), то есть другой
+// формой. Чтобы web.cpp остался ОДИН кодом на обеих платформах, порт
+// переводит форму ESP32 в форму ESP8266.
+enum class UploadStep : uint8_t { kNone = 0, kStart, kWrite, kEnd };
+
+
+struct UploadState {
+    UploadStep stage      = UploadStep::kNone;
+    uint8_t*    buffer     = nullptr;
+    size_t      length     = 0;   // сколько байт в текущей порции
+    size_t      total      = 0;   // размер всего файла
+    size_t      index      = 0;   // смещение текущей порции
+    String      name;
+};
+thread_local UploadState s_upload;
+
+UploadStage Response::uploadStage() const {
+    switch (s_upload.stage) {
+        case UploadStep::kStart: return UploadStage::kStart;
+        case UploadStep::kWrite: return UploadStage::kWrite;
+        case UploadStep::kEnd:   return UploadStage::kEnd;
+        default:                  return UploadStage::kNone;
+    }
+}
+
+String Response::uploadName() const { return s_upload.name; }
+size_t Response::uploadTotalSize() const { return s_upload.total; }
+size_t Response::uploadCurrentSize() const { return s_upload.length; }
+uint8_t* Response::uploadBuffer() const { return s_upload.buffer; }
 
 String Response::clientIp() const {
     if (!s_req) return String();
@@ -483,15 +544,68 @@ void Server::on(const char* path, Method method, Handler handler) {
                 onRequestBody);
 }
 
+
 void Server::on(const char* path, Method method, Handler uploadHandler,
                 Handler postHandler) {
-    // Приём тела на ESP32 делает сам ESPAsyncWebServer через отдельный
-    // обработчик тела, а не вторым аргументом on(). Маршрут /api/update на
-    // ESP32 поэтому пока не работает и будет переписан на шаге 7 (OTA через
-    // onRequestBody). Здесь он намеренно НЕ регистрируется вовсе, чтобы запрос
-    // получал 404, а не уходил в никуда: молчание выглядело бы как «прошивка
-    // принята», и это худший вид отказа для прошивки термостата.
-    (void)path; (void)method; (void)uploadHandler; (void)postHandler;
+    s_async = ensureServer();
+    s_async->on(AsyncURIMatcher::exact(path), toVerb(method),
+                // Обычный обработчик: он выполнится, когда файл принят целиком,
+                // и отдаст ответ страницы прошивки.
+                [postHandler](AsyncWebServerRequest* r) {
+                    s_req = r;
+                    s_upload.stage = UploadStep::kNone;
+                    if (postHandler) postHandler();
+                    s_upload.stage = UploadStep::kNone;
+                    s_upload.buffer = nullptr;
+                    s_req = nullptr;
+                },
+                // Обработчик загрузки. В этом форке ESPAsyncWebServer он возвращает void и
+                // НЕ передаёт ожидаемый размер (в отличие от me-no-dev), поэтому
+                // общий размер берём из заголовка Content-Length.
+                [uploadHandler](AsyncWebServerRequest* r, const String& filename,
+                                size_t index, uint8_t* data, size_t len,
+                                bool final) {
+                    s_req = r;
+                    s_upload.name = filename;
+                    s_upload.index = index;
+                    if (s_upload.total == 0 && r->hasHeader("Content-Length")) {
+                        s_upload.total = (size_t)r->header("Content-Length").toInt();
+                    }
+
+                    if (index == 0) {
+                        // kStart выдаётся на ЛЮБОМ первом вызове, включая
+                        //final = true. Файл может прийти одним куском, и если
+                        // ждать kStart до появления «следующего» вызова, его не
+                        // будет никогда: обработчик завершится, ничего не
+                        // будет записано, а страница честно сообщит «ошибка
+                        // обновления» без кода. На стенде так и вышло — POST на
+                        // 1 МБ отвечал «Ошибка обновления / No Error».
+                        s_upload.stage  = UploadStep::kStart;
+                        s_upload.buffer = data;
+                        s_upload.length = len;
+                        if (uploadHandler) uploadHandler();
+                    }
+                    if (len > 0) {
+                        s_upload.stage  = UploadStep::kWrite;
+                        s_upload.buffer = data;
+                        s_upload.length = len;
+                        if (uploadHandler) uploadHandler();
+                    }
+                    if (final) {
+                        // Замыкающий вызов: web.cpp здесь делает Update.end(),
+                        // то есть завершает запись во флеш-память.
+                        s_upload.stage  = UploadStep::kEnd;
+                        s_upload.buffer = nullptr;
+                        s_upload.length = 0;
+                        if (uploadHandler) uploadHandler();
+                    }
+                    s_upload.stage  = UploadStep::kNone;
+                    s_upload.buffer = nullptr;
+                    s_upload.length = 0;
+                    s_req = nullptr;
+                },
+                // Тело целиком не нужно: файл идёт через обработчик загрузки.
+                nullptr);
 }
 
 void Server::onNotFound(Handler handler) {
