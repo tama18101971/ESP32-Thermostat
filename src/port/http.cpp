@@ -658,9 +658,8 @@ void Server::poll() {
     // собственной задаче, и вызов из loop() не только не нужен, а невозможен.
 }
 
-void Server::collectRequestHeaders(const char* const* keys, size_t count) {
-    (void)keys;
-    (void)count;
+void Server::prepareRequestHeaders() {
+    // Ядро ESP32 разбирает все заголовки само, делать нечего.
 }
 
 WiFiClient& Server::rawClient() { return s_deadClient; }
@@ -880,18 +879,29 @@ void Server::stop() {
     raw().stop();
 }
 
-void Server::collectRequestHeaders(const char* const* keys, size_t count) {
+void Server::prepareRequestHeaders() {
+    // Список живёт здесь, в порту: знание о том, КАКИЕ именно заголовки
+    // ESP8266WebServer не разбирает сам, — платформенное, и в web.cpp ему
+    // не место. Разбор ведётся по константам проекта, а не по строкам.
+    static const char* keys[] = {
+        TH_AUTH_HEADER,          // X-Auth-Token: без него секрет не проверяется
+        "Origin",                // CSRF: без него проверка молча проходит
+        "Host",
+        "Content-Length",        // объявленный размер тела для журнала
+        "Accept-Encoding"        // gzip-раздача статики
+    };
+    static const size_t kMaxKeys = 16;
+    size_t count = sizeof(keys) / sizeof(keys[0]);
+    const char* bridge[kMaxKeys];
+
+    if (count > kMaxKeys) count = kMaxKeys;   // страховка от правки списка
+    for (size_t i = 0; i < count; ++i) bridge[i] = keys[i];
     // ESP8266WebServer::collectHeaders принимает массив const char* и копирует
     // ключи в свой, поэтому мост собирается здесь: типы снаружи не совпадут.
     //
     // Ветки на count == 0 нет намеренно: collectHeaders(nullptr, 0)
     // разрешается в вариативный шаблон, а не в перегрузку с массивом, и не
     // компилируется.
-    static const size_t kMaxKeys = 16;
-    const char* bridge[kMaxKeys];
-
-    if (count > kMaxKeys) count = kMaxKeys;
-    for (size_t i = 0; i < count; ++i) bridge[i] = keys[i];
     raw().collectHeaders(bridge, count);
 }
 

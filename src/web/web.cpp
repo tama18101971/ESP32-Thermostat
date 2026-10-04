@@ -1292,7 +1292,6 @@ static void ledTick(uint32_t nowMs) {
 
 static void onWifiDisconnected();
 // Определение — рядом с ensureServers(), где сервер поднимается заново.
-static void collectRequestHeaders();
 // Пересоздание серверов — тоже ниже по файлу, вместе с проверкой адреса.
 static void restartServers();
 // Снятие прослушивания и подъём серверов по отдельности: между ними меняется
@@ -1457,8 +1456,6 @@ static void selfTestTick(uint32_t nowMs) {
 //  подключится к нему, а AP останется доступен как аварийный вход.
 // ---------------------------------------------------------------------------
 // Определение — рядом с ensureServers(), где сервер поднимается заново.
-static void collectRequestHeaders();
-
 // ---------------------------------------------------------------------------
 /** Вычислить SSID и пароль точки доступа. Никаких побочных эффектов.
  *
@@ -1618,7 +1615,7 @@ static void startServers() {
         return;
     }
     g_server.begin(TH_MDNS_DEFAULT_PORT);
-    collectRequestHeaders();
+    g_server.prepareRequestHeaders();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
     scheduleServerVerify();
@@ -2786,7 +2783,7 @@ static void handleGetSettings() {
 //   * собственный обработчик тоже бесполезен — тело к нему уже пришло.
 //
 // Что всё же сделано в доступных границах:
-//   * объявленный Content-Length читается (добавлен в collectRequestHeaders())
+//   * объявленный Content-Length читается (добавлен в prepareRequestHeaders())
 //     и попадает в журнал вместе с реально принятым размером — то есть
 //     факт попытки крупной выгрузки виден сразу;
 //   * при превышении лимита клиент получает 413, а тело не разбирается;
@@ -3790,7 +3787,7 @@ static void serveFile(const char* path, const char* contentType) {
     // ~26 КБ в gzip: на канале 2.4 ГГц с окном отправки ~1 КБ это разница
     // между «страница грузится раза с двадцатого» и «грузится всегда».
     // Отдаём сжатый вариант только клиенту, который объявил gzip в
-    // Accept-Encoding (заголовок собирается в collectRequestHeaders()).
+    // Accept-Encoding (заголовок собирается в prepareRequestHeaders()).
     char realPath[32];
     strncpy(realPath, path, sizeof(realPath) - 1);
     realPath[sizeof(realPath) - 1] = '\0';
@@ -3876,17 +3873,7 @@ static void serveFile(const char* path, const char* contentType) {
 //   * Origin и Host тоже не читались, csrfOk() получал два nullptr и
 //     возвращал true, то есть CSRF-защита молча не работала.
 //
-// Вызывается из collectRequestHeaders() при каждом пересоздании сервера.
-static void collectRequestHeaders() {
-    // Content-Length добавлен для [A-M8]: без него объявленный размер тела
-    // неизвестен, и в журнале видно только фактически принятый объём.
-    // Accept-Encoding нужен serveFile(): по нему решается, можно ли отдать
-    // gzip-вариант статики (app.js.gz и т.п.).
-    static const char* keys[] = {TH_AUTH_HEADER, "Origin", "Host", "Content-Length",
-                                 "Accept-Encoding"};
-    g_server.collectRequestHeaders(keys, sizeof(keys) / sizeof(keys[0]));
-}
-
+// Вызывается при каждом пересоздании сервера.
 static void ensureServers() {
     const uint8_t mode = (uint8_t)WiFi.getMode();
     if (mode == g_serverMode) return;
@@ -4180,7 +4167,7 @@ bool begin() {
     // и уйти в цикл перезагрузки, что и случилось на стенде 03.10.2026.
     // Маршруты к этому моменту уже зарегистрированы.
     g_server.begin(TH_MDNS_DEFAULT_PORT);
-    collectRequestHeaders();
+    g_server.prepareRequestHeaders();
 
     logPrint(tlog::LVL_INFO, "Web: HTTP on port %d, WebSocket on port 81, mode 0x%02X",
              TH_MDNS_DEFAULT_PORT, (unsigned)g_serverMode);
