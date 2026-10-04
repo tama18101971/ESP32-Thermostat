@@ -219,17 +219,75 @@ String Request::header(const char* name) const {
     return s_req->header(name);
 }
 
+// Тело запроса на ESP32 НЕ является набором параметров.
+//
+// На ESP8266WebServer тело, присланное с Content-Type: application/json,
+// разбирается ядром и доступно как параметр "plain"; на ESP8266 так же оно
+// лежит в arg("plain"), и это совпадение давно закреплено за всеми 27
+// маршрутами.
+//
+// ESPAsyncWebServer устроен иначе: параметры он собирает только из
+// form-urlencoded, а тело с другим Content-Type отдаёт ОДИН РАЗ обработчику
+// onBody и больше нигде не хранит (WebRequest.cpp:214-219). Поэтому
+// arg("plain") на ESP32 был всегда пуст, и PUT /api/settings отвечал
+// 400 «empty body» на вполне корректном запросе — то есть настройки нельзя
+// было сохранить в принципе.
+//
+// БУФЕР ОБЩИЙ, А НЕ thread_local, И ЭТО НЕ ОПТИМИЗАЦИЯ, А ТРЕБОВАНИЕ.
+// thread_local на FreeRTOS размещается в СТЕКЕ задачи. У задачи ipc0
+// (AsyncTCP) стек 4096 Б, и добавленные 1025 Б вызывали
+// «A stack overflow in task ipc0 has been detected» — то есть плата уходила
+// в перезагрузку ровно в момент сохранения настроек.
+//
+// Общий буфер безопасен лишь при одном условии, и оно проверяется явно:
+// тело отдаётся только тому запросу, для которого оно начало собираться
+// (s_bodyReq). Если две задачи возьмут тела одновременно, второе вытеснит
+// первое, и первый запрос получит пустое тело и честный 400 — а НЕ чужие
+// данные. Отказ должен быть заметным и безопасным, а не тихо верным.
+static char     s_body[TH_HTTP_MAX_BODY + 1] = {0};
+static uint16_t s_bodyLen = 0;
+static AsyncWebServerRequest* s_bodyReq = nullptr;
+constexpr uint16_t kBodyOverflow = 0xFFFF;
+
+static void onRequestBody(AsyncWebServerRequest* r, uint8_t* data, size_t len,
+                          size_t index, size_t total) {
+    (void)total;
+    if (index == 0) {                     // первый кусок — начало тела
+        s_bodyLen = 0;
+        s_bodyReq = r;
+    }
+    if (s_bodyReq != r) return;           // тело уже перехвачено другим
+    if (s_bodyLen == kBodyOverflow) return;
+    if ((uint32_t)s_bodyLen + len > TH_HTTP_MAX_BODY) {
+        s_bodyLen = kBodyOverflow;
+        return;
+    }
+    memcpy(s_body + s_bodyLen, data, len);
+    s_bodyLen = (uint16_t)(s_bodyLen + len);
+    s_body[s_bodyLen] = '\0';
+}
+
+static bool bodyAsPlain(const AsyncWebServerRequest* r) {
+    return r && s_bodyReq == r && s_bodyLen != 0 && s_bodyLen != kBodyOverflow;
+}
+
 bool Request::hasArg(const char* name) const {
+    if (!s_req) return false;
     // post=true — «искать среди параметров тела». Именно так на ESP8266 тело
     // PUT лежит под именем "plain", и именно так его ищет web.cpp, то есть
     // имя параметра переносить не нужно.
-    return s_req && s_req->hasParam(name, true);
+    if (s_req->hasParam(name, true)) return true;
+    return name && strcmp(name, "plain") == 0 && bodyAsPlain(s_req);
 }
 
 String Request::arg(const char* name) const {
     if (!s_req) return String();
     const AsyncWebParameter* p = s_req->getParam(name, true);
-    return p ? p->value() : String();
+    if (p) return p->value();
+    if (name && strcmp(name, "plain") == 0 && bodyAsPlain(s_req)) {
+        return String(s_body, s_bodyLen);
+    }
+    return String();
 }
 
 String Request::uri() const {
@@ -354,17 +412,22 @@ void Server::on(const char* path, Method method, Handler handler) {
     // На ESP8266 такой проблемы нет: ESP8266WebServer сравнивает путь точно.
     s_async->on(AsyncURIMatcher::exact(path), toVerb(method),
                 [handler](AsyncWebServerRequest* r) {
-        // Путь печатается на САМОМ входе в прослойку, до установки s_req.
-        // Нужно потому, что обработчик не может доказать, что он вызван: из
-        // задачи AsyncTCP теряются вторые и третьи строки вывода, и «в
-        // журнале пусто» неотличимо от «маршрут не совпал». Уровень INFO,
+        // Имя маршрута печатается на САМОМ входе в прослойку, до установки
+        // s_req. Нужно потому, что обработчик не может доказать, что он
+        // вызван: из задачи AsyncTCP теряются вторые и третьи строки вывода,
+        // и «в журнале пусто» неотличимо от «маршрут не совпал». Уровень INFO,
         // а не WARN: /api/status опрашивается постоянно, и WARN на каждом
         // запросе превратил бы журнал в поток ложной тревоги.
         logPrint(tlog::LVL_INFO, "ROUTE %s", r->url().c_str());
         s_req = r;
         handler();
         s_req = nullptr;
-    });
+    },
+                nullptr,
+                // Тело запроса обязано быть подписано ЗДЕСЬ: иначе библиотека
+                // отдаст его один раз в пустоту и нигде не сохранит, а
+                // arg("plain") останется пустым. См. onRequestBody() выше.
+                onRequestBody);
 }
 
 void Server::on(const char* path, Method method, Handler uploadHandler,

@@ -1446,17 +1446,24 @@ static void startApFallback(const __FlashStringHelper* reason) {
 //  устойчиво подключен к роутеру: держать точку доступа без надобности
 //  незачем — она только маячит в списке сетей телефона.
 //
-//  softAPdisconnect(true) гасит точку, не трогая STA. Явный WiFi.mode(WIFI_STA)
-//  нужен, чтобы WiFi.getMode() вернул реальное значение и ensureServers()
-//  заметил смену режима. Порядок тот же, что при подъёме: сначала режим,
-//  потом пересоздание серверов, потому что смена режима рвёт сетевой стек
-//  и поднятые ранее сокеты перестают принимать соединения.
-// ---------------------------------------------------------------------------
+// softAPdisconnect(false) гасит точку, НЕ трогая STA.
+//
+// Ложь в предыдущей версии этого комментария стоила нерабочего веба после
+// подключения к сети: стоял вызов softAPdisconnect(true), а параметр у этой
+// функции означает «погасить радио целиком», а не «отключить точку». Радио
+// выключался и включался заново, STA терял адрес и заново проходил DHCP —
+// то есть сервер начинал слушать порт, когда адреса ещё не было:
+//     [AsyncTCP.cpp:1542] begin(): bind error: -8
+// Дальше ping до устройства работал (адрес появился), а порт 80 не
+// поднимался: bind был один раз, и повтора не было.
+//
+// Явный WiFi.mode(WIFI_STA) остаётся: без него WiFi.getMode() не отразит
+// смену режима и ensureServers() её не заметит.
 static void stopApFallback() {
     if (!g_apActive) return;
     g_apActive = false;
 
-    WiFi.softAPdisconnect(true);
+    WiFi.softAPdisconnect(false);
     WiFi.mode(WIFI_STA);
     logWarn(F("AP fallback OFF (connected to STA network)"));
 
@@ -1982,10 +1989,6 @@ static bool requireAuth() {
 }
 
 static void handleWifiScan() {
-    // dbg = "<ветка>:<state>:<fresh>". Диагностика идёт в ОТВЕТ, а не в
-    // журнал: из задачи AsyncTCP теряются вторые и третьи строки вывода,
-    // а ответ читает браузер, и он не врёт.
-
     // Нет свежего результата и скан не идёт -> ставим ЗАПРОС на запуск.
     // Сам запуск выполнит wifiScanTick() на следующем проходе loop(),
     // то есть уже ПОСЛЕ того, как этот ответ уйдёт клиенту.
@@ -2004,8 +2007,7 @@ static void handleWifiScan() {
         logPrint(tlog::LVL_INFO, "scan: queued (state=%d)", (int)g_scanState);
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-        j.add("{\"scanning\":true,\"started\":true,\"dbg\":\"queued:%d:%d\"",
-              (int)g_scanState, (int)g_resultFresh);
+        j.add("{\"scanning\":true,\"started\":true}");
         g_server.res().send(202, "application/json", j.c_str());
         return;
     }
@@ -2013,8 +2015,7 @@ static void handleWifiScan() {
     if (g_scanState == SCAN_RUNNING) {
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-        j.add("{\"scanning\":true,\"started\":false,\"dbg\":\"running:%d:%d\"",
-              (int)g_scanState, (int)g_resultFresh);
+        j.add("{\"scanning\":true,\"started\":false}");
         g_server.res().send(202, "application/json", j.c_str());
         return;
     }
@@ -2028,8 +2029,7 @@ static void handleWifiScan() {
         g_scanState = SCAN_IDLE;
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-        j.add("{\"scanning\":false,\"count\":0,\"error\":\"scan failed\","
-              "\"dbg\":\"failed:%d:%d\"}", (int)SCAN_FAILED, (int)g_resultFresh);
+        j.add("{\"scanning\":false,\"count\":0,\"error\":\"scan failed\"}");
         sendJson(j.c_str());
         return;
     }
@@ -2042,7 +2042,6 @@ static void handleWifiScan() {
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"scanning\":false,\"count\":%d", n);
-    j.add(",\"dbg\":\"result:%d:%d\"", (int)SCAN_DONE, (int)g_resultFresh);
     j.add(",\"networks\":[");
     for (int i = 0; i < n; i++) {
         if (i) j.ch(',');
