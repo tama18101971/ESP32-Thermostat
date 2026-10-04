@@ -1290,6 +1290,10 @@ static void onWifiDisconnected();
 static void collectRequestHeaders();
 // Пересоздание серверов — тоже ниже по файлу, вместе с проверкой адреса.
 static void restartServers();
+// Снятие прослушивания и подъём серверов по отдельности: между ними меняется
+// сеть, и порядок здесь обязателен (см. stopServers()).
+static void stopServers();
+static void startServers();
 // Точка доступа определяется ниже, а нужна здесь: при смене канала роутера
 // удерживаемую пользователем точку приходится пересоздать.
 static void startApFallback(const __FlashStringHelper* reason);
@@ -1497,6 +1501,11 @@ static void computeApCredentials() {
 static void startApFallback(const __FlashStringHelper* reason) {
     if (g_apActive) return;
 
+    // СНАЧАЛА снимаем прослушивание, и только потом пересоздаём сеть — см.
+    // подробный разбор в stopServers(): обратный порядок навсегда оставляет
+    // порт 80 занятым, и поднять сервер после этого уже нечем.
+    stopServers();
+
     computeApCredentials();
 
     // ВАЖЕН ПОРЯДОК: softAPConfig() ДО softAP(). При обратном порядке
@@ -1522,12 +1531,12 @@ static void startApFallback(const __FlashStringHelper* reason) {
     logPrint(tlog::LVL_WARN, "AP password: %s", g_apPassword);
     logPrint(tlog::LVL_WARN, "API token REQUIRED for write ops (PUT/POST)");
 
-    // ВАЖНО: пересоздаём серверы ПОСЛЕ подъёма точки доступа.
-    // У ESP8266 listening-сокет, созданный до полной инициализации AP,
-    // не привязывается к сетевому интерфейсу точки: устройство пингуется,
-    // но ни один TCP-порт не отвечает. Смена режима Wi-Fi пересоздаёт
-    // сетевой стек, поэтому серверы должны быть подняты заново.
-    restartServers();
+    // Серверы поднимаются ПОСЛЕ подъёма точки доступа, но прослушивание снято
+    // ДО: у ESP8266 listening-сокет, созданный до полной инициализации AP, не
+    // привязывается к сетевому интерфейсу точки (устройство пингуется, но ни
+    // один TCP-порт не отвечает), а на ESP32 обратный порядок навсегда
+    // оставляет порт занятым — обе причины описаны в stopServers().
+    startServers();
 
     // mDNS в AP-режиме не рассчитываем: он работает в пределах одного
     // L2-сегмента, а AP — отдельный. В UI показываем IP явно.
@@ -1540,32 +1549,61 @@ static void startApFallback(const __FlashStringHelper* reason) {
 // Серверы приходится пересоздавать: смена режима рвёт сетевой стек, и
 // поднятые ранее сокеты перестают принимать соединения.
 //
-// ГЛАВНОЕ ПРАВИЛО — НЕ ПЕРЕЗАПУСКАТЬ СЕРВЕР, ПОКА У ИНТЕРФЕЙСА НЕТ АДРЕСА.
-// bind() без адреса на ESP32 возвращает EADDRNOTAVAIL (-8), и порт не
-// поднимается НИКОГДА: begin() возвращает void, никто об ошибке не узнаёт,
-// повтора нет. На стенде это выглядело так: устройство пингуется по адресу,
-// который STA получила уже после повторного DHCP, а веб на нём не слушает —
-// «подключилось, но страницы нет». Повторялось не всегда: тот же самый код
-// после перезагрузки работал, то есть исход был не «всегда сломано», а
-// «иногда сломано» — худший вид отказа, потому что выглядит как «устройство
-// ещё переподключается».
+// ГЛАВНОЕ ПРАВИЛО — СНИМАТЬ ПРОСЛУШИВАНИЕ ДО СМЕНЫ СЕТИ. Обратный порядок
+// навсегда оставляет порт занятым: см. подробный разбор в stopServers().
 //
-// Поэтому перезапуск отложенный: пока адреса нет, взводится флаг, и
-// web::loop() повторяет попытку на каждом проходе. Точка доступа адрес имеет
-// сразу после softAP(), так что на ней ожидания не возникает.
+// ВТОРОЕ ПРАВИЛО — НЕ ПОДНИМАТЬ СЕРВЕР, ПОКА У ИНТЕРФЕЙСА НЕТ АДРЕСА.
+// Точка доступа адрес имеет сразу после softAP(), а у STA он появляется
+// после DHCP, и в одном проходе петли это уже, в другом ещё нет. Поэтому
+// подъём отложенный: пока адреса нет, взводится флаг, и web::loop()
+// повторяет попытку на каждом проходе.
 // ---------------------------------------------------------------------------
 static bool g_serverRestartPending = false;
+
+/** Остановить серверы ДО смены сети и поднять после. Определены ниже. */
+static void stopServers();
+static void startServers();
+
+/** Отложенная проверка того, что сервер слушает порт. Определена ниже. */
+static void scheduleServerVerify();
+/** Повтор проверки и перезапуск при отказе. Определена ниже. */
+static void serviceServerVerify();
 
 /** Пересоздать серверы, дождавшись адреса у интерфейса. Определена ниже. */
 static void restartServers();
 
 static void restartServersNow() {
+    stopServers();
+    startServers();
+}
+
+/** Остановить прослушивание, НЕ трогая сеть.
+ *
+ *  Вызывается ДО смены режима Wi-Fi, и порядок здесь — не вкус, а условие
+ *  работоспособности. Если сносить интерфейс, пока pcb ещё слушает порт, то
+ *  закрытие pcb происходит на разобранном интерфейсе: tcp_close()/tcp_abort()
+ *  не освобождают порт, а AsyncServer::end() обнуляет _pcb в любом случае —
+ *  то есть порт 80 остаётся занятым НАВСЕГДА, и pcb больше никому не известен.
+ *  На стенде это выглядело как «устройство подключилось к сети, а страница не
+ *  открывается», и не лечилось ничем: повторный begin() давал
+ *  «bind error: -8» (в lwIP это ERR_USE, «порт занят») сколько угодно раз,
+ *  потому что освобождать порт было уже некому.
+ *
+ *  Именно поэтому проверка результата (serviceServerVerify) НЕ смогла помочь:
+ *  она честно обнаружила отказ и пять раз повторила begin(), но повтор без
+ *  stop() по существу бесполезен — удерживающий pcb уже потерян. */
+static void stopServers() {
     g_server.stop();
+    g_ws.stop();
+    g_serverMode = (uint8_t)WiFi.getMode();
+}
+
+static void startServers() {
     g_server.begin(TH_MDNS_DEFAULT_PORT);
     collectRequestHeaders();
-    g_ws.stop();
     g_ws.begin(WebSocketServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
+    scheduleServerVerify();
 }
 
 /** Есть ли у текущего интерфейса адрес, на который можно слушать порт. */
@@ -1578,9 +1616,8 @@ static bool serverBindReady() {
         return WiFi.softAPIP() != IPAddress(0, 0, 0, 0);
     }
     if (mode == WIFI_STA) {
-        // Именно здесь ловилось EADDRNOTAVAIL: connected означает «есть assoc»,
-        // а не «есть адрес» — адрес появляется после DHCP, и в одном проходе
-        // петли это уже, в другом ещё нет.
+        // connected означает «есть assoc», а не «есть адрес»: адрес появляется
+        // после DHCP, и в одном проходе петли это уже, в другом ещё нет.
         return WiFi.localIP() != IPAddress(0, 0, 0, 0);
     }
     return true;
@@ -1593,6 +1630,92 @@ static void restartServers() {
     }
     g_serverRestartPending = false;
     restartServersNow();
+    scheduleServerVerify();
+}
+
+// ---------------------------------------------------------------------------
+//  Проверка того, что сервер ДЕЙСТВИТЕЛЬНО слушает порт
+// ---------------------------------------------------------------------------
+//
+// begin() возвращает void. Узнать про ошибку bind по нему нельзя, а отказ
+// выглядит как «устройство подключилось, а страница не открывается» — при
+// живом пинге и работающем WebSocket. Поэтому результат проверяется
+// ПОСЛЕДСТВИЕМ: устройство делает TCP-соединение с собственным портом.
+//
+// ГРАНИЦА ПРИМЕНИМОСТИ, и она не техническая, а принципиальная: в режиме
+// точки доступа такая проверка даёт ЛОЖНЫЙ ОТКАЗ (см. «Самотест TCP-сервера»:
+// ESP8266 не маршрутизирует локальное соединение к собственному IP точки
+// доступа). Поэтому проверка выполняется только при подключённой STA-сети, а в
+// режиме точки доступа остаётся единственный источник истины — входящие
+// запросы в журнале.
+//
+// Повтор ограничен пятью попытками. Бесконечный повтор здесь хуже отказа:
+// устройство с включённым Wi-Fi, но без веба, выглядит как «подвисло», и
+// следующий перезапуск уже не сможет ничего исправить.
+// ---------------------------------------------------------------------------
+static uint8_t  g_serverVerifyAttempts = 0;
+static bool     g_serverVerifyPending  = false;
+static uint32_t g_serverVerifyMs       = 0;
+static WiFiClient g_verifyClient;
+
+#ifndef TH_SERVER_VERIFY_ATTEMPTS
+#define TH_SERVER_VERIFY_ATTEMPTS 5
+#endif
+#ifndef TH_SERVER_VERIFY_INTERVAL_MS
+#define TH_SERVER_VERIFY_INTERVAL_MS 1000UL
+#endif
+
+static void scheduleServerVerify() {
+    g_serverVerifyPending  = true;
+    g_serverVerifyAttempts = 0;
+    g_serverVerifyMs       = millis();
+}
+
+static void serviceServerVerify() {
+    if (!g_serverVerifyPending) return;
+    if ((uint32_t)(millis() - g_serverVerifyMs) < TH_SERVER_VERIFY_INTERVAL_MS) {
+        return;
+    }
+    // Проверка осмысленна только при живой STA-сети, см. границу выше.
+    const bool staUsable = (WiFi.status() == WL_CONNECTED) &&
+                           WiFi.localIP() != IPAddress(0, 0, 0, 0);
+    if (!staUsable) {
+        // В AP-режиме (или пока DHCP не завершён) источник истины другой —
+        // журнал входящих запросов, см. logRequest().
+        g_serverVerifyPending = false;
+        return;
+    }
+
+    g_verifyClient.setTimeout(100);
+    if (g_verifyClient.connect(WiFi.localIP(), TH_MDNS_DEFAULT_PORT)) {
+        g_verifyClient.stop();
+        g_serverVerifyPending = false;
+        g_serverVerifyAttempts = 0;
+        logPrint(tlog::LVL_INFO, "Server is listening on %s:%u (verified)",
+                 WiFi.localIP().toString().c_str(),
+                 (unsigned)TH_MDNS_DEFAULT_PORT);
+        return;
+    }
+    g_verifyClient.stop();
+
+    if (++g_serverVerifyAttempts >= TH_SERVER_VERIFY_ATTEMPTS) {
+        g_serverVerifyPending = false;
+        logPrint(tlog::LVL_ERROR,
+                 "Server is NOT listening on %s:%u after %u attempts - "
+                 "web interface is unavailable",
+                 WiFi.localIP().toString().c_str(),
+                 (unsigned)TH_MDNS_DEFAULT_PORT,
+                 (unsigned)TH_SERVER_VERIFY_ATTEMPTS);
+        return;
+    }
+    logPrint(tlog::LVL_WARN, "Server is not listening, restart attempt %u/%u",
+             (unsigned)g_serverVerifyAttempts,
+             (unsigned)TH_SERVER_VERIFY_ATTEMPTS);
+    // Повтор идёт через stopServers() -> startServers(), а не через один
+    // begin(). Порт мог быть занят предыдущим pcb: освободить его может только
+    // close, а не повторный bind.
+    restartServersNow();
+    g_serverVerifyMs = millis();
 }
 
 /** Повторять отложенный перезапуск, пока у интерфейса не появится адрес. */
@@ -1627,11 +1750,15 @@ static void stopApFallback() {
     if (!g_apActive) return;
     g_apActive = false;
 
-WiFi.softAPdisconnect(false);
+    // Сначала снимаем прослушивание, потом сносим точку доступа — порядок
+    // обязателен, см. подробный разбор в stopServers().
+    stopServers();
+
+    WiFi.softAPdisconnect(false);
     WiFi.mode(WIFI_STA);
     logWarn(F("AP fallback OFF (connected to STA network)"));
 
-    restartServers();
+    startServers();
 }
 
 // ---------------------------------------------------------------------------
@@ -4130,6 +4257,9 @@ void loop() {
     // Повтор отложенного перезапуска серверов: пока у интерфейса нет адреса,
     // bind() не пройдёт, а попытка была бы одноразовой.
     serviceServerRestart();
+    // Проверка результата: begin() молчит об ошибке bind, а отказ выглядит
+    // как «устройство подключилось, а страница не открывается».
+    serviceServerVerify();
     selfTestTick(now);
 
     if (api().networkConnected()) port::mdnsPoll();
