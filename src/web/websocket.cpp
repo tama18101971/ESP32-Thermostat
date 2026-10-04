@@ -6,6 +6,7 @@
 #include "log.h"
 
 #include "port/crypto.h"
+#include "port/http.h"
 #include "port/net_headers.h"
 #include <string.h>
 
@@ -253,7 +254,7 @@ bool WebSocketServer::sendFrame(uint8_t i, uint8_t opcode, const uint8_t* payloa
     if (!c.handshaked || !c.sock.connected()) return false;
 
     const size_t total = len + 10;   // заголовок кадра + полезная нагрузка
-    const int writable = c.sock.availableForWrite();
+    const int writable = port::wsSendWindow(c.sock);
     if (writable < 0 || (size_t)writable < total) {
         return false;   // клиент не забирает — писать нельзя, это и есть зависание
     }
@@ -451,7 +452,7 @@ bool WebSocketServer::broadcastText(const char* text) {
             c.stallMs = now;
             logPrint(tlog::LVL_INFO,
                      "WebSocket: frame of %u bytes does not fit %u B of send window",
-                     (unsigned)(len + 10), (unsigned)c.sock.availableForWrite());
+                     (unsigned)(len + 10), (unsigned)port::wsSendWindow(c.sock));
         } else if ((uint32_t)(now - c.stallMs) >= WS_DROP_AFTER_MS) {
             logPrint(tlog::LVL_WARN,
                      "WebSocket: client %u not draining for %u s, dropping",

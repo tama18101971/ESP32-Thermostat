@@ -1844,6 +1844,15 @@ static uint8_t    g_resultCh[16] = {0};     // каналы найденных �
 static void wifiScanTick(uint32_t nowMs) {
     // Старт отложен на следующий проход цикла: ответ HTTP должен уйти
     // ДО того, как радио уйдёт на сканирование.
+    if (g_scanRequested && g_scanState != SCAN_IDLE) {
+        // Запрос есть, а состояние не позволяет его выполнить. Состояние не
+        // меняется тут НИКОГДА: скан завершает wifiScanTick(), и до него
+        // запрос отложен. Значит это заедание, и молчать о нём нельзя —
+        // иначе кнопка сканирования просто ничего не делает.
+        logPrint(tlog::LVL_WARN, "scan: request pending but state=%d, not starting",
+                 (int)g_scanState);
+        g_scanRequested = false;
+    }
     if (g_scanRequested && g_scanState == SCAN_IDLE) {
         g_scanRequested = false;
         g_scanCount     = 0;
@@ -1973,7 +1982,9 @@ static bool requireAuth() {
 }
 
 static void handleWifiScan() {
-    logRequest(g_server.req().uri().c_str());
+    // dbg = "<ветка>:<state>:<fresh>". Диагностика идёт в ОТВЕТ, а не в
+    // журнал: из задачи AsyncTCP теряются вторые и третьи строки вывода,
+    // а ответ читает браузер, и он не врёт.
 
     // Нет свежего результата и скан не идёт -> ставим ЗАПРОС на запуск.
     // Сам запуск выполнит wifiScanTick() на следующем проходе loop(),
@@ -1985,14 +1996,16 @@ static void handleWifiScan() {
     // он и раньше описывал запрос, а не результат.
     if (g_scanState == SCAN_IDLE && !g_resultFresh) {
         if (!postCommand(Command{Cmd::kScanWifiRequest, 0})) {
+            logWarn(F("scan: queue busy"));
             g_server.res().send(503, "application/json",
                                 "{\"ok\":false,\"error\":\"queue busy\"}");
             return;
         }
-
+        logPrint(tlog::LVL_INFO, "scan: queued (state=%d)", (int)g_scanState);
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-        j.add("{\"scanning\":true,\"started\":true}");
+        j.add("{\"scanning\":true,\"started\":true,\"dbg\":\"queued:%d:%d\"",
+              (int)g_scanState, (int)g_resultFresh);
         g_server.res().send(202, "application/json", j.c_str());
         return;
     }
@@ -2000,7 +2013,8 @@ static void handleWifiScan() {
     if (g_scanState == SCAN_RUNNING) {
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-        j.add("{\"scanning\":true,\"started\":false}");
+        j.add("{\"scanning\":true,\"started\":false,\"dbg\":\"running:%d:%d\"",
+              (int)g_scanState, (int)g_resultFresh);
         g_server.res().send(202, "application/json", j.c_str());
         return;
     }
@@ -2010,10 +2024,12 @@ static void handleWifiScan() {
     // владельца настроить несуществующую сеть. Поэтому error без networks[]
     // и БЕЗ кэша — следующий запрос повторит попытку.
     if (g_scanState == SCAN_FAILED) {
+        logWarn(F("scan: report failure"));
         g_scanState = SCAN_IDLE;
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-        j.add("{\"scanning\":false,\"count\":0,\"error\":\"scan failed\"}");
+        j.add("{\"scanning\":false,\"count\":0,\"error\":\"scan failed\","
+              "\"dbg\":\"failed:%d:%d\"}", (int)SCAN_FAILED, (int)g_resultFresh);
         sendJson(j.c_str());
         return;
     }
@@ -2026,6 +2042,7 @@ static void handleWifiScan() {
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
     j.add("{\"scanning\":false,\"count\":%d", n);
+    j.add(",\"dbg\":\"result:%d:%d\"", (int)SCAN_DONE, (int)g_resultFresh);
     j.add(",\"networks\":[");
     for (int i = 0; i < n; i++) {
         if (i) j.ch(',');
@@ -3480,9 +3497,16 @@ static void serveFile(const char* path, const char* contentType) {
     File f = LittleFS.open(realPath, "r");
     if (!f || f.size() == 0) {
         if (f) f.close();
+        // Статика нигде не логируется, и потому её отказ невидим: страница
+        // приходит текстом без стилей, а в журнале нет ни слова. Строка с
+        // выбранным путём и размером — единственное, что отличает «файла нет
+        // в образе» от «ядро не смогло отдать».
+        logPrint(tlog::LVL_WARN, "ui: %s -> %s NOT FOUND", path, realPath);
         g_server.res().send(404, "text/plain", "not found");
         return;
     }
+    logPrint(tlog::LVL_INFO, "ui: %s -> %s, %u B%s", path, realPath,
+             (unsigned)f.size(), gzip ? " gzip" : "");
 
     // --- политика кэша ---
     //
@@ -3862,6 +3886,8 @@ void serviceCommands() {
         ++done;
         switch (c.kind) {
             case Cmd::kScanWifiRequest:
+                logPrint(tlog::LVL_INFO, "scan: dispatch (state=%d resultFresh=%d)",
+                         (int)g_scanState, (int)g_resultFresh);
                 g_scanRequested = true;
                 break;
 

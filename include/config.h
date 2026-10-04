@@ -701,6 +701,13 @@ static const uint8_t TH_BACKUP_WEIGHTS[CYCLE_HISTORY_SIZE] = { 1, 2, 3, 4, 5 };
 #ifndef TH_WIFI_SCAN_MAX_MS_PER_CHAN
 #define TH_WIFI_SCAN_MAX_MS_PER_CHAN 1000
 #endif
+// Окно отправки для WebSocket, когда платформа его не отдаёт. На ESP8266
+// доступно реальное окно TCP, на ESP32 lwIP не отдаёт SO_SNDBUF для сокета
+// WiFiClient (проверено на стенде 04.10.2026), поэтому берётся это значение.
+// 1460 Б — кадр TCP без заголовков опции; кадры приложения 32–400 Б.
+#ifndef TH_WS_SEND_WINDOW_FALLBACK
+#define TH_WS_SEND_WINDOW_FALLBACK 1460
+#endif
 // [BUG-025] Константа TH_WIFI_AP_FAIL_AFTER_MS (200 с) была удалена вместе с
 // её использованием: точка доступа теперь поднимается сразу при отсутствии
 // STA-подключения, чтобы устройство не «пропадало» на 200 секунд после

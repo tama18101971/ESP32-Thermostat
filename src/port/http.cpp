@@ -20,6 +20,8 @@
 
 #if !defined(TH_PLATFORM_ESP8266)
 #include <ESPAsyncWebServer.h>
+// getsockopt/SO_SNDBUF для портрета окна отправки, см. wsSendWindow().
+#include <lwip/sockets.h>
 #endif
 
 namespace port {
@@ -114,6 +116,34 @@ const char* otaErrorString() {
 #endif
 }
 
+int wsSendWindow(WiFiClient& sock) {
+#if defined(TH_PLATFORM_ESP8266)
+    return sock.availableForWrite();
+#else
+    // lwIP этого ядра не отдаёт SO_SNDBUF для сокета WiFiClient (проверено
+    // на стенде 04.10.2026: getsockopt возвращает ошибку), поэтому берётся
+    // константа. Она НЕ «сколько свободно», а «сколько кадр может занять»:
+    // кадры тут по 32–400 Б, буфер lwIP — 5–8 КБ, то есть запас есть
+    // многократно. Клиент, переставший читать, приводит к неполной записи,
+    // а она в WebSocket считается испорченным потоком и рвёт соединение —
+    // ровно как на ESP8266.
+    static bool s_warned = false;
+    const int fd = sock.fd();
+    if (fd < 0) return 0;
+    int sndbuf = 0;
+    socklen_t len = sizeof(sndbuf);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &len) != 0) {
+        if (!s_warned) {
+            s_warned = true;
+            logPrint(tlog::LVL_WARN, "ws: SO_SNDBUF unavailable, using %u B",
+                     (unsigned)TH_WS_SEND_WINDOW_FALLBACK);
+        }
+        return TH_WS_SEND_WINDOW_FALLBACK;
+    }
+    return (int)sndbuf;
+#endif
+}
+
 void mdnsPoll() {
 #if defined(TH_PLATFORM_ESP8266)
     // На ESP8266 отправка ответов другим участникам сети выполняется вручную:
@@ -134,7 +164,18 @@ namespace {
 // Текущий запрос. Ставится прослойкой перед вызовом обработчика и снимается
 // после: обработчики берут состояние запроса через req()/res(), а не через
 // аргумент, иначе пришлось бы менять подписи всех 27 маршрутов.
-AsyncWebServerRequest* s_req = nullptr;
+//
+// thread_local ОБЯЗАТЕЛЕН, и это не украшение. ESPAsyncWebServer обслуживает
+// запросы из нескольких задач AsyncTCP, а глобальная переменная принадлежит
+// всем: вторая задача записывает в неё свой запрос поверх первого, и первый
+// обработчик читает ЧУЖОЙ запрос — вплоть до ответа не тому клиенту.
+// На стенде это выглядело как «сканирование ничего не находит» при полностью
+// исправной прошивке, а в журнале вместо маршрута печатался путь чужого
+// запроса, то есть Diagnostics показывали несуществующий адрес.
+//
+// На ESP8266 такой проблемы нет: там обработчики идут из петли, то есть из
+// одного потока, и общий s_req — просто способ не менять подписи.
+thread_local AsyncWebServerRequest* s_req = nullptr;
 
 // Сокет для мест web.cpp, которые на ESP8266 пишут в него напрямую. На ESP32
 // он всегда не подключён: движка потока здесь нет, и код, который к нему
@@ -295,7 +336,31 @@ void Response::clientStop() {
 
 void Server::on(const char* path, Method method, Handler handler) {
     s_async = ensureServer();
-    s_async->on(path, toVerb(method), [handler](AsyncWebServerRequest* r) {
+    // Строгое сопоставление пути — НЕ опция, а необходимость.
+    //
+    // Если передать в on() обычную строку, библиотека определяет тип
+    // сопоставления как BackwardCompatible, а он устроен так:
+    //     (_value == path) || path.startsWith(_value + "/")
+    // То есть маршрут "/api/wifi" отдаёт свой ответ и на "/api/wifi/scan".
+    //
+    // На стенде это выглядело как «кнопка сканирования не работает, найдено 0
+    // сетей»: запрос скана исправно доходил до устройства, но обрабатывался
+    // маршрутом /api/wifi, то есть панель получала JSON настроек сети вместо
+    // списка сетей. Скан не запускался НИ РАЗУ, а интерфейс показывал
+    // правдивый, но не тот ответ. Тем же способом ломался /api/graph/history
+    // (его перехватывал /api/graph) и /api/update/confirm (его перехватывал
+    // /api/update) — то есть это был не один отказ, а три молчаливых.
+    //
+    // На ESP8266 такой проблемы нет: ESP8266WebServer сравнивает путь точно.
+    s_async->on(AsyncURIMatcher::exact(path), toVerb(method),
+                [handler](AsyncWebServerRequest* r) {
+        // Путь печатается на САМОМ входе в прослойку, до установки s_req.
+        // Нужно потому, что обработчик не может доказать, что он вызван: из
+        // задачи AsyncTCP теряются вторые и третьи строки вывода, и «в
+        // журнале пусто» неотличимо от «маршрут не совпал». Уровень INFO,
+        // а не WARN: /api/status опрашивается постоянно, и WARN на каждом
+        // запросе превратил бы журнал в поток ложной тревоги.
+        logPrint(tlog::LVL_INFO, "ROUTE %s", r->url().c_str());
         s_req = r;
         handler();
         s_req = nullptr;
