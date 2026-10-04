@@ -109,9 +109,21 @@ Clock::RtcRead Clock::rtcRead(ds3231::DateTime& out) {
     uint8_t regs[8];
     if (!i2cReadRegs(ds3231::REG_SECOND, regs, sizeof(regs))) return RtcRead::kBusError;
     if (!ds3231::decode(regs, out)) {
-        logWarn(F("RTC: registers hold impossible date/time, ignored"));
+        // [04.10.2026, стенд] Предупреждение печатается ОДИН раз, а не на
+        // каждом чтении. Здесь это было единственное место в файле без
+        // такого ограничения, и при негодной дате в журнал уходила строка
+        // каждые TH_RTC_RETRY_MS — то есть на стенде с DS3231 без батарейки
+        // «impossible date» повторялась весь сеанс и делала ненужный шум, в
+        // котором тонуло всё остальное. Причину по-прежнему видно один раз,
+        // а состояние видно в /api/status (rtcBadData) и в следующем
+        // предупреждении вызывающего кода.
+        if (!rtcReadWarned_) {
+            rtcReadWarned_ = true;
+            logWarn(F("RTC: registers hold impossible date/time, ignored"));
+        }
         return RtcRead::kBadData;
     }
+    rtcReadWarned_ = false;
     return RtcRead::kOk;
 }
 
@@ -420,6 +432,44 @@ void Clock::rtcService(uint32_t nowMs) {
             if (!rtcBadData_) {
                 rtcBadData_ = true;
                 logWarn(F("Clock: DS3231 answers but holds impossible date"));
+            }
+            // [04.10.2026, стенд] Обещание выше ДОЛЖНО было выполняться
+            // здесь, а возвратом из ветки — не выполнялось. Перезапись стояла
+            // только ниже, после УСПЕШНОГО чтения и проверки «правдоподобно, но
+            // устарело», а успешного чтения при негодной дате не бывает по
+            // определению: декодер её отбросил. То есть на модуле без
+            // батарейки, который при включении показывает нечитаемую дату,
+            // запись не выполнялась НИКОГДА.
+            //
+            // Замерено на стенде NodeMCU v2 (DS3231 без батарейки): за 261
+            // чтение rtcWrites = 0, rtcErrors = 261. То есть RTC не был ни
+            // разу заполнен, и обещание «как только SNTP даст время, модуль
+            // оживёт» оказалось неверным.
+            //
+            // Чем это плохо на самом деле: RTC — резерв, и он был резервом
+            // пустым. Пока SNTP доступен, время есть; если сети нет или сервер
+            // не отвечает, устройство остаётся без времени, хотя по замыслу
+            // должно было получить его от модуля.
+            //
+            // Запись здесь безопасна тем же, чем безопасна запись «устаревшей»
+            // даты: rtcWrite() двухфазовая (сначала заведомо нечитаемое
+            // состояние, потом настоящее время), поэтому оборванная запись
+            // оставляет модуль нечитаемым, что и так является исходным
+            // состоянием. Условие то же самое — писать только когда системное
+            // время достоверно, иначе записать было бы нечего.
+            if (valid_) {
+                ds3231::DateTime now;
+                ds3231::dateTimeFromEpoch((int64_t)epochUtc_, now);
+                if (rtcWrite(now)) {
+                    rtcWrites_++;
+                    lastRtcWriteUtc_ = epochUtc_;
+                    rtcDriftValid_  = false;
+                    logPrint(tlog::LVL_INFO,
+                             "Clock: RTC held impossible date, time written from %s",
+                             clockSourceName(source_));
+                } else {
+                    logWarn(F("Clock: RTC write failed (was holding impossible date)"));
+                }
             }
             nextRtcMs_ = nowMs + TH_RTC_RETRY_MS;
         }

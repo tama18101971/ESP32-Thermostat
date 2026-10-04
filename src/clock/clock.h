@@ -142,6 +142,11 @@ private:
     bool     rtcOscStopped_ = false;
     bool     rtcBadData_   = false;    // модуль отвечает, но дата негодна
     bool     rtcDriftValid_ = false;
+    // Предупреждение о негодной дате уже напечатано. Отдельный флаг, а не
+    // rtcBadData_: он принадлежит вызывающему коду и означает «состояние
+    // замечено», а этот — «строка в журнале уже была», иначе при негодной дате
+    // в журнал уходила бы строка каждые TH_RTC_RETRY_MS.
+    bool     rtcReadWarned_ = false;
     int32_t  rtcDriftSec_  = 0;
     uint32_t rtcReads_     = 0;
     uint32_t rtcErrors_    = 0;
