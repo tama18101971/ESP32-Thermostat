@@ -1044,8 +1044,7 @@ size_t streamWriteRaw(const char* data, size_t len, size_t writableBefore) {
     if (got == 0) s_diag.zeroWrites++;
 
     if (got < len) {
-        s_diag.shortWrites++;
-        // КЛЮЧЕВОЙ ПРИЗНАК: сокет отчитал свободное место, а запись всё равно
+        s_diag.shortWrites++;        // КЛЮЧЕВОЙ ПРИЗНАК: сокет отчитал свободное место, а запись всё равно
         // не прошла. Именно так снаружи выглядит ERR_MEM от tcp_write, который
         // ядро глотает молча (см. ClientContext::_write_some(): break и уход в
         // ожидание). Отличать от обычного противодавления обязательно.

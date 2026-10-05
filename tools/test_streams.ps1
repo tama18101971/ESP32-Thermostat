@@ -32,10 +32,20 @@ function Get-Raw([string]$path, [bool]$gzip) {
   }
   $head = if ($i -lt 0) { [Text.Encoding]::ASCII.GetString($raw) } else { [Text.Encoding]::ASCII.GetString($raw, 0, $i) }
   $body = if ($i -lt 0) { @() } else { $raw[$i..($raw.Length - 1)] }
-  # Ответ с Content-Length ядро сервера пишет без chunked-кодирования.
+  # Response framing: either chunked (Transfer-Encoding) or a fixed body size
+  # (Content-Length). Both are valid; what is NOT valid is neither one, and
+  # that is exactly what a browser hangs on while curl reads it happily.
   $chunked = ($head -match 'Transfer-Encoding:\s*chunked')
   $payload = if ($chunked) { Decode-Chunked $body } else { $body }
-  [pscustomobject]@{ Head = $head; Body = $body; Payload = $payload; Chunked = $chunked }
+  # Deterministic truncation check. Without it a short body is only noticed by
+  # a timing accident: the read loop below dies on the first gap longer than
+  # ReadTimeout, and the reported byte count then depends on where it stopped.
+  # Seen 05.10.2026 on a 157115-byte app.js: reported 51904 bytes. Comparing
+  # against the declared length makes the verdict independent of timing.
+  $declared = if ($head -match 'Content-Length:\s*(\d+)') { [int]$Matches[1] } else { $null }
+  $short = $false
+  if (-not $chunked -and $null -ne $declared -and $body.Count -ne $declared) { $short = $true }
+  [pscustomobject]@{ Head = $head; Body = $body; Payload = $payload; Chunked = $chunked; Declared = $declared; Short = $short }
 }
 
 # Разбор chunked-потока в байты. Возвращает $null, если поток оборван
@@ -94,6 +104,10 @@ function Test-File([string]$name, [string]$path, [string]$local) {
       $body = $o.ToArray()
     }
     $src = [IO.File]::ReadAllBytes((Join-Path (Split-Path -Parent $PSScriptRoot) $local))
+    if ($r.Short) {
+      Write-Output ("FAIL {0,-18} {1} body truncated: got {2} bytes, Content-Length says {3}" -f $name, $tag, $r.Body.Count, $r.Declared)
+      $script:fail++; continue
+    }
     $h1 = [BitConverter]::ToString((New-Object Security.Cryptography.SHA256Managed).ComputeHash($body)).Replace('-','')
     $h2 = [BitConverter]::ToString((New-Object Security.Cryptography.SHA256Managed).ComputeHash($src)).Replace('-','')
     if ($h1 -ne $h2) { Write-Output ("FAIL {0,-18} {1} content differs! got {2} bytes sha {3}, expected sha {4}" -f $name, $tag, $body.Length, $h1.Substring(0,12), $h2.Substring(0,12)); $script:fail++ }

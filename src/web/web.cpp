@@ -453,6 +453,34 @@ static size_t txFlushSome() {
     const size_t room = streamChunkRoom();
     if (room == 0) return 0;
     const size_t n = (room < g_txLen) ? room : g_txLen;
+    if (g_stream.kind == STREAM_FILE) {
+        // Файл идёт с Content-Length, то есть без обрамления кадра: тело
+        // пишется в сокет как есть. Запись идёт через тот же порт, что и
+        // chunked-ветка ниже, иначе счётчики TH_HTTP_STREAM_DIAG перестали бы
+        // видеть отдачу файла вовсе.
+        //
+        // Короткая запись — НЕ ошибка и НЕ смерть клиента.
+        //
+        // ClientContext::_write_from_source() на ESP8266 крутится внутри себя,
+        // пока не запишет всё или не выйдет таймаут записи. Поэтому write()
+        // возвращает меньше, чем просили, даже при живом клиенте и даже когда
+        // availableForWrite() только что отчитался о свободном месте.
+        // Прежний код считал это «write failed despite free socket space» и
+        // ОБРЫВАЛ поток — то есть обрезание зависело от скорости клиента, а
+        // это ровно тот дефект, который здесь и чинится.
+        //
+        // Правильно: недописанный хвост остаётся в накопителе и уходит
+        // следующим проходом. Медленный клиент этим замедляется, а обрыв
+        // остаётся только тем, чем он и должен быть, — end-to-end проверкой
+        // молчания TH_HTTP_STREAM_STALL_MS.
+        const size_t writableBefore = g_server.rawClient().availableForWrite();
+        const size_t got = port::streamWriteRaw(g_txBuf, n, writableBefore);
+        if (got == 0) return 0;
+        memmove(g_txBuf, g_txBuf + got, g_txLen - got);
+        g_txLen -= got;
+        g_stream.sent += (uint32_t)got;
+        return got;
+    }
     if (!writeChunked(g_txBuf, n)) {
         g_stream.stalled = true;
         return 0;
@@ -610,6 +638,10 @@ struct StreamHeaders {
     const char* contentEncoding;   // nullptr = без сжатия
     const char* contentDisposition;// nullptr = без вложения
     bool        legacyNoCache;     // Pragma/Expires для клиентов HTTP/1.0
+    // Размер тела, если он известен ЗАРАНЕЕ. Тогда вместо
+    // Transfer-Encoding: chunked пишется Content-Length, и тело уходит в
+    // сокет без обрамления кадра. 0 = размер неизвестен, отдаём chunked.
+    size_t      contentLength;
 };
 
 /**
@@ -664,13 +696,36 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
         n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
                       "Content-Disposition: %s\r\n", extra.contentDisposition);
     }
+    // Файл уходит с Content-Length, а не chunked, потому что размер известен
+    // заранее: beginFileStream() его получает. Практические следствия, все
+    // проверенные на стенде 05.10.2026:
+    //   * ОДИН вызов cl.write() на порцию вместо трёх (writeChunked() пишет
+    //     "%zx\r\n", данные и "\r\n" тремя отдельными вызовами);
+    //   * клиент, получивший меньше байт, чем объявлено, ВИДИТ обрыв по
+    //     длине — раньше обрезанный chunked-документ выглядел как корректный;
+    //   * платформы сравнялись: ESP32 уже отдаёт файл с Content-Length, и
+    //     tools\test_backpressure.ps1 проверяет именно эту форму.
+    //
+    // ЧЕГО ЭТА ПРАВКА НЕ ДЕЛАЕТ. Она НЕ является причиной обрыва под
+    // медленным клиентом и причиной его не устраняет: с ней крэш
+    // воспроизводился 3 раза из 3. Настоящая причина падения ESP8266 — не
+    // разобранный до конца дефект пути передачи WiFi при нехватке запаса
+    // памяти; см. mem:esp8266_slow_client_crash. Этот пункт взят как
+    // самостоятельное улучшение, а не как лечение.
+    if (extra.contentLength > 0) {
+        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
+                      "Content-Length: %u\r\n",
+                      (unsigned)extra.contentLength);
+    } else {
+        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
+                      "Transfer-Encoding: chunked\r\n");
+    }
     if (n <= 0 || n >= (int)sizeof(hdr)) {
         logError(F("HTTP: stream response header overflow"));
         streamAbort();
         return false;
     }
     n += snprintf(hdr + n, sizeof(hdr) - (size_t)n,
-                  "Transfer-Encoding: chunked\r\n"
                   // Соединение закрывается после передачи: пока идёт поток,
                   // ядро сервера ответ не дочитывает и может оборвать клиента
                   // по своему таймауту удержания (HTTP_MAX_CLOSE_WAIT).
@@ -736,6 +791,21 @@ static void streamFinishState() {
  * отправляется последним и тоже может потребовать отдельного прохода.
  */
 static void streamFinish() {
+    // Вид обрамления нужно запомнить ДО streamFinishState(): тот обнуляет
+    // kind, и после этого вид уже не определить.
+    //
+    // Файл отдаётся с Content-Length (размер известен заранее), и добивать
+    // его терминатором chunked НЕЛЬЗЯ: это 5 байт («0\r\n\r\n») ПОСЛЕ
+    // объявленной длины. Нарушение протокола, найдено на стенде
+    // 05.10.2026: устройство отдавало `Content-Length: 30036`, а тело
+    // приходило длиной 30041 байт, и tools\test_streams.ps1 падал на
+    // «content differs! got 30041 bytes». Раньше это не было видно, потому
+    // что файл шёл chunked'ом и дечанкер лишние 5 байт съедал.
+    //
+    // На keep-alive эти байты считались бы началом СЛЕДУЮЩЕГО ответа, то
+    // есть тот же класс повреждения, что чинил [BUG-046].
+    const bool chunkedFramed = (g_stream.kind != STREAM_FILE);
+
     streamFinishState();
     g_server.rawClient().setTimeout(TH_HTTP_STREAM_DEFAULT_WRITE_MS);
     // Завершающий пустой кадр пишем сами (см. разбор выше): sendContent_P()
@@ -757,12 +827,16 @@ static void streamFinish() {
     // Обрыв здесь лучше склейки: клиент получит сетевую ошибку вместо чужого
     // ответа и повторит запрос сам (fetch это умеет). Молчаливый возврат при
     // неудаче означал ровно то, ради чего класс вынесен отдельным пунктом.
-    if (!writeChunked("", 0)) {
+    if (chunkedFramed && !writeChunked("", 0)) {
         logPrint(tlog::LVL_WARN,
                  "HTTP: %s: final chunk not sent, aborting connection", g_stream.path);
         streamAbort();
         return;
     }
+    // Ответ с Content-Length завершён целиком уже самим телом: длина
+    // объявлена и выдана, и клиенту не нужно ни терминатора, ни закрытия по
+    // chunked-правилам. Сокет закрывается дальше как обычно — заголовок
+    // обещал Connection: close.
     // Сокет ЗДЕСЬ НЕ ЗАКРЫВАЕМ, хотя заголовок обещал Connection: close.
     //
     // На стенде это выглядело так: сразу после завершающего кадра клиент
@@ -3894,7 +3968,7 @@ static bool beginFileStream(const char* realPath, size_t size,
     g_stream.path[sizeof(g_stream.path) - 1] = '\0';
 
     const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr,
-                               !g_server.req().hasArg("v")};
+                               !g_server.req().hasArg("v"), (size_t)size};
     // Тип содержимого — ИМЕННО ТОТ, который выбрал вызывающий (/style.css →
     // text/css и так далее). Раньше здесь стоял «text/html; charset=utf-8» для
     // любого файла, потому что движок потока пишет заголовки ответа сам, мимо

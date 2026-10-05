@@ -62,6 +62,25 @@ static const char* s_loopStage = "старт";
 static uint32_t    s_loopLastMs    = 0;
 static uint32_t    s_loopMaxGapMs  = 0;
 static const char* s_loopGapStage  = "старт";
+// Прошёл ли проход до конца.
+//
+// Без этого признака строка о разрыве неотличима в двух разных случаях, а
+// ведут они к разным действиям:
+//   * проход НЕ завершился — петля стояла на этапе s_loopGapStage, то есть
+//     завис наш код;
+//   * проход завершился (этап «yield») — наш код отработал и отдал управление
+//     ядру ESP8266, а пауза произошла уже ВНУТРИ него: `yield()` на ESP8266
+//     уходит в esp_suspend_within_cont(), а тот после возобновления дергает
+//     run_scheduled_recurrent_functions() (ядро ESP8266,
+//     core_esp8266_main.cpp), где сетевой стек и задачи WiFi.
+//
+// Без разделения оба случая выглядят одинаково — «завис веб-интерфейс» — и
+// винить приходится не то место. Именно это стоило ложного вывода при
+// разборе обрыва отдачи файла 05.10.2026.
+static bool        s_loopPrevDone  = false;
+// Текущий проход дошёл до конца. Ставится перед yield(), читается на
+// следующем проходе вместе с этапом, на котором петля стояла.
+static bool        s_loopDone      = false;
 
 static void heartbeat(uint32_t nowMs) {
     if (TH_SERIAL_HEARTBEAT_MS == 0) return;
@@ -91,9 +110,12 @@ static void heartbeat(uint32_t nowMs) {
     // повторение опознаётся по одной строке, а не требует археологии.
     if (s_loopMaxGapMs >= TH_LOOP_GAP_REPORT_MS) {
         logPrint(tlog::LVL_WARN,
-                 "[HB] loop stalled: longest gap %u ms while running \"%s\""
+                 "[HB] loop stalled: longest gap %u ms while running \"%s\"%s"
                  " (watchdog limit %u ms)",
                  (unsigned)s_loopMaxGapMs, s_loopGapStage,
+                 s_loopPrevDone
+                     ? ", pass finished: stall is inside the ESP8266 core"
+                     : ", pass NOT finished",
                  (unsigned)TH_SAFETY_LOOP_TIMEOUT_MS);
     }
     s_loopMaxGapMs = 0;   // сообщаем один раз на провал, дальше тишина
@@ -250,9 +272,11 @@ void loop() {
         if (gap > s_loopMaxGapMs) {
             s_loopMaxGapMs = gap;
             s_loopGapStage = s_loopStage;
+            s_loopPrevDone = s_loopDone;
         }
     }
     s_loopLastMs = now;
+    s_loopDone   = false;   // текущий проход ещё не дошёл до yield()
 
     // 0) Контроль живости ПЕРЕД всем, что может заблокировать петлю.
     s_loopStage = "безопасность";
@@ -313,5 +337,6 @@ void loop() {
     heartbeat(now);
 
     s_loopStage = "yield";
+    s_loopDone  = true;
     yield();
 }
