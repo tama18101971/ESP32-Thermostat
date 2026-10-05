@@ -431,9 +431,60 @@ static void txReset() { g_txLen = 0; }
  * Сколько байт полезной нагрузки одного кадра можно записать прямо сейчас.
  * 0 = писать нечего: сокет переполнен или клиент отвалился.
  */
+// [AUD-029] Состояние предохранителя пола кучи. Не внутри streamChunkRoom(),
+// чтобы паузу было видно и в момент, когда поток ещё не начат: сброс
+// состояния делается восстановлением кучи, а не началом передачи.
+static bool    s_streamHeapPaused   = false;
+static uint32_t s_streamHeapPauseMs = 0;
+static uint32_t s_streamHeapLogMs   = 0;
+
 static size_t streamChunkRoom() {
     WiFiClient& cl = g_server.rawClient();
     if (!cl.connected()) return 0;
+
+    // [AUD-029] ПОЛ КУЧИ (TH_HTTP_STREAM_HEAP_FLOOR, см. config.h).
+    //
+    // Медленный клиент держит очередь TCP TX полной минутами, и свободная
+    // куча проваливается (замерено водяным знаком: до 384–824 Б в падающих
+    // конфигурациях). При таком провале закрытый WiFi-драйвер в тракте
+    // обработки beacon получает NULL от своей аллокации и копирует
+    // константную таблицу по NULL — Exception 29 по ROM memcpy, ребут.
+    // Это единственное доказанное место, где наш код может предотвратить
+    // падение: не наливать очередь отправки, пока blob'у не из чего
+    // аллоцировать. Медленный клиент этого не заметит — он и так читает
+    // медленнее, чем очередь освобождается.
+    //
+    // Гистерезис (FLOOR/RESUME) не даёт паузе мигать на каждом кадре, а
+    // сообщение о выходе печатается только если пауза была заметной (>=1 с):
+    // кратковременные провалы — рабочий шум, а не события.
+    const uint32_t heapNow = ESP.getFreeHeap();
+    if (s_streamHeapPaused) {
+        if (heapNow >= TH_HTTP_STREAM_HEAP_RESUME) {
+            s_streamHeapPaused = false;
+            if (millis() - s_streamHeapPauseMs >= 1000u) {
+                logPrint(tlog::LVL_INFO, "HTTP: heap recovered to %u B, stream resumed",
+                         (unsigned)heapNow);
+            }
+        } else {
+            return 0;   // ждём: очередь ACK'ается, pbuf'ы освобождаются
+        }
+    } else if (heapNow < TH_HTTP_STREAM_HEAP_FLOOR) {
+        s_streamHeapPaused   = true;
+        s_streamHeapPauseMs  = millis();
+        // Ограничение частоты, а не «один раз на паузу»: при придавленной
+        // куче пол и восстановление осциллируют с периодом меньше секунды
+        // (пауза снимается тихо, кадр пишет провал обратно), и протокол входа
+        // печатался бы КАЖДЫЙ цикл. Максимум раз в 5 с — журнал остаётся
+        // читаемым, а частый UART-вывод не искажает тайминг передачи.
+        if (millis() - s_streamHeapLogMs >= 5000u) {
+            s_streamHeapLogMs = millis();
+            logPrint(tlog::LVL_WARN,
+                     "HTTP: heap floor %u B hit (free=%u B), stream paused - TCP TX queue is draining",
+                     (unsigned)TH_HTTP_STREAM_HEAP_FLOOR, (unsigned)heapNow);
+        }
+        return 0;
+    }
+
     const int avail = cl.availableForWrite();
     // Запас 8 байт — на «%x\r\n» и «\r\n». Ниже 128 байт кадр не пишем:
     // служебные байты съели бы треть полезной нагрузки, и на длинном файле
@@ -474,7 +525,25 @@ static size_t txFlushSome() {
         // остаётся только тем, чем он и должен быть, — end-to-end проверкой
         // молчания TH_HTTP_STREAM_STALL_MS.
         const size_t writableBefore = g_server.rawClient().availableForWrite();
+#if TH_HTTP_STREAM_DIAG
         const size_t got = port::streamWriteRaw(g_txBuf, n, writableBefore);
+#else
+        // ОТКАТ ДИАГНОСТИКИ (config.h, TH_HTTP_STREAM_DIAG = 0).
+        //
+        // Пункт (3) инструкции отката в config.h требовал вернуть этот вызов к
+        // прямому g_server.rawClient().write(), но предыдущая редакция оставила
+        // его БЕЗ #if, и сборка с TH_HTTP_STREAM_DIAG=0 не компилировалась вовсе
+        // ('streamWriteRaw' is not a member of 'port'). То есть заявленный в
+        // mem:esp8266_slow_client_crash «контрольный вариант без диагностики»
+        // на текущем коде получить было нельзя — а без него никакая клетка
+        // матрицы DIAG=0 не измерима.
+        //
+        // Поведение обеих ветвей одинаково: пишут те же n байт тем же сокетом и
+        // возвращают фактически записанное. Различие только в измерениях.
+        const size_t got =
+            g_server.rawClient().write(reinterpret_cast<const uint8_t*>(g_txBuf), n);
+        (void)writableBefore;
+#endif
         if (got == 0) return 0;
         memmove(g_txBuf, g_txBuf + got, g_txLen - got);
         g_txLen -= got;
@@ -1238,6 +1307,9 @@ static void streamService() {
     // функциях, потому что счётчик один на все виды потока.
     g_stream.startMs = millis();
     g_stream.sent    = 0;
+
+    // ВРЕМЕННО (розыск Exception 29): водяной знак кучи на время потока.
+    port::crashDiagHeapWatchdog(g_stream.startMs);
 
     switch (g_stream.kind) {
         case STREAM_GRAPH:         streamGraphStep();        break;
@@ -3983,6 +4055,9 @@ static bool beginFileStream(const char* realPath, size_t size,
     }
     g_stream.file   = LittleFS.open(realPath, "r");
     g_stream.remain = (uint32_t)size;
+    // ВРЕМЕННО (розыск Exception 29): водяной знак кучи отсчитывается на
+    // ОДНУ передачу, иначе в нём смешались бы все предыдущие.
+    port::crashDiagHeapReset();
 #if TH_HTTP_STREAM_DIAG
     // Счётчики отсчётываются на ОДИН файл. Без сброса к моменту чтения
     // /api/status в них смешались бы все предыдущие отдачи за сессию, и
@@ -4117,6 +4192,11 @@ static void ensureServers() {
 //  Инициализация
 // ===========================================================================
 bool begin() {
+    // ВРЕМЕННО (розыск Exception 29): перехват настоящего exception frame.
+    // Ставится первым, чтобы падение в любом последующем коде — включая
+    // инициализацию сети — уже попало в ловушку.
+    port::installCrashDiag();
+
     // --- файловая система с Web UI ---
     // Монтирование - через шов: на ESP8266 аргументов нет, на ESP32 ядру нужна
     // метка раздела, иначе ищется "spiffs" и файловая система не находится.

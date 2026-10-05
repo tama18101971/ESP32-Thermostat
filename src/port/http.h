@@ -473,6 +473,25 @@ bool beginChunkedStream(int code, const char* contentType,
                         const char* cacheControl, const char* contentEncoding,
                         ContentProvider provider);
 
+/**
+ * ВРЕМЕННО (розыск Exception 29). Ставит собственный обработчик
+ * EXCCAUSE_STORE_PROHIBITED, который печатает НАСТОЯЩИЙ exception frame:
+ * epc и a0 — адрес инструкции и адрес возврата из сбойной функции. Штатный
+ * дамп ядра для этого не годится: это окно памяти стека, а не трассировка.
+ * На других платформах и без TH_HTTP_STREAM_DIAG — заглушка.
+ */
+void installCrashDiag();
+
+/**
+ * ВРЕМЕННО (розыск Exception 29). Водяной знак кучи во время потока:
+ * минимум свободной кучи и минимум наибольшего сплошного блока за всё время
+ * наблюдения. Вызывается из streamService() один раз на проход.
+ */
+void crashDiagHeapWatchdog(uint32_t nowMs);
+
+/** Сброс водяного знака (в начале новой передачи). */
+void crashDiagHeapReset();
+
 } // namespace port
 
 #endif // TH_PORT_HTTP_H
