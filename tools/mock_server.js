@@ -63,6 +63,114 @@ for (let i = 0; i < 144; i++) {
               Math.round((avg + 0.7) * 100), (i % 9 < 4) ? 2100 : 0, 1]);
 }
 
+// --- расписание [v3] ------------------------------------------------------
+//
+// Единицы РАЗНЫЕ и это не недосмотр, а контракт прошивки: GET отдаёт уставку
+// в СОТЫХ (столько хранит устройство), PUT принимает в ГРАДУСАХ —
+// parseScheduleJson() в src/thermostat/api.cpp умножает присланное на 100.
+// Мок повторяет обе стороны дословно, чтобы расхождение единиц давало здесь
+// ровно ту же ошибку, что на плате (400 «no valid points»), а не расходилось
+// со стендом.
+const SCHED_LIMITS = { maxPoints: 8, setpointMin: 10, setpointMax: 30 };
+const SCHED = { enabled: false, points: [], changes: 0 };
+
+// Снимок для /api/status и для GET: состав полей как в handleGetSchedule().
+function schedSnapshot() {
+  const has = SCHED.enabled && SCHED.points.length > 0;
+  STATUS.schedule = {
+    enabled: SCHED.enabled,
+    count: SCHED.points.length,
+    state: has ? 'active' : 'off',
+    timeKnown: true, timeTrusted: true,
+    activeIndex: has ? 0 : -1,
+    activeSetpoint: has ? SCHED.points[0].setpoint / 100 : STATUS.setpoint,
+    manualSetpoint: STATUS.setpoint,
+    dirty: false, saves: 0, changes: SCHED.changes,
+    nextChange: 0, nextChangeLocal: '',
+  };
+  return STATUS.schedule;
+}
+
+function sendJson(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+
+function schedGetBody() {
+  const snap = schedSnapshot();
+  return Object.assign({
+    ok: true,
+    points: SCHED.points.map((p) => ({ minute: p.minute, setpoint: p.setpoint })),
+    limits: SCHED_LIMITS,
+  }, snap);
+}
+
+// Зеркало handlePutSchedule(): разбор тела, те же отказы 400 и та же
+// нормализация (границы, сортировка, без повторов по минуте).
+function schedulePut(res, body) {
+  if (!body) return sendJson(res, 400, { ok: false, error: 'empty body' });
+  let p;
+  try { p = JSON.parse(body); }
+  catch (e) { return sendJson(res, 400, { ok: false, error: 'json parse error' }); }
+
+  const hasMinutes = Object.prototype.hasOwnProperty.call(p, 'minutes');
+  const hasSetpoints = Object.prototype.hasOwnProperty.call(p, 'setpoints');
+  // Признак «точки присылались вообще» — как pay.schedule.hasPoints в
+  // прошивке: частичный PUT («только включение») точки не трогает.
+  const hasPoints = hasMinutes || hasSetpoints;
+  const minutes = hasMinutes ? p.minutes : [];
+  const setpoints = hasSetpoints ? p.setpoints : [];
+  if (!hasMinutes && !hasSetpoints && p.enabled === undefined) {
+    return sendJson(res, 400, { ok: false, error: 'no known fields' });
+  }
+  if (minutes.length !== setpoints.length) {
+    return sendJson(res, 400, { ok: false, error: 'minutes and setpoints length mismatch' });
+  }
+  if (minutes.length > SCHED_LIMITS.maxPoints) {
+    return sendJson(res, 400, { ok: false, error: 'too many points' });
+  }
+
+  const lo = SCHED_LIMITS.setpointMin * 100;
+  const hi = SCHED_LIMITS.setpointMax * 100;
+  const pts = [];
+  for (let i = 0; i < minutes.length; i++) {
+    const m = Math.floor(Number(minutes[i]));
+    // ГРАДУСЫ -> сотые, как в api.cpp: (int16_t)(setpoints[i] * 100.0f).
+    const centi = Math.round(Number(setpoints[i]) * 100);
+    if (!(m >= 0 && m < 1440)) continue;          // normalize() отбрасывает
+    if (!Number.isFinite(centi) || centi < lo || centi > hi) continue;
+    pts.push({ minute: m, setpoint: centi });
+  }
+  pts.sort((a, b) => a.minute - b.minute);
+  const uniq = [];
+  for (const pt of pts) {
+    if (uniq.length && uniq[uniq.length - 1].minute === pt.minute) continue;
+    uniq.push(pt);
+  }
+  // ЯВНО пустой вход («minutes: []») — очистить, а не 400: так же принимает
+  // setEntries() в прошивке, и именно это обещает диалог удаления последней
+  // точки. Пустой РЕЗУЛЬТАТ от непустого входа остаётся ошибкой: normalize()
+  // отбросил бы присланные точки одну за другой.
+  if (hasPoints && minutes.length > 0 && !uniq.length) {
+    return sendJson(res, 400, { ok: false, error: 'no valid points' });
+  }
+
+  SCHED.enabled = p.enabled === true;
+  if (hasPoints) SCHED.points = uniq;
+  SCHED.changes += 1;
+  schedSnapshot();
+  // Ответ ДО «записи во Flash», как на устройстве: принят — и только.
+  return sendJson(res, 200, {
+    ok: true, accepted: true, enabled: SCHED.enabled,
+    // Как в handlePutSchedule(): без ключей точек в ответе — p.count, то есть 0.
+    count: hasPoints ? uniq.length : 0,
+    note: 'saved to flash after 5 s of idle',
+  });
+}
+
+// Первичный снимок, чтобы /api/status отдавал поле schedule целиком.
+schedSnapshot();
+
 const ROUTES = {
   '/api/status': STATUS,
   '/api/settings': {
@@ -108,6 +216,17 @@ const MIME = {
 
 http.createServer((req, res) => {
   const url = req.url.split('?')[0];
+
+  // --- расписание [v3]: метод зависит от ответа, поэтому раньше ROUTES ---
+  if (url === '/api/schedule') {
+    if (req.method === 'PUT' || req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => schedulePut(res, body));
+      return;
+    }
+    return sendJson(res, 200, schedGetBody());
+  }
 
   if (ROUTES[url]) {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });

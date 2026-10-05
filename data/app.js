@@ -30,7 +30,12 @@ const $ = (id) => document.getElementById(id);
 // 1.1.2 — [телефон] Кнопка «Сохранить», строка датчиков сведена к «Исправно
 //         N» (счётчики остаются, но только при ненулевых), колонки истории
 //         циклов больше не складываются в одну на узких экранах.
-const UI_VERSION = '1.1.7';
+// 1.1.8 — «Сохранить расписание» отвечала 400: уставка уходила на PUT в СОТЫХ,
+//         а устройство ждёт ГРАДУСЫ (api.cpp умножает на 100) и отбрасывало
+//         все точки как недопустимые. Ошибка теперь показывает причину из
+//         тела ответа, а не голый статус. Чекбокс «Расписание включено» при
+//         несохранённых правках больше не сбрасывается 30-секундным опросом.
+const UI_VERSION = '1.1.8';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -610,7 +615,7 @@ async function getJSON(url, timeoutMs = 12000) {
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
     const r = await fetch(url, { cache: 'no-store', signal: ac.signal });
-    if (!r.ok) throw new Error(`${url} — HTTP ${r.status}`);
+    if (!r.ok) throw new Error(`${url} — HTTP ${r.status}${await errorDetail(r)}`);
     return await r.json();
   } catch (e) {
     if (e && e.name === 'AbortError') {
@@ -619,6 +624,20 @@ async function getJSON(url, timeoutMs = 12000) {
     throw e;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// Причина отказа берётся ИЗ ТЕЛА ответа. «HTTP 400» сам по себе не говорит,
+// что именно устройство не приняло (пустое тело, разные длины массивов,
+// точки вне диапазона уставки), и владелец видит только непонятный статус.
+// Тело читается ровно ОДИН РАЗ, поэтому читается здесь; не-JSON остаётся
+// при прежнем сообщении со статусом.
+async function errorDetail(r) {
+  try {
+    const b = await r.json();
+    return b && typeof b.error === 'string' && b.error ? `, ${b.error}` : '';
+  } catch (e) {
+    return '';
   }
 }
 
@@ -639,7 +658,7 @@ async function putJSON(url, body, prompted) {
     }
     throw new Error(r.status === 401
       ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
-      : `${url} — HTTP ${r.status}`);
+      : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
   }
   return r.json();
 }
@@ -658,7 +677,7 @@ async function post(url, prompted) {
     }
     throw new Error(r.status === 401
       ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
-      : `${url} — HTTP ${r.status}`);
+      : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
   }
   return r.json();
 }
@@ -1439,7 +1458,15 @@ async function loadSchedule() {
     }
     state.sched.loaded = true;
     const en = $('schedEnabled');
-    if (en && document.activeElement !== en) en.checked = !!r.enabled;
+    // Чекбокс защищён ОТ той же угрозы, что и точки, — иначе 30-секундный
+    // такт возвращал его к состоянию устройства посреди правки: пользователь
+    // включал расписание, а на момент «Сохранить» стояло выключенное, и
+    // уходил выключенный флаг. Пока есть локальные правки, ответ опроса —
+    // не указание; после успешного сохранения (dirty=false) он читается
+    // заново, как и положено каноническому состоянию.
+    if (en && !state.sched.dirty && document.activeElement !== en) {
+      en.checked = !!r.enabled;
+    }
     renderScheduleEditor();
   } catch (e) {
     console.warn('Расписание: не удалось получить /api/schedule —', e.message);
@@ -1463,7 +1490,14 @@ async function saveSchedule() {
       return;
     }
     minutes.push(p.minute);
-    setpoints.push(p.setpoint);
+    // ЕДИНИЦЫ. Интерфейс хранит уставку в сотых (так её отдаёт GET
+    // /api/schedule), а PUT принимает ГРАДУСЫ: parseScheduleJson() в
+    // src/thermostat/api.cpp умножает присланные значения на 100.
+    // Отправлять p.setpoint как есть — это 2100 * 100 = 210000, что для
+    // int16_t переполнение: normalize() отбрасывает все точки как
+    // недопустимые, и устройство отвечает 400 «no valid points», то есть
+    // кнопка «Сохранить» не работает.
+    setpoints.push(p.setpoint / 100);
   }
   try {
     const res = await putJSON('/api/schedule', {

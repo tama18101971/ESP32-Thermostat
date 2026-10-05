@@ -3446,9 +3446,18 @@ static void handlePutSchedule() {
     // потоке, положить в очередь и применить из loop() без второго разбора.
     // Повторная нормализация в setEntries() на этом шаге идемпотентна.
     Payload pay{};
-    pay.schedule.enabled = p.enabled;
+    pay.schedule.enabled   = p.enabled;
+    pay.schedule.hasPoints = p.hasPoints;
 
-    if (p.hasPoints) {
+    // ЯВНО пустой список точек (hasPoints && count == 0) — законная команда
+    // «очистить расписание», а НЕ ошибка. setEntries() такое принимает
+    // («Пустое расписание — законное состояние»), диалог удаления последней
+    // точки в интерфейсе обещает владельцу ровно это, а README не перечисляет
+    // пустой набор среди причин ответа 400. Отличить его от «пришли точки, но
+    // все вне границ» можно только по ВХОДУ: normalize() вернул бы 0 и там и
+    // там, но там вход был непуст. Поэтому нормализация ниже выполняется
+    // только для непустого входа, а пустой уходит в очередь как count == 0.
+    if (p.hasPoints && p.count > 0) {
         // Границы уставки — те же константы конфигурации, что и в
         // ScheduleManager::setpointMinCenti()/MaxCenti(), только выраженные
         // напрямую: методы приватные, а sched::normalize() принимает границы
@@ -4530,7 +4539,11 @@ void serviceCommands() {
                 ParsedSchedule ps;
                 ps.hasEnabled  = true;
                 ps.enabled     = p.schedule.enabled;
-                ps.hasPoints   = true;
+                // Признак «точки вообще присылались» переносится вместе с ними:
+                // без него частичный PUT («только включение») читался бы как
+                // «очистить», а setEntries(0) законно очищает расписание —
+                // то есть точечное включение стирало бы точки молча.
+                ps.hasPoints   = p.schedule.hasPoints;
                 ps.count       = p.schedule.count;
                 for (uint8_t i = 0; i < p.schedule.count; ++i) {
                     ps.e[i].hour          = p.schedule.points[i].hour;

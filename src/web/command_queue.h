@@ -101,6 +101,11 @@ struct SchedulePoint {
 struct SchedulePayload {
     uint8_t        count;
     bool           enabled;
+    /// Были ли точки в теле запроса вообще. Обязателен по той же причине,
+    /// что `present` у настроек: «только включение» и «точек нет» складываются
+    /// в одни и те же count == 0, а setEntries(0) законно ОЧИЩАЕТ расписание —
+    /// без признака частичный PUT стирал бы точки молча.
+    bool           hasPoints;
     SchedulePoint  points[8];   ///< TH_SCHEDULE_MAX_POINTS == 8
 };
 

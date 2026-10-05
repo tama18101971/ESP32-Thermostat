@@ -614,7 +614,12 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .sched-pt .unit { color: var(--fg-dim); font-size: 13px; }
 .sched-x {
   flex: 0 0 auto; width: 30px; height: 30px; border-radius: 8px;
-  border: 1px solid var(--line); background: #1b2028; color: var(--fg-dim);
+  /* ФОН — ТОЛЬКО ЧЕРЕЗ ПЕРЕМЕННУЮ ТЕМЫ. Здесь стоял зашитый #1b2028:
+     в тёмной теме он случайно совпадал с --bg-inner (#1c232d) и был
+     незаметен, а в светлой давал ТЁМНУЮ кнопку на белой карточке, и подпись
+     × (var(--fg-dim) светлой темы, #5b6570) ложилась тёмным на тёмное —
+     кнопка выглядела нарисованной для другой темы и почти нечитаемой. */
+  border: 1px solid var(--line); background: var(--bg-inner); color: var(--fg-dim);
   font-size: 17px; line-height: 1; cursor: pointer;
 }
 .sched-hint { margin-top: 6px; }

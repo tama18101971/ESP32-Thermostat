@@ -331,6 +331,14 @@ check('schedule inputs use theme variables, not hardcoded colours',
       /\.sched-pt input\[type=time\]/.test(cssCode) &&
       /\.sched-pt input\[type=time\][^{]*\{[^}]*var\(--bg-inner\)/.test(cssCode) &&
       !/\.sched-pt input[^{]*\{[^}]*#12161c/.test(cssCode));
+// Кнопка удаления точки [найдено владельцем]: зашитый #1b2028 в тёмной теме
+// случайно совпадал с --bg-inner и был незаметен, а в светлой давал тёмную
+// кнопку на белой карточке с тёмной подписью ×. Проверяется и наличие
+// переменной, и отсутствие любого зашитого цвета в этом правиле.
+check('schedule delete button follows the theme',
+      /\.sched-x \{[^}]*var\(--bg-inner\)/.test(cssCode) &&
+      !/\.sched-x \{[^}]*#[0-9a-fA-F]{3,8}/.test(cssCode));
+
 check('native widgets follow the page theme',
       /color-scheme: dark;/.test(cssCode) && /color-scheme: light;/.test(cssCode));
 check('date is not sized like the hero temperature',
@@ -362,6 +370,49 @@ check('cycle history columns stay side by side on a phone',
       /\.cycles \{[^}]*grid-template-columns: 1fr 1fr/.test(cssCode) &&
       !/max-width: 5\d\dpx[^}]*\.cycles[^}]*1fr;/.test(cssCode) &&
       /max-width: 360px[^}]*\.cycles[^}]*grid-template-columns: 1fr;/.test(cssCode));
+
+// --- 14. Контракт PUT /api/schedule: ГРАДУСЫ, а не сотые -------------------
+//
+// Найдено владельцем как «кнопка сохранения в карточке РАСПИСАНИЕ не
+// работает»: устройство хранит уставку в сотых, но PUT принимает ГРАДУСЫ —
+// api.cpp умножает присланные на 100, и 2100 * 100 = 210000 переполняет
+// int16_t. normalize() отбрасывал ВСЕ точки, handlePutSchedule() отвечал
+// 400 «no valid points», а интерфейс показывал голый «HTTP 400».
+// Проверяются ОБЕ стороны контракта: прошивка умножает, интерфейс делит.
+// Ни одна сторона в отдельности не защищает от повторения — ломает именно
+// рассогласование.
+const apiCpp = read('src/thermostat/api.cpp');
+check('firmware converts schedule setpoints from degrees to centi',
+      apiCpp.includes('(int16_t)(setpoints[i] * 100.0f)'));
+check('app.js sends schedule setpoints in degrees, not centi',
+      /setpoints\.push\(p\.setpoint \/ 100\)/.test(js) &&
+      !/setpoints\.push\(p\.setpoint\)/.test(js));
+// Ошибка обязана называть причину: без неё отказ 400 неотличим от
+// «кнопка не нажимается», и следующий раз искать придётся заново.
+check('http errors carry the device reason, not just the status',
+      (js.match(/errorDetail\(r\)/g) || []).length >= 4);
+// Чекбокс «Расписание включено» при локальных правках не сбрасывается
+// 30-секундным опросом — иначе выключенное расписание сохраняется вместо
+// включённого, и кнопка выглядит «не работающей».
+check('schedule toggle survives the poll while there are local edits',
+      /if \(en && !state\.sched\.dirty && document\.activeElement !== en\)/.test(js));
+
+// --- 15. Пустое расписание — очистка, а не 400 ------------------------------
+// Диалог удаления последней точки обещает: «расписание станет пустым». Если
+// обработчик отвечает 400 «no valid points», обещание невыполнимо в принципе:
+// setEntries(0) пустое расписание ПРИНИМАЕТ, а отказ рождается раньше, при
+// нормализации. Вторая половина проверки — частичный PUT («только включение»)
+// не должен читаться как «очистить»: обе ошибки выглядят одинаково (count == 0).
+const putSched = (web.match(/static void handlePutSchedule\(\)[\s\S]{0,6000}?\n\}/) || [''])[0];
+check('empty schedule is a legal clear, not a 400',
+      /p\.hasPoints && p\.count > 0/.test(putSched) &&
+      /no valid points/.test(putSched));
+check('apply does not touch points when the request had none',
+      /ps\.hasPoints\s*=\s*p\.schedule\.hasPoints/.test(web) &&
+      /bool\s+hasPoints/.test(read('src/web/command_queue.h')));
+check('mock mirrors the empty-schedule rule',
+      /hasPoints && minutes\.length > 0 && !uniq\.length/.test(read('tools/mock_server.js')) &&
+      /if \(hasPoints\) SCHED\.points = uniq/.test(read('tools/mock_server.js')));
 
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nAll UI checks passed');
 process.exit(failed ? 1 : 0);
