@@ -15,6 +15,7 @@
 #include "target.h"
 #include "config.h"
 #include "log.h"
+#include "sys.h"   // sysFreeHeap() — ради TH_HTTP_STREAM_DIAG
 
 #include <LittleFS.h>
 
@@ -414,11 +415,30 @@ bool beginChunkedStream(int code, const char* contentType,
     (void)code;
     if (!s_req || !provider) return false;
     s_provider = provider;
-    // len = 0 означает «длина неизвестна», то есть ответ уходит chunked'ом, а
-    // провайдер вызывается, пока не вернёт 0. Заголовки добавляются ДО send():
-    // после отправки ответ уже нельзя переделать.
+    // [BUG-052] Ответ БЕЗ обрамления тела: ни Content-Length, ни
+    // Transfer-Encoding. Браузер получает полный валидный JSON и НАВСЕГДА
+    // ждёт продолжения, потому что конца тела ждать неоткуда — тело по
+    // HTTP/1.1 отграничивается либо длиной, либо chunked, либо разрывом
+    // соединения, а разрыва не происходит. Симптом на стенде 05.10.2026:
+    //   * curl доволен — он читает до закрытия и отдаёт JSON целиком;
+    //   * fetch в браузере виснет 12 с и роняет отрисовку графика;
+    //   * /api/status при этом работает, у него Content-Length есть.
+    //
+    // ПРИЧИНА — НЕВЕРНОЕ ПРЕДПОЛОЖЕНИЕ О ФОРКЕ, а не сеть. Раньше здесь стояло
+    // `beginResponse(contentType, (size_t)0, onStreamContent)` с комментарием
+    // «len = 0 означает "длина неизвестна", то есть ответ уходит chunked'ом».
+    // В ЭТОМ ФОРКЕ ЭТО НЕ ТАК: перегрузка
+    // `beginResponse(const char*, size_t, AwsResponseFiller, ...)` создаёт
+    // обычный AsyncResponse с _chunked = false, и заголовок
+    // Transfer-Encoding пишется только при _chunked (WebResponses.cpp,
+    // _addHeader). Chunked-ответ здесь только один — AsyncChunkedResponse,
+    // а он создаётся beginChunkedResponse()/sendChunked().
+    //
+    // Проверено на стенде: у /api/graph и /api/graph/history не было ни того,
+    // ни другого заголовка, а у ESP8266 в том же проекте стоит
+    // Transfer-Encoding: chunked и браузер отдаёт документ за 61 мс.
     AsyncWebServerResponse* r =
-        s_req->beginResponse(contentType, (size_t)0, onStreamContent);
+        s_req->beginChunkedResponse(contentType, onStreamContent);
     if (!r) return false;
     if (cacheControl) r->addHeader("Cache-Control", cacheControl);
     if (contentEncoding) {
@@ -931,5 +951,113 @@ bool sendStaticFile(const char* path, const char* contentType,
 }
 
 #endif // TH_PLATFORM_ESP8266
+
+#if TH_HTTP_STREAM_DIAG
+// ===========================================================================
+//  ВРЕМЕННАЯ ДИАГНОСТИКА отдачи файла на ESP8266. СНЯТЬ после нахождения
+//  причины падения под медленным клиентом. Управляется одним числом:
+//  TH_HTTP_STREAM_DIAG в include/config.h — поставить 0, и весь блок вместе
+//  с полем в JSON компилируется в ноль.
+//
+//  Блок общий для обеих плаформ, а не внутри ветки ESP8266: txFlushWrite() в
+//  web.cpp собирается везде и зовёт streamWriteRaw() безусловно.
+//
+//  Размеренные и уже опровергнутые версии: см. mem:esp8266_slow_client_crash.
+// ===========================================================================
+
+// minFreeHeap/minMaxBlock стартуют на «замеров не было», а не на нуле: ноль
+// свободной кучи — реальное значение, и подменять им «ещё не мерили» нельзя.
+static const uint32_t kNoSample = 0xFFFFFFFFUL;
+
+static StreamDiag s_diag = { 0, 0, 0, 0, 0, 0, kNoSample, kNoSample, 0 };
+
+const StreamDiag& streamDiag() { return s_diag; }
+
+// Ручка стенда для розыска падения, см. TH_HTTP_STREAM_DIAG_DELAY_US.
+// Ноль означает «не задано, действует умолчание из config.h».
+static uint32_t s_delayUs = 0;
+
+void setStreamWriteDelayUs(uint32_t us) { s_delayUs = us; }
+
+uint32_t getStreamWriteDelayUs() { return s_delayUs; }
+
+uint32_t effectiveStreamWriteDelayUs() {
+    return s_delayUs ? s_delayUs : (uint32_t)TH_HTTP_STREAM_DIAG_DELAY_US;
+}
+
+void resetStreamDiag() {
+    s_diag.writes        = 0;
+    s_diag.bytes         = 0;
+    s_diag.shortWrites   = 0;
+    s_diag.blockedWrites = 0;
+    s_diag.errMemSuspect = 0;
+    s_diag.zeroWrites    = 0;
+    s_diag.minFreeHeap   = kNoSample;
+    s_diag.minMaxBlock   = kNoSample;
+    s_diag.lastWritable  = 0;
+}
+
+/** Наибольший СПЛОШНОЙ свободный блок кучи.
+ *
+ *  Отдельно от суммы: pbuf под сегмент TCP нужен сплошной. На ESP8266 это
+ *  `umm_max_block_size()`.
+ *
+ *  Ноль означает «на этой платформе не измеряется», а не «блоков нет»:
+ *  иначе ноль на ESP32 читался бы как катастрофа. */
+static uint32_t maxFreeBlock() {
+#if defined(TH_PLATFORM_ESP8266)
+    return (uint32_t)ESP.getMaxFreeBlockSize();
+#else
+    return 0;
+#endif
+}
+
+size_t streamWriteRaw(const char* data, size_t len, size_t writableBefore) {
+    if (!s_server) return 0;
+    // rawClient(), а не raw().client(): raw() есть только у ESP8266, а эта
+    // функция собирается на обеих платформах. На ESP32 движок потока не
+    // работает вовсе, поэтому клиент там заведомо мёртвый, и вызов сюда не
+    // доходит: web.cpp спрашивает chunkedStreamAvailable() и выходит раньше.
+    WiFiClient& cl = s_server->rawClient();
+
+    s_diag.writes++;
+    s_diag.lastWritable = (uint32_t)writableBefore;
+
+    // Замеры кучи — ДО записи. После неё pbuf'ы уже либо перетекли внутрь
+    // lwIP, либо освободились, и момент перед записью единственный, где видно
+    // состояние, в котором lwIP вот-вот будет выделять память.
+    const uint32_t freeNow  = sysFreeHeap();
+    const uint32_t blockNow = maxFreeBlock();
+    if (freeNow  < s_diag.minFreeHeap) s_diag.minFreeHeap = freeNow;
+    if (blockNow < s_diag.minMaxBlock) s_diag.minMaxBlock = blockNow;
+
+    // ЭКСПЕРИМЕНТ. Занятость CPU БЕЗ уступки: delayMicroseconds() не
+    // подвешивает CONT, в отличие от delay(). Подробнее — в config.h.
+    const uint32_t delayUs = effectiveStreamWriteDelayUs();
+    if (delayUs > 0) delayMicroseconds(delayUs);
+
+    const uint32_t t0    = millis();
+    const size_t   got   = cl.write(reinterpret_cast<const uint8_t*>(data), len);
+    const uint32_t spent = millis() - t0;
+
+    s_diag.bytes += (uint32_t)got;
+    if (got == 0) s_diag.zeroWrites++;
+
+    if (got < len) {
+        s_diag.shortWrites++;
+        // КЛЮЧЕВОЙ ПРИЗНАК: сокет отчитал свободное место, а запись всё равно
+        // не прошла. Именно так снаружи выглядит ERR_MEM от tcp_write, который
+        // ядро глотает молча (см. ClientContext::_write_some(): break и уход в
+        // ожидание). Отличать от обычного противодавления обязательно.
+        if (writableBefore > got + 64UL) s_diag.errMemSuspect++;
+    }
+
+    // Застряла на всём окне таймаута: write() не смогла завершить даже то, что
+    // было свободно, и ждала внутри себя.
+    if (spent >= TH_HTTP_STREAM_WRITE_MS) s_diag.blockedWrites++;
+
+    return got;
+}
+#endif // TH_HTTP_STREAM_DIAG
 
 } // namespace port

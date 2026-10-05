@@ -277,7 +277,22 @@ static bool writeChunked(const char* data, size_t len) {
     if (cl.printf("%zx\r\n", len) <= 0) return false;
     // WiFiClient::write() сам крутится до полной записи или таймаута;
     // неполный результат = клиент перестал забирать данные.
+#if TH_HTTP_STREAM_DIAG
+    // ВРЕМЕННАЯ ДИАГНОСТИКА (снять по TH_HTTP_STREAM_DIAG=0, см. config.h).
+    // Считается только запись ПОЛЕЗНОЙ НАГРУЗКИ: префикс «%zx\r\n» и хвост
+    // «\r\n» идут через cl.printf/cl.write напрямую намеренно — их отказ
+    // означает другое (заголовок не ушёл), и смешивать их с нехваткой памяти
+    // в lwIP нельзя, иначе счётчик покажет неверную причину.
+    //
+    // ПОВЕДЕНИЕ НЕ МЕНЯЕТСЯ: короткая запись по-прежнему рвёт поток, как и на
+    // HEAD. Здесь только измерение. Про «короткая запись — это не отказ, а
+    // противодавление» сказано в mem:esp8266_slow_client_crash как следующий
+    // шаг, но менять это поведение, не разобравшись с падением, нельзя.
+    const size_t writableBefore = cl.availableForWrite();
+    if (port::streamWriteRaw(data, len, writableBefore) != len) return false;
+#else
     if (cl.write(reinterpret_cast<const uint8_t*>(data), len) != len) return false;
+#endif
     return cl.write("\r\n", 2) == 2;
 }
 
@@ -2655,6 +2670,36 @@ static bool buildStatusJson(char* out, size_t cap) {
     j.kvU("powerOnResets", s.powerOnResets);
     j.kvU("stuckTrips", s.stuckTrips);
     j.kvU("stuckFalseAlarms", s.stuckFalseAlarms);
+#if TH_HTTP_STREAM_DIAG
+    // ВРЕМЕННАЯ ДИАГНОСТИКА: счётчики прямой записи в сокет ручным движком
+    // потока на ESP8266. Снять вместе с TH_HTTP_STREAM_DIAG=0 в config.h —
+    // тогда блок исчезает из JSON сам.
+    {
+        const port::StreamDiag& d = port::streamDiag();
+        j.add(",\"tx\":{");
+        j.kvU("writes",        d.writes);
+        j.kvU("bytes",         d.bytes);
+        j.kvU("shortWrites",   d.shortWrites);
+        j.kvU("blockedWrites", d.blockedWrites);
+        // Ненулевой errMemSuspect = отдачу ломает нехватка памяти в lwIP,
+        // а не медленный клиент. Это и есть искомый ответ.
+        j.kvU("errMemSuspect", d.errMemSuspect);
+        j.kvU("zeroWrites",    d.zeroWrites);
+        // 0xFFFFFFFF = замеров не было. Печатается как есть: 0 здесь означал бы
+        // «свободной кучи нет», а это другое утверждение, и подменять им
+        // отсутствие замера нельзя.
+        j.kvU("minFreeHeap",   d.minFreeHeap);
+        // 0 на ESP32 = «на этой платформе не измеряется», не «блоков нет».
+        j.kvU("minMaxBlock",   d.minMaxBlock);
+        j.kvU("lastWritable",  d.lastWritable);
+        // Задержка перед записью: эффективная (порядок величины, ради
+        // которого всё затевалось) и заданная ручкой. 0 у setDelayUs значит
+        // «ручка не задана, действует умолчание из config.h».
+        j.kvU("delayUs",       port::effectiveStreamWriteDelayUs());
+        j.kvU("setDelayUs",    port::getStreamWriteDelayUs());
+        j.add("}");
+    }
+#endif
     j.add("}");
     j.add("}");   // закрывает "system" — без этой скобки объект не
                   // закрывался, и весь /api/status уезжал битым: wifi
@@ -3829,6 +3874,21 @@ static bool beginFileStream(const char* realPath, size_t size,
         : "no-store, no-cache, must-revalidate, max-age=0";
     const bool gzip = (realPath && strlen(realPath) > 3 &&
                        strcmp(realPath + strlen(realPath) - 3, ".gz") == 0);
+#if TH_HTTP_STREAM_DIAG
+    // РУЧКА СТЕНДА, снять вместе с TH_HTTP_STREAM_DIAG. Позволяет менять
+    // задержку перед записью без пересборки прошивки на каждом шаге розыска
+    // падения под медленным клиентом. Значение НИЧЕГО не меняет в устройстве
+    // как таковом: ни NVS, ни настроек, ни поведения — только на время работы
+    // стенда. Значение 0 возвращает умолчание из config.h.
+    //
+    // atoi, а не strtoul с проверкой: это отладочная ручка, и её нельзя
+    // спутать с пользовательской настройкой, потому что в сборке без
+    // TH_HTTP_STREAM_DIAG её просто не существует.
+    if (g_server.req().hasArg("txdelay")) {
+        port::setStreamWriteDelayUs(
+            (uint32_t)atoi(g_server.req().arg("txdelay").c_str()));
+    }
+#endif
 
     strncpy(g_stream.path, realPath, sizeof(g_stream.path) - 1);
     g_stream.path[sizeof(g_stream.path) - 1] = '\0';
@@ -3849,6 +3909,12 @@ static bool beginFileStream(const char* realPath, size_t size,
     }
     g_stream.file   = LittleFS.open(realPath, "r");
     g_stream.remain = (uint32_t)size;
+#if TH_HTTP_STREAM_DIAG
+    // Счётчики отсчётываются на ОДИН файл. Без сброса к моменту чтения
+    // /api/status в них смешались бы все предыдущие отдачи за сессию, и
+    // «errMemSuspect > 0» нельзя было бы связать с конкретным файлом.
+    port::resetStreamDiag();
+#endif
     return true;
 }
 
