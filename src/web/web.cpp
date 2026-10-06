@@ -344,7 +344,42 @@ enum StreamKind : uint8_t {
     STREAM_GRAPH,          // кольцо 24 ч из ОЗУ
     STREAM_GRAPH_HISTORY,  // часовые агрегаты из Flash
     STREAM_EXPORT,         // /api/export
+    STREAM_STATUS,         // /api/status [P0-1] — снимок тоже пошагово
     STREAM_FILE,           // файл LittleFS (app.js, стили, иконки)
+};
+
+// Шаги /api/status [P0-1]. Полный разбор — у streamStatusStep(); enum здесь,
+// потому что границу ST_END читает sourceExhausted() ниже по файлу.
+//
+// Границы кластеров — консервативные статические максимумы (modeName <= 18,
+// rom <= 17, fmtDuration <= 21, «%.2f» <= 43 байта, %u <= 10; экранированные
+// строки пользователя — отдельные порции по TX_ESC_BOUND через txEsc()).
+enum StatusStep : uint8_t {
+    ST_HEAD = 0,   // {"mode":...,"modeCode":...,"lastReason":...
+    ST_TEMPS_A,    // temperature, temperatureValid, filteredTemperature
+    ST_TEMPS_B,    // setpoint, hysteresis, k
+    ST_RELAY,      // relay..sensor1
+    ST_CYCLE_NUM,  // счётчики циклов до outlierChannel
+    ST_CYCLE_STR,  // currentCycle..powerOnResets (текстовые длительности)
+    ST_STUCK,      // stuckTrips..powerOnResets
+    ST_SENS_A,     // sensors{ rom0..failures0
+    ST_SENS_B,     //           rom1..failures1
+    ST_SENS_C,     //           slot0..busErrors }
+    ST_BACKUP_A,   // backup{ available..suspended
+    ST_BACKUP_B,   //         coldStart..lastTempAgeSeconds }
+    ST_SYS_A,      // system{ firmware..mdns
+    ST_SYS_B,      //         uptimeSeconds..cycleSaves
+    ST_DIAG,       // diagnostics{ crcErrors..stuckFalseAlarms
+    ST_DIAG_TX,    //              ,"tx":{...} — только при TH_HTTP_STREAM_DIAG
+    ST_SYS_END,    // }} — закрывает diagnostics и system
+    ST_WIFI_A,     // wifi{ connected, rssi, ip, mac
+    ST_WIFI_B,     //       ssid, mdns
+    ST_WIFI_C,     //       apActive..fails }
+    ST_CLK_A,      // clock{ valid..local
+    ST_CLK_B,      //        rtcPresent..rtcWrites
+    ST_CLK_C,      //        sntpAttempts..graphBaseEpochHour }
+    ST_SCHED,      // schedule{...}
+    ST_END,        // } — закрывает корень; дальше поток закрывается
 };
 
 static struct {
@@ -608,6 +643,69 @@ static void txAdd(const char* fmt, ...) {
     g_txLen += (size_t)n;
 }
 
+/**
+ * Добавить число с плавающей точкой [P0-1].
+ *
+ * Повторяет Json::addF: нечисловое значение (nan/inf) — это null, а не подмена
+ * нулём, см. [D-13] у Json. Пользователь значения этого помощника — температуры
+ * и уставки; худший строковый вид «%.2f» принят за 43 байта (теоретический
+ * максимум формата), все границы кластеров ниже посчитаны с этим запасом.
+ */
+static void txAddF(float v, int prec) {
+    if (!Json::isFiniteFloat(v)) { txAdd("null"); return; }
+    txAdd("%.*f", prec, (double)v);
+}
+
+/**
+ * Добавить строку с JSON-экранированием [P0-1]. Повторяет Json::str([D-08]):
+ * кавычка/слэш экранируются, управляющие байты — «\u00XX»; переполнение не
+ * глотается молча, а помечает ovf — вызывающий оборвёт поток с журналом.
+ *
+ * Экран вычисляется во временный буфер на стеке. Наибольший экранруемый
+ * аргумент — SSID из char[37]: худший случай (все 36 байтов управляющие,
+ * по 6 символов на каждый) занимает 218 байт плюс кавычки, поэтому буфер
+ * 240, а место в накопителе обеспечивает txEsc() ниже. Байт с кодом >= 0x80
+ * (UTF-8) проходит как есть — то же поведение, что у Json::str.
+ */
+static void txAddEsc(const char* v) {
+    char esc[240];
+    size_t o = 0;
+    esc[0] = '\0';
+    if (v) {
+        for (const char* p = v; *p; ++p) {
+            const unsigned char c = (unsigned char)*p;
+            if (o + 7 >= sizeof(esc)) { g_stream.ovf = true; return; }
+            if (c == '"' || c == '\\') {
+                esc[o++] = '\\';
+                esc[o++] = (char)c;
+            } else if (c < 0x20) {
+                o += (size_t)snprintf(esc + o, sizeof(esc) - o, "\\u%04x", (unsigned)c);
+            } else {
+                esc[o++] = (char)c;
+            }
+        }
+    }
+    esc[o] = '\0';
+    txAdd("\"%s\"", esc);
+}
+
+/** Худший экран строки-аргумента: SSID/apSsid (36 байтов) → 218 + кавычки. */
+#define TX_ESC_BOUND 240
+
+/**
+ * Экранированная строка с обеспечением места [P0-1].
+ *
+ * Строки, вводимые пользователем (SSID, имя хоста), в худшем случае занимают
+ * до 218 байт накопителя — больше кластера STREAM_ITEM_MAX. Поэтому каждая
+ * экранированная порция обеспечивает место ОТДЕЛЬНО; false = места нет,
+ * шаг потока выйдет и повторит порцию в следующем проходе петли.
+ */
+static bool txEsc(const char* v) {
+    if (!streamRoomFor(TX_ESC_BOUND)) return false;
+    txAddEsc(v);
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 //  Жизненный цикл потока
 // ---------------------------------------------------------------------------
@@ -653,6 +751,10 @@ static void txAdd(const char* fmt, ...) {
 
 /** Начать поток: уменьшить таймаут записи сокета, обнулить счётчики. */
 static void streamBegin(StreamKind kind);
+
+// Шаг /api/status: определён ниже, вместе с fmtDuration/fmtRom, которые он
+// использует; нужен здесь — streamService() и streamContentProvider() его дёргают.
+static void streamStatusStep();
 
 /** Провайдер для платформ, где потоком управляет сетевой стек.
  *  Определён ниже, вместе с телом, и объявлен здесь, потому что
@@ -839,7 +941,8 @@ static void streamFinishState() {
     // Проверка ДО обнуления kind: дальше он уже STREAM_NONE и условие не
     // сработает никогда.
     const bool isGraph = (g_stream.kind == STREAM_GRAPH ||
-                          g_stream.kind == STREAM_GRAPH_HISTORY);
+                          g_stream.kind == STREAM_GRAPH_HISTORY ||
+                          g_stream.kind == STREAM_STATUS);
     const bool tailOk = g_stream.tailWritten;
 
     g_stream.kind = STREAM_NONE;
@@ -1224,6 +1327,7 @@ static bool sourceExhausted() {
         case STREAM_GRAPH:         return g_stream.index >= g_stream.total;
         case STREAM_GRAPH_HISTORY: return g_stream.index >= g_stream.total;
         case STREAM_EXPORT:        return g_stream.step > (uint8_t)EXP_DIVERGED;
+        case STREAM_STATUS:        return g_stream.step > (uint8_t)ST_END;
         case STREAM_FILE:          return g_stream.remain == 0;
         default:                   return true;
     }
@@ -1271,6 +1375,7 @@ static size_t streamContentProvider(uint8_t* data, size_t len) {
             case STREAM_GRAPH:         streamGraphStep();        break;
             case STREAM_GRAPH_HISTORY: streamGraphHistoryStep(); break;
             case STREAM_EXPORT:        streamExportStep();       break;
+            case STREAM_STATUS:        streamStatusStep();       break;
             case STREAM_FILE:          streamFileStep();         break;
             default: return 0;
         }
@@ -1315,6 +1420,7 @@ static void streamService() {
         case STREAM_GRAPH:         streamGraphStep();        break;
         case STREAM_GRAPH_HISTORY: streamGraphHistoryStep(); break;
         case STREAM_EXPORT:        streamExportStep();       break;
+        case STREAM_STATUS:        streamStatusStep();       break;
         case STREAM_FILE:          streamFileStep();         break;
         default:                   streamAbort();            return;
     }
@@ -1408,6 +1514,357 @@ static void fmtRom(char* out, size_t outLen, const uint8_t* rom) {
              rom[0], rom[1], rom[2], rom[3], rom[4], rom[5], rom[6]);
     strncpy(out, tmp, outLen - 1);
     out[outLen - 1] = '\0';
+}
+
+// ===========================================================================
+//  [P0-1] GET /api/status как пошаговый поток
+// ===========================================================================
+//
+// Снимок состояния — самый большой JSON-ответ фиксированного размера (около
+// 2.4 КБ в худшем случае), и именно он задал размер g_jsonBuf (3584 Б).
+// Пока он собирался в общем буфере, эти 3.5 КБ DRAM были заняты ВСЕГДА — в том
+// числе в момент, когда медленный клиент держит очередь TCP полной и закрытый
+// WiFi-blob не может аллоцировать (см. mem:tasmota_differential_audit: у
+// Tasmota эквивалентный резерв — чанк не больше 500 Б, и на том же железе с тем
+// же телефоном она не падает).
+//
+// Теперь снимок отдаётся тем же пошаговым механизмом, что /api/export: снимок
+// берётся В обработчике ОДИН раз (g_stream.snap переживает проходы петли), а
+// шаги дописывают документ порциями <= STREAM_ITEM_MAX в накопитель g_txBuf,
+// который выносится в сокет тем же неблокирующим txFlushSome(). Петля остаётся
+// живой между проходами: реле и аварийная защита работают, как и при отдаче
+// app.js медленному клиенту.
+//
+// оборвётся с записью в журнал, а не молча. Перечень шагов — у enum StatusStep
+// выше по файлу.
+static void streamStatusStep() {
+    const StatusSnapshot& s = g_stream.snap;
+    char t0[20], t1[20];
+    char cs[20], lh[20], lc[20], dur[20], pd[20], pe[20], pr[20], eh[20], ec[20];
+
+    switch (g_stream.step) {
+        case ST_HEAD:
+            // место: 8 + строка режима (txEsc сам обеспечит) + 2 числа ~ 64
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd("{\"mode\":");
+            if (!txEsc(s.modeName)) return;
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"modeCode\":%u,\"lastReason\":%u",
+                  (unsigned)s.mode, (unsigned)s.lastReason);
+            break;
+
+        case ST_TEMPS_A:
+            // ~150 байт худшего случая
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"temperature\":");       txAddF(s.temperature, 2);
+            txAdd(s.temperatureValid ? ",\"temperatureValid\":true"
+                                     : ",\"temperatureValid\":false");
+            txAdd(",\"filteredTemperature\":"); txAddF(s.filteredTemperature, 2);
+            break;
+
+        case ST_TEMPS_B:
+            // ~160 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"setpoint\":");   txAddF(s.setpoint, 2);
+            txAdd(",\"hysteresis\":"); txAddF(s.hysteresis, 2);
+            txAdd(",\"k\":");          txAddF(s.k, 2);
+            break;
+
+        case ST_RELAY:
+            // ~135 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(s.relay ? ",\"relay\":true" : ",\"relay\":false");
+            // [BUG-016] и [AUD-02]: смысл полей — см. прежний /api/status.
+            txAdd(s.forcedOff  ? ",\"relayForcedOff\":true" : ",\"relayForcedOff\":false");
+            txAdd(s.latchNoData ? ",\"relayLatchedNoData\":true" : ",\"relayLatchedNoData\":false");
+            txAdd(safety::otaLocked() ? ",\"otaLocked\":true" : ",\"otaLocked\":false");
+            txAdd(s.autoMode ? ",\"autoMode\":true" : ",\"autoMode\":false");
+            txAdd(s.sensor0Valid ? ",\"sensor0\":true" : ",\"sensor0\":false");
+            txAdd(s.sensor1Valid ? ",\"sensor1\":true" : ",\"sensor1\":false");
+            break;
+
+        case ST_CYCLE_NUM:
+            // ~180 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"currentCycleSeconds\":%u,\"lastHeatingSeconds\":%u,\"lastCoolingSeconds\":%u",
+                  (unsigned)s.currentCycleSeconds, (unsigned)s.lastHeatingSeconds,
+                  (unsigned)s.lastCoolingSeconds);
+            txAdd(",\"recoverySamples\":%u", (unsigned)s.recoverySamples);
+            txAdd(s.recovering ? ",\"recovering\":true" : ",\"recovering\":false");
+            txAdd(",\"divergenceSeconds\":%u,\"outlierChannel\":%d",
+                  (unsigned)s.divergenceSeconds, (int)((int8_t)s.outlierChannel));
+            break;
+
+        case ST_CYCLE_STR:
+            // ~220 байт: четыре строки длительностей и счётчики
+            fmtDuration(cs,  sizeof(cs),  s.currentCycleSeconds);
+            fmtDuration(lh,  sizeof(lh),  s.lastHeatingSeconds);
+            fmtDuration(lc,  sizeof(lc),  s.lastCoolingSeconds);
+            fmtDuration(dur, sizeof(dur), s.interruptedCycleSeconds);
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"currentCycle\":");     txAddEsc(cs);
+            txAdd(",\"lastHeating\":");      txAddEsc(lh);
+            txAdd(",\"lastCooling\":");      txAddEsc(lc);
+            txAdd(",\"interruptedCycleSeconds\":%u,\"interruptedCycle\":",
+                  (unsigned)s.interruptedCycleSeconds);
+            txAddEsc(dur);
+            txAdd(",\"lostCycleSeconds\":%u", (unsigned)s.lostCycleSeconds);
+            break;
+
+        case ST_STUCK:
+            // ~130 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"stuckTrips\":%u,\"stuckFalseAlarms\":%u",
+                  (unsigned)s.stuckTrips, (unsigned)s.stuckFalseAlarms);
+            txAdd(s.stuckVerifying ? ",\"stuckVerifying\":true" : ",\"stuckVerifying\":false");
+            txAdd(",\"noReadingTicks\":%u,\"powerOnResets\":%u",
+                  (unsigned)s.noReadingTicks, (unsigned)s.powerOnResets);
+            break;
+
+        case ST_SENS_A:
+            // ~185 байт
+            fmtRom(t0, sizeof(t0), s.rom0);
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"sensors\":{\"rom0\":");
+            txAddEsc(s.sensor0HasAddr ? t0 : "");
+            txAdd(s.sensor0Online ? ",\"online0\":true" : ",\"online0\":false");
+            txAdd(s.sensor0Valid  ? ",\"valid0\":true"  : ",\"valid0\":false");
+            txAdd(",\"raw0\":");      txAddF(s.sensor0Temperature, 2);
+            txAdd(",\"filtered0\":"); txAddF(s.sensor0Filtered, 2);
+            txAdd(",\"failures0\":%u", (unsigned)s.sensor0Failures);
+            break;
+
+        case ST_SENS_B:
+            // ~170 байт
+            fmtRom(t1, sizeof(t1), s.rom1);
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"rom1\":");
+            txAddEsc(s.sensor1HasAddr ? t1 : "");
+            txAdd(s.sensor1Online ? ",\"online1\":true" : ",\"online1\":false");
+            txAdd(s.sensor1Valid  ? ",\"valid1\":true"  : ",\"valid1\":false");
+            txAdd(",\"raw1\":");      txAddF(s.sensor1Temperature, 2);
+            txAdd(",\"filtered1\":"); txAddF(s.sensor1Filtered, 2);
+            txAdd(",\"failures1\":%u", (unsigned)s.sensor1Failures);
+            break;
+
+        case ST_SENS_C:
+            // ~195 байт: реестр [PLAN_SENSOR_HOTSWAP] и закрывающая скобка
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"slot0\":%d,\"slot1\":%d,\"absentScans0\":%u,\"absentScans1\":%u",
+                  (int)s.sensor0Slot, (int)s.sensor1Slot,
+                  (unsigned)s.sensor0AbsentScans, (unsigned)s.sensor1AbsentScans);
+            txAdd(",\"knownSlots\":%d,\"sensorRebinds\":%u,\"onlineCount\":%u",
+                  (int)s.knownSlots, (unsigned)s.sensorRebinds, (unsigned)s.onlineCount);
+            txAdd(",\"recoverySamples\":%u", (unsigned)s.recoverySamples);
+            txAdd(s.recovering ? ",\"recovering\":true" : ",\"recovering\":false");
+            txAdd(s.skipFilters ? ",\"skipFilters\":true" : ",\"skipFilters\":false");
+            txAdd(",\"crcErrors\":%u,\"busErrors\":%u}",
+                  (unsigned)s.crcErrors, (unsigned)s.busErrors);
+            break;
+
+        case ST_BACKUP_A:
+            // ~150 байт
+            fmtDuration(pd, sizeof(pd), s.phaseDurationSeconds);
+            fmtDuration(pe, sizeof(pe), s.phaseElapsedSeconds);
+            fmtDuration(pr, sizeof(pr), s.phaseRemainingSeconds);
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"backup\":{");
+            txAdd(s.backupAvailable ? "\"available\":true" : "\"available\":false");
+            txAdd(",\"phase\":"); txAddEsc(s.backupHeatingPhase ? "HEATING" : "COOLING");
+            txAdd(",\"phaseDuration\":");  txAddEsc(pd);
+            txAdd(",\"phaseElapsed\":");   txAddEsc(pe);
+            txAdd(",\"phaseRemaining\":"); txAddEsc(pr);
+            txAdd(s.backupSuspended ? ",\"suspended\":true" : ",\"suspended\":false");
+            break;
+
+        case ST_BACKUP_B:
+            // ~280 байт худшего случая — самая большая порция документа
+            fmtDuration(eh, sizeof(eh), s.estimatedHeatingSeconds);
+            fmtDuration(ec, sizeof(ec), s.estimatedCoolingSeconds);
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(s.backupColdStart ? ",\"coldStart\":true" : ",\"coldStart\":false");
+            txAdd(",\"estimatedHeating\":");  txAddEsc(eh);
+            txAdd(",\"estimatedCooling\":");  txAddEsc(ec);
+            txAdd(",\"estimatedHeatingSeconds\":%u,\"estimatedCoolingSeconds\":%u",
+                  (unsigned)s.estimatedHeatingSeconds, (unsigned)s.estimatedCoolingSeconds);
+            txAdd(s.lastTempValid ? ",\"lastTempValid\":true" : ",\"lastTempValid\":false");
+            txAdd(",\"lastTemperature\":"); txAddF(s.lastTemperature, 2);
+            txAdd(",\"lastTempAgeSeconds\":%u}", (unsigned)s.lastTempAgeSeconds);
+            break;
+
+        case ST_SYS_A:
+            // четыре экранированные строки, каждая с собственной гарантией места
+            txAdd(",\"system\":{\"firmware\":");
+            if (!txEsc(TH_FIRMWARE_VERSION)) return;
+            txAdd(",\"buildTime\":");
+            if (!txEsc(TH_BUILD_TIME)) return;
+            txAdd(",\"device\":");
+            if (!txEsc(TH_DEVICE_MODEL)) return;
+            txAdd(",\"mdns\":");
+            if (!txEsc(g_host)) return;
+            break;
+
+        case ST_SYS_B:
+            // ~250 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"uptimeSeconds\":%u,\"freeHeap\":%u,\"wsClients\":%u,\"wsSlots\":%u",
+                  (unsigned)s.uptimeSeconds, (unsigned)s.freeHeap,
+                  (unsigned)g_ws.clientCount(), (unsigned)port::WsServer::MAX_CLIENTS);
+            txAdd(",\"relayChanges\":%u", (unsigned)s.relayChanges);
+            txAdd(s.nvsHealthy ? ",\"nvsHealthy\":true" : ",\"nvsHealthy\":false");
+            txAdd(",\"nvsDropped\":%u,\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u",
+                  (unsigned)s.nvsDropped, (unsigned)s.nvsWrites,
+                  (unsigned)s.nvsErases, (unsigned)s.nvsRotations);
+            txAdd(s.settingsDirty ? ",\"settingsDirty\":true" : ",\"settingsDirty\":false");
+            txAdd(",\"settingsSaves\":%u,\"cycleSaves\":%u",
+                  (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount);
+            break;
+
+        case ST_DIAG:
+            // ~135 байт; блок закроет ST_SYS_END
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"diagnostics\":{\"crcErrors\":%u,\"busErrors\":%u,\"powerOnResets\":%u,"
+                  "\"stuckTrips\":%u,\"stuckFalseAlarms\":%u",
+                  (unsigned)s.crcErrors, (unsigned)s.busErrors, (unsigned)s.powerOnResets,
+                  (unsigned)s.stuckTrips, (unsigned)s.stuckFalseAlarms);
+            break;
+
+#if TH_HTTP_STREAM_DIAG
+        case ST_DIAG_TX:
+            // ВРЕМЕННАЯ ДИАГНОСТИКА: снимается вместе с TH_HTTP_STREAM_DIAG=0
+            // (config.h). ~250 байт.
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            {
+                const port::StreamDiag& d = port::streamDiag();
+                txAdd(",\"tx\":{\"writes\":%u,\"bytes\":%u,\"shortWrites\":%u,"
+                      "\"blockedWrites\":%u,\"errMemSuspect\":%u,\"zeroWrites\":%u,"
+                      "\"minFreeHeap\":%u,\"minMaxBlock\":%u,\"lastWritable\":%u,"
+                      "\"delayUs\":%u,\"setDelayUs\":%u}",
+                      (unsigned)d.writes, (unsigned)d.bytes, (unsigned)d.shortWrites,
+                      (unsigned)d.blockedWrites, (unsigned)d.errMemSuspect,
+                      (unsigned)d.zeroWrites, (unsigned)d.minFreeHeap,
+                      (unsigned)d.minMaxBlock, (unsigned)d.lastWritable,
+                      (unsigned)port::effectiveStreamWriteDelayUs(),
+                      (unsigned)port::getStreamWriteDelayUs());
+            }
+            break;
+#endif
+
+        case ST_SYS_END:
+            // закрывает diagnostics и system — 2 байта
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd("}}");
+            break;
+
+        case ST_WIFI_A:
+            // ~90 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"wifi\":{");
+            txAdd(api().networkConnected() ? "\"connected\":true" : "\"connected\":false");
+            txAdd(",\"rssi\":%d", (int)api().networkRssi());
+            txAdd(",\"ip\":");
+            if (!txEsc(api().networkIp())) return;
+            txAdd(",\"mac\":");
+            if (!txEsc(api().networkMac())) return;
+            break;
+
+        case ST_WIFI_B:
+            // две строки пользователя — каждая с собственной гарантией места
+            txAdd(",\"ssid\":");
+            if (!txEsc(g_ssid)) return;
+            txAdd(",\"mdns\":");
+            if (!txEsc(g_host)) return;
+            break;
+
+        case ST_WIFI_C:
+            // ~280 байт худшего случая (apSsid до 36 байтов)
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(g_apActive ? ",\"apActive\":true" : ",\"apActive\":false");
+            txAdd(",\"apSsid\":");
+            if (!txEsc(g_apSsid)) return;
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"apIp\":\"192.168.4.1\"");
+            txAdd(",\"wlStatus\":");
+            if (!txEsc(wlStatusName(g_lastStatus))) return;
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"fails\":%u}", (unsigned)g_staFailCount);
+            break;
+
+        case ST_CLK_A:
+            // ~120 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"clock\":{");
+            txAdd(s.clockValid ? "\"valid\":true" : "\"valid\":false");
+            txAdd(",\"source\":");
+            if (!txEsc(s.clockSource)) return;
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"epochUtc\":%u,\"utcOffsetMin\":%d",
+                  (unsigned)s.clockEpochUtc, (int)s.clockUtcOffsetMin);
+            {
+                // Дата-время текстом: см. прежний /api/status; при неизвестном
+                // времени здесь пусто, а не 1970 год.
+                char stamp[20];
+                if (s.clockValid) {
+                    ds3231::formatLocal((int64_t)s.clockEpochUtc, s.clockUtcOffsetMin,
+                                        stamp, sizeof(stamp));
+                } else {
+                    stamp[0] = '\0';
+                }
+                txAdd(",\"local\":");
+                if (!txEsc(stamp)) return;
+            }
+            break;
+
+        case ST_CLK_B:
+            // ~175 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(s.clockRtcPresent ? ",\"rtcPresent\":true" : ",\"rtcPresent\":false");
+            txAdd(s.clockRtcBadData ? ",\"rtcBadData\":true" : ",\"rtcBadData\":false");
+            txAdd(s.clockRtcOscStopped ? ",\"rtcOscStopped\":true" : ",\"rtcOscStopped\":false");
+            txAdd(s.clockDriftValid ? ",\"driftValid\":true" : ",\"driftValid\":false");
+            txAdd(",\"rtcDriftSeconds\":%d,\"rtcReads\":%u,\"rtcErrors\":%u,\"rtcWrites\":%u",
+                  (int)s.clockRtcDriftSeconds, (unsigned)s.clockRtcReads,
+                  (unsigned)s.clockRtcErrors, (unsigned)s.clockRtcWrites);
+            break;
+
+        case ST_CLK_C:
+            // ~215 байт и закрывающая скобка
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"sntpAttempts\":%u,\"sntpSets\":%u,\"lastNtpSyncUtc\":%u,"
+                  "\"lastRtcCheckUtc\":%u,\"lastRtcWriteUtc\":%u,\"lastCorrectionSeconds\":%d",
+                  (unsigned)s.clockSntpAttempts, (unsigned)s.clockSntpSets,
+                  (unsigned)s.clockLastNtpSync, (unsigned)s.clockLastRtcCheck,
+                  (unsigned)s.clockLastRtcWrite, (int)s.clockLastCorrection);
+            txAdd(s.graphTimeKnown ? ",\"graphTimeKnown\":true" : ",\"graphTimeKnown\":false");
+            txAdd(",\"graphBaseEpochHour\":%u}", (unsigned)s.graphBaseEpochHour);
+            break;
+
+        case ST_SCHED:
+            // ~170 байт
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"schedule\":{\"enabled\":");
+            txAdd(s.scheduleEnabled ? "true" : "false");
+            txAdd(",\"count\":%u,\"state\":", (unsigned)s.scheduleCount);
+            if (!txEsc(scheduleStateName((ScheduleState)s.scheduleState))) return;
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"activeSetpoint\":"); txAddF(s.activeSetpoint, 2);
+            txAdd(",\"manualSetpoint\":"); txAddF(s.setpoint, 2);
+            txAdd(",\"nextChange\":%u", (unsigned)s.scheduleNextChange);
+            txAdd(s.scheduleDirty ? ",\"dirty\":true}" : ",\"dirty\":false}");
+            break;
+
+        case ST_END:
+            // закрывает корень; ровно один раз — [BUG-048]
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd("}");
+            g_stream.tailWritten = true;
+            break;
+
+        default:
+            break;
+    }
+    g_stream.step++;
+    g_stream.index = 0;
 }
 
 // ===========================================================================
@@ -2445,27 +2902,19 @@ static void wifiScanTick(uint32_t nowMs) {
 // глубоком месте вызова (loop -> handleClient -> обработчик) съели бы весь
 // документированный бюджет стека ~1.5 КБ.
 //
-// РАЗМЕР. [AUD-02] и [AUD-09c] добавили в /api/status четыре поля
-// (relayLatchedNoData, lastTempValid, lastTemperature, lastTempAgeSeconds),
-// то есть примерно +90 байт к худшему случаю. При старых 2048 байтах
-// запас остался бы около 70 байт, и следующее же диагностическое поле
-// молча обрезало бы документ — а обрезанный /api/status внешне неотличим от
-// «поля просто нет».
+// РАЗМЕР. Самый большой фиксированный JSON — результат Wi-Fi-скана: до 20
+// сетей с SSID до 32 байтов, экранированными в худшем случае по 6 символов
+// на байт, — около 2.25 КБ в пределе. Снимок /api/status больше в буфере не
+// живёт: он отдаётся пошаговым потоком [P0-1], и его прежние 3584 байта
+// (2048 → 2560 [AUD-02/09c] → 3072 [clock] → 3584 [D-03]) освобождены —
+// это половина доказанного резерва кучи, который отделяет «работает» от
+// «Exception 29» (эксперимент: MC=4 + 3264 Б перехвата кучи → FAIL).
 //
-// Буфер расширен до 3584 байт: кратно 512, что ESP8266WebServer
-// рекомендует для своих буферов.
-// Проверка переполнения в обработчиках при этом не слабается — наоборот,
-// она теперь единственное, что защищает от молчаливого обрезания.
-//
-// История роста: 2048 → 2560 (поля [AUD-02], [AUD-09c]) → 3072 (блок clock,
-// +350 байт) → 3584 [D-03]. Расчётная длина снимка в худшем случае — около
-// 2.4 КБ, то есть запас вырос с 7 % до примерно 40 %. Предыдущий запас был
-// опасен не сам по себе, а тем, что при следующих 2–3 диагностических полях
-// переполнение выдало бы HTTP 503 на ВЕСЬ документ: из панели исчезло бы
-// всё, включая состояние реле. Часть места освобождена честно — из снимка
-// убраны поля, которые не читает интерфейс и которые уже отдаёт
-// GET /api/schedule.
-static char g_jsonBuf[3584];
+// Проверка переполнения в обработчиках остаётся единственной защитой от
+// молчаливого обрезания: не помещается — 503 с журналом, а не обрезанный JSON.
+// [D-03] История роста сохранена для контекста; дальнейшее сжатие буфера
+// возможно после перевода скана на поток, если он понадобится.
+static char g_jsonBuf[2560];
 
 static void sendJson(const char* json) {
     g_server.res().setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -2625,374 +3074,25 @@ static void handlePing() {
     sendJson(j.c_str());
 }
 
-// Сборка полного снимка состояния для GET /api/status.
-//
-// Раньше тот же документ планировалось отдавать и по WebSocket сразу после
-// рукопожатия, но кадр в 1675 байт не проходит через окно отправки сокета
-// ESP8266 (измерено: 778..1072 байта) — см. комментарий у kWsRefreshHint.
-// Теперь устройство просит клиента обновиться, и снимок приходит обычным
-// GET, который потоковая отдача разбивает на порции.
-//
-// Возвращает false при переполнении буфера — молча отдавать обрезанный
-// JSON нельзя, клиент его просто не разберёт.
-static bool buildStatusJson(char* out, size_t cap) {
-    StatusSnapshot s;
-    api().snapshot(s);
-
-    char t0[20], t1[20], cs[20], lh[20], lc[20];
-    char dur[20], pd[20], pe[20], pr[20], eh[20], ec[20];
-    fmtRom(t0, sizeof(t0), s.rom0);
-    fmtRom(t1, sizeof(t1), s.rom1);
-    fmtDuration(cs, sizeof(cs), s.currentCycleSeconds);
-    fmtDuration(lh, sizeof(lh), s.lastHeatingSeconds);
-    fmtDuration(lc, sizeof(lc), s.lastCoolingSeconds);
-    fmtDuration(pd, sizeof(pd), s.phaseDurationSeconds);
-    fmtDuration(pe, sizeof(pe), s.phaseElapsedSeconds);
-    fmtDuration(pr, sizeof(pr), s.phaseRemainingSeconds);
-    fmtDuration(eh, sizeof(eh), s.estimatedHeatingSeconds);
-    fmtDuration(ec, sizeof(ec), s.estimatedCoolingSeconds);
-    fmtDuration(dur, sizeof(dur), s.interruptedCycleSeconds);
-
-    Json j;
-    j.begin(out, cap);
-    j.add("{\"mode\":");            j.str(s.modeName);
-    j.add(",\"modeCode\":%u", (unsigned)s.mode);
-    // [8.3 п.5] Причина перехода. Без неё интерфейс выбирал текст тоста по
-    // самому режиму, и ложный трип stuck-детектора был неотличим от отказа
-    // шины: оба показывали «оба датчика недоступны». Именно это скрыло
-    // причину сбоя до 30.09.2026.
-    j.add(",\"lastReason\":%u", (unsigned)s.lastReason);
-    j.add(",\"temperature\":");     j.addF(s.temperature, 2);
-    j.add(",\"temperatureValid\":");j.raw(s.temperatureValid ? "true" : "false");
-    j.add(",\"filteredTemperature\":"); j.addF(s.filteredTemperature, 2);
-    j.add(",\"setpoint\":");        j.addF(s.setpoint, 2);
-    j.add(",\"hysteresis\":");      j.addF(s.hysteresis, 2);
-    j.add(",\"k\":");               j.addF(s.k, 2);
-    j.add(",\"relay\":");           j.raw(s.relay ? "true" : "false");
-    j.add(",\"relayForcedOff\":");  j.raw(s.forcedOff ? "true" : "false");
-    // [AUD-02] Защёлка контроля живости стоит, а достоверных измерений нет:
-    // снять её некому. Именно это состояние оставляло отопление выключенным
-    // до перезагрузки питания, и по одному relayForcedOff его нельзя было
-    // отличить от штатной фазы охлаждения резерва.
-    j.add(",\"relayLatchedNoData\":"); j.raw(s.latchNoData ? "true" : "false");
-    // [BUG-016] Без этого поля интерфейс не видел причину выключенного
-    // реле при открытой странице обновления: safety::locked() включает и
-    // блокировку OTA, но наружу отдавался только forcedOff (watchdog).
-    j.add(",\"otaLocked\":");       j.raw(safety::otaLocked() ? "true" : "false");
-    j.add(",\"autoMode\":");        j.raw(s.autoMode ? "true" : "false");
-    j.add(",\"sensor0\":");         j.raw(s.sensor0Valid ? "true" : "false");
-    j.add(",\"sensor1\":");         j.raw(s.sensor1Valid ? "true" : "false");
-    j.add(",\"currentCycleSeconds\":%u", (unsigned)s.currentCycleSeconds);
-    j.add(",\"lastHeatingSeconds\":%u",  (unsigned)s.lastHeatingSeconds);
-    j.add(",\"lastCoolingSeconds\":%u",   (unsigned)s.lastCoolingSeconds);
-    // [A-L2] recoverySamples и recovering продублированы на верхнем уровне.
-    // Раньше значения жили только внутри sensors{}, а интерфейс читал именно
-    // верхний уровень, из-за чего строка восстановления не появлялась ни при
-    // живом WebSocket, ни при загрузке страницы из кэша. Внутри sensors{}
-    // оставлены: там они часть описания датчиков.
-    j.add(",\"recoverySamples\":%u", (unsigned)s.recoverySamples);
-    j.add(",\"recovering\":");  j.raw(s.recovering ? "true" : "false");
-    // [A-H1] Расхождение датчиков. outlierChannel — номер исключённого канала,
-    // -1 означает, что усредняются оба.
-    j.add(",\"divergenceSeconds\":%u", (unsigned)s.divergenceSeconds);
-    j.add(",\"outlierChannel\":%d", (int)((int8_t)s.outlierChannel));
-
-    // --- расширенная часть ---
-    j.add(",\"currentCycle\":");    j.str(cs);
-    j.add(",\"lastHeating\":");     j.str(lh);
-    j.add(",\"lastCooling\":");     j.str(lc);
-    j.add(",\"interruptedCycleSeconds\":%u", (unsigned)s.interruptedCycleSeconds);
-    j.add(",\"interruptedCycle\":"); j.str(dur);
-    // [8.3 п.6] Время, потерянное на аварийных переходах. Отдельная величина:
-    // interruptedCycleSeconds относится к прошлой сессии (из NVS), а это —
-    // к текущей, и в историю циклов оно не попадает.
-    j.add(",\"lostCycleSeconds\":%u", (unsigned)s.lostCycleSeconds);
-    // [8.3 п.7] Диагностика stuck-детектора: ложные срабатывания и
-    // подтверждённые залипания видны по отдельности.
-    j.add(",\"stuckTrips\":%u", (unsigned)s.stuckTrips);
-    j.add(",\"stuckFalseAlarms\":%u", (unsigned)s.stuckFalseAlarms);
-    j.add(",\"stuckVerifying\":"); j.raw(s.stuckVerifying ? "true" : "false");
-    // [8.3 п.2] Текущая длина серии тиков без измерений.
-    j.add(",\"noReadingTicks\":%u", (unsigned)s.noReadingTicks);
-    // [8.3 п.4] Перезапуски датчика — третья неисправность, ранее невидимая.
-    j.add(",\"powerOnResets\":%u", (unsigned)s.powerOnResets);
-
-    j.add(",\"sensors\":{");
-    j.kvS("rom0", s.sensor0HasAddr ? t0 : "");
-    j.kvB("online0", s.sensor0Online);
-    j.kvB("valid0",  s.sensor0Valid);
-    j.kv("raw0", s.sensor0Temperature, 2);
-    j.kv("filtered0", s.sensor0Filtered, 2);
-    j.kv("failures0", (int)s.sensor0Failures, 0);
-    j.kvS("rom1", s.sensor1HasAddr ? t1 : "");
-    j.kvB("online1", s.sensor1Online);
-    j.kvB("valid1",  s.sensor1Valid);
-    j.kv("raw1", s.sensor1Temperature, 2);
-    j.kv("filtered1", s.sensor1Filtered, 2);
-    j.kv("failures1", (int)s.sensor1Failures, 0);
-    // [PLAN_SENSOR_HOTSWAP] Реестр: свободный канал и накопленное отсутствие
-    // должны быть видны в обычном снимке, иначе «канал освобождён» и «датчик
-    // молчит» выглядят снаружи одинаково.
-    j.kv("slot0", (int)s.sensor0Slot, 0);
-    j.kv("slot1", (int)s.sensor1Slot, 0);
-    j.kv("absentScans0", (int)s.sensor0AbsentScans, 0);
-    j.kv("absentScans1", (int)s.sensor1AbsentScans, 0);
-    j.kv("knownSlots", (int)s.knownSlots, 0);
-    j.kvU("sensorRebinds", s.sensorRebinds);
-    j.kv("onlineCount", (int)s.onlineCount, 0);
-    j.kvU("recoverySamples", s.recoverySamples);
-    j.kvB("recovering", s.recovering);
-    j.kvB("skipFilters", s.skipFilters);
-    j.kvU("crcErrors", s.crcErrors);
-    // [A-L12] Обрыв шины отделён от повреждения данных.
-    j.kvU("busErrors", s.busErrors);
-    j.add("}");
-
-    // --- резервный режим ---
-    j.add(",\"backup\":{");
-    j.kvB("available", s.backupAvailable);
-    j.kvS("phase", s.backupHeatingPhase ? "HEATING" : "COOLING");
-    j.kvS("phaseDuration", pd);
-    j.kvS("phaseElapsed", pe);
-    j.kvS("phaseRemaining", pr);
-    // [BUG-044] Фаза заморожена ручным режимом. Обязательное поле: без него
-    // неподвижные часы в блоке резерва читаются как зависание.
-    j.kvB("suspended", s.backupSuspended);
-    // [C-02] Расписание фаз: последний успешный цикл или фиксированные 30/30
-    // на холодном старте. Два числа «30 мин» означают разные вещи, и без этого
-    // признака интерфейс утверждал бы историю там, где её не использовали.
-    j.kvB("coldStart", s.backupColdStart);
-    j.kvS("estimatedHeating", eh);
-    j.kvS("estimatedCooling", ec);
-    j.kvU("estimatedHeatingSeconds", s.estimatedHeatingSeconds);
-    j.kvU("estimatedCoolingSeconds",  s.estimatedCoolingSeconds);
-    // [C-02] Возраст последнего достоверного измерения. В резерве это единственный
-    // след того, что температура вообще была известна: без него «реле
-    // выключено, фаза охлаждения» и «реле выключено вторые сутки, потому что
-    // греем вслепую» выглядят одинаково — а это ровно то состояние, в котором
-    // владелец ищет причину.
-    j.kvB("lastTempValid", s.lastTempValid);
-    j.kv("lastTemperature", s.lastTemperature, 2);
-    j.kvU("lastTempAgeSeconds", s.lastTempAgeSeconds);
-    j.add("}");
-
-    // --- система ---
-    j.add(",\"system\":{");
-    j.kvS("firmware", TH_FIRMWARE_VERSION);
-    // [DEBUG] Время компиляции прошивки. Нужно на время отладки, чтобы
-    // по интерфейсу было видно, какая прошивка реально стоит: вкладка,
-    // открытая до прошивки, продолжает работать со старым интерфейсом и
-    // выглядит как «правка не помогла».
-    j.kvS("buildTime", TH_BUILD_TIME);
-    j.kvS("device", TH_DEVICE_MODEL);
-    j.kvS("mdns", g_host);
-    j.kvU("uptimeSeconds", s.uptimeSeconds);
-    j.kvU("freeHeap", s.freeHeap);
-    // [BUG-034] Занятость слотов WebSocket. При нехватке вкладка молча
-    // уходит в опрос, и по одному индикатору «polling» нельзя понять:
-    // устройство занято или с ним что-то не так. Число снимает вопрос.
-    j.kvU("wsClients", g_ws.clientCount());
-    j.kvU("wsSlots", port::WsServer::MAX_CLIENTS);
-    j.kvU("relayChanges", s.relayChanges);
-    j.kvB("nvsHealthy", s.nvsHealthy);
-    j.kvU("nvsDropped", s.nvsDropped);
-    j.kvU("nvsWrites", s.nvsWrites);
-    j.kvU("nvsErases", s.nvsErases);
-    j.kvU("nvsRotations", s.nvsRotations);
-    j.kvB("settingsDirty", s.settingsDirty);
-    j.kvU("settingsSaves", s.settingsSaveCount);
-    j.kvU("cycleSaves", s.cycleSaveCount);
-    // [8.3 п.4, п.7] Диагностика датчиков и stuck-детектора. Считается из
-    // полного снимка раз в 30 с, а не в живом кадре: это материал для разбора
-    // на стенде, а не для показа в реальном времени, и в кадре 384 байта.
-    //
-    // powerOnResets выделен отдельно от crcErrors и busErrors: по
-    // OPEN_ISSUES §8.4 это третья, самостоятельная неисправность (датчик
-    // перезапустился из-за просадки питания), а раньше она не учитывалась
-    // ни в одном счётчике и была невидима.
-    j.add(",\"diagnostics\":{");
-    j.kvU("crcErrors", s.crcErrors);
-    j.kvU("busErrors", s.busErrors);
-    j.kvU("powerOnResets", s.powerOnResets);
-    j.kvU("stuckTrips", s.stuckTrips);
-    j.kvU("stuckFalseAlarms", s.stuckFalseAlarms);
-#if TH_HTTP_STREAM_DIAG
-    // ВРЕМЕННАЯ ДИАГНОСТИКА: счётчики прямой записи в сокет ручным движком
-    // потока на ESP8266. Снять вместе с TH_HTTP_STREAM_DIAG=0 в config.h —
-    // тогда блок исчезает из JSON сам.
-    {
-        const port::StreamDiag& d = port::streamDiag();
-        j.add(",\"tx\":{");
-        j.kvU("writes",        d.writes);
-        j.kvU("bytes",         d.bytes);
-        j.kvU("shortWrites",   d.shortWrites);
-        j.kvU("blockedWrites", d.blockedWrites);
-        // Ненулевой errMemSuspect = отдачу ломает нехватка памяти в lwIP,
-        // а не медленный клиент. Это и есть искомый ответ.
-        j.kvU("errMemSuspect", d.errMemSuspect);
-        j.kvU("zeroWrites",    d.zeroWrites);
-        // 0xFFFFFFFF = замеров не было. Печатается как есть: 0 здесь означал бы
-        // «свободной кучи нет», а это другое утверждение, и подменять им
-        // отсутствие замера нельзя.
-        j.kvU("minFreeHeap",   d.minFreeHeap);
-        // 0 на ESP32 = «на этой платформе не измеряется», не «блоков нет».
-        j.kvU("minMaxBlock",   d.minMaxBlock);
-        j.kvU("lastWritable",  d.lastWritable);
-        // Задержка перед записью: эффективная (порядок величины, ради
-        // которого всё затевалось) и заданная ручкой. 0 у setDelayUs значит
-        // «ручка не задана, действует умолчание из config.h».
-        j.kvU("delayUs",       port::effectiveStreamWriteDelayUs());
-        j.kvU("setDelayUs",    port::getStreamWriteDelayUs());
-        j.add("}");
-    }
-#endif
-    j.add("}");
-    j.add("}");   // закрывает "system" — без этой скобки объект не
-                  // закрывался, и весь /api/status уезжал битым: wifi
-                  // оказывался вложен в system, а корень не закрывался.
-                  // Буфер не переполнялся (1893 < 2048), поэтому защита
-                  // Json::overflow() молчала, и клиент получал невалидный
-                  // JSON вместо внятной ошибки.
-
-    j.add(",\"wifi\":{");
-    j.kvB("connected", api().networkConnected());
-    j.kv("rssi", (int)api().networkRssi(), 0);
-    j.kvS("ip", api().networkIp());
-    j.kvS("mac", api().networkMac());
-    j.kvS("ssid", g_ssid);
-    // [BUG-004] Имя mDNS нужно и здесь: карточка «Система» в интерфейсе
-    // заполняется из блока wifi ответа /api/status, а не из /api/wifi. Без
-    // этого поля UI рисовал «http://undefined.local».
-    j.kvS("mdns", g_host);
-    j.kvB("apActive", g_apActive);
-    j.kvS("apSsid", g_apSsid);
-    j.kvS("apIp", "192.168.4.1");
-    // [A-L13] Пароля точки доступа здесь больше нет. Раньше он отдавался
-    // открытым GET при включённой AP, то есть ЛЮБОЙ клиент в сети мог его
-    // прочитать и подключиться к аварийной точке. Раньше это считалось
-    // допустимым («если точки нет, пароля и не существует»), но сама точка
-    // существует постоянно: сначала поднимается как аварийный вход, а потом
-    // может удерживаться кнопкой «Изменить сеть».
-    //
-    // Пароль остаётся там, где клиент уже доказал право им распоряжаться:
-    // POST /api/ap/enable (с токеном) и Serial при подъёме точки.
-    j.kvS("wlStatus", wlStatusName(g_lastStatus));
-    j.kvU("fails", g_staFailCount);
-    j.add("}");
-
-    // --- часы [v2] ---
-    //
-    // Отдельный блок, а не поля в "system": у часов своя природа. Источник
-    // времени — не «состояние системы», а ответ на вопрос «можно ли верить
-    // дате в журнале и на графике», и интерфейс обязан показывать его рядом
-    // с самой датой, а не прятать в общем списке.
-    //
-    // Пока времени нет, поля valid = false и epochUtc = 0, и это РАЗНЫЕ
-    // утверждения: «время неизвестно» и «время равно 1970-01-01» — не одно и
-    // то же. Подставлять вместо отсутствующей даты 0 нельзя: интерфейс напечатает
-    // правдоподобное число, и расхождение увидят не сразу.
-    j.add(",\"clock\":{");
-    j.kvB("valid", s.clockValid);
-    j.kvS("source", s.clockSource);
-    j.kvU("epochUtc", s.clockEpochUtc);
-    j.kv("utcOffsetMin", (int)s.clockUtcOffsetMin, 0);
-    {
-        // Дата-время текстом: интерфейсу и внешним скриптам не нужно самим
-        // считать календарь из epoch, а строка читается в логе и в ответе
-        // одинаково. При неизвестном времени здесь пусто, а не 1970 год.
-        char stamp[20];
-        if (s.clockValid) {
-            ds3231::formatLocal((int64_t)s.clockEpochUtc, s.clockUtcOffsetMin,
-                                stamp, sizeof(stamp));
-        } else {
-            stamp[0] = '\0';
-        }
-        j.kvS("local", stamp);
-    }
-    j.kvB("rtcPresent", s.clockRtcPresent);
-    j.kvB("rtcBadData", s.clockRtcBadData);
-    j.kvB("rtcOscStopped", s.clockRtcOscStopped);
-    j.kvB("driftValid", s.clockDriftValid);
-    j.kv("rtcDriftSeconds", (int)s.clockRtcDriftSeconds, 0);
-    j.kvU("rtcReads", s.clockRtcReads);
-    j.kvU("rtcErrors", s.clockRtcErrors);
-    j.kvU("rtcWrites", s.clockRtcWrites);
-    j.kvU("sntpAttempts", s.clockSntpAttempts);
-    j.kvU("sntpSets", s.clockSntpSets);
-    // [v3] Моменты последних событий с часами. Источник без даты последней
-    // синхронизации — это «когда-то»: владелец, у которого часы ушли, ищет
-    // ответ именно здесь. Ноль означает «события не было» и остаётся нулём:
-    // подставлять вместо него текущее время значило бы выдумать событие.
-    j.kvU("lastNtpSyncUtc", s.clockLastNtpSync);
-    j.kvU("lastRtcCheckUtc", s.clockLastRtcCheck);
-    j.kvU("lastRtcWriteUtc", s.clockLastRtcWrite);
-    j.kv("lastCorrectionSeconds", (int)s.clockLastCorrection, 0);
-    // Привязка оси графика к календарю: без неё интерфейс обязан подписывать
-    // ось относительными «N ч назад», а с ней может назвать настоящий час.
-    // [D-03] Переехала в блок clock: baseEpochHour без timeKnown бессмысленен
-    // (это 0 до первой привязки), а держать пару в разных блоках снимка —
-    // приглашение показать одно без другого. Читает интерфейс: подпись оси
-    // выбирается именно по нему, а не по догадке «есть время — значит есть
-    // и календарная привязка».
-    j.kvB("graphTimeKnown", s.graphTimeKnown);
-    j.kvU("graphBaseEpochHour", s.graphBaseEpochHour);
-    j.add("}");
-
-    // --- расписание [v3] ---
-    //
-    // Отдельный блок рядом с часами, потому что он ими и определяется: без
-    // времени расписание не действует, и интерфейс обязан показывать это
-    // как «расписание включено, но времени нет», а не как «расписание
-    // выключено».
-    //
-    // [D-03] В снимке осталось ровно то, чем пользуется интерфейс и чем
-    // пользуется живой кадр: enabled, count, state, действующая и ручная
-    // уставки и следующая смена. Всё остальное (activeIndex, timeKnown,
-    // nextChangeLocal, saves, changes) УДАЛЕНО осознанно:
-    //   * интерфейс не читает ни одного из этих полей (проверено grep'ом по
-    //     app.js и tools);
-    //   * все они уже есть в GET /api/schedule, который и является их местом;
-    //   * снимок собирается каждые 30 секунд, а его буфер — общий ресурс с
-    //     остальными маршрутами. Дублирование меняющихся раз в сутки данных в
-    //     документе, который обновляется каждые полминуты, съедало запас
-    //     буфера ради данных, которых в снимке не должно быть.
-    // Состояния по коду: 0 off, 1 active, 2 no-time, 3 unverified-time.
-    //
-    // Набор точек здесь тоже НЕ отдаётся: он меняется раз в день и в снимок
-    // раз в 30 с попадает только на 2 % обновлений. За него отвечает
-    // GET /api/schedule.
-    j.add(",\"schedule\":{");
-    j.kvB("enabled", s.scheduleEnabled);
-    j.kv("count", (int)s.scheduleCount, 0);
-    j.kvS("state", scheduleStateName((ScheduleState)s.scheduleState));
-    j.kv("activeSetpoint", s.activeSetpoint, 2);
-    j.kv("manualSetpoint", s.setpoint, 2);
-    j.kvU("nextChange", s.scheduleNextChange);
-    j.kvB("dirty", s.scheduleDirty);
-    j.add("}");
-
-    j.add("}");
-
-    // [A-L18] Переполнение буфера раньше проглатывалось молча: клиент
-    // получал обрезанный JSON, не мог его разобрать и решал, что устройство
-    // «сломалось». Возвращаем false — вызывающий отдаст явную ошибку, и по
-    // журналу сразу видно, что документ не помещается.
-    if (j.overflow()) {
-        logPrint(tlog::LVL_ERROR, "status: JSON overflow (%u of %u bytes)",
-                 (unsigned)j.size(), (unsigned)j.capacity());
-        return false;
-    }
-    return true;
-}
-
 // --- GET /api/status ---
+//
+// Снимок отдаётся ПОТОКОМ [P0-1]: в обработчике берётся ровно один снимок
+// (g_stream.snap переживает проходы петли), заголовки уходят сразу, а сам
+// документ дописывают шаги streamStatusStep() между проходами петли — тем же
+// механизмом, что /api/export и графики. Петля остаётся живой, пока медленный
+// клиент забирает документ, и постоянные 3.5 КБ буфера снимка больше не нужны
+// (g_jsonBuf ужат до самого большого оставшегося документа — результата
+// Wi-Fi-скана).
+//
+// Ответ «buffer» (503) из прежней версии больше не встречается: переполнение
+// невозможно физически — порции не больше накопителя, а неспособность записи
+// оборачивается обрывом потока с журналом, который виден на стенде
+// (streamService: «client is not reading» / «response buffer overflow»).
 static void handleStatus() {
-    if (!buildStatusJson(g_jsonBuf, sizeof(g_jsonBuf))) {
-        g_server.res().send(503, "application/json",
-                      "{\"ok\":false,\"error\":\"buffer\"}");
-        return;
-    }
-    sendJson(g_jsonBuf);
+    api().snapshot(g_stream.snap);
+    strncpy(g_stream.path, "status", sizeof(g_stream.path) - 1);
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, true};
+    streamRespondHead(STREAM_STATUS, "application/json; charset=utf-8", hdr, nullptr);
 }
 
 // --- GET /api/settings ---
