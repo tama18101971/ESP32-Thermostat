@@ -28,6 +28,8 @@ bool sysRestartSafeFromHandler() {
     return true;
 }
 
+const char* sysPlatformName() { return "esp8266"; }
+
 #else  // ESP32 / ESP32-C3
 
 uint32_t sysFreeHeap() { return (uint32_t)esp_get_free_heap_size(); }
@@ -38,6 +40,8 @@ bool sysRestartSafeFromHandler() {
     // ответ в очередь; рестарт прямо здесь выльет неотправленный ответ.
     return false;
 }
+
+const char* sysPlatformName() { return "esp32"; }
 
 #endif
 

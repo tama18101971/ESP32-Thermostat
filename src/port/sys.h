@@ -48,6 +48,10 @@ void sysRestart();
  *  линейным и читаемым. */
 bool sysRestartSafeFromHandler();
 
+/** Имя платформы для страницы OTA [BUG-059]. «esp8266» | «esp32».
+ *  Платформенное, поэтому здесь: guard запрещает #if вне src/port. */
+const char* sysPlatformName();
+
 } // namespace port
 
 #endif // TH_PORT_SYS_H

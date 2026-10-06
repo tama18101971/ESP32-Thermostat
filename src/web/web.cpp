@@ -3962,9 +3962,10 @@ static void handleUpdatePage() {
         "<b>Файл прошивки</b> (.bin или littlefs.bin из .pio/build/&lt;env&gt;/)"
         "<input type='file' name='firmware' accept='.bin,.bin.gz' required>"
         "<button type='submit'>Установить и перезагрузить</button>"
-        "<p class=hint>littlefs.bin обновит раздел Web UI (тексты, стили, "
-        "скрипты) без смены прошивки. Файл прошивки обновляет программу "
-        "устройства.</p></form></div>";
+        "<p class=hint id=otahint>littlefs.bin обновит раздел Web UI (тексты, "
+        "стили, скрипты) без смены прошивки. Файл прошивки обновляет программу "
+        "устройства. Образ ДОЛЖЕН быть собран для этой платы — образ чужой "
+        "платформы будет отвергнут.</p></form></div>";
     // [BUG-016] Ссылка «Вернуться к термостату» удалена. В модальном окне
     // она делала обычную навигацию, то есть перезагружала всю страницу
     // ради того же, что уже делает кнопка «Закрыть», и не снимала
@@ -3978,6 +3979,18 @@ static void handleUpdatePage() {
     g_server.res().sendContent_P(OTA_MID);
     g_server.res().sendContent(TH_DEVICE_MODEL);
     g_server.res().sendContent_P(OTA_TAIL);
+    // [BUG-059] Сниппет отдаёт форме данные ЭТОЙ платы: платформа и ожидаемый
+    // размер FS-образа. UI сверит выбранный файл ещё до отправки и внятно
+    // откажет при образе чужой платформы — вместо «ошибки» после минуты
+    // передачи двух мегабайт. Имя платформы берётся из порта
+    // (sysPlatformName), guard чист.
+    char js[160];
+    snprintf(js, sizeof(js),
+             "<script>(function(){var f=document.querySelector('form');"
+             "f.dataset.platform='%s';f.dataset.fssize='%u';})();</script>",
+             port::sysPlatformName(), (unsigned)TH_OTA_FS_MAX_SIZE);
+    g_server.res().sendContent(js);
+    g_server.res().sendContent_P("</div></body></html>");
     g_server.res().endChunked();
 }
 

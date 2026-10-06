@@ -416,6 +416,20 @@ function openHtmlModal(title, html) {
       // угадывать по имени файла.
       const isFs = /\.littlefs\.bin$/i.test(input.files[0].name)
                 || /(^|\/)littlefs\.bin$/i.test(input.files[0].name);
+      // [BUG-059] Предпроверка образа чужой платы: страница устройства
+      // отдаёт форме data-platform и data-fssize (ожидаемый размер FS-
+      // образа этой платы). Расхождение показываем СРАЗУ, а не после
+      // минуты передачи двух мегабайт и отказа «Ошибка обновления».
+      // ВАЖНО: прошивку (firmware.bin) такой фильтр не проверяет — её
+      // размеры у плат пересекаются, а точный образ firmware проверяет
+      // само устройство своим порогом.
+      if (form.dataset.platform && isFs && input.files[0].size !== Number(form.dataset.fssize)) {
+        status.textContent = 'Это образ другой платы (ожидался размер '
+          + form.dataset.fssize + ' Б, файл ' + input.files[0].size
+          + ' Б). littlefs.bin должен быть собран для ЭТОЙ платы: '
+          + form.dataset.platform + '.';
+        return;
+      }
       const target = isFs ? '/api/update?fs=1' : '/api/update';
       const fd = new FormData();
       fd.append('firmware', input.files[0]);
