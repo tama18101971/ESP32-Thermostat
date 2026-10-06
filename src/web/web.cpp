@@ -3166,13 +3166,8 @@ static void handlePutSettings() {
         // Даём ответу уйти в сеть до разрыва. Тот же приём, что в коде
         // успешной прошивки: без паузы браузер показывает ошибку при заведомо
         // успешной операции. Здесь пауза меньше, потому что ответ уже мал.
-        //g_server.rawClient().flush();
-        //delay(50);
-        
-        // ОТКАЗ ОТ ДЕСТРУКТИВНОГО FLUSH
-        // g_server.rawClient().flush(); <- УДАЛИТЬ, это ломает пул pbuf в lwIP
-        delay(100); // Даем аппаратному контроллеру TX отправить хвост ответа
-        yield();
+        g_server.rawClient().flush();
+        delay(50);
 
         settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass), g_host, sizeof(g_host));
         g_wifiState      = WST_IDLE;
