@@ -4,8 +4,13 @@
 const $ = (id) => document.getElementById(id);
 
 // 1.1.0 — [v3] Карточки «Время» и «Расписание», журнал циклов с календарными
+// 1.2.0 — [BUG-058] окно OTA принимает littlefs.bin (FS-образ) с предпроверкой
+//         платформы; [BUG-059] успех окна определяется текстом страницы;
+//         [P1] /api/status + /api/graph последовательно вместо Promise.all,
+//         loadWifiForm отложен на 1.5 с; поле mDNS скрывается при выключенном
+//         mDNS. Комментарии уплотнены (gzip 47.3 -> 21.1 КБ).
 
-const UI_VERSION = '1.1.8';
+const UI_VERSION = '1.2.0';
 
 function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
