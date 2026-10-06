@@ -339,6 +339,28 @@ Method Request::method() const {
 
 // --- Response ---
 
+// [P2-1/ESP32] Накопительный режим страницы, собираемой частями.
+//
+// ЗАЧЕМ. Страница обновления прошивки (~1.9 КБ) и страница-подтверждение
+// собираются последовательностью setContentLengthUnknown() → send("") →
+// sendContent_P(...) → endChunked(). На ESP8266 это честный chunked-поток
+// ядра. На ESP32 так просто нельзя: AsyncWebServerResponse создаётся и
+// отправляется в одном вызове send(), «дописывать» отправленное нечем — и
+// прежнее решение было заглушкой, из-за чего страница OTA показывалась
+// ПУСТОЙ (маленькое окно с одной кнопкой «Закрыть», 06.10.2026).
+//
+// КАК. В накопительном режиме (включается setContentLengthUnknown())
+// тело КОПИТСЯ в String, а endChunked() отправляет его одним обычным
+// beginResponse()+send(). Куча отдаёт ~2.5 КБ на время ответа — на ESP32
+// это несущественно (SRAM 320 КБ против 50 КБ на ESP8266, ради которых
+// и заводился PROGMEM-путь).
+namespace {
+String  s_pageBody;
+int     s_pageCode    = 200;
+String  s_pageType;
+bool    s_pagePending = false;
+} // namespace
+
 // Заголовки, заданные до send().
 //
 // На ESP8266WebServer sendHeader() копит их в общий буфер _responseHeaders,
@@ -368,6 +390,12 @@ void Response::applyHeaders(AsyncWebServerResponse* r) {
 }
 
 void Response::send(int code, const char* contentType, const String& body) {
+    if (s_pagePending) {
+        s_pageCode = code;
+        s_pageType = contentType;
+        s_pageBody += body;
+        return;
+    }
     if (!s_req) return;
     AsyncWebServerResponse* r =
         s_req->beginResponse(code, String(contentType), body);
@@ -377,6 +405,12 @@ void Response::send(int code, const char* contentType, const String& body) {
 }
 
 void Response::send(int code, const char* contentType, const char* body) {
+    if (s_pagePending) {
+        s_pageCode = code;
+        s_pageType = contentType;
+        s_pageBody += body;
+        return;
+    }
     if (!s_req) return;
     AsyncWebServerResponse* r =
         s_req->beginResponse(code, String(contentType), String(body));
@@ -386,14 +420,20 @@ void Response::send(int code, const char* contentType, const char* body) {
 }
 
 void Response::sendContent(const char* body) {
-    // На ESP8266 это дописывание тела незавершённого chunked-ответа, которым
-    // пользуется страница подтверждения OTA. На ESP32 отдачей занимается
-    // AsyncWebServer, и дописывать нечего: вызов пустой, чтобы страница
-    // подтверждения на этой платформе показалась пустой, а не зависла.
+    if (s_pagePending) {
+        s_pageBody += body;
+        return;
+    }
+    // Вне накопительного режима дописывать нечем (см. [P2-1/ESP32] выше):
+    // вызов остаётся пустым, чтобы страница подтверждения показалась
+    // пустой, а не зависла — прежнее поведение сохранено.
 }
 
 void Response::sendContent_P(const char* body) {
-    // На ESP32 PROGMEM — пустой макрос, тело и так читается обычным указателем.
+    if (s_pagePending) {
+        s_pageBody += body;   // на ESP32 PROGMEM читается обычным указателем
+        return;
+    }
 }
 
 void Response::uploadKeepAlive(uint16_t idleSec) {
@@ -403,12 +443,25 @@ void Response::uploadKeepAlive(uint16_t idleSec) {
 }
 
 void Response::endChunked() {
-    // Завершающий пустой кадр на ESP8266 нужен ради внутреннего флага _chunked.
-    // Здесь потоком управляет AsyncWebServer, и он закрывает его сам.
+    if (!s_pagePending) {
+        // Потоком на ESP32 управляет AsyncWebServer, и он закрывает его сам.
+        return;
+    }
+    s_pagePending = false;
+    if (!s_req) return;
+    AsyncWebServerResponse* r =
+        s_req->beginResponse(s_pageCode, s_pageType, s_pageBody);
+    if (!r) return;
+    applyHeaders(r);
+    s_req->send(r);
+    s_pageBody = String();
 }
 
 void Response::setContentLengthUnknown() {
-    // Длиной ответа на ESP32 управляет сетевой стек.
+    s_pagePending = true;
+    s_pageCode    = 200;
+    s_pageType    = "text/plain";
+    s_pageBody    = String();
 }
 
 // ---------------------------------------------------------------------------
