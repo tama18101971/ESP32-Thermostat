@@ -22,10 +22,22 @@ namespace port {
 uint32_t sysFreeHeap() { return ESP.getFreeHeap(); }
 void     sysRestart()  { ESP.restart(); }
 
+bool sysRestartSafeFromHandler() {
+    // [BUG-056] Обработчик web-слоя выполняется в loop(), send() ядра
+    // синхронный — ответ уже вылит в сокет к моменту возврата.
+    return true;
+}
+
 #else  // ESP32 / ESP32-C3
 
 uint32_t sysFreeHeap() { return (uint32_t)esp_get_free_heap_size(); }
 void     sysRestart()  { esp_restart(); }
+
+bool sysRestartSafeFromHandler() {
+    // [BUG-056] Обработчик идёт в задаче AsyncTCP, send() только ставит
+    // ответ в очередь; рестарт прямо здесь выльет неотправленный ответ.
+    return false;
+}
 
 #endif
 
