@@ -14,6 +14,7 @@
 #include "http.h"
 #include "target.h"
 #include "config.h"
+#include "fs.h"     // FS_PARTITION_LABEL — метка раздела для U_SPIFFS [BUG-058]
 #include "log.h"
 #include "sys.h"   // sysFreeHeap() — ради TH_HTTP_STREAM_DIAG
 
@@ -163,6 +164,30 @@ bool otaBegin(size_t sizeHint) {
 #endif
 }
 
+bool otaBeginFs(size_t sizeHint) {
+#if defined(TH_PLATFORM_ESP8266)
+    // Образ файловой системы на ESP8266 пишется В ЖИВУЮ FS-ОБЛАСТЬ
+    // (Updater.cpp: ATOMIC_FS_UPDATE не определён — updateStartAddress =
+    // FS_start). Секторами владеет LittleFS, поэтому перед первым стиранием
+    // монтирование обязано быть снято вызывающим (otaFsPrepare в web.cpp):
+    // иначе файловый кэш/журнал напишет в стёртые секторы посреди приёма.
+    // Размер задаём точно: free space здесь не существует — область ровно
+    // [FS_start, FS_end), и лишний размер = UPDATE_ERROR_SPACE.
+    (void)sizeHint;
+    const uint32_t fsBytes = (uint32_t)(FS_end - FS_start);
+    return Update.begin(fsBytes, U_FS);
+#else
+    // [BUG-058] Образ FS на ESP32 идёт в раздел с подтипом spiffs по метке
+    // FS_PARTITION_LABEL ("littlefs" в partitions.csv). UPDATE_SIZE_UNKNOWN
+    // здесь раскрывается в размер раздела (Updater.cpp:159-160), и begin
+    // отвергает файл крупнее — но наш собственный порог TH_OTA_FS_MAX_SIZE
+    // проверяется раньше и даёт внятное сообщение.
+    (void)sizeHint;
+    return Update.begin(UPDATE_SIZE_UNKNOWN, U_SPIFFS, -1, 0,
+                        port::FS_PARTITION_LABEL);
+#endif
+}
+
 bool otaEnd() {
 #if defined(TH_PLATFORM_ESP8266)
     // [BUG-053b] true = «размер считать по фактически принятому», как в
@@ -176,6 +201,16 @@ bool otaEnd() {
 #else
     return Update.end(true);
 #endif
+}
+
+void otaFsFinish() {
+    // [BUG-058] После успешной записи образа FS. На ESP8266 записан РОВНО
+    // размер образа (begin получал полный размер области; write шёл с начала
+    // FS), остаток области мог остаться со старого содержимого — ядро
+    // eboot-перелива не делает (ATOMIC_FS_UPDATE выключен), но LittleFS
+    // сам разметит пустое место. Ничего дополнительного не требуется.
+    // На ESP32 конец записи = содержимое раздела. Отмонтирование делает
+    // вызывающий (он же его делал перед begin).
 }
 
 void mdnsPoll() {
@@ -311,12 +346,21 @@ bool Request::hasArg(const char* name) const {
     // PUT лежит под именем "plain", и именно так его ищет web.cpp, то есть
     // имя параметра переносить не нужно.
     if (s_req->hasParam(name, true)) return true;
+    // [BUG-058] Query-аргументы на ESP32 живут в _params с _isForm=false
+    // (WebRequest.cpp:_addGetParams делает emplace_back(name, value) без
+    // form=true), поэтому их ищет hasParam(name, false). Без этой строки
+    // /api/update?fs=1 на ESP32 НЕ ВИДЕЛ маркера FS-образа: запрос шёл в
+    // прошивку и отвергался порогом прошивки («rejected firmware size
+    // 1704156»). На ESP8266 ветка ниже недостижима — там hasArg смотрит
+    // и в query, и в тело через ядро.
+    if (s_req->hasParam(name, false)) return true;
     return name && strcmp(name, "plain") == 0 && bodyAsPlain(s_req);
 }
 
 String Request::arg(const char* name) const {
     if (!s_req) return String();
     const AsyncWebParameter* p = s_req->getParam(name, true);
+    if (!p) p = s_req->getParam(name, false);   // query-аргумент, см. hasArg
     if (p) return p->value();
     if (name && strcmp(name, "plain") == 0 && bodyAsPlain(s_req)) {
         return String(s_body, s_bodyLen);

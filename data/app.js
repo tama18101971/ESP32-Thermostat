@@ -410,17 +410,28 @@ function openHtmlModal(title, html) {
         status.textContent = 'Выберите файл прошивки (.bin)';
         return;
       }
+      // [BUG-058] Тип образа: .bin → прошивка, littlefs.bin → файловая
+      // система. Маркер уходит аргументом запроса (?fs=1): устройство
+      // на стадии kStart выбирает раздел и пороги, а не пытается
+      // угадывать по имени файла.
+      const isFs = /\.littlefs\.bin$/i.test(input.files[0].name)
+                || /(^|\/)littlefs\.bin$/i.test(input.files[0].name);
+      const target = isFs ? '/api/update?fs=1' : '/api/update';
       const fd = new FormData();
       fd.append('firmware', input.files[0]);
       uploading = true;
       if (btn) btn.disabled = true;
       closeBtn.disabled = true;
-      status.textContent = 'Отправка… не закрывайте страницу';
+      status.textContent = isFs
+        ? 'Отправка образа файловой системы… не закрывайте страницу'
+        : 'Отправка… не закрывайте страницу';
       try {
-        const r = await fetch('/api/update', { method: 'POST', headers: authHeaders(), body: fd });
+        const r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
         const txt = await r.text();
         status.innerHTML = r.ok
-          ? 'Прошивка принята, устройство перезагружается.'
+          ? (isFs
+              ? 'Файловая система принята, устройство перезагружается.'
+              : 'Прошивка принята, устройство перезагружается.')
           : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
 
         uploading = false;

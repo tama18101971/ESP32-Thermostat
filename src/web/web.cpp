@@ -77,6 +77,12 @@ static bool g_otaRelayOff = false;   // реле принудительно от
 // size() после него всегда 0 — на стенде журнал печатал «0 bytes written» при
 // удачной прошивке.
 static uint32_t g_otaWritten = 0;
+// [BUG-058] false = прошивка (U_FLASH), true = образ файловой системы (U_FS).
+// Задаётся аргументом ?fs=1 маршрута /api/update на стадии kStart; запрос без
+// аргумента — прошивка. Влияние: вызывается otaBeginFs() вместо otaBegin(),
+// порог размера — TH_OTA_FS_*, а после успешного end() НЕ требуется
+// подтверждение рестартом — рестарт нужен в обоих случаях.
+static bool g_otaIsFs = false;
 
 // --- Wi-Fi автомат ---------------------------------------------------------
 enum WifiState : uint8_t { WST_IDLE = 0, WST_CONNECTING, WST_CONNECTED };
@@ -3953,9 +3959,12 @@ static void handleUpdatePage() {
         "</div>"
         "<div class='box'><form method='POST' action='/api/update' "
         "enctype='multipart/form-data'>"
-        "<b>Файл прошивки</b> (.bin из .pio/build/esp8266/firmware.bin)"
+        "<b>Файл прошивки</b> (.bin или littlefs.bin из .pio/build/&lt;env&gt;/)"
         "<input type='file' name='firmware' accept='.bin,.bin.gz' required>"
-        "<button type='submit'>Установить и перезагрузить</button></form></div>";
+        "<button type='submit'>Установить и перезагрузить</button>"
+        "<p class=hint>littlefs.bin обновит раздел Web UI (тексты, стили, "
+        "скрипты) без смены прошивки. Файл прошивки обновляет программу "
+        "устройства.</p></form></div>";
     // [BUG-016] Ссылка «Вернуться к термостату» удалена. В модальном окне
     // она делала обычную навигацию, то есть перезагружала всю страницу
     // ради того же, что уже делает кнопка «Закрыть», и не снимала
@@ -4003,11 +4012,23 @@ static void handleUpdatePost() {
             // Литерал БЕЗ F(): Response::sendContent принимает const char*,
             // а F() даёт тип, существующий только на ESP8266. Плата выигрывает
             // ровно ноль байт: страница уходит один раз, перед перезагрузкой.
-            g_server.res().sendContent("<meta http-equiv=refresh content=8;url=/>"
-                                       "<h3>Прошивка установлена. Перезагрузка...</h3>"
-                                       "<p>Устройство перезагружается. Блокировка реле "
-                                       "снимется при старте, отопление вернётся в "
-                                       "обычный режим.</p>");
+            // [BUG-058] Текст зависит от типа образа: у FS после рестарта
+            // Web UI приходит уже из нового раздела.
+            if (g_otaIsFs) {
+                g_server.res().sendContent(
+                    "<meta http-equiv=refresh content=10;url=/>"
+                    "<h3>Файловая система обновлена. Перезагрузка...</h3>"
+                    "<p>Раздел Web UI записан. После перезагрузки интерфейс "
+                    "загрузится из нового образа. Блокировка реле снимется "
+                    "при старте, отопление вернётся в обычный режим.</p>");
+            } else {
+                g_server.res().sendContent(
+                    "<meta http-equiv=refresh content=8;url=/>"
+                    "<h3>Прошивка установлена. Перезагрузка...</h3>"
+                    "<p>Устройство перезагружается. Блокировка реле "
+                    "снимется при старте, отопление вернётся в "
+                    "обычный режим.</p>");
+            }
             g_server.res().endChunked();
         } else {
             logWarn(F("OTA: client stalled on result page"));
@@ -4571,6 +4592,11 @@ bool begin() {
                 // злоумышленник успевает начать запись в Flash до того, как
                 // основной обработчик что-то проверит.
                 if (res.uploadStage() == port::UploadStage::kStart) {
+                    // [BUG-058] Тип образа берём из аргумента ?fs=1 ОДИН раз на
+                    // kStart: аргумент читается из заголовка запроса, который
+                    // живёт весь приём.
+                    g_otaIsFs = g_server.req().hasArg("fs");
+
                     // [BUG-054] Полуоткрытое соединение вешает приём тела
                     // ядерной петлёй _uploadReadByte навсегда (см. config.h).
                     // TCP keep-alive обеспечивает выход: probe на неответ —
@@ -4608,12 +4634,24 @@ bool begin() {
                     // отсекают и слишком мелкие, и слишком крупные файлы с
                     // запасом; точная сверка размера файла — на стадии kEnd.
                     const size_t total = res.uploadTotalSize();
-                    if (total < TH_OTA_MIN_SIZE || total > TH_OTA_MAX_SIZE) {
+                    // [BUG-058] Multipart-оверхед (~220 Б на boundary-хвост)
+                    // кроется в Content-Length; для FS-образа, который физически
+                    // РОВЕН размеру области, kStart-порог обязан его пропускать,
+                    // иначе «ровно в размер» упирается в «expected .. 2097152»
+                    // и каждый корректный файл отвергается (стенд 06.10:
+                    // запрос 2097372 > 2097152). Граница MAX для kStart =
+                    // FS_MAX + 512 (запас на оверхед); точная сверка файла
+                    // остаётся на kEnd и остаётся строгой (ровно FS_MAX).
+                    const size_t startMax = g_otaIsFs ? (TH_OTA_FS_MAX_SIZE + 512)
+                                                      : TH_OTA_MAX_SIZE;
+                    const size_t minSize = g_otaIsFs ? TH_OTA_FS_MIN_SIZE
+                                                     : TH_OTA_MIN_SIZE;
+                    if (total < minSize || total > startMax) {
                         logPrint(tlog::LVL_ERROR,
-                                 "OTA: rejected size %u bytes (expected %u..%u)",
-                                 (unsigned)total,
-                                 (unsigned)TH_OTA_MIN_SIZE,
-                                 (unsigned)TH_OTA_MAX_SIZE);
+                                 "OTA: rejected %s size %u bytes (expected %u..%u)",
+                                 g_otaIsFs ? "filesystem image" : "firmware",
+                                 (unsigned)total, (unsigned)minSize,
+                                 (unsigned)startMax);
                         return;
                     }
 
@@ -4622,7 +4660,22 @@ bool begin() {
                     g_otaWritten = 0;
                     otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
 
-                    if (!port::otaBegin(total)) {
+                    if (g_otaIsFs) {
+                        // [BUG-058] ОБРАЗ ФАЙЛОВОЙ СИСТЕМЫ. На ESP8266 ядро
+                        // пишет ПРЯМО В ЖИВУЮ FS-область (ATOMIC_FS_UPDATE
+                        // выключен): LittleFS обязана быть отмонтирована ДО
+                        // первого стирания, иначе смонтированная FS пишет в
+                        // стёртые секторы посреди приёма и раздел остаётся
+                        // битым даже при обрыве. Отмонтирование здесь; после
+                        // успеха мост обратно — только рестарт (fsBegin()
+                        // вызывается заново из begin()).
+                        LittleFS.end();
+                        logWarn(F("OTA: filesystem image incoming - FS unmounted"));
+                    }
+
+                    const bool okBegin = g_otaIsFs ? port::otaBeginFs(total)
+                                                   : port::otaBegin(total);
+                    if (!okBegin) {
                         // [BUG-005] Раньше здесь был только logError без return.
                         // Запись при неудачном begin() идёт «в никуда», а
                         // Update.end(true) рапортует об успехе.
@@ -4632,7 +4685,8 @@ bool begin() {
                         return;
                     }
 
-                    logPrint(tlog::LVL_WARN, "OTA: receiving %s (%u bytes)",
+                    logPrint(tlog::LVL_WARN, "OTA: receiving %s %s (%u bytes)",
+                             g_otaIsFs ? "filesystem image" : "firmware",
                              res.uploadName().c_str(), (unsigned)total);
                 } else if (res.uploadStage() == port::UploadStage::kWrite) {
                 // [A-H2] Продлеваем срок блокировки: идёт загрузка, значит
@@ -4658,12 +4712,22 @@ bool begin() {
                 // этой стадии к ребуту не приводит (eboot-команда пишется
                 // только при успешном end()), поэтому «обрыв стал успехом»
                 // по-прежнему невозможен.
-                if (g_otaWritten < TH_OTA_MIN_SIZE || g_otaWritten > TH_OTA_MAX_SIZE) {
+                //
+                // [BUG-058] Для FS-образа сверка СТРОЖЕ: littlefs.bin от PIO
+                // приходит ровно размером области/раздела, и файл меньшего
+                // размера оставил бы хвост от старой FS несёртым — это не
+                // «короче, но годно», а гарантированно битый раздел.
+                // Сверка честная: ровно TH_OTA_FS_MAX_SIZE.
+                const uint32_t expectMin = g_otaIsFs ? TH_OTA_FS_MAX_SIZE
+                                                     : TH_OTA_MIN_SIZE;
+                const uint32_t expectMax = g_otaIsFs ? TH_OTA_FS_MAX_SIZE
+                                                     : TH_OTA_MAX_SIZE;
+                if (g_otaWritten < expectMin || g_otaWritten > expectMax) {
                     logPrint(tlog::LVL_ERROR,
-                             "OTA: received %u bytes, expected %u..%u - rejected",
+                             "OTA: received %u bytes, expected %s%u..%u - rejected",
                              (unsigned)g_otaWritten,
-                             (unsigned)TH_OTA_MIN_SIZE,
-                             (unsigned)TH_OTA_MAX_SIZE);
+                             g_otaIsFs ? "exactly " : "",
+                             (unsigned)expectMin, (unsigned)expectMax);
                     Update.end();
                     g_otaActive = false;
                     return;
@@ -4673,8 +4737,10 @@ bool begin() {
                     // вызывает _reset(), и после него size() всегда ноль. На
                     // стенде это печатало «0 bytes written» при удачной
                     // прошивке — то есть журнал врал о главном событии.
-                    logPrint(tlog::LVL_WARN, "OTA: %u bytes written",
-                             (unsigned)g_otaWritten);
+                    logPrint(tlog::LVL_WARN, "OTA: %u bytes written (%s)",
+                             (unsigned)g_otaWritten,
+                             g_otaIsFs ? "filesystem" : "firmware");
+                    if (g_otaIsFs) port::otaFsFinish();
                 } else {
                     logPrint(tlog::LVL_ERROR, "OTA: Update.end failed: %s",
                              port::otaErrorString());

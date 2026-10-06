@@ -696,6 +696,19 @@ static const uint8_t TH_BACKUP_WEIGHTS[CYCLE_HISTORY_SIZE] = { 1, 2, 3, 4, 5 };
 #define TH_OTA_MAX_SIZE          1100000UL
 #endif
 
+// OTA образа ФАЙЛОВОЙ СИСТЕМЫ [BUG-058]. Границы задаёт сборка (build_flags):
+// они выведены из размера FS-области — на ESP8266 это ровно [FS_start,
+// FS_end) = 2097152 Б (ld/eagle.flash.4m.ld), на ESP32/C3 раздел littlefs
+// = 0x1A0000 = 1703936 Б (partitions.csv). littlefs.bin от PIO приходит
+// РОВНО размером области/раздела, поэтому точная сверка на kEnd — главная
+// защита; пороги ниже только ради внятного сообщения и отсечки обрывков.
+#ifndef TH_OTA_FS_MIN_SIZE
+#define TH_OTA_FS_MIN_SIZE       1000000UL
+#endif
+#ifndef TH_OTA_FS_MAX_SIZE
+#define TH_OTA_FS_MAX_SIZE       2097152UL
+#endif
+
 // [A-H2] Сколько блокировка реле на время прошивки держится без продления.
 //
 // Проблема: GET /update ставит safety::otaLock(true) по одному клику
