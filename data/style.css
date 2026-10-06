@@ -1,14 +1,7 @@
-/* Thermostat UI — адаптивная тема без внешних ресурсов.
-   Работает одинаково в Android, iOS, Windows, Linux/macOS.
-   Без CDN, шрифтов и картинок извне: страница полностью автономна. */
+
 
 :root {
-  /* color-scheme обязателен для нативных виджетов — поля времени и
-     выпадающие списки. Без него браузер рисует их в теме ОС, а не в теме
-     страницы: в тёмной теме поле времени выглядело белым, в светлой — с
-     белым же текстом на тёмном фоне, то есть нечитаемым. Значение
-     продублировано в @media ниже: переменную color-scheme задать нельзя,
-     это не custom property. */
+
   color-scheme: dark;
 
   --bg:        #0e1116;
@@ -37,22 +30,6 @@
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 
-/* [A-H1] Атрибут hidden должен побеждать ЛЮБОЕ display из этого файла.
- *
- * Скрытие через el.hidden = true — основной механизм интерфейса: им
- * пользуются recoveryLine, backupCard, interrupted, changeWifiState и
- * пилюля расхождения датчиков. Но правило браузера `[hidden] {display:none}`
- * живёт в его таблицах стилей и проигрывает ЛЮБОМУ правилу автора уровня,
- * то есть авторское `.pill { display: inline-block }` просто отменяло
- * скрытие: пилюля оставалась видимой всегда, с текстом «расхождение
- * датчиков», при нулевом расхождении и обоих исправных датчиках.
- *
- * На остальные скрываемые элементы дефект не попадал только потому, что у
- * их классов (.row, .card) нет своего display. Полагаться на это нельзя:
- * правило ниже закрывает класс целиком, а не один случай.
- *
- * !important обязателен: [hidden] и .pill имеют одинаковую
- * специфичность (0,1,0), поэтому без него решал бы только порядок строк. */
 [hidden] { display: none !important; }
 
 html, body {
@@ -72,7 +49,6 @@ main {
   gap: 12px;
 }
 
-/* ---------------- Topbar ---------------- */
 .topbar {
   position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; justify-content: space-between;
@@ -102,7 +78,6 @@ main {
 .badge.safe    { color: var(--bad);  border-color: var(--bad);  background: color-mix(in srgb, var(--bad) 14%, transparent); }
 .badge.boot    { color: var(--accent); }
 
-/* ---------------- Cards ---------------- */
 .card {
   background: var(--bg-card);
   border: 1px solid var(--line);
@@ -126,11 +101,9 @@ main {
   color: var(--fg); border-radius: 10px; padding: 9px 11px;
   font-size: 13px; margin-bottom: 12px;
 }
-/* Успех/подтверждение. Раньше класс .ok использовался в разметке, но
-   стилей не было — текст выглядел как обычный серый. */
+
 .ok { color: var(--ok, #46b17b); font-weight: 600; }
 
-/* ---------------- Segmented control (переключатель периода) --------- */
 .seg {
   display: inline-flex; gap: 4px; margin-bottom: 10px;
   background: var(--bg-inner); border: 1px solid var(--line);
@@ -145,7 +118,6 @@ main {
 .segbtn.on { background: var(--accent, #2b6cb0); color: #fff; font-weight: 600; }
 .segbtn:focus-visible { outline: 2px solid var(--accent, #2b6cb0); outline-offset: 1px; }
 
-/* ---------------- Hero ---------------- */
 .hero { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
 .hero-temp { flex: 1 1 240px; }
 .hero-relay { flex: 0 0 auto; text-align: right; min-width: 140px; }
@@ -168,7 +140,6 @@ main {
 .hero-relay.on .relay-state { animation: pulse 2.4s ease-in-out infinite; }
 @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .72 } }
 
-/* ---------------- Grids ---------------- */
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; text-align: center; }
 @media (max-width: 420px) { .grid3 { grid-template-columns: 1fr; } }
@@ -190,10 +161,9 @@ main {
 }
 .pill.ok   { background: color-mix(in srgb, var(--ok) 20%, transparent);   color: var(--ok); }
 .pill.lost { background: color-mix(in srgb, var(--bad) 20%, transparent);  color: var(--bad); }
-/* [A-H1] Расхождение датчиков: работа продолжается, но один канал исключён. */
+
 .pill.warn { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
 
-/* ---------------- Controls ---------------- */
 .ctrl { margin-bottom: 14px; }
 .ctrl > label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
 .ctrl-row { display: flex; gap: 8px; align-items: center; }
@@ -225,7 +195,6 @@ input[type=number] {
   font-variant-numeric: tabular-nums;
 }
 
-/* Поля настройки сети: на телефоне select и text занимают всю ширину */
 .netinput {
   flex: 1; min-width: 0;
   background: var(--bg-inner); color: var(--fg);
@@ -236,8 +205,6 @@ input[type=number] {
 .netinput:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .netinput option { background: var(--bg-card); color: var(--fg); }
 
-/* Строка состояния подключения в карточке сети. Цвет и точка несут
-   главный смысл: подключено / не подключено / сеть не настроена. */
 .netstatus {
   display: flex; align-items: center; gap: 9px;
   padding: 9px 11px; margin-bottom: 14px;
@@ -256,8 +223,6 @@ input[type=number] {
 .netstatus[data-state="warn"] .dot { background: #d8a53a; }
 .row b.ok { color: #35c46b; }
 
-/* Чекбокс «сеть без пароля»: метка кликабельна целиком, иначе на телефоне
-   промахнуться мимо маленького квадратика легко. */
 label.check {
   display: flex; align-items: center; gap: 8px;
   margin-top: 8px; font-size: 13px; color: var(--fg-dim);
@@ -286,7 +251,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .toggle:checked { background: var(--ok); }
 .toggle:checked::after { transform: translateX(22px); }
 
-/* ---------------- Chart ---------------- */
 #chart {
   width: 100%; height: 220px; display: block;
   background: var(--bg-inner); border-radius: 10px; border: 1px solid var(--line);
@@ -299,80 +263,41 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .l-setp { background: var(--setp); }
 .l-relay { background: var(--bad); height: 9px; width: 5px; border-radius: 2px; }
 
-/* ---------------- Cycles ---------------- */
-/* [BUG, телефон] Две колонки НЕ складываются в одну до 520 px. Складывали, и
- * на телефоне «Heating history» и «Cooling history» вставали друг под другом,
- * занимая вдвое больше места, хотя содержимое — короткая строка вида
- * «08 min (480 s)», то есть в две колонки на 360 px помечается с запасом.
- * Порог опущен до 360 px: ниже него (узкий экран в режиме «карман») уже
- * правда тесно, и там одна колонка читается лучше. */
 .cycles { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
 @media (max-width: 360px) {
   .cycles { grid-template-columns: 1fr; gap: 10px; }
   .cyc-tbl { font-size: 12px; }
 }
-/* Компактная таблица истории нагрева/остывания — тот же вид, что у журнала
-   циклов, но в две колонки и без «Типа»: тип и есть заголовок.
-   Стили .cyc-list удалены вместе с разметкой <ol>: списка в карточке больше
-   нет, а оставить его оформление — значит оставить код, который ничего не
-   рисует и при этом выглядит рабочим. */
+
 .cyc-tbl { font-size: 12.5px; }
 .cyc-tbl th, .cyc-tbl td { padding: 4px 6px 4px 0; }
 .cyc-tbl th.ta-r, .cyc-tbl td.ta-r { text-align: right; }
 .cyc-tbl td.no-time { color: var(--fg-dim); }
 
-/* Заголовок колонки истории — подпись, а не заголовок раздела, поэтому он
-   должен выглядеть как «Last heating».
-   Понадобился отдельный селектор: `.card h3` (0,1,1) перебивает `.label`
-   (0,1,0), и класс на <h3> применялся НАПОЛОВИНУ — разрядку и верхний
-   регистр от метки, кегль 12 px и насыщенность 600 от заголовка. Смешанный
-   стиль хуже любого из двух: он не совпадает ни с подписью, ни с заголовком,
-   и глазом это не «почти так». Переопределяем явно и с достаточной
-   специфичностью, иначе правило снова разъедется по половинам. */
 .card h3.label {
   font-size: 11px; font-weight: 400; letter-spacing: .1em;
   text-transform: uppercase; color: var(--fg-dim);
   margin: 0 0 6px;
 }
 
-/* Отступ перед журналом циклов. Заголовок идёт сразу за сеткой истории
-   нагрева/остывания, а у самой сетки поле сверху есть, и без поля у заголовка
-   он прилипал к последней строке таблицы.
-
-   Пишется отдельным селектором, а не «margin-top» рядом с предыдущим
-   правилом: `.card h3.label` задаёт margin ЦЕЛИКОМ, и добавленный отдельно
-   margin-top оказался бы слабее — та же ловушка со специфичностью, что
-   описана выше. Переопределяем верхнее поле явно, нижние 6 px остаются. */
 .card h3.label.cyc-journal { margin-top: 18px; }
 
-/* ---------------- System ---------------- */
 .kv { display: flex; justify-content: space-between; gap: 10px;
   font-size: 13px; padding: 5px 0; border-bottom: 1px solid var(--line); }
 .kv:last-child { border-bottom: none; }
 .kv span { color: var(--fg-dim); }
 .kv b { font-weight: 600; text-align: right; word-break: break-all; }
 
-/* Строка диагностики датчиков. Четыре нуля в обычном состоянии не читаются,
-   поэтому неисправность должна выделяться цветом, а отсутствие данных — тем
-   более: «0» и «нет данных» означают разное, и путать их нельзя. */
 .kv b.diag-bad  { color: var(--bad); }
 .kv b.diag-none { color: var(--warn); font-weight: 500; }
 
-/* ---------------- Buttons ---------------- */
 .danger { border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); }
 .btnrow { display: flex; flex-wrap: wrap; gap: 8px; }
 .btn {
   flex: 1 1 150px; padding: 11px 14px; font: inherit; font-size: 14px; font-weight: 600;
   border-radius: 10px; cursor: pointer;
   background: var(--bg-inner); color: var(--fg); border: 1px solid var(--line);
-  /* Отступ снизу обнуляется ЯВНО, и это не косметика. Класс .warn — это
-     плашка-выноска (фон, рамка, padding, margin-bottom: 12px), и он же
-     служит цветовым вариантом кнопки. У .btn.warn специфичность выше, чем у
-     .warn, поэтому цвет и рамку он перебивает, а margin-bottom — нет: тот
-     остаётся от выноски. Итог был виден на стенде — «Перезагрузить ESP» и
-     «Заводские настройки» в Danger zone оказывались высотой 44 и 56 px.
-     Правило стоит после .warn, поэтому равная специфичность решает исход
-     в пользу кнопки. */
+
   margin-bottom: 0;
 }
 .btn:active { transform: translateY(1px); }
@@ -380,11 +305,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .btn.bad  { border-color: var(--bad);  color: var(--bad); }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
 
-/* ---------------- Toasts (уведомления) ----------------
- * Контейнер фиксирован снизу по центру, элементы штампуются сверху вниз.
- * Раньше был одиночный .toast с position:fixed — при нескольких
- * сообщениях они накладывались бы друг на друга.
- */
 .toasts {
   position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
   z-index: 50; display: flex; flex-direction: column; gap: 8px;
@@ -405,7 +325,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .toast-warn { border-left-color: var(--warn); }
 .toast-error{ border-left-color: var(--bad); }
 
-/* Ошибка не скрывается сама — только крестик. */
 .toast-error { font-weight: 600; }
 .toast-x {
   position: absolute; top: 4px; right: 6px;
@@ -418,7 +337,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .foot { text-align: center; font-size: 11.5px; color: var(--fg-dim);
   padding: 0 16px 24px; max-width: 1080px; margin: 0 auto; }
 
-/* Крупные цели касания на телефоне */
 @media (max-width: 560px) {
   main { padding: 10px 10px 32px; }
   .card { padding: 12px; border-radius: 12px; }
@@ -427,7 +345,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
   #chart { height: 180px; }
 }
 
-/* --- модальное окно: страница обновления прошивки (OTA) --- */
 .modal-back {
   position: fixed;
   inset: 0;
@@ -439,9 +356,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
   z-index: 100;
 }
 
-/* --- модальное окно ---
-   Фон берём из темы (--bg-card), а не из несуществующего --panel: иначе
-   окно всегда оставалось тёмным, в том числе в светлой теме. */
 .modal {
   background: var(--bg-card);
   border: 1px solid var(--line);
@@ -482,10 +396,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
 
 .modal .btn { margin-top: .35rem; }
 
-/* --- модальное окно: ввод токена доступа ---
-   Два блока по 8 символов, как при активации Windows: в одном поле
-   16-символьный hex нечитаем, опечатку не видно. Моноширинный шрифт
-   обязателен — иначе b/8 и 0/O не различимы. */
 .token-fields {
   display: flex;
   align-items: center;
@@ -505,8 +415,7 @@ input[type=number]:focus, input[type=range]:focus-visible {
 }
 
 .modal input.token {
-  /* 8 моноширинных символов + разрядка + поля — ширину задаём в ch,
-     чтобы блок не «схлопывался» и текст не обрезался. */
+
   width: 10.5ch;
   min-width: 0;
   padding: .7rem .25rem;
@@ -535,7 +444,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
-/* Ошибка ввода (введено не 16 символов) — под полями, отдельным цветом. */
 .modal .ota-status {
   margin-top: .6rem;
   font-size: .84rem;
@@ -545,8 +453,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
 }
 .modal .ota-status:not(:empty) { color: var(--bad); }
 
-/* .row внутри модалки — flex: .btn имеет flex: 1 1 150px, но вне flex-контейнера
-   это свойство игнорировалось и кнопки липлали друг к другу. */
 .modal .row {
   display: flex;
   gap: .6rem;
@@ -560,8 +466,6 @@ input[type=number]:focus, input[type=range]:focus-visible {
   padding: .7rem 1rem;
 }
 
-/* Кнопка «Закрыть» в окне OTA лежит вне .row — растягиваем её, чтобы она не
-   выглядела полосой во всю ширину с текстом у края. */
 .modal > .btn {
   display: block;
   width: 100%;
@@ -584,28 +488,21 @@ input[type=number]:focus, input[type=range]:focus-visible {
 }
 
 /* ---------------- Расписание [v3] ---------------- */
-/* Точки расписания — по одной на строку: на телефоне две колонки нечитаемы,
-   а восемь строк прокручиваются быстрее, чем разбираешься, что записано. */
+
 .sched-pts { margin: 10px 0; }
 .sched-pt {
   display: flex; gap: 8px; align-items: center; margin-bottom: 6px;
-  /* Строка ограничена шириной: на широком экране иначе поле уставки
-     растягивалось на все 1000 пикселей, и одна цифра «24.00» плавала в
-     чёрной полосе — выглядело как сломанная вёрстка, хотя значения были
-     верные. На телефоне ограничение не мешает. */
+
   max-width: 420px;
 }
 .sched-pt input[type=time] {
   flex: 0 0 auto; width: 8.2em; padding: 6px 8px; border-radius: 8px;
-  /* ФОН И ЦВЕТ — ТОЛЬКО ЧЕРЕЗ ПЕРЕМЕННЫЕ ТЕМЫ. Зашитый #12161c в светлой
-     теме давал тёмное поле с тёмным текстом: значение было видно, а цифры
-     — нет, то есть поле выглядело пустым и «не работающим». */
+
   border: 1px solid var(--line); background: var(--bg-inner); color: var(--fg);
   font-size: 15px; font-variant-numeric: tabular-nums;
 }
 .sched-pt input[type=number] {
-  /* Ширина фиксированная, а не «всё оставшееся место»: уставка — это
-     «24.00», и растягивать её незачем. */
+
   flex: 0 1 8em; min-width: 5.5em; width: 8em;
   padding: 6px 8px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--bg-inner); color: var(--fg);
@@ -614,22 +511,14 @@ input[type=number]:focus, input[type=range]:focus-visible {
 .sched-pt .unit { color: var(--fg-dim); font-size: 13px; }
 .sched-x {
   flex: 0 0 auto; width: 30px; height: 30px; border-radius: 8px;
-  /* ФОН — ТОЛЬКО ЧЕРЕЗ ПЕРЕМЕННУЮ ТЕМЫ. Здесь стоял зашитый #1b2028:
-     в тёмной теме он случайно совпадал с --bg-inner (#1c232d) и был
-     незаметен, а в светлой давал ТЁМНУЮ кнопку на белой карточке, и подпись
-     × (var(--fg-dim) светлой темы, #5b6570) ложилась тёмным на тёмное —
-     кнопка выглядела нарисованной для другой темы и почти нечитаемой. */
+
   border: 1px solid var(--line); background: var(--bg-inner); color: var(--fg-dim);
   font-size: 17px; line-height: 1; cursor: pointer;
 }
 .sched-hint { margin-top: 6px; }
 
 /* ---------------- Время [v3] ---------------- */
-/* Дата и время — теми же кеглем, что температура в блоке датчиков (21 px).
- * Раньше здесь стоял общий .value на 46 px, и он рассчитан на одно
- * ПОРЫВОЕ число в героической карточке: дата с двумя двоеточиями на такой
- * кегль занимает полкарточки и читается как заголовок раздела, хотя
- * information здесь второго ранга. */
+
 #clockNow { font-size: 21px; font-weight: 400; line-height: 1.3; }
 
 /* ---------------- Журнал циклов [v3] ---------------- */
