@@ -705,6 +705,10 @@ void Server::on(const char* path, Method method, Handler uploadHandler,
                     s_upload.stage = UploadStep::kNone;
                     s_upload.buffer = nullptr;
                     s_req = nullptr;
+                    // [BUG-060] s_upload.total в этой ветке не трогаем: здесь
+                    // он мог быть установлен обработчиком загрузки ЭТОГО же
+                    // запроса — и должен сохраняться до сброса в ветке ниже
+                    // (где он честно обнуляется при kEnd-вызове).
                 },
                 // Обработчик загрузки. В этом форке ESPAsyncWebServer он возвращает void и
                 // НЕ передаёт ожидаемый размер (в отличие от me-no-dev), поэтому
@@ -740,7 +744,7 @@ void Server::on(const char* path, Method method, Handler uploadHandler,
                     }
                     if (final) {
                         // Замыкающий вызов: web.cpp здесь делает Update.end(),
-                        // то есть завершает запись во флеш-память.
+                        // то есть завершает запись во flash-память.
                         s_upload.stage  = UploadStep::kEnd;
                         s_upload.buffer = nullptr;
                         s_upload.length = 0;
@@ -749,6 +753,16 @@ void Server::on(const char* path, Method method, Handler uploadHandler,
                     s_upload.stage  = UploadStep::kNone;
                     s_upload.buffer = nullptr;
                     s_upload.length = 0;
+                    // [BUG-060] СБРОС РАЗМЕРА ЗАПРОСА ОБЯЗАТЕЛЕН на последнем
+                    // вызове загрузки: если final=false (обрыв клиента), тоже
+                    // сбрасываем — соединение больше не вернётся. Без сброса
+                    // total переживает запрос (условие «total == 0» ниже уже
+                    // не выполняется), и КАЖДЫЙ следующий POST /api/update
+                    // отвергается порогом от СТАРОГО Content-Length: стенд
+                    // 06.10 13:44 — ESP32 навсегда печатал «rejected size
+                    // 2097372» на любой файл после первой отклонённой
+                    // ESP8266-попытки, пока не перезагрузится.
+                    s_upload.total  = 0;
                     s_req = nullptr;
                 },
                 // Тело целиком не нужно: файл идёт через обработчик загрузки.
