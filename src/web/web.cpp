@@ -4545,8 +4545,8 @@ bool begin() {
                     // обработчик доигрывает штатно. Ставится ДО проверок:
                     // отвергнутые по токену/размеру клиенты всё равно
                     // продолжают докачивать тело, и обрыв в этот момент так
-                    // же вешает петлю.
-                    g_server.rawClient().keepAlive(TH_OTA_TCP_KEEPALIVE_S);
+                    // же вешает петлю. Только ESP8266: порт на ESP32 пуст.
+                    g_server.res().uploadKeepAlive(TH_OTA_TCP_KEEPALIVE_S);
 
                     if (!auth::authorized(g_server.req().hasHeader(TH_AUTH_HEADER)
                                              ? g_server.req().header(TH_AUTH_HEADER).c_str()

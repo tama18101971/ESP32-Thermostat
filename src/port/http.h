@@ -187,6 +187,13 @@ public:
     void sendContent_P(const char* body);
     void endChunked();
 
+    /** [BUG-054] TCP keep-alive на сокете приёма OTA. Полуоткрытый клиент
+     *  вешает приём multipart-тела ядерной петлёй _uploadReadByte навсегда
+     *  (while(!available() && connected()) yield() без таймаута); keep-alive
+     *  выводит это состояние: probe на неответ - RST, connected() = false.
+     *  Только ESP8266: AsyncWebServer на ESP32 следит за простоями сам. */
+    void uploadKeepAlive(uint16_t idleSec);
+
     /** Ограничить длину ответа для потоковой отдачи.
      *
      *  CONTENT_LENGTH_UNKNOWN передаётся как есть: на ESP8266 это признак

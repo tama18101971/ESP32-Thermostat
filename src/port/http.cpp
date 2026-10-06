@@ -396,6 +396,12 @@ void Response::sendContent_P(const char* body) {
     // На ESP32 PROGMEM — пустой макрос, тело и так читается обычным указателем.
 }
 
+void Response::uploadKeepAlive(uint16_t idleSec) {
+    // AsyncWebServer на ESP32 сам закрывает простаивающие соединения,
+    // ядерной петли _uploadReadByte здесь нет.
+    (void)idleSec;
+}
+
 void Response::endChunked() {
     // Завершающий пустой кадр на ESP8266 нужен ради внутреннего флага _chunked.
     // Здесь потоком управляет AsyncWebServer, и он закрывает его сам.
@@ -792,6 +798,15 @@ void Response::sendContent(const char* body) {
 void Response::sendContent_P(const char* body) {
     // [P2-1] Ядро умеет читать тело прямо из flash, не копируя его в ОЗУ.
     if (s_server) s_server->raw().sendContent_P(body);
+}
+
+void Response::uploadKeepAlive(uint16_t idleSec) {
+    // [BUG-054] Ставится на кStart стадии приёма OTA, до проверок токена и
+    // размера: отвергнутый клиент всё равно докачивает тело, и его обрыв
+    // вешает ядерную петлю _uploadReadByte навсегда (while(!available() &&
+    // connected()) yield() без таймаута). Probe на неответ - RST -
+    // connected() = false - ядро выходит штатно.
+    if (s_server) s_server->raw().client().keepAlive(idleSec);
 }
 
 void Response::endChunked() {
