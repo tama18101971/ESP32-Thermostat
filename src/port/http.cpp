@@ -442,6 +442,14 @@ void Response::uploadKeepAlive(uint16_t idleSec) {
     (void)idleSec;
 }
 
+bool Response::clientWritable() {
+    // [BUG-055] На ESP32 всегда true: сокет не живёт в объекте (rawClient()
+    // - мёртвый клиент, его availableForWrite() возвращает 0 ВСЕГДА после
+    // приёма тела), а накопительный режим и так отправит ответ целиком,
+    // когда мы завершим его endChunked().
+    return true;
+}
+
 void Response::endChunked() {
     if (!s_pagePending) {
         // Потоком на ESP32 управляет AsyncWebServer, и он закрывает его сам.
@@ -860,6 +868,14 @@ void Response::uploadKeepAlive(uint16_t idleSec) {
     // connected()) yield() без таймаута). Probe на неответ - RST -
     // connected() = false - ядро выходит штатно.
     if (s_server) s_server->raw().client().keepAlive(idleSec);
+}
+
+bool Response::clientWritable() {
+    // [BUG-055] Реальное окно сокета приёма. rawClient() здесь НЕ годится:
+    // он возвращает объект, куда движок потока копит ссылку на соединение,
+    // а окно надо спрашивать у ЖИВОГО клиента ядра. Вызывается один раз
+    // перед страницей успеха OTA: клиенты с живым окном заберут страницу.
+    return s_server && s_server->raw().client().availableForWrite() > 0;
 }
 
 void Response::endChunked() {
