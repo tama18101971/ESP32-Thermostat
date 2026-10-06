@@ -143,7 +143,9 @@ static const char* wlStatusName(wl_status_t s) {
         default:                  return "?";
     }
 }
+#if TH_MDNS_USE
 static bool      g_mdnsStarted = false;
+#endif
 
 // --- Servers HTTP i WebSocket: pri smene rezhima Wi-Fi setevoy stek
 // pere sozdaetsya, i slushayushchie sokety starogo vida perestayut
@@ -345,6 +347,7 @@ enum StreamKind : uint8_t {
     STREAM_GRAPH_HISTORY,  // часовые агрегаты из Flash
     STREAM_EXPORT,         // /api/export
     STREAM_STATUS,         // /api/status [P0-1] — снимок тоже пошагово
+    STREAM_SCAN,           // /api/wifi/scan [P2-2] — по одной сети за шаг
     STREAM_FILE,           // файл LittleFS (app.js, стили, иконки)
 };
 
@@ -380,6 +383,16 @@ enum StatusStep : uint8_t {
     ST_CLK_C,      //        sntpAttempts..graphBaseEpochHour }
     ST_SCHED,      // schedule{...}
     ST_END,        // } — закрывает корень; дальше поток закрывается
+};
+
+// Шаги /api/wifi/scan [P2-2]: результат скана держат в себе РЕЗУЛЬТАТЫ
+// драйвера (WiFi.SSID(i)), а не приложение, поэтому документ строится
+// по одной сети за проход — сетей бывает до 20, по ~150 Б каждая, и именно
+// этот документ прежним 3584-байтным буфером.
+enum ScanStep : uint8_t {
+    SH_HEAD = 0,   // {"scanning":false,"count":N,"networks":[
+    SH_NET,        // по одной сети за проход; счётчик — g_stream.index
+    SH_END,        // ]} — закрывает корень; дальше поток закрывается
 };
 
 static struct {
@@ -607,6 +620,24 @@ static bool streamRoomFor(size_t n) {
     return sizeof(g_txBuf) - 1 - g_txLen >= n;
 }
 
+// ИНВАРИАНТ ЗАЩИТЫ ОТ ЗАДВОЕНИЯ (нашёл разбор P1/P2 06.10.2026).
+//
+// txFlushSome() выкладывает min(окно, накопитель), поэтому частичная выкладка
+// ЗАКОННА: накопитель может остаться непустым между проходами. Отсюда правило
+// для КАЖДОГО шага потока: кластер порций обязан НАЧИНАТЬСЯ проверкой
+// streamRoomFor(STREAM_ITEM_MAX) (или txEsc, которая проверяет 240).
+//
+// Почему это спасает от дублей. Провал любой середины кластера оставляет в
+// накопителе L > 191 Б (провал проверки 320 означает L > 191, провал txEsc с
+// её порогом 240 — L > 271), а повторный вход кластера блокируется его же
+// первой проверкой, пока выкладка не пройдёт целиком. Кластер без начальной
+// проверки при повторном входе дописал бы свой заголовок («,»ssid»:»)
+// ВТОРОЙ раз — это испорченный JSON.
+//
+// Прецедент того же класса: EXP_HEATING в streamExportStep() держит условие
+// «if (index == 0) txAdd(заголовок массива)», а порции у него по 2-11 байт —
+// они помещаются в остаток гарантированно, и повторный вход шага безопасен.
+
 /**
  * Добавить одну порцию в накопитель.
  *
@@ -755,6 +786,10 @@ static void streamBegin(StreamKind kind);
 // Шаг /api/status: определён ниже, вместе с fmtDuration/fmtRom, которые он
 // использует; нужен здесь — streamService() и streamContentProvider() его дёргают.
 static void streamStatusStep();
+
+// Шаг результата Wi-Fi-скана: определён рядом с handleWifiScan() вместе с
+// данными скана, которые он читает; нужен здесь по той же причине.
+static void streamScanStep();
 
 /** Провайдер для платформ, где потоком управляет сетевой стек.
  *  Определён ниже, вместе с телом, и объявлен здесь, потому что
@@ -942,7 +977,8 @@ static void streamFinishState() {
     // сработает никогда.
     const bool isGraph = (g_stream.kind == STREAM_GRAPH ||
                           g_stream.kind == STREAM_GRAPH_HISTORY ||
-                          g_stream.kind == STREAM_STATUS);
+                          g_stream.kind == STREAM_STATUS ||
+                          g_stream.kind == STREAM_SCAN);
     const bool tailOk = g_stream.tailWritten;
 
     g_stream.kind = STREAM_NONE;
@@ -1328,6 +1364,7 @@ static bool sourceExhausted() {
         case STREAM_GRAPH_HISTORY: return g_stream.index >= g_stream.total;
         case STREAM_EXPORT:        return g_stream.step > (uint8_t)EXP_DIVERGED;
         case STREAM_STATUS:        return g_stream.step > (uint8_t)ST_END;
+        case STREAM_SCAN:          return g_stream.step > (uint8_t)SH_END;
         case STREAM_FILE:          return g_stream.remain == 0;
         default:                   return true;
     }
@@ -1376,6 +1413,7 @@ static size_t streamContentProvider(uint8_t* data, size_t len) {
             case STREAM_GRAPH_HISTORY: streamGraphHistoryStep(); break;
             case STREAM_EXPORT:        streamExportStep();       break;
             case STREAM_STATUS:        streamStatusStep();       break;
+            case STREAM_SCAN:          streamScanStep();         break;
             case STREAM_FILE:          streamFileStep();         break;
             default: return 0;
         }
@@ -1421,6 +1459,7 @@ static void streamService() {
         case STREAM_GRAPH_HISTORY: streamGraphHistoryStep(); break;
         case STREAM_EXPORT:        streamExportStep();       break;
         case STREAM_STATUS:        streamStatusStep();       break;
+        case STREAM_SCAN:          streamScanStep();         break;
         case STREAM_FILE:          streamFileStep();         break;
         default:                   streamAbort();            return;
     }
@@ -1694,6 +1733,7 @@ static void streamStatusStep() {
 
         case ST_SYS_A:
             // четыре экранированные строки, каждая с собственной гарантией места
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd(",\"system\":{\"firmware\":");
             if (!txEsc(TH_FIRMWARE_VERSION)) return;
             txAdd(",\"buildTime\":");
@@ -1770,6 +1810,7 @@ static void streamStatusStep() {
 
         case ST_WIFI_B:
             // две строки пользователя — каждая с собственной гарантией места
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd(",\"ssid\":");
             if (!txEsc(g_ssid)) return;
             txAdd(",\"mdns\":");
@@ -1966,6 +2007,11 @@ static void onWifiConnected() {
     //
     // Теперь состояние отслеживается явно: перед повторным запуском
     // сервер mDNS останавливается, затем регистрируется заново.
+    //
+    // [P1-audit] Флаг TH_MDNS_USE (config.h) выключает mDNS целиком:
+    // постоянные ~0.8 КБ ОЗУ против .local, который используется только
+    // при наборе имени руками. Измерение — в комментарии к флагу.
+#if TH_MDNS_USE
     if (g_mdnsStarted) {
         MDNS.end();
         g_mdnsStarted = false;
@@ -1977,6 +2023,9 @@ static void onWifiConnected() {
     } else {
         logWarn(F("mDNS: begin failed"));
     }
+#else
+    logPrint(tlog::LVL_INFO, "mDNS: disabled by TH_MDNS_USE=0");
+#endif
     logPrint(tlog::LVL_INFO, "WiFi connected, IP: %s", g_ip);
 
     // [v2] Сеть поднялась — часам пора запрашивать SNTP. Ставится именно
@@ -2013,10 +2062,12 @@ static void onWifiDisconnected() {
     // [BUG-024] Останавливаем mDNS при обрыве, чтобы состояние флага
     // g_mdnsStarted соответствовало реальности и следующий onWifiConnected()
     // корректно перерегистрировал имя (thermostat.local) заново.
+#if TH_MDNS_USE
     if (g_mdnsStarted) {
         MDNS.end();
         g_mdnsStarted = false;
     }
+#endif
     api().setNetworkInfo(false, 0, "", "");
     // [v2] Сети нет — синхронизироваться не с чем. Время продолжает идти
     // (RTC на батарейке либо уже выставленное системное), но новых запросов
@@ -2902,19 +2953,18 @@ static void wifiScanTick(uint32_t nowMs) {
 // глубоком месте вызова (loop -> handleClient -> обработчик) съели бы весь
 // документированный бюджет стека ~1.5 КБ.
 //
-// РАЗМЕР. Самый большой фиксированный JSON — результат Wi-Fi-скана: до 20
-// сетей с SSID до 32 байтов, экранированными в худшем случае по 6 символов
-// на байт, — около 2.25 КБ в пределе. Снимок /api/status больше в буфере не
-// живёт: он отдаётся пошаговым потоком [P0-1], и его прежние 3584 байта
-// (2048 → 2560 [AUD-02/09c] → 3072 [clock] → 3584 [D-03]) освобождены —
-// это половина доказанного резерва кучи, который отделяет «работает» от
-// «Exception 29» (эксперимент: MC=4 + 3264 Б перехвата кучи → FAIL).
+// РАЗМЕР. После [P0-1] (снимок в поток) и [P2-2] (скан в поток) в буфере
+// остался самый большой фиксированный документ — история циклов: до 10
+// записей по ~130 Б в пределе плюс фиксированная часть, около 1.7 КБ
+// worst case; при типичном (5 циклов) — ~1.2 КБ. Буфер 2048 даёт запас
+// ~20 % к предельному документу. История сжатия: 2048 → 2560 [AUD-02/09c]
+// → 3072 [clock] → 3584 [D-03] → 2560 [P0-1] → 2048 [P2-2]: из общего
+// резерва возвращено 1536 Б — примерно половина доказанного порога
+// «работает/Exception 29» (steal-эксперимент: 3264 Б перехвата кучи).
 //
 // Проверка переполнения в обработчиках остаётся единственной защитой от
 // молчаливого обрезания: не помещается — 503 с журналом, а не обрезанный JSON.
-// [D-03] История роста сохранена для контекста; дальнейшее сжатие буфера
-// возможно после перевода скана на поток, если он понадобится.
-static char g_jsonBuf[2560];
+static char g_jsonBuf[2048];
 
 static void sendJson(const char* json) {
     g_server.res().setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -3013,27 +3063,69 @@ static void handleWifiScan() {
         return;
     }
 
-    // Готов результат -> отдаём его. Результат остаётся в кэше на 30 с,
-    // поэтому повторный запрос тоже получит данные, даже если первый
-    // ответ потерялся из-за помех от сканирования.
-    const int n = g_scanCount;
+    // Готов результат -> отдаём его ПОТОКОМ [P2-2]. Результат остаётся в
+    // кэше на 30 с, поэтому повторный запрос тоже получит данные, даже если
+    // первый ответ потерялся из-за помех от сканирования.
+    //
+    // Раньше документ собирался в g_jsonBuf (3584 Б), и именно этот endpoint
+    // после перевода /api/status на поток задавал размер буфера: до 20 сетей
+    // с SSID до 32 байтов — около 2.25 КБ в пределе. Теперь отдача
+    // пошаговая: по одной сети за проход петли (STREAM_SCAN, SH_NET), в
+    // накопитель g_txBuf порциями с проверками места, и буфер ужат до
+    // следующего по величине документа (история циклов, ~1.7 КБ worst case).
+    //
+    // Флаги кэша снимаются ДО начала потока: сеть i читается из результатов
+    // драйвера на каждом шаге, и если поток прервётся — следующий запрос
+    // получит 202 «scanning» и повторит скан, как и раньше при потере ответа.
+    g_stream.total = (uint32_t)g_scanCount;
+    g_stream.index = 0;
+    g_resultFresh  = false;
+    g_scanState    = SCAN_IDLE;
+    strncpy(g_stream.path, "wifi-scan", sizeof(g_stream.path) - 1);
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, true};
+    streamRespondHead(STREAM_SCAN, "application/json; charset=utf-8", hdr, nullptr);
+}
 
-    Json j;
-    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"scanning\":false,\"count\":%d", n);
-    j.add(",\"networks\":[");
-    for (int i = 0; i < n; i++) {
-        if (i) j.ch(',');
-        j.add("{\"ssid\":");
-        j.str(WiFi.SSID(i).c_str());
-        j.add(",\"rssi\":%d,\"secure\":%d,\"channel\":%d}", (int)WiFi.RSSI(i),
-              (port::wifiScanSecurity(i) != port::WifiSecurity::kOpen) ? 1 : 0,
-              (i < 16) ? (int)g_resultCh[i] : (int)WiFi.channel(i));
+// Шаг результата скана [P2-2]. Порядок полей сети и значения — ровно прежние:
+// ssid экранированный, rssi, secure (0/1), channel (из кэша для первых 16).
+// Каждая сеть — один txAdd-кластер с проверкой места в начале; провал
+// середины оставляет в накопителе L > 191 Б, и повторный вход шага
+// блокируется инвариантом у streamRoomFor() — задвоения сети не будет.
+static void streamScanStep() {
+    switch (g_stream.step) {
+        case SH_HEAD:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd("{\"scanning\":false,\"count\":%d,\"networks\":[",
+                  (int)g_stream.total);
+            break;
+
+        case SH_NET:
+            if (g_stream.index < g_stream.total) {
+                const int i = (int)g_stream.index;
+                if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+                txAdd(i ? ",{" : "{\"");
+                if (!txEsc(WiFi.SSID(i).c_str())) return;
+                if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+                txAdd(",\"rssi\":%d,\"secure\":%d,\"channel\":%d}",
+                      (int)WiFi.RSSI(i),
+                      (port::wifiScanSecurity(i) != port::WifiSecurity::kOpen) ? 1 : 0,
+                      (i < 16) ? (int)g_resultCh[i] : (int)WiFi.channel(i));
+                g_stream.index++;
+                return;   // одна сеть за проход; шаг продвинется, когда сети кончатся
+            }
+            break;
+
+        case SH_END:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd("]}");
+            g_stream.tailWritten = true;
+            break;
+
+        default:
+            break;
     }
-    j.add("]}");
-    g_resultFresh = false;
-    g_scanState   = SCAN_IDLE;
-    sendJson(j.c_str());
+    g_stream.step++;
+    g_stream.index = 0;
 }
 
 
@@ -3664,7 +3756,13 @@ static void handleWifi() {
     logRequest(g_server.req().uri().c_str());
 
     char mdnsUrl[64];
+#if TH_MDNS_USE
     snprintf(mdnsUrl, sizeof(mdnsUrl), "http://%s.local", g_host);
+#else
+    // [P1-audit] mDNS выключен: поле остаётся в схеме, чтобы UI не менялся,
+    // но адрес честно пуст.
+    mdnsUrl[0] = '\0';
+#endif
 
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
@@ -3809,59 +3907,69 @@ static void handleUpdatePage() {
     // через innerHTML, её <style> попадает в общий документ и перебил бы
     // тему всего приложения. Поэтому палитра задаётся на собственном
     // классе .ota, а не на корне документа.
-    String page;
-    page.reserve(1900);
-    page += F("<!doctype html><html lang=ru><meta charset=utf-8>"
-              "<meta name=viewport content='width=device-width,initial-scale=1'>"
-              "<title>Обновление прошивки</title><style>"
-              "body{font:16px system-ui;margin:1.2rem;max-width:34rem;"
-              "background:#0e1116;color:#e6edf3}"
-              ".ota{background:#0e1116;color:#e6edf3;padding:1rem;border-radius:12px}"
-              ".ota h1{font-size:1.2rem;margin:0 0 .8rem}"
-              ".ota .box{background:#161b22;border:1px solid #2a323d;color:#e6edf3;"
-              "border-radius:10px;padding:1rem;margin:1rem 0}"
-              ".ota .warn{border-left:4px solid #d29922}"
-              ".ota input,.ota button{font:inherit;padding:.5rem;width:100%;"
-              "box-sizing:border-box;margin-top:.5rem}"
-              ".ota input{background:#0e1116;color:#e6edf3;border:1px solid #2a323d;"
-              "border-radius:8px}"
-              ".ota button{background:#2b6cb0;color:#fff;border:0;border-radius:8px;"
-              "cursor:pointer}"
-              ".ota a{color:#6cf}"
-              "@media(prefers-color-scheme:light){"
-              "body{background:#f4f6f9;color:#1b1f24}"
-              ".ota{background:#f4f6f9;color:#1b1f24}"
-              ".ota .box{background:#fff;border-color:#d8dee6;color:#1b1f24}"
-              ".ota .warn{border-left-color:#b8860b}"
-              ".ota input{background:#fff;color:#1b1f24;border-color:#d8dee6}"
-              ".ota button{background:#1f5fbf}"
-              ".ota a{color:#1f5fbf}}"
-              "</style><body><div class=ota><h1>Обновление прошивки</h1>");
-
-    page += F("<div class='box warn'><b>Внимание.</b> Пока открыто это окно, "
-              "реле отключено принудительно, чтобы устройство не осталось "
-              "с включённым нагревателем без контроля. Закрытие окна "
-              "возвращает отопление в обычный режим. При успешной "
-              "установке прошивки устройство перезагрузится и управление "
-              "возобновится само.</div>");
-    page += F("<div class='box'>Текущая прошивка: <b>");
-    page += TH_FIRMWARE_VERSION;
-    page += F("</b>, устройство: ");
-    page += TH_DEVICE_MODEL;
-    page += F("</div>");
-    page += F("<div class='box'><form method='POST' action='/api/update' "
-              "enctype='multipart/form-data'>"
-              "<b>Файл прошивки</b> (.bin из .pio/build/esp8266/firmware.bin)"
-              "<input type='file' name='firmware' accept='.bin,.bin.gz' required>"
-              "<button type='submit'>Установить и перезагрузить</button></form></div>");
+    //
+    // [P2-1] Раньше страница собиралась в String с reserve(1900): почти
+    // 2 КБ кучи, живые весь медленный ответ, при редком но тяжёлом пути
+    // (страницу открывают как раз когда хотят сменить прошивку — и часто
+    // с телефона, то есть с медленного клиента). Теперь весь HTML лежит
+    // в PROGMEM и уходит в сокет тремя кусками прямо из flash: ноль кучи,
+    // ноль статики, тот же байт в байт документ.
+    static const char OTA_HEAD[] PROGMEM =
+        "<!doctype html><html lang=ru><meta charset=utf-8>"
+        "<meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<title>Обновление прошивки</title><style>"
+        "body{font:16px system-ui;margin:1.2rem;max-width:34rem;"
+        "background:#0e1116;color:#e6edf3}"
+        ".ota{background:#0e1116;color:#e6edf3;padding:1rem;border-radius:12px}"
+        ".ota h1{font-size:1.2rem;margin:0 0 .8rem}"
+        ".ota .box{background:#161b22;border:1px solid #2a323d;color:#e6edf3;"
+        "border-radius:10px;padding:1rem;margin:1rem 0}"
+        ".ota .warn{border-left:4px solid #d29922}"
+        ".ota input,.ota button{font:inherit;padding:.5rem;width:100%;"
+        "box-sizing:border-box;margin-top:.5rem}"
+        ".ota input{background:#0e1116;color:#e6edf3;border:1px solid #2a323d;"
+        "border-radius:8px}"
+        ".ota button{background:#2b6cb0;color:#fff;border:0;border-radius:8px;"
+        "cursor:pointer}"
+        ".ota a{color:#6cf}"
+        "@media(prefers-color-scheme:light){"
+        "body{background:#f4f6f9;color:#1b1f24}"
+        ".ota{background:#f4f6f9;color:#1b1f24}"
+        ".ota .box{background:#fff;border-color:#d8dee6;color:#1b1f24}"
+        ".ota .warn{border-left-color:#b8860b}"
+        ".ota input{background:#fff;color:#1b1f24;border-color:#d8dee6}"
+        ".ota button{background:#1f5fbf}"
+        ".ota a{color:#1f5fbf}}"
+        "</style><body><div class=ota><h1>Обновление прошивки</h1>"
+        "<div class='box warn'><b>Внимание.</b> Пока открыто это окно, "
+        "реле отключено принудительно, чтобы устройство не осталось "
+        "с включённым нагревателем без контроля. Закрытие окна "
+        "возвращает отопление в обычный режим. При успешной "
+        "установке прошивки устройство перезагрузится и управление "
+        "возобновится само.</div>"
+        "<div class='box'>Текущая прошивка: <b>";
+    static const char OTA_MID[] PROGMEM = "</b>, устройство: ";
+    static const char OTA_TAIL[] PROGMEM =
+        "</div>"
+        "<div class='box'><form method='POST' action='/api/update' "
+        "enctype='multipart/form-data'>"
+        "<b>Файл прошивки</b> (.bin из .pio/build/esp8266/firmware.bin)"
+        "<input type='file' name='firmware' accept='.bin,.bin.gz' required>"
+        "<button type='submit'>Установить и перезагрузить</button></form></div>";
     // [BUG-016] Ссылка «Вернуться к термостату» удалена. В модальном окне
     // она делала обычную навигацию, то есть перезагружала всю страницу
     // ради того же, что уже делает кнопка «Закрыть», и не снимала
     // блокировку реле — то есть выглядела безопасным выходом, оставляя
     // отопление выключенным. Закрыть окно теперь снимает блокировку.
-    page += F("</div></body></html>");
 
-    g_server.res().send(200, "text/html; charset=utf-8", page);
+    g_server.res().setContentLengthUnknown();
+    g_server.res().send(200, "text/html; charset=utf-8", "");
+    g_server.res().sendContent_P(OTA_HEAD);
+    g_server.res().sendContent(TH_FIRMWARE_VERSION);
+    g_server.res().sendContent_P(OTA_MID);
+    g_server.res().sendContent(TH_DEVICE_MODEL);
+    g_server.res().sendContent_P(OTA_TAIL);
+    g_server.res().endChunked();
 }
 
 static void handleUpdatePost() {
@@ -3905,6 +4013,7 @@ static void handleUpdatePost() {
         // исключение из правила «без delay»: без него ответ не успевает
         // уйти в сеть, и браузер покажет ошибку при успешной прошивке.
         g_server.rawClient().stop();
+        logPrint(tlog::LVL_INFO, "OTA: restart seq 1/5: client stopped");
 
         // [AUD-04] Перед перезагрузкой сбрасываем на Flash всё, что ещё
         // живёт только в ОЗУ. Здесь это не «вежливость»: смена прошивки —
@@ -3913,14 +4022,23 @@ static void handleUpdatePost() {
         // настройки, ждавшие debounce, и незавершённый цикл нагрева.
         // Запись идёт после stop() клиента, чтобы ответ гарантированно ушёл
         // в сеть: erase-цикл занимает десятки миллисекунд.
+        //
+        // [OTA-DIAG] Шаги рестарта пронумерованы: наблюдаемый на стенде
+        // симптом — «страница успеха ушла, а перезагрузки нет». Пять
+        // пронумерованных строк в журнале показывают ТОЧНОЕ место остановки,
+        // не требуется воспроизводить под отладчиком.
         settings().flush();
+        logPrint(tlog::LVL_INFO, "OTA: restart seq 2/5: settings flushed");
         cycleHistory().save();
+        logPrint(tlog::LVL_INFO, "OTA: restart seq 3/5: cycle history saved");
         thermostat().flushRuntimeState(millis());
         graphHistory().flushPending();
+        logPrint(tlog::LVL_INFO, "OTA: restart seq 4/5: runtime + graphs flushed");
         if (settings().dirty()) {
             logError(F("OTA: settings NOT saved before restart (storage error)"));
         }
         delay(200);
+        logPrint(tlog::LVL_INFO, "OTA: restart seq 5/5: restarting now");
         port::sysRestart();
     }
 
@@ -4414,59 +4532,76 @@ bool begin() {
         []() {
             port::Response& res = g_server.res();
 
-            // [BUG-005] Приём файла разрешён только после проверки токена.
-            // Проверка стоит на первой же ветке: поток загрузки вызывается
-            // обработчиком по мере поступления данных, и без проверки
-            // злоумышленник успевает начать запись в Flash до того, как
-            // основной обработчик что-то проверит.
-            if (res.uploadStage() == port::UploadStage::kStart) {
-                if (!auth::authorized(g_server.req().hasHeader(TH_AUTH_HEADER)
-                                         ? g_server.req().header(TH_AUTH_HEADER).c_str()
-                                         : nullptr,
-                                     g_server.req().uri().c_str())) {
-                    logError(F("OTA: unauthorized upload attempt"));
-                    // Ничего не начинаем: Update.begin() не вызывается,
-                    // значит ни один байт не будет записан.
-                    return;
-                }
+                // [BUG-005] Приём файла разрешён только после проверки токена.
+                // Проверка стоит на первой же ветке: поток загрузки вызывается
+                // обработчиком по мере поступления данных, и без проверки
+                // злоумышленник успевает начать запись в Flash до того, как
+                // основной обработчик что-то проверит.
+                if (res.uploadStage() == port::UploadStage::kStart) {
+                    // [BUG-054] Полуоткрытое соединение вешает приём тела
+                    // ядерной петлёй _uploadReadByte навсегда (см. config.h).
+                    // TCP keep-alive обеспечивает выход: probe на неответ —
+                    // RST, connected() = false, ядро выходит с «aborted»,
+                    // обработчик доигрывает штатно. Ставится ДО проверок:
+                    // отвергнутые по токену/размеру клиенты всё равно
+                    // продолжают докачивать тело, и обрыв в этот момент так
+                    // же вешает петлю.
+                    g_server.rawClient().keepAlive(TH_OTA_TCP_KEEPALIVE_S);
 
-                // [BUG-005] Проверка размера ДО стирания Flash.
-                //
-                // Раньше Update.begin() проверялся, но результат только
-                // логировался, а запись продолжалась. В сочетании с
-                // Update.end(true) (evenIfRemaining = true обходит штатную
-                // проверку свободного места) это позволяло записать в
-                // sketch-раздел обрывок файла и получить не загружающееся
-                // устройство — кирпич без возможности восстановления по
-                // сети.
-                const size_t total = res.uploadTotalSize();
-                if (total < TH_OTA_MIN_SIZE || total > TH_OTA_MAX_SIZE) {
-                    logPrint(tlog::LVL_ERROR,
-                             "OTA: rejected size %u bytes (expected %u..%u)",
-                             (unsigned)total,
-                             (unsigned)TH_OTA_MIN_SIZE,
-                             (unsigned)TH_OTA_MAX_SIZE);
-                    return;
-                }
+                    if (!auth::authorized(g_server.req().hasHeader(TH_AUTH_HEADER)
+                                             ? g_server.req().header(TH_AUTH_HEADER).c_str()
+                                             : nullptr,
+                                         g_server.req().uri().c_str())) {
+                        logError(F("OTA: unauthorized upload attempt"));
+                        // Ничего не начинаем: Update.begin() не вызывается,
+                        // значит ни один байт не будет записан.
+                        return;
+                    }
 
-                otaPrepare();
-                g_otaActive = true;
-                g_otaWritten = 0;
-                otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
+                    // [BUG-005] Проверка размера ДО стирания Flash.
+                    //
+                    // Раньше Update.begin() проверялся, но результат только
+                    // логировался, а запись продолжалась. В сочетании с
+                    // Update.end(true) (evenIfRemaining = true обходит штатную
+                    // проверку свободного места) это позволяло записать в
+                    // sketch-раздел обрывок файла и получить не загружающееся
+                    // устройство — кирпич без возможности восстановления по
+                    // сети.
+                    //
+                    // [BUG-053b] Здесь проверяется размер ЗАПРОСА
+                    // (Content-Length), а не файла: на ESP8266 точный размер
+                    // файла неизвестен до приёма. Запрос больше файла на
+                    // multipart-оверхед (~0.5 КБ), поэтому границы ниже
+                    // отсекают и слишком мелкие, и слишком крупные файлы с
+                    // запасом; точная сверка размера файла — на стадии kEnd.
+                    const size_t total = res.uploadTotalSize();
+                    if (total < TH_OTA_MIN_SIZE || total > TH_OTA_MAX_SIZE) {
+                        logPrint(tlog::LVL_ERROR,
+                                 "OTA: rejected size %u bytes (expected %u..%u)",
+                                 (unsigned)total,
+                                 (unsigned)TH_OTA_MIN_SIZE,
+                                 (unsigned)TH_OTA_MAX_SIZE);
+                        return;
+                    }
 
-                if (!port::otaBegin(total)) {
-                    // [BUG-005] Раньше здесь был только logError без return.
-                    // Запись при неудачном begin() идёт «в никуда», а
-                    // Update.end(true) рапортует об успехе.
-                    logPrint(tlog::LVL_ERROR, "OTA: Update.begin failed: %s",
-                             port::otaErrorString());
-                    g_otaActive = false;
-                    return;
-                }
+                    otaPrepare();
+                    g_otaActive = true;
+                    g_otaWritten = 0;
+                    otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
 
-                logPrint(tlog::LVL_WARN, "OTA: receiving %s (%u bytes)",
-                         res.uploadName().c_str(), (unsigned)total);
-            } else if (res.uploadStage() == port::UploadStage::kWrite) {
+                    if (!port::otaBegin(total)) {
+                        // [BUG-005] Раньше здесь был только logError без return.
+                        // Запись при неудачном begin() идёт «в никуда», а
+                        // Update.end(true) рапортует об успехе.
+                        logPrint(tlog::LVL_ERROR, "OTA: Update.begin failed: %s",
+                                 port::otaErrorString());
+                        g_otaActive = false;
+                        return;
+                    }
+
+                    logPrint(tlog::LVL_WARN, "OTA: receiving %s (%u bytes)",
+                             res.uploadName().c_str(), (unsigned)total);
+                } else if (res.uploadStage() == port::UploadStage::kWrite) {
                 // [A-H2] Продлеваем срок блокировки: идёт загрузка, значит
                 // пользователь на месте и снимать её рано.
                 otaUploadProgress();
@@ -4483,9 +4618,23 @@ bool begin() {
                 }
             } else if (res.uploadStage() == port::UploadStage::kEnd) {
                 if (!g_otaActive) return;
-                // [BUG-005] evenIfRemaining = false: не даём завершить
-                // запись, если файл пришёл не полностью. Именно этот флаг
-                // раньше превращал обрыв загрузки в «успешную» прошивку.
+                // [BUG-053b] Точная сверка размера ФАЙЛА по факту приёма —
+                // замена прежней строгой Update.end(false): точный размер на
+                // ESP8266 известен только сейчас (g_otaWritten — наш счётчик
+                // фактически переданных загрузчику байтов). Обрыв загрузки до
+                // этой стадии к ребуту не приводит (eboot-команда пишется
+                // только при успешном end()), поэтому «обрыв стал успехом»
+                // по-прежнему невозможен.
+                if (g_otaWritten < TH_OTA_MIN_SIZE || g_otaWritten > TH_OTA_MAX_SIZE) {
+                    logPrint(tlog::LVL_ERROR,
+                             "OTA: received %u bytes, expected %u..%u - rejected",
+                             (unsigned)g_otaWritten,
+                             (unsigned)TH_OTA_MIN_SIZE,
+                             (unsigned)TH_OTA_MAX_SIZE);
+                    Update.end();
+                    g_otaActive = false;
+                    return;
+                }
                 if (port::otaEnd()) {
                     // Считаем САМИ, а не берём Update.size(): успешный end()
                     // вызывает _reset(), и после него size() всегда ноль. На

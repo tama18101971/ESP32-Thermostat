@@ -140,7 +140,23 @@ const char* otaErrorString() {
 
 bool otaBegin(size_t sizeHint) {
 #if defined(TH_PLATFORM_ESP8266)
-    return Update.begin(sizeHint);
+    // [BUG-053b] Раньше здесь был Update.begin(sizeHint), где sizeHint — это
+    // размер ЗАПРОСА (Content-Length), а не файла: ядро на UPLOAD_FILE_START
+    // заполняет upload().totalSize = 0 (это счётчик принятого), точный размер
+    // файла неизвестен ДО приёма, а begin с неточным размером давал
+    // «Aborted» на end(false) — именно то, что наблюдалось на стенде.
+    //
+    // Теперь — как в эталонном ESP8266HTTPUpdateServer из состава ядра:
+    // begin(maxSketchSpace), то есть со МАКСИМАЛЬНЫМ доступным местом, а
+    // фактический размер образа фиксируется в otaEnd() через Update.end(true).
+    // Безопасность прежней проверки «не записать обрывок» сохраняется другим
+    // путём: eboot-команда пишется ТОЛЬКО при успешном end(), поэтому обрыв
+    // загрузки оставляет нетронутой текущую прошивку, а проверка размера
+    // файла по факту приёма — в web.cpp на стадии kEnd.
+    (void)sizeHint;
+    const uint32_t maxSketchSpace =
+        (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+    return Update.begin(maxSketchSpace);
 #else
     (void)sizeHint;
     return Update.begin(UPDATE_SIZE_UNKNOWN);
@@ -149,7 +165,14 @@ bool otaBegin(size_t sizeHint) {
 
 bool otaEnd() {
 #if defined(TH_PLATFORM_ESP8266)
-    return Update.end(false);
+    // [BUG-053b] true = «размер считать по фактически принятому», как в
+    // эталонном ESP8266HTTPUpdateServer. evenIfRemaining=false здесь был бы
+    // бессмыслен: sizeHint на ESP8266 — размер ЗАПРОСА, а не файла, и сверка
+    // против него отвергла бы нормально принятый образ («Aborted»). Защиту
+    // от мусорного образа дают: _verifyEnd() ядра (magic/flash-size в
+    // заголовке), проверка размера файла по факту в web.cpp и то, что
+    // eboot-команда пишется только при успехе.
+    return Update.end(true);
 #else
     return Update.end(true);
 #endif
@@ -367,6 +390,10 @@ void Response::sendContent(const char* body) {
     // пользуется страница подтверждения OTA. На ESP32 отдачей занимается
     // AsyncWebServer, и дописывать нечего: вызов пустой, чтобы страница
     // подтверждения на этой платформе показалась пустой, а не зависла.
+}
+
+void Response::sendContent_P(const char* body) {
+    // На ESP32 PROGMEM — пустой макрос, тело и так читается обычным указателем.
 }
 
 void Response::endChunked() {
@@ -713,13 +740,6 @@ bool sendStaticFile(const char* path, const char* contentType,
 // ===========================================================================
 #else
 
-// Сокет для движка g_stream. Только ESP8266, см. заголовок http.h: там движок
-// держит сокет открытым через несколько проходов loop(), и на ESP32 это
-// невозможно - сервер там другой.
-namespace {
-static WiFiClient s_streamClient;
-} // namespace
-
 // --- Request ---
 
 bool Request::hasHeader(const char* name) const {
@@ -769,6 +789,11 @@ void Response::sendContent(const char* body) {
     if (s_server) s_server->raw().sendContent(body);
 }
 
+void Response::sendContent_P(const char* body) {
+    // [P2-1] Ядро умеет читать тело прямо из flash, не копируя его в ОЗУ.
+    if (s_server) s_server->raw().sendContent_P(body);
+}
+
 void Response::endChunked() {
     if (s_server) s_server->raw().sendContent_P("", 0);
 }
@@ -789,7 +814,15 @@ UploadStage Response::uploadStage() const {
 
 size_t Response::uploadTotalSize() const {
     if (!s_server) return 0;
-    return s_server->raw().upload().totalSize;
+    // [BUG-053b] На ESP8266 upload().totalSize — это СЧЁТЧИК ПРИНЯТОГО
+    // (0 на UPLOAD_FILE_START, сумма к END), а не размер запроса. Проверка
+    // размера файла на kStart по нему давала «rejected size 0 bytes» на
+    // ЛЮБОЙ файл. Размер, известный ДО приёма, — это contentLength запроса
+    // (ядро копирует Content-Length в upload().contentLength при START);
+    // файл меньше запроса на multipart-оверхед (~0.5 КБ), что учтено
+    // границами MIN/MAX в web.cpp. Семантика метода — «размер запроса»,
+    // такая же, как на ESP32.
+    return s_server->raw().upload().contentLength;
 }
 
 size_t Response::uploadCurrentSize() const {
@@ -850,17 +883,26 @@ void Server::on(const char* path, Method method, Handler handler) {
 void Server::on(const char* path, Method method, Handler uploadHandler,
                 Handler postHandler) {
     s_server = this;
+    // [BUG-053] Порядок аргументов здесь — НЕ вопрос стиля: у ядра
+    // on(uri, method, fn, ufn) третий аргумент — ГЛАВНЫЙ обработчик запроса,
+    // четвёртый — обработчик стадий multipart-загрузки. С 03.10.2026 они были
+    // перепутаны, и на ESP8266 OTA через web не работал вообще: наш
+    // обработчик стадий вызывался ОДИН раз после полного разбора тела (когда
+    // стадия уже kNone — все ветки молча пропускались), а финальный
+    // обработчик — НА КАЖДУЮ стадию загрузки (curl с файлом давал по три
+    // «update failed» на один POST: START/WRITE/END). На ESP32 порядок
+    // правильный (там on принимает onRequest/onUpload/onBody явно).
     auto wrap = [](Handler h) { return [h]() { if (h) h(); }; };
     switch (method) {
         case Method::kPut:
-            raw().on(path, HTTP_PUT, wrap(uploadHandler), wrap(postHandler));
+            raw().on(path, HTTP_PUT, wrap(postHandler), wrap(uploadHandler));
             break;
         case Method::kPost:
-            raw().on(path, HTTP_POST, wrap(uploadHandler), wrap(postHandler));
+            raw().on(path, HTTP_POST, wrap(postHandler), wrap(uploadHandler));
             break;
         case Method::kGet:
         default:
-            raw().on(path, HTTP_GET, wrap(uploadHandler), wrap(postHandler));
+            raw().on(path, HTTP_GET, wrap(postHandler), wrap(uploadHandler));
             break;
     }
 }
