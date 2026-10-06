@@ -71,6 +71,72 @@ static const uint32_t HANDSHAKE_TIMEOUT_MS = 300;
 // Максимальная длина Sec-WebSocket-Key по RFC 6455 (база64 от 16 байт).
 static const int      WS_MAX_KEY_LEN = 32;
 
+// [P0-2] Разделение буферов чтения.
+//
+// ЗАЧЕМ. Прежний Client::rx[768] жил в 4 слотах ПОСТОЯННО, то есть 3072 байта
+// DRAM были заняты всегда — при том что они нужны только на рукопожатие
+// (миллисекунды на соединение), а постоянная нужда — во входящих ping/close,
+// которые заведомо меньше. Именно этот постоянный резерв входил в разницу с
+// Tasmota (mem:tasmota_differential_audit): у Tasmota WebSocket'а нет вовсе.
+//
+// КАК. Рукопожатие читается во временный буфер из кучи, который берётся при
+// приёме соединения и освобождается при завершении рукопожатия или при
+// отключении клиента. Постоянный буфер каждого клиента сжат до размеров
+// входящих кадров: ping/close <= 125 байт payload + 14 байт заголовок кадра =
+// 139, запас ×1.8.
+//
+// Почему malloc, а не new: на ESP8266 operator new при нехватке кучи делает
+// abort (ребут), а malloc честно возвращает NULL — и приём соединения можно
+// корректно отклонить 503, не уронив термостат.
+static const uint16_t WS_HS_BUF = 768;   // рукопожатие: Chrome = 478 Б по замеру
+static const uint16_t WS_RX_BUF = 256;   // входящие кадры после рукопожатия
+
+struct Client {
+    WiFiClient sock;
+    bool       handshaked = false;
+    uint32_t   lastMs     = 0;
+
+    // uint16_t, а не uint8_t: длина буфера 512 не представима в одном байте.
+    // При uint8_t счётчик физически не мог достичь размера буфера, и проверка
+    // «заголовки не поместились» становилась недостижимой — компилятор это
+    // показывал как «comparison is always true/false».
+    uint16_t   rxLen      = 0;
+
+    // [P0-2] Буфер чтения РУКОПОЖАТИЯ. Размер задан по ЗАМЕРУ реального
+    // запроса, а не «на глаз»: Chrome шлёт User-Agent, Accept, Accept-Encoding,
+    // Accept-Language и Sec-WebSocket-Extensions: permessage-deflate — вместе
+    // это измерено 478 байт. При 512 байтах запас был всего 34, и мобильный
+    // браузер с длинным списком языков мог не поместиться — 768 давали запас
+    // примерно 60 %.
+    //
+    // Буфер существует только на время рукопожатия: NULL вне его. История при
+    // недостаточном размере прежняя: при 128 байтах заголовки не помещались
+    // вовсе, handshake() доходил до «буфер полон» и возвращал false, клиент
+    // отваливался по таймауту, а браузер показывал ERR_CONNECTION_RESET и
+    // повторял попытку бесконечно.
+    uint8_t*   hsBuf      = nullptr;
+    // Реальная ёмкость hsBuf: одинакова для всех соединений, но хранится в
+    // клиенте, чтобы шаг чтения и журналы не зависели от глобали.
+    uint16_t   hsCap      = 0;
+
+    // [P0-2] Постоянный буфер входящих кадров (ping/close). Клиент отправляет
+    // только их, максимум 139 байт на кадр; переполнение обрабатывается сбросом
+    // rxLen, как и раньше. НА ESP32 ЭТИХ БУФЕРОВ НЕТ: рукопожатие разбирает
+    // библиотека, и весь этот класс граблей к ней не относится.
+    uint8_t    rx[WS_RX_BUF];
+
+    // [BUG-014] Накопление заголовков рукопожатия между проходами loop().
+    // Раньше handshake() крутил delay(1) до 300 мс прямо в петле; теперь
+    // функция возвращает управление сразу и продолжает на следующем проходе.
+    // Счётчик хранится здесь, а не отдельно, чтобы состояние клиента оставалось
+    // в одном месте.
+    uint16_t   hsLen      = 0;
+    // [BUG-033] С какого момента клиент перестал забирать отправленные данные.
+    // Нужен, чтобы отличать микропровал буфера от клиента, который завис по-
+    // настоящему.
+    uint32_t   stallMs    = 0;
+};
+
 // [5.1] Признак «новый клиент ждёт полный снимок». Ставится сразу после
 // рукопожатия: раньше клиент получал только живые кадры, которых ждал либо
 // refreshAll() (гонка с открытием сокета), либо первый 30-секундный опрос.
@@ -91,52 +157,6 @@ volatile bool s_snapshotPending = false;
 // если клиент не забирает данные дольше этого времени. Смысл защиты от
 // зависания петли сохраняется: запись в сокет по-прежнему не блокируется.
 static const uint32_t WS_DROP_AFTER_MS = 30000UL;
-
-struct Client {
-    WiFiClient sock;
-    bool       handshaked = false;
-    uint32_t   lastMs     = 0;
-
-    // uint16_t, а не uint8_t: длина буфера 512 не представима в одном байте.
-    // При uint8_t счётчик физически не мог достичь размера буфера, и проверка
-    // «заголовки не поместились» становилась недостижимой — компилятор это
-    // показывал как «comparison is always true/false».
-    uint16_t   rxLen      = 0;
-
-    // Размер буфера задан по ЗАМЕРУ реального запроса, а не «на глаз».
-    // Chrome шлёт User-Agent, Accept, Accept-Encoding, Accept-Language и
-    // Sec-WebSocket-Extensions: permessage-deflate — вместе это измерено
-    // 478 байт.
-    //
-    // История: при 128 байтах заголовки не помещались вовсе, handshake()
-    // доходил до «буфер полон» и возвращал false, клиент отваливался по
-    // таймауту, а браузер показывал ERR_CONNECTION_RESET и повторял попытку
-    // бесконечно.
-    //
-    // При 512 байтах Chrome помещается, но с запасом всего 34 байта.
-    // Запас настолько мал, что мобильный браузер с длинным списком языков или
-    // добавленными заголовками мог не поместиться — и все браузеры разом вели
-    // бы себя одинаково плохо, без следа в журнале. 768 байт даёт запас
-    // примерно 60% и стоит +2 КБ на 8 клиентов при RAM 65%.
-    //
-    // Тот же буфер используется для входящих кадров (ping/close), но они малы,
-    // а переполнение там обрабатывается сбросом rxLen.
-    //
-    // НА ESP32 ЭТОГО БУФЕРА НЕТ: рукопожатие разбирает библиотека, и весь
-    // этот класс граблей к ней не относится.
-    uint8_t    rx[768];
-
-    // [BUG-014] Накопление заголовков рукопожатия между проходами loop().
-    // Раньше handshake() крутил delay(1) до 300 мс прямо в петле; теперь
-    // функция возвращает управление сразу и продолжает на следующем проходе.
-    // Счётчик хранится здесь, а не отдельно, чтобы состояние клиента оставалось
-    // в одном месте.
-    uint16_t   hsLen      = 0;
-    // [BUG-033] С какого момента клиент перестал забирать отправленные данные.
-    // Нужен, чтобы отличать микропровал буфера от клиента, который завис по-
-    // настоящему.
-    uint32_t   stallMs    = 0;
-};
 
 static WiFiServer s_server(WsServer::WS_PORT);
 static Client     s_clients[WsServer::MAX_CLIENTS];
@@ -166,6 +186,13 @@ static void drop(uint8_t i) {
     if (s_clients[i].sock) {
         s_clients[i].sock.stop();
         s_clients[i].sock = WiFiClient();
+    }
+    // [P0-2] Рукопожатие могло не завершиться: буфер чтения обязан уйти
+    // вместе с клиентом, иначе утечка по 768 Б на каждый оборванный
+    // handshake (клиент, подключившийся и не дославший заголовки).
+    if (s_clients[i].hsBuf) {
+        free(s_clients[i].hsBuf);
+        s_clients[i].hsBuf = nullptr;
     }
     s_clients[i].handshaked = false;
     s_clients[i].rxLen = 0;
@@ -201,14 +228,16 @@ static bool handshake(uint8_t i) {
     // Таймаут отслеживается в service() через lastMs.
     if (c.hsLen == 0) c.lastMs = millis();
 
+    // [P0-2] Читаем во временный буфер рукопожатия; постоянный rx занят
+    // входящими кадрами и меньше заголовков втрое.
     const int avail = c.sock.available();
-    for (int k = 0; k < avail && c.hsLen < sizeof(c.rx); k++) {
-        c.rx[c.hsLen++] = (uint8_t)c.sock.read();
+    for (int k = 0; k < avail && c.hsLen < c.hsCap; k++) {
+        c.hsBuf[c.hsLen++] = (uint8_t)c.sock.read();
     }
 
     // Заголовки целиком не поместились (или клиент прислал мусор) — сбрасываем.
-    if (c.hsLen >= sizeof(c.rx)) return false;
-    if (!hsComplete(c.rx, c.hsLen)) return false;
+    if (c.hsLen >= c.hsCap) return false;
+    if (!hsComplete(c.hsBuf, c.hsLen)) return false;
 
     // Заголовки получены: разбираем ключ без String, чтобы не фрагментировать
     // кучу на каждом соединении.
@@ -221,7 +250,7 @@ static bool handshake(uint8_t i) {
         for (int q = 0; q < kHeaderLen; q++) {
             // Регистронезависимое сравнение: браузеры присылают
             // «Sec-WebSocket-Key», но регистр заголовка не гарантирован.
-            char a = c.rx[p + q];
+            char a = c.hsBuf[p + q];
             char b = kKeyHeader[q];
             if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
             if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
@@ -231,9 +260,9 @@ static bool handshake(uint8_t i) {
     }
     if (kp < 0) return false;
 
-    while (kp < c.hsLen && c.rx[kp] == ' ') kp++;
+    while (kp < c.hsLen && c.hsBuf[kp] == ' ') kp++;
     int ke = kp;
-    while (ke < c.hsLen && c.rx[ke] != '\r' && c.rx[ke] != '\n') ke++;
+    while (ke < c.hsLen && c.hsBuf[ke] != '\r' && c.hsBuf[ke] != '\n') ke++;
 
     const int keyLen = ke - kp;
     if (keyLen <= 0 || keyLen > WS_MAX_KEY_LEN) return false;
@@ -244,7 +273,7 @@ static bool handshake(uint8_t i) {
     // строки без завершающего нуля.
     char concat[WS_MAX_KEY_LEN + WS_GUID_LEN + 1];
     if ((size_t)keyLen + WS_GUID_LEN > sizeof(concat)) return false;
-    memcpy(concat, c.rx + kp, (size_t)keyLen);
+    memcpy(concat, c.hsBuf + kp, (size_t)keyLen);
     memcpy(concat + keyLen, WS_GUID, WS_GUID_LEN);
 
     uint8_t digest[20];
@@ -285,6 +314,12 @@ static bool handshake(uint8_t i) {
     c.handshaked = true;
     c.lastMs = millis();
     s_snapshotPending = true;
+
+    // [P0-2] Рукопожатие завершено — временный буфер больше не нужен и
+    // возвращается системе немедленно; до конца жизни клиента читается
+    // постоянный rx[WS_RX_BUF].
+    free(c.hsBuf);
+    c.hsBuf = nullptr;
 
     logPrint(tlog::LVL_DEBUG, "WebSocket: client %u connected", (unsigned)i);
     return true;
@@ -366,11 +401,11 @@ static void service(uint8_t i) {
                 // выглядел снаружи так же, как клиент с обрывом сети: браузер
                 // молча уходил в опрос, в журнале не было ничего. По счётчику
                 // видно, что клиент подключался и сразу отвалился.
-                if (c.hsLen >= sizeof(c.rx)) {
+                if (c.hsLen >= c.hsCap) {
                     logPrint(tlog::LVL_WARN,
                              "WebSocket: client %u sent %u+ B of headers, buffer is %u B"
-                             " - increase rx[] in ws.cpp",
-                             (unsigned)i, (unsigned)c.hsLen, (unsigned)sizeof(c.rx));
+                             " - increase WS_HS_BUF in ws.cpp",
+                             (unsigned)i, (unsigned)c.hsLen, (unsigned)c.hsCap);
                 } else {
                     logPrint(tlog::LVL_DEBUG,
                              "WebSocket: client %u handshake incomplete (%u B), dropping",
@@ -463,6 +498,21 @@ static void acceptNew() {
         incoming.stop();
         return;
     }
+
+    // [P0-2] Временный буфер рукопожатия. Случай malloc(NULL) отрабатывается
+    // честным 503: heap ниже этого порога означает и без того аварийную
+    // обстановку, и ещё 768 Б из неё выдёргивать нельзя. Сюда мы вообще
+    // попадаем редко: рукопожатие — одно на подключение.
+    s_clients[slot].hsBuf = (uint8_t*)malloc(WS_HS_BUF);
+    if (!s_clients[slot].hsBuf) {
+        logPrint(tlog::LVL_WARN,
+                 "WebSocket: no heap for handshake buffer (%u B), rejecting client",
+                 (unsigned)WS_HS_BUF);
+        incoming.print(F("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"));
+        incoming.stop();
+        return;
+    }
+    s_clients[slot].hsCap    = WS_HS_BUF;
 
     s_clients[slot].sock      = incoming;
     s_clients[slot].sock.setNoDelay(true);
