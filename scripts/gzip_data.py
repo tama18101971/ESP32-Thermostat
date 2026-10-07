@@ -34,8 +34,10 @@ import re
 Import("env")  # noqa: F821 — предоставляется PlatformIO
 
 # Только файлы, которые serveFile() отдаёт наружу (белый список маршрутов
-# в web::begin()).
-GZIP_TARGETS = ("index.html", "style.css", "app.js")
+# в web::begin()). Модули страниц грузятся лениво, но сжимаются так же.
+GZIP_TARGETS = ("index.html", "style.css", "app.js",
+                "climate.js", "graph.js", "history.js",
+                "schedule.js", "sensors.js", "system.js")
 
 # Файл-источник версии UI и файл, куда подставляются ?v=.
 UI_SOURCE = "app.js"

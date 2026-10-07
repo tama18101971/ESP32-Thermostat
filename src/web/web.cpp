@@ -4527,12 +4527,20 @@ bool begin() {
     //
     // Поэтому отдаём файлы UI по ЯВНОМУ белому списку путей. Это надёжнее:
     //   * маршруты API не могут быть перекрыты никогда;
-    //   * наружу не торчит ничего, кроме трёх файлов интерфейса.
+    //   * наружу не торчит ничего, кроме файлов интерфейса.
     if (g_fsMounted) {
         g_server.on("/", port::Method::kGet, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
         g_server.on("/index.html", port::Method::kGet, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
         g_server.on("/style.css", port::Method::kGet, []() { serveFile("/style.css",  "text/css; charset=utf-8"); });
         g_server.on("/app.js", port::Method::kGet, []() { serveFile("/app.js",     "application/javascript; charset=utf-8"); });
+        // Страницы-модули грузятся лениво (динамический <script> с ?v=).
+        // Явные маршруты: serveStatic("/") перехватил бы /api/*.
+        g_server.on("/climate.js",  port::Method::kGet, []() { serveFile("/climate.js",  "application/javascript; charset=utf-8"); });
+        g_server.on("/graph.js",    port::Method::kGet, []() { serveFile("/graph.js",    "application/javascript; charset=utf-8"); });
+        g_server.on("/history.js",  port::Method::kGet, []() { serveFile("/history.js",  "application/javascript; charset=utf-8"); });
+        g_server.on("/schedule.js", port::Method::kGet, []() { serveFile("/schedule.js", "application/javascript; charset=utf-8"); });
+        g_server.on("/sensors.js",  port::Method::kGet, []() { serveFile("/sensors.js",  "application/javascript; charset=utf-8"); });
+        g_server.on("/system.js",   port::Method::kGet, []() { serveFile("/system.js",   "application/javascript; charset=utf-8"); });
     } else {
         // Файловой системы нет — отдаём минимальную страницу, чтобы
         // устройство было видно в сети и не выглядело «мёртвым».

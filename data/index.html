@@ -3,370 +3,73 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0e1116">
+<meta name="theme-color" content="#0e1116" id="themeColor">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Thermostat</title>
-
-<link rel="stylesheet" href="/style.css?v=1.2.0">
+<script>
+// Тема применяется ДО первой отрисовки, иначе на загрузке мигнёт светлым
+// фоном в тёмной теме. Значение живёт в localStorage (th.theme):
+// "light" | "dark" | отсутствует = системная.
+try { var t = localStorage.getItem('th.theme'); if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t); } catch (e) {}
+</script>
+<link rel="stylesheet" href="/style.css?v=2.0.2">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#127777;</text></svg>">
 </head>
 <body>
 
+<!-- Иконки — компактный inline-sprite. Внешних иконочных библиотек нет. -->
+<svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute">
+  <symbol id="ic-home" viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="ic-climate" viewBox="0 0 24 24"><path d="M12 3a2 2 0 0 1 2 2v8.6a4 4 0 1 1-4 0V5a2 2 0 0 1 2-2z"/><path d="M12 8v8"/></symbol>
+  <symbol id="ic-graph" viewBox="0 0 24 24"><path d="M4 4v16h16"/><path d="M7 15l3-4 3 2 4-6"/></symbol>
+  <symbol id="ic-history" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
+  <symbol id="ic-schedule" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="ic-sensors" viewBox="0 0 24 24"><path d="M3 12h4l2-6 4 12 2-6h6"/></symbol>
+  <symbol id="ic-system" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="ic-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></symbol>
+  <symbol id="ic-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></symbol>
+  <symbol id="ic-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></symbol>
+  <symbol id="ic-up" viewBox="0 0 24 24"><path d="M6 14l6-6 6 6"/></symbol>
+</svg>
+
 <header class="topbar">
-  <div class="brand">
-    <span class="dot" id="linkDot"></span>
+  <a class="brand" href="#/home" aria-label="Главная">
+    <span class="dot" id="linkDot" aria-hidden="true"></span>
     <h1>THERMOSTAT</h1>
-  </div>
+  </a>
   <div class="topmeta">
     <span class="badge" id="modeBadge">BOOT</span>
     <span class="conn" id="connText">offline</span>
+    <button type="button" class="iconbtn" id="themeBtn" aria-label="Тема оформления" title="Тема"></button>
   </div>
 </header>
 
-<main>
+<nav class="nav nav-top" id="navTop" aria-label="Разделы"></nav>
 
-  <div class="row small warn" id="otaLockBanner" hidden>
-    <span>Реле заблокировано: открыто обновление прошивки. Отопление выключено
-      принудительно и вернётся автоматически не позднее чем через 5 минут.</span>
-    <button id="btnOtaUnlock" class="btn">Снять блокировку</button>
-  </div>
+<div class="banner warn" id="otaLockBanner" hidden>
+  <span>Реле заблокировано: открыто обновление прошивки. Отопление выключено
+    принудительно и вернётся автоматически не позднее чем через 5 минут.</span>
+  <button id="btnOtaUnlock" class="btn sm" type="button">Снять блокировку</button>
+</div>
 
-  <section class="card hero" id="cardHero">
-    <div class="hero-temp">
-      <div class="label">Current temperature</div>
-      <div class="value" id="curTemp">--.--<span class="unit">°C</span></div>
-      <div class="sub" id="curTempSub">filtered: --.-- °C</div>
-    </div>
-    <div class="hero-relay">
-      <div class="label">Relay</div>
-      <div class="relay-state" id="relayState">OFF</div>
-      <div class="sub" id="cycleText">cycle 00:00:00</div>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>Sensors</h2>
-    <div class="grid2">
-      <div class="sensor" id="sensor0Box">
-        <div class="sname">Sensor 1</div>
-        <div class="sval" id="sensor0Temp">--.-- °C</div>
-        <div class="srom" id="sensor0Rom">—</div>
-        <span class="pill" id="sensor0State">unknown</span>
-      </div>
-      <div class="sensor" id="sensor1Box">
-        <div class="sname">Sensor 2</div>
-        <div class="sval" id="sensor1Temp">--.-- °C</div>
-        <div class="srom" id="sensor1Rom">—</div>
-        <span class="pill" id="sensor1State">unknown</span>
-      </div>
-    </div>
-    <div class="row small" id="recoveryLine" hidden>
-      Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
-    </div>
-    <div class="row small">
-      <span class="pill warn" id="sensorDivergence" hidden>расхождение датчиков</span>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>Settings</h2>
-
-    <div class="ctrl">
-      <label for="setpoint">Setpoint <span class="hint" id="setpointHint">10 … 30 °C</span></label>
-      <div class="ctrl-row">
-        <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25">
-        <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00">
-      </div>
-    </div>
-
-    <div class="ctrl">
-      <label for="hysteresis">Hysteresis <span class="hint" id="hysteresisHint">0.10 … 10.00 °C</span></label>
-      <div class="ctrl-row">
-        <input type="range" id="hysteresis" min="0.1" max="10" step="0.01" value="0.5">
-        <input type="number" id="hysteresisNum" min="0.1" max="10" step="0.01" value="0.50">
-      </div>
-    </div>
-
-    <div class="ctrl">
-      <label for="k">K <span class="hint" id="kHint">0.00 … 1.00</span></label>
-      <div class="ctrl-row">
-        <input type="range" id="k" min="0" max="1" step="0.01" value="0.5">
-        <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50">
-      </div>
-    </div>
-
-    <div class="ctrl switch">
-      <label for="autoMode">Автоматический режим (регулирование)</label>
-      <input type="checkbox" id="autoMode" class="toggle" checked>
-    </div>
-
-    <div class="row small" id="saveState">Изменения сохраняются в Flash через 5 с после последнего изменения.</div>
-    <!-- [v3] Ползунок задаёт РУЧНУЮ уставку. Когда действует расписание,
-         регулятор применяет другую — и молчать об этом нельзя: иначе
-         двигаешь ползунок, а отопление не меняется, и это выглядит как
-         поломка. -->
-    <div class="row small" id="setpointActiveNote" hidden></div>
-  </section>
-
-  <!-- [v3] Часы и их источник. Отдельная карточка, а не строка в System:
-       источник времени отвечает на вопрос «можно ли верить дате в журнале и на
-       графике», и прятать его в общем списке означало бы искать его именно
-       тогда, когда часы ушли. -->
-  <section class="card" id="timeCard">
-    <h2>Время</h2>
-    <div class="value" id="clockNow">—</div>
-    <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
-    <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
-    <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
-    <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
-
-    <div class="row small warn" id="clockWarn" hidden></div>
-  </section>
-
-  <!-- [v3] Расписание меняет ТОЛЬКО уставку; решение о реле принимает штатный
-       регулятор. Поэтому здесь нет ни одной кнопки управления реле. -->
-  <section class="card" id="schedCard">
-    <h2>Расписание</h2>
-
-    <div class="ctrl switch">
-      <label for="schedEnabled">Расписание включено</label>
-      <input type="checkbox" id="schedEnabled" class="toggle">
-    </div>
-
-    <div class="grid2">
-      <div><div class="label">Ручная уставка</div><div class="value sm" id="schedManual">—</div></div>
-      <div><div class="label">Действующая уставка</div><div class="value sm" id="schedActive">—</div></div>
-    </div>
-
-    <div class="row small" id="schedState">—</div>
-    <div class="row small" id="schedNext">—</div>
-
-    <div id="schedPoints" class="sched-pts"></div>
-
-    <div class="row">
-      <button id="btnSchedAdd" class="btn" type="button">Добавить точку</button>
-      <button id="btnSchedSave" class="btn" type="button">Сохранить</button>
-    </div>
-    <div class="row small" id="schedSaveState">
-      Изменения применяются сразу и записываются во Flash через 5 с без изменений.
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>Chart</h2>
-
-    <div class="seg" role="group" aria-label="Период графика">
-      <button id="range24" class="segbtn on" type="button">24 ч</button>
-      <button id="range6d" class="segbtn" type="button">6 сут</button>
-    </div>
-    <canvas id="chart" height="220"></canvas>
-    <div class="legend">
-      <span><i class="l-raw"></i>температура</span>
-      <span><i class="l-filt"></i>filtered</span>
-      <span><i class="l-setp"></i>setpoint</span>
-      <span><i class="l-relay"></i>реле</span>
-    </div>
-    <div class="row small" id="graphHint">24 ч · шаг 5 мин, из памяти</div>
-  </section>
-
-  <section class="card">
-    <h2>Cycles</h2>
-    <div class="grid3">
-      <div><div class="label">Last heating</div><div class="value sm" id="lastHeating">--</div></div>
-      <div><div class="label">Last cooling</div><div class="value sm" id="lastCooling">--</div></div>
-      <div><div class="label">Current</div><div class="value sm" id="curCycle">--</div></div>
-    </div>
-
-    <!-- [v3] Heating/Cooling history оформлены ТАБЛИЦЕЙ, в стиле журнала
-         ниже, а не списком с буллитами: те же тонкие разделители, те же
-         моноширинные цифры, та же договорённость «пусто — значит нет данных».
-         Список требовал отдельного оформления, который со временем разошёлся бы
-         с журналом, а журнал — уже проверенный образец для одних и тех же
-         данных.
-
-         Заголовки получили класс label — тот же кегль и начертание, что у
-         «Last heating»: это подпись к блоку, а не его собственный заголовок,
-         и разный кегль у подписи и у заголовка делал карточку рваной.
-
-         Столбца «Тип» здесь нет намеренно: тип и есть заголовок колонки, и
-         второй раз повторять его в каждой строке незачем. -->
-    <div class="cycles">
-      <div class="cyc-col">
-        <h3 class="label">Heating history</h3>
-        <table class="tbl cyc-tbl">
-          <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
-          <tbody id="heatingList">
-            <tr class="empty"><td colspan="2">нет данных</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="cyc-col">
-        <h3 class="label">Cooling history</h3>
-        <table class="tbl cyc-tbl">
-          <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
-          <tbody id="coolingList">
-            <tr class="empty"><td colspan="2">нет данных</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- [v3] Журнал циклов с КАЛЕНДАРНЫМИ датами. Длительности выше
-         показывают то же самое, но без времени: два столбца «нагрев 8 мин»
-         и «остывание 22 мин» не отвечают на вопрос «когда это было», а
-         именно его задаёт журнал. -->
-    <h3 class="label cyc-journal">Журнал циклов</h3>
-    <div class="tbl-wrap">
-      <table class="tbl" id="cycTable">
-        <thead>
-          <tr><th>Дата</th><th>Начало</th><th>Тип</th><th>Длительность</th></tr>
-        </thead>
-        <tbody id="cycTableBody">
-          <tr class="empty"><td colspan="4">нет данных</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="row small" id="cycTableNote" hidden></div>
-    <div class="row small" id="interrupted" hidden></div>
-
-    <div class="row small" id="lostCycles" hidden></div>
-  </section>
-
-  <section class="card" id="backupCard" hidden>
-    <h2>Sensor backup</h2>
-    <div class="warn">Оба датчика недоступны. Управление ведётся по таймеру: фазы чередуются по длительностям последних успешных циклов.</div>
-    <div class="grid2">
-      <div>
-        <div class="label">Текущая фаза</div>
-        <div class="value sm" id="backupPhase">—</div>
-        <div class="sub" id="backupElapsed">прошло 00:00:00</div>
-      </div>
-      <div>
-        <div class="label">Осталось</div>
-        <div class="value sm" id="backupRemaining">—</div>
-        <div class="sub" id="backupDuration">из 00:00:00</div>
-      </div>
-    </div>
-
-    <div class="row small" id="backupReason">—</div>
-    <div class="row small" id="backupCycles"></div>
-  </section>
-
-  <section class="card" id="wifiCard">
-    <h2>Сеть Wi-Fi</h2>
-
-    <div class="netstatus" id="netStatus" data-state="idle">
-      <span class="dot"></span>
-      <span id="netStatusText">состояние неизвестно</span>
-    </div>
-
-    <div class="ctrl">
-      <label for="ssid">Сеть (SSID)</label>
-      <div class="ctrl-row">
-
-        <input type="text" id="ssid" class="netinput" list="ssidList"
-               autocomplete="off" placeholder="выберите или введите имя сети">
-        <datalist id="ssidList"></datalist>
-        <button id="btnScan" class="btn small" type="button">Сканировать</button>
-      </div>
-      <div class="row small" id="scanState"></div>
-    </div>
-
-    <div class="ctrl">
-      <label for="wifiPass">Пароль сети</label>
-
-      <div class="ctrl-row">
-        <input type="password" id="wifiPass" class="netinput" autocomplete="off"
-               placeholder="оставьте пустым, чтобы не менять">
-        <button id="btnShowPass" class="btn small" type="button"
-                aria-pressed="false" title="Показать или скрыть пароль">Показать</button>
-      </div>
-      <label class="check">
-        <input type="checkbox" id="wifiOpen"> сеть без пароля (стирает сохранённый)
-      </label>
-      <div class="row small" id="passHint"></div>
-    </div>
-
-    <div class="ctrl" id="wifiHostRow">
-      <label for="wifiHost">Имя устройства (mDNS)</label>
-      <input type="text" id="wifiHost" class="netinput" autocomplete="off"
-             placeholder="thermostat">
-    </div>
-
-    <div class="btnrow">
-      <button id="btnWifiSave" class="btn">Сохранить и подключиться</button>
-    </div>
-    <div class="row small" id="wifiSaveState">
-      Настройки сети сохраняются в NVS. Устройство продолжит работать
-      автономно, пока подключается.
-    </div>
-    <div class="ctrl">
-      <label>Точка доступа (аварийный вход)</label>
-      <div class="row small" id="apHelp">
-        Подключитесь к этой сети, если роутер недоступен: настройки и
-        управление реле работают и без него. Адрес: <b>http://192.168.4.1</b>,
-        пароль точки доступа: <b id="apPass">узнаётся у устройства при
-        подключении</b>.
-      </div>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>System</h2>
-    <div class="kv"><span>Wi-Fi</span><b id="wifiState">—</b></div>
-    <div class="kv"><span>IP / mDNS</span><b id="wifiNet">—</b></div>
-    <div class="kv" id="apRow" hidden><span>Резервная точка</span><b id="apInfo">—</b></div>
-    <div class="kv"><span>Uptime</span><b id="uptime">—</b></div>
-    <div class="kv"><span>Firmware</span><b id="firmware">—</b></div>
-    <div class="kv"><span>Свободная память</span><b id="heap">—</b></div>
-    <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
-
-    <div class="kv"><span>Датчики</span><b id="sensorDiag">—</b></div>
-  </section>
-
-  <section class="card">
-    <h2>Service</h2>
-
-    <div class="btnrow">
-      <button id="btnReload" class="btn">Обновить данные</button>
-      <button id="btnExport" class="btn">Скачать данные (JSON)</button>
-    </div>
-    <div class="row small" id="exportHint">
-      Выгрузка содержит настройки, датчики, историю циклов и счётчики износа Flash.
-      Удобно сохранить перед обновлением прошивки или сбросом настроек.
-    </div>
-
-    <div class="btnrow">
-      <button id="btnUpdate" type="button" class="btn">Обновить прошивку (OTA)</button>
-      <button id="btnChangeWifi" class="btn">Изменить сеть</button>
-    </div>
-    <div class="row small" id="changeWifiState" hidden></div>
-    <div class="row small warn">
-      При прошивке реле принудительно выключается, чтобы нагрев не остался
-      без контроля. После установки устройство перезагрузится и вернётся
-      к работе само: реле включится, когда температура станет ниже уставки
-      минус гистерезис. Вручную ничего включать не нужно.
-    </div>
-  </section>
-
-  <section class="card danger">
-    <h2>Danger zone</h2>
-    <div class="btnrow">
-      <button id="btnReboot" class="btn warn">Перезагрузить ESP</button>
-      <button id="btnFactory" class="btn bad">Заводские настройки</button>
-    </div>
-    <div class="row small">Reboot и factory reset выполняются ядром в следующем проходе цикла, а не обработчиком HTTP.</div>
-  </section>
-
-</main>
+<main id="view" tabindex="-1"></main>
 
 <footer class="foot">
   <span>Thermostat Core работает автономно: потеря Wi-Fi не влияет на управление реле.</span>
-
-  <span id="buildInfo" class="small" style="display:block;margin-top:.3rem;opacity:.75"></span>
+  <span id="buildInfo" class="small"></span>
 </footer>
 
-<script src="/app.js?v=1.2.0"></script>
+<nav class="nav nav-bottom" id="navBottom" aria-label="Разделы"></nav>
+
+<div class="sheet-back" id="moreBack" hidden>
+  <div class="sheet" role="dialog" aria-label="Ещё">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <div id="moreItems"></div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<script src="/app.js?v=2.0.2"></script>
 </body>
 </html>
-
