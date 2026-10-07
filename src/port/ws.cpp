@@ -25,8 +25,10 @@
 #include "config.h"
 #include "log.h"
 #include "net_headers.h"
+#include "sys.h"        // port::heapLow() — [AUD-030] политика «куче плохо»
 
 #include <string.h>
+#include <stdio.h>
 
 #if defined(TH_PLATFORM_ESP8266)
 #  include "crypto.h"        // sha1() и base64Encode() для рукопожатия
@@ -288,14 +290,20 @@ static bool handshake(uint8_t i) {
         return false;
     }
 
-    String resp;
-    resp.reserve(160);
-    resp += F("HTTP/1.1 101 Switching Protocols\r\n");
-    resp += F("Upgrade: websocket\r\n");
-    resp += F("Connection: Upgrade\r\n");
-    resp += F("Sec-WebSocket-Accept: ");
-    resp += accept;
-    resp += F("\r\n\r\n");
+    // [AUD-030] Ответ рукопожатия собирается в СТЕКОВЫЙ буфер, а не в String:
+    // transient-аллокация ~160 Б в куче на каждом подключении фрагментирует
+    // кучу ровно в те моменты, когда она и так под давлением. Длина
+    // предсказуема: три фиксированных заголовка + accept (28 символов) +
+    // терминатор — 192 байта с запасом.
+    char resp[192];
+    const int rn = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
+    if (rn <= 0 || (size_t)rn >= sizeof(resp)) {
+        return false;   // не влезло — клиент отвалится по таймауту рукопожатия
+    }
 
     // [L-03] flush() здесь НЕ вызываем — ровно по той же причине, по которой
     // его нет в sendText(): flush() ждёт полной отправки буфера, то есть на
@@ -310,7 +318,7 @@ static bool handshake(uint8_t i) {
     // сразу после рукопожатия ставится snapshotPending_, то есть в тот же
     // проход петли в этот же сокет пишется указание обновить снимок и
     // выталкивает буфер. Порядок байт lwip сохраняет сам.
-    c.sock.print(resp);
+    c.sock.write(reinterpret_cast<const uint8_t*>(resp), (size_t)rn);
     c.handshaked = true;
     c.lastMs = millis();
     s_snapshotPending = true;
@@ -577,6 +585,42 @@ bool WsServer::broadcastText(const char* text) {
     if (len == 0 || len >= 65536) return false;
 
     const uint32_t now = millis();
+
+    // [AUD-030] При придавленной куче (port::heapLow()) новый кадр в очередь
+    // отправки НЕ ставится: запись в сокет аллоцирует pbuf'ы lwIP и наливает
+    // TCP TX-очередь — ровно тот потребитель, из-за которого крэш blob'а
+    // доказан (см. mem:esp8266_slow_client_crash). Кадр пропускается: панель
+    // замирает на секунду — осознанная деградация, живучее ребута.
+    //
+    // Застоявшийся клиент (stallMs != 0) при этом отключается БЫСТРЕЕ обычного:
+    // он держит полную очередь TCP TX (~1–2 КБ) именно в те минуты, когда куча
+    // нужна blob'у. Здоровых клиентов это не касается — у них stallMs == 0.
+    if (port::heapLow()) {
+        static uint32_t s_skipLogMs = 0;
+        if ((uint32_t)(now - s_skipLogMs) >= 5000u) {
+            s_skipLogMs = now;
+            logPrint(tlog::LVL_WARN,
+                     "WebSocket: broadcast skipped (low heap, free=%u B)",
+                     (unsigned)ESP.getFreeHeap());
+        }
+        // [AUD-030] При АВАРИЙНОМ провале (heapCritical — резерв уже отдан)
+        // застоявшийся клиент отключается НЕМЕДЛЕННО: его полная очередь
+        // TCP TX — килобайты, которые blob'у нужны прямо сейчас. Стенд
+        // steal-4288 (07.10) доказал, что ждать здесь некогда.
+        const uint32_t dropAfter = port::heapCritical() ? 0UL : TH_WS_DROP_LOWHEAP_MS;
+        for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+            Client& c = s_clients[i];
+            if (!c.handshaked || c.stallMs == 0) continue;
+            if ((uint32_t)(now - c.stallMs) >= dropAfter) {
+                logPrint(tlog::LVL_WARN,
+                         "WebSocket: client %u not draining (%s), dropping",
+                         (unsigned)i, port::heapCritical() ? "heap critical" : "low heap");
+                drop(i);
+            }
+        }
+        return false;
+    }
+
     bool sent = false;
     for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
         if (!s_clients[i].handshaked) continue;

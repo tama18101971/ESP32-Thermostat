@@ -8,6 +8,8 @@
  */
 #include "sys.h"
 #include "target.h"
+#include "config.h"
+#include "log.h"
 
 #if defined(TH_PLATFORM_ESP8266)
 #  include <ESP8266WiFi.h>
@@ -20,6 +22,7 @@ namespace port {
 #if defined(TH_PLATFORM_ESP8266)
 
 uint32_t sysFreeHeap() { return ESP.getFreeHeap(); }
+uint32_t sysMaxFreeBlock() { return ESP.getMaxFreeBlockSize(); }
 void     sysRestart()  { ESP.restart(); }
 
 bool sysRestartSafeFromHandler() {
@@ -30,9 +33,83 @@ bool sysRestartSafeFromHandler() {
 
 const char* sysPlatformName() { return "esp8266"; }
 
+// [AUD-030] Аварийный резерв кучи. Состояние живёт здесь, в порте, потому что
+// сам механизм платформенный: getMaxFreeBlockSize() существует только у
+// ESP8266, и вся политика «куче плохо» (см. sys.h) описывает именно его
+// ограниченную кучу.
+static uint8_t* s_heapReserve   = nullptr;
+static bool     s_reserveHeld   = false;
+static bool     s_heapEmergency = false;
+static uint32_t s_reserveLostMs = 0;
+
+bool heapLow() {
+    return ESP.getFreeHeap() < TH_HTTP_STREAM_HEAP_FLOOR ||
+           ESP.getMaxFreeBlockSize() < TH_HEAP_MIN_BLOCK;
+}
+
+bool heapCritical() { return s_heapEmergency; }
+
+void heapGuardBegin() {
+    s_heapReserve = (uint8_t*)malloc(TH_HEAP_RESERVE_BYTES);
+    s_reserveHeld = (s_heapReserve != nullptr);
+    if (!s_reserveHeld) {
+        logPrint(tlog::LVL_WARN, "heap reserve: failed to allocate %u bytes at boot",
+                 (unsigned)TH_HEAP_RESERVE_BYTES);
+    }
+}
+
+void heapGuardTick() {
+    const uint32_t freeNow = ESP.getFreeHeap();
+    if (freeNow < TH_HEAP_CRITICAL) {
+        // [AUD-030] Аварийный провал: отдаём резерв (один раз) и защёлкиваем
+        // признак emergency — по нему web-слой обрывает активный поток и
+        // сбрасывает зависших WS-клиентов, возвращая их очереди TCP TX куче.
+        // Стенд steal-4288 (07.10) доказал: одного резерва мало, когда дефицит
+        // структурный, — minBlock упал до 280 Б и через 9 с после отдачи
+        // резерва, и blob всё равно получил NULL. Отсчёт re-arm идёт от
+        // ПОСЛЕДНЕГО провала, а не от первого.
+        s_heapEmergency = true;
+        s_reserveLostMs = millis();
+        if (s_reserveHeld) {
+            free(s_heapReserve);
+            s_heapReserve   = nullptr;
+            s_reserveHeld   = false;
+            logPrint(tlog::LVL_WARN,
+                     "heap reserve: %u bytes released (free=%u B) - emergency cushion given back",
+                     (unsigned)TH_HEAP_RESERVE_BYTES, (unsigned)freeNow);
+        }
+        return;
+    }
+    // Выход из аварии и повторное взведение резерва: куча держится выше
+    // RESUME непрерывно REARM_MS. Гистерезис встроен порогом
+    // TH_HTTP_STREAM_HEAP_RESUME (выше рабочего пола), и сразу после отдачи
+    // куча обычно ниже него.
+    if ((s_heapEmergency || !s_reserveHeld) &&
+        freeNow >= TH_HTTP_STREAM_HEAP_RESUME &&
+        (uint32_t)(millis() - s_reserveLostMs) >= TH_HEAP_REARM_MS) {
+        s_heapEmergency = false;
+        if (!s_reserveHeld) {
+            uint8_t* p = (uint8_t*)malloc(TH_HEAP_RESERVE_BYTES);
+            if (p) {
+                s_heapReserve = p;
+                s_reserveHeld = true;
+                logPrint(tlog::LVL_INFO, "heap reserve: re-armed (%u bytes, free=%u B)",
+                         (unsigned)TH_HEAP_RESERVE_BYTES, (unsigned)freeNow);
+            } else {
+                // Куча ещё не позволила — повтор через TH_HEAP_REARM_MS.
+                s_reserveLostMs = millis();
+                logPrint(tlog::LVL_WARN,
+                         "heap reserve: re-arm failed (free=%u B), will retry",
+                         (unsigned)freeNow);
+            }
+        }
+    }
+}
+
 #else  // ESP32 / ESP32-C3
 
 uint32_t sysFreeHeap() { return (uint32_t)esp_get_free_heap_size(); }
+uint32_t sysMaxFreeBlock() { return UINT32_MAX; }   // см. sys.h: ESP32 порог не применяется
 void     sysRestart()  { esp_restart(); }
 
 bool sysRestartSafeFromHandler() {
@@ -42,6 +119,13 @@ bool sysRestartSafeFromHandler() {
 }
 
 const char* sysPlatformName() { return "esp32"; }
+
+// [AUD-030] На ESP32 механизм не нужен (см. sys.h): кучи ~150 КБ, порог
+// недостижим, закрытый blob'а крэш не воспроизводится. Пустые заглушки.
+bool heapLow() { return false; }
+bool heapCritical() { return false; }
+void heapGuardBegin() {}
+void heapGuardTick() {}
 
 #endif
 

@@ -513,7 +513,8 @@ static size_t streamChunkRoom() {
     // кратковременные провалы — рабочий шум, а не события.
     const uint32_t heapNow = ESP.getFreeHeap();
     if (s_streamHeapPaused) {
-        if (heapNow >= TH_HTTP_STREAM_HEAP_RESUME) {
+        if (heapNow >= TH_HTTP_STREAM_HEAP_RESUME &&
+            port::sysMaxFreeBlock() >= TH_HEAP_MIN_BLOCK) {
             s_streamHeapPaused = false;
             if (millis() - s_streamHeapPauseMs >= 1000u) {
                 logPrint(tlog::LVL_INFO, "HTTP: heap recovered to %u B, stream resumed",
@@ -522,7 +523,14 @@ static size_t streamChunkRoom() {
         } else {
             return 0;   // ждём: очередь ACK'ается, pbuf'ы освобождаются
         }
-    } else if (heapNow < TH_HTTP_STREAM_HEAP_FLOOR) {
+    } else if (port::heapLow()) {
+        // [AUD-030] Условие паузы — общая политика port::heapLow(): свободная
+        // куча ниже пола ИЛИ наибольший сплошной блок меньше TH_HEAP_MIN_BLOCK.
+        // Вторая проверка самостоятельна: при фрагментации freeHeap может быть
+        // выше пола, а блока на аллокацию blob'а (~212 Б) нет. Возобновление —
+        // по гистерезисной паре FLOOR/RESUME И по восстановленному maxBlock:
+        // иначе пауза, поставленная из-за фрагментации, снималась бы сразу же
+        // (freeHeap при ней может быть выше RESUME) и осциллировала.
         s_streamHeapPaused   = true;
         s_streamHeapPauseMs  = millis();
         // Ограничение частоты, а не «один раз на паузу»: при придавленной
@@ -533,8 +541,9 @@ static size_t streamChunkRoom() {
         if (millis() - s_streamHeapLogMs >= 5000u) {
             s_streamHeapLogMs = millis();
             logPrint(tlog::LVL_WARN,
-                     "HTTP: heap floor %u B hit (free=%u B), stream paused - TCP TX queue is draining",
-                     (unsigned)TH_HTTP_STREAM_HEAP_FLOOR, (unsigned)heapNow);
+                     "HTTP: heap floor %u B hit (free=%u B, maxBlock=%u B), stream paused - TCP TX queue is draining",
+                     (unsigned)TH_HTTP_STREAM_HEAP_FLOOR, (unsigned)heapNow,
+                     (unsigned)port::sysMaxFreeBlock());
         }
         return 0;
     }
@@ -2183,15 +2192,20 @@ static void computeApCredentials() {
     // SSID строим из трёх последних октетов MAC-адреса без разделителей:
     // "02:00:00:01:02:03" -> "Thermostat-010203".
     // Двоеточия в SSID допустимы, но мешают вводить имя вручную с телефона.
-    const String mac = WiFi.macAddress();
-    const char*  p   = mac.c_str();
-    const size_t n   = mac.length();
-    const size_t from = (n >= 9) ? 9 : 0;      // пропускаем первые 3 октета
+    // [AUD-030] MAC читается в байтовый массив, а не в String: transient-аллокация
+    // на ESP8266 фрагментирует кучу. Hex собирается в стек — функция и так
+    // вызывается только при пересоздании точки доступа.
+    uint8_t macBytes[6] = {0};
+    WiFi.macAddress(macBytes);
 
+    // Последние три октета (6 hex-цифр) без разделителей: "02:00:00:01:02:03"
+    // -> "010203". Регистр совпадает с WiFi.macAddress() (верхний).
+    static const char kHex[] = "0123456789ABCDEF";
     char digits[8] = {0};
     size_t o = 0;
-    for (size_t i = from; i < n && o + 1 < sizeof(digits); i++) {
-        if (p[i] != ':' && p[i] != '-') digits[o++] = p[i];
+    for (int oct = 3; oct < 6 && o + 1 < sizeof(digits); oct++) {
+        digits[o++] = kHex[(macBytes[oct] >> 4) & 0x0F];
+        if (o + 1 < sizeof(digits)) digits[o++] = kHex[macBytes[oct] & 0x0F];
     }
     digits[o] = '\0';
     snprintf(g_apSsid, sizeof(g_apSsid), "%s%s", TH_WIFI_AP_SSID_PREFIX,
@@ -2905,6 +2919,14 @@ static void wifiScanTick(uint32_t nowMs) {
         g_scanRequested = false;
     }
     if (g_scanRequested && g_scanState == SCAN_IDLE) {
+        // [AUD-030] Скан при придавленной куче не стартует: SDK аллоцирует
+        // список bss_info динамически, то есть это ещё один потребитель кучи
+        // в момент, когда кучу и так держат очереди отправки. Запрос НЕ теряется
+        // (g_scanRequested остаётся true) — старт повторится, когда куча
+        // восстановится. Деградация осознанная: кнопка «Сканировать» отвечает
+        // с задержкой, а не валит устройство.
+        if (port::heapLow()) return;
+
         g_scanRequested = false;
         g_scanCount     = 0;
         g_resultFresh   = false;
@@ -4682,6 +4704,24 @@ bool begin() {
                         return;
                     }
 
+                    // [AUD-030] OTA при придавленной куче не начинается. Приём
+                    // прошивки пишет в Flash и держит собственные буферы; на
+                    // фоне провала кучи это уже давало крэш того же класса —
+                    // Exception 28 в igmp_send при minBlock 0x8b0 сразу после
+                    // OTA-отказа (стенд 06.10). Здесь Update.begin() ещё не
+                    // вызывался, ни один байт не записан, поэтому отказ чистый.
+                    // Клиенту отвечаем 503 (send() из upload-обработчика на
+                    // ESP8266 — штатный путь ядра HTTPUpdateServer), повтор
+                    // через минуту — нормальный сценарий.
+                    if (port::heapLow()) {
+                        logPrint(tlog::LVL_ERROR,
+                                 "OTA: rejected, heap low (free=%u B, maxBlock=%u B)",
+                                 (unsigned)port::sysFreeHeap(),
+                                 (unsigned)port::sysMaxFreeBlock());
+                        res.send(503, "text/plain", "heap low, retry later");
+                        return;
+                    }
+
                     otaPrepare();
                     g_otaActive = true;
                     g_otaWritten = 0;
@@ -4953,6 +4993,26 @@ void serviceCommands() {
 
 void loop() {
     const uint32_t now = millis();
+
+    // [AUD-030] Обслуживание аварийного резерва кучи: освободить резерв, если
+    // куча провалилась, вернуть его, когда восстановилась. Стоит в начале
+    // петли, чтобы решение принималось до того, как этот проход нальёт новые
+    // данные в очереди отправки. На ESP32 — пустой вызов.
+    port::heapGuardTick();
+
+    // [AUD-030] ТРЕТИЙ ЭШЕЛОН: аварийный провал (резерв отдан, куча была ниже
+    // TH_HEAP_CRITICAL). Мягкой паузы недостаточно — уже налитая очередь TCP TX
+    // держит кучу, пока клиент её не заберёт, а медленный клиент забирает
+    // минутами. Стенд steal-4288 (07.10): резерв отдан, minBlock упал до 280 Б,
+    // Exception 29 наступил всё равно. Здесь очередь освобождается
+    // ПРИНУДИТЕЛЬНО: stop() закрывает PCB вместе со всеми pbuf'ами, и эти
+    // килобайты возвращаются куче немедленно, а не по ACK клиента.
+    if (port::heapCritical() && g_stream.kind != STREAM_NONE) {
+        logPrint(tlog::LVL_ERROR,
+                 "HTTP: heap critical - aborting stream %s, TX queue freed",
+                 g_stream.path);
+        streamAbort();
+    }
 
     wifiTick(now);
     wifiScanTick(now);
