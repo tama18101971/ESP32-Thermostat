@@ -1137,7 +1137,7 @@ Wi-Fi, состояние OTA. На узких экранах тост раст�
 ```text
 =================================================
 THERMOSTAT START
-Firmware: 2.0.0
+Firmware: 2.0.1
 Device: ESP8266 Wi-Fi Thermostat
 =================================================
 Safety: relay forced OFF at boot (GPIO16)
