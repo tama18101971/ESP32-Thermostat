@@ -10,7 +10,7 @@
 //  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
 // ===========================================================================
 
-const UI_VERSION = '2.0.2';
+const UI_VERSION = '2.0.3';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -594,6 +594,7 @@ async function navigate(route, force) {
   document.title = `${def.title} · Thermostat`;
   try { page.mount(view); } catch (e) { console.warn('mount', r, e); }
   if (page.live && state.last) { try { page.live(state.last); } catch (e) { } }
+  applyLink();                     // свежая точка связи сразу после монтирования
   window.scrollTo(0, 0);
 }
 
@@ -611,12 +612,24 @@ function applyLink() {
   else if (state.httpAlive) setLink('poll');
   else setLink('offline');
 }
+// Единый индикатор связи: и верхняя панель, и точка на карточке «Главная».
+// Раньше карточка обновляла свою точку только при приходе данных, поэтому при
+// обрыве (когда данных нет) она оставалась зелёной, пока панель уже показала
+// offline. Теперь источник один — эта функция.
 function setLink(name) {
+  const map = {
+    ws: { dot: 'dot on', text: 'live' },
+    poll: { dot: 'dot hb', text: 'polling' },
+    offline: { dot: 'dot', text: 'offline' },
+  };
+  const m = map[name] || map.offline;
   const d = $('linkDot'), t = $('connText');
-  if (!d || !t) return;
-  if (name === 'ws') { d.className = 'dot on'; t.textContent = 'live'; }
-  else if (name === 'poll') { d.className = 'dot hb'; t.textContent = 'polling'; }
-  else { d.className = 'dot'; t.textContent = 'offline'; }
+  if (d) d.className = m.dot;
+  if (t) t.textContent = m.text;
+  const hd = document.querySelector('[data-role="hdot"]');
+  const ht = document.querySelector('[data-role="hconn"]');
+  if (hd) hd.className = m.dot;
+  if (ht) ht.textContent = m.text;
 }
 function connectWS() {
   if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
@@ -751,6 +764,7 @@ function onState() {
   if (currentPage && currentPageName !== 'home' && currentPage.live) {
     try { currentPage.live(s); } catch (e) { }
   }
+  applyLink();
 }
 
 // Глобальные элементы: режим, баннер OTA-замка, footer, связь, тосты смены режима.
@@ -830,7 +844,10 @@ function renderGlobals(s) {
 // --------------------------------------------------- REST-поллинг снимка
 function startPolling() {
   if (state.pollTimer) return;
-  state.pollTimer = setInterval(() => { getJSON('/api/status').then(applySnapshot).catch(() => {}); }, 5000);
+  state.pollTimer = setInterval(() => {
+    getJSON('/api/status').then(applySnapshot)
+      .catch(() => { state.httpAlive = false; applyLink(); });
+  }, 5000);
 }
 function stopPolling() { if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; } }
 function applySnapshot(s) { state.httpAlive = true; state.last = s; onState(); applyLink(); }
@@ -961,13 +978,6 @@ const dashboard = {
     const otaNote = q('otaNote');
     const forced = !!s.relayForcedOff && !backupOn;
     otaNote.hidden = !forced;
-
-    const hdot = q('hdot'), hconn = q('hconn');
-    if (hdot && hconn) {
-      const live = state.ws && state.ws.readyState === WebSocket.OPEN;
-      hdot.className = 'dot' + (live ? ' on' : (state.httpAlive ? ' hb' : ''));
-      hconn.textContent = live ? 'live' : (state.httpAlive ? 'polling' : 'offline');
-    }
   },
 };
 

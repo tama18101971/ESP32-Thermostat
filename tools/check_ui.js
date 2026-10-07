@@ -266,6 +266,22 @@ check('touch targets are large enough',
       /\.nav-bottom a, \.nav-bottom button \{[^}]*min-height: 52px/.test(cssCode) &&
       /\.sched-x \{[^}]*width: 44px; height: 44px/.test(cssCode) &&
       /\.toggle \{[^}]*height: 30px/.test(cssCode));
+// Один источник истины для индикатора связи: верхняя панель и точка на
+// «Главной» обновляются ОДНОЙ функцией. Иначе при обрыве (данных нет)
+// карточка оставалась зелёной, пока панель уже показала offline.
+check('link indicator is updated from one place',
+      /function setLink\(name\)[\s\S]{0,600}?data-role="hdot"/.test(js) &&
+      !/const hdot = q\('hdot'\)/.test(js));
+check('polling failure marks the link offline',
+      /\.catch\(\(\) => \{ state\.httpAlive = false; applyLink\(\); \}\)/.test(js));
+// Узкий экран: таблицы и строки расписания не должны расширять страницу.
+check('grid columns can shrink (min-width: 0)',
+      /\.grid2 > \* \{ min-width: 0; \}/.test(cssCode) &&
+      /\.card \{[\s\S]{0,200}?min-width: 0/.test(cssCode) &&
+      /\.tbl-wrap \{[^}]*min-width: 0/.test(cssCode));
+check('schedule rows shrink instead of overflowing',
+      /\.sched-pt input\[type=time\] \{ flex: 1 1 6.5em/.test(cssCode) &&
+      !/\.sched-pt input\[type=time\] \{ flex: 0 0 auto/.test(cssCode));
 
 // --- 16b. Сеть: карта настройки только через точку доступа, mDNS — по сборке ---
 // В исходном UI форма Wi-Fi показывалась лишь при открытии страницы через AP,

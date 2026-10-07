@@ -168,6 +168,7 @@ main:focus { outline: none; }
 .card {
   background: var(--surface); border: 1px solid var(--line);
   border-radius: var(--radius); padding: 14px;
+  min-width: 0;                     /* иначе контент расширяет страницу на телефоне */
 }
 .card > h2 {
   font-size: 12px; letter-spacing: .12em; text-transform: uppercase;
@@ -339,7 +340,7 @@ label.check { display: flex; align-items: center; gap: 8px; margin-top: 8px;
 label.check input { width: 20px; height: 20px; accent-color: var(--accent); }
 
 /* ------------------------------------------------------------- таблицы */
-.tbl-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.tbl-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; }
 .tbl { width: 100%; border-collapse: collapse; font-size: 13px;
   font-variant-numeric: tabular-nums; }
 .tbl th, .tbl td { text-align: left; padding: 7px 8px 7px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -369,15 +370,16 @@ label.check input { width: 20px; height: 20px; accent-color: var(--accent); }
 .sval { font-size: 22px; font-weight: 400; margin: 4px 0; font-variant-numeric: tabular-nums; }
 .srom { font-size: 10.5px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid2 > * { min-width: 0; }        /* таблицы не должны расширять колонку */
 
 .backup { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
 
 /* ------------------------------------------------------------- расписание */
 .sched-pts { margin: 10px 0; }
-.sched-pt { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; max-width: 440px; }
-.sched-pt input[type=time] { flex: 0 0 auto; width: 8.4em; padding: 9px 8px; }
-.sched-pt input[type=number] { flex: 0 1 8em; min-width: 5.5em; width: 8em; padding: 9px 8px; }
-.sched-pt .unit { color: var(--muted); font-size: 13px; }
+.sched-pt { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; max-width: 100%; }
+.sched-pt input[type=time] { flex: 1 1 6.5em; min-width: 5.5em; width: auto; padding: 9px 8px; }
+.sched-pt input[type=number] { flex: 1 1 6em; min-width: 4.5em; width: auto; padding: 9px 8px; }
+.sched-pt .unit { flex: none; color: var(--muted); font-size: 13px; }
 .sched-x {
   flex: 0 0 auto; width: 44px; height: 44px; border-radius: 9px;
   border: 1px solid var(--line); background: var(--surface-2); color: var(--muted);
