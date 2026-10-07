@@ -3105,13 +3105,20 @@ static void handleWifiScan() {
     // Флаги кэша снимаются ДО начала потока: сеть i читается из результатов
     // драйвера на каждом шаге, и если поток прервётся — следующий запрос
     // получит 202 «scanning» и повторит скан, как и раньше при потере ответа.
-    g_stream.total = (uint32_t)g_scanCount;
+    // [BUG-061] Число сетей обязано фиксироваться ПОСЛЕ
+    // streamRespondHead(): streamBegin() обнуляет состояние потока, и запись
+    // total до вызова давала "count":0 с пустым списком при реально найденных
+    // сетях. Тот же порядок, что в handleGraph() и handleGraphHistory().
+    const uint32_t scanTotal = (uint32_t)g_scanCount;
+
     g_stream.index = 0;
     g_resultFresh  = false;
     g_scanState    = SCAN_IDLE;
     strncpy(g_stream.path, "wifi-scan", sizeof(g_stream.path) - 1);
     const StreamHeaders hdr = {nullptr, nullptr, nullptr, true};
-    streamRespondHead(STREAM_SCAN, "application/json; charset=utf-8", hdr, nullptr);
+    if (streamRespondHead(STREAM_SCAN, "application/json; charset=utf-8", hdr, nullptr)) {
+        g_stream.total = scanTotal;
+    }
 }
 
 // Шаг результата скана [P2-2]. Порядок полей сети и значения — ровно прежние:
@@ -3131,7 +3138,12 @@ static void streamScanStep() {
             if (g_stream.index < g_stream.total) {
                 const int i = (int)g_stream.index;
                 if (!streamRoomFor(STREAM_ITEM_MAX)) return;
-                txAdd(i ? ",{" : "{\"");
+                // [BUG-061] Ключ "ssid" обязателен: до перевода на поток
+                // документ собирался как j.add("{\"ssid\":"); j.str(...), и
+                // интерфейс (system.js fillNetworks) читает именно n.ssid.
+                // Версия 21d3702 потеряла ключ и писала {""ASUS" — невалидный
+                // JSON.
+                txAdd(i ? ",{\"ssid\":" : "{\"ssid\":");
                 if (!txEsc(WiFi.SSID(i).c_str())) return;
                 if (!streamRoomFor(STREAM_ITEM_MAX)) return;
                 txAdd(",\"rssi\":%d,\"secure\":%d,\"channel\":%d}",
@@ -3141,12 +3153,21 @@ static void streamScanStep() {
                 g_stream.index++;
                 return;   // одна сеть за проход; шаг продвинется, когда сети кончатся
             }
-            break;
+            // [BUG-061] Намеренный провал в SH_END. Терминатор обязан уехать
+            // в ЭТОМ ЖЕ вызове: провайдер (streamContentProvider) трактует
+            // возврат 0 как конец документа и до следующего шага не дойдёт.
+            // Стенд ESP32-C3 07.10.2026: ответ обрывался сразу после "networks":[ — и на
+            // пустом списке, и после последней сети, — а UI показывал
+            // «Unexpected end of JSON input» и предлагал ввести SSID вручную.
+            [[fallthrough]];
 
         case SH_END:
-            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
-            txAdd("]}");
-            g_stream.tailWritten = true;
+            // Идемпотентен, как хвосты графиков ([BUG-048]): повторный вход
+            // (в т.ч. после [[fallthrough]]) не дописывает "]}" второй раз.
+            if (!g_stream.tailWritten && streamRoomFor(STREAM_ITEM_MAX)) {
+                txAdd("]}");
+                g_stream.tailWritten = true;
+            }
             break;
 
         default:
