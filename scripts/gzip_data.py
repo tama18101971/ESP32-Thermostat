@@ -3,11 +3,12 @@
 gzip_data.py — pre-build скрипт PlatformIO: сжимает статику Web UI и
 синхронизирует cache-buster версий.
 
-Для каждого файла из GZIP_TARGETS в каталоге data/ создаётся соседний
-<имя>.gz, который serveFile() в src/web/web.cpp отдаёт клиенту, объявившему
-Accept-Encoding: gzip. app.js занимает ~97 КБ в обычном виде и ~26 КБ в
-gzip — на канале 2.4 ГГц с окном отправки TCP ~1 КБ это разница между
-«страница грузится раза с двадцатого» и «грузится всегда».
+Для каждого файла из GZIP_TARGETS в каталоге $PROJECT_DATA_DIR (data/ для
+ESP8266, data32/ для ESP32/C3 — выбирает scripts/ui_data_dir.py) создаётся
+соседний <имя>.gz, который serveFile() в src/web/web.cpp отдаёт клиенту,
+объявившему Accept-Encoding: gzip. app.js занимает ~97 КБ в обычном виде
+и ~26 КБ в gzip — на канале 2.4 ГГц с окном отправки TCP ~1 КБ это разница
+между «страница грузится раза с двадцатого» и «грузится всегда».
 
 Пересжатие выполняется, только если исходник новее .gz. Заголовок gzip
 пишется с mtime=0 и без имени файла, чтобы образ LittleFS оставался
@@ -81,7 +82,10 @@ def sync_ui_version(src_dir):
 
 
 def gzip_data():
-    src_dir = os.path.join(env.subst("$PROJECT_DIR"), "data")  # noqa: F821
+    # Каталог UI выбирается сборкой: data/ для ESP8266, data32/ для
+    # ESP32/C3 (переключает scripts/ui_data_dir.py через PROJECT_DATA_DIR).
+    # Жмём именно тот набор, который уедет в образ LittleFS этого env.
+    src_dir = env.subst("$PROJECT_DATA_DIR")  # noqa: F821
     sync_ui_version(src_dir)
     for name in GZIP_TARGETS:
         src = os.path.join(src_dir, name)

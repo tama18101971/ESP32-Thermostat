@@ -6,7 +6,9 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', 'data');
+// Каталог UI выбирается переменной окружения: по умолчанию эталонный data/
+// (ESP8266), для проверки UI 3.x — UI_DIR=data32 node tools/mock_server.js
+const ROOT = path.join(__dirname, '..', process.env.UI_DIR || 'data');
 
 const STATUS = {
   mode: 'NORMAL', modeCode: 1,
@@ -228,10 +230,37 @@ http.createServer((req, res) => {
     return sendJson(res, 200, schedGetBody());
   }
 
+  // PUT /api/settings: принять частичное обновление, как прошивка.
+  // Обязан стоять ДО ROUTES: там '/api/settings' — GET-снимок, и PUT
+  // попал бы в него по совпадению URL.
+  if (url === '/api/settings' && (req.method === 'PUT' || req.method === 'POST')) {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      let p;
+      try { p = JSON.parse(body); }
+      catch (e) { return sendJson(res, 400, { ok: false, error: 'json parse error' }); }
+      const st = ROUTES['/api/settings'];
+      for (const k of ['setpoint', 'hysteresis', 'k', 'autoMode', 'utcOffsetMin']) {
+        if (p[k] !== undefined) { st[k] = p[k]; STATUS[k] = p[k]; }
+      }
+      return sendJson(res, 200, {
+        ok: true, accepted: true,
+        settings: {
+          setpoint: st.setpoint, hysteresis: st.hysteresis, k: st.k,
+          autoMode: st.autoMode, utcOffsetMin: st.utcOffsetMin || 180,
+        },
+        note: 'saved to flash after 5 s of idle',
+      });
+    });
+    return;
+  }
+
   if (ROUTES[url]) {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify(ROUTES[url]));
   }
+
 
   if (url === '/api/export') {
     res.writeHead(200, {
@@ -250,10 +279,105 @@ http.createServer((req, res) => {
   const rel = url === '/' ? 'index.html' : url.replace(/^\/+/, '');
   const p = path.resolve(ROOT, rel);
   if (p.startsWith(path.resolve(ROOT)) && fs.existsSync(p) && fs.statSync(p).isFile()) {
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'text/plain' });
+    // no-store: правки CSS/JS при разработке видны сразу. На устройстве
+    // кэшированием рулит serveFile (?v= -> immutable), мок его не имитирует.
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(p)] || 'text/plain',
+      'Cache-Control': 'no-store',
+    });
     return res.end(fs.readFileSync(p));
   }
 
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('not found');
 }).listen(8099, () => console.log('mock thermostat on http://127.0.0.1:8099'));
+
+// ---------------------------------------------------------------------------
+//  Мок WebSocket на порту 81 — как у прошивки (src/port/ws.h: порт одинаков
+//  на обеих платформах). Сервер только ШЛЁТ: после рукопожатия кадр-указание
+//  {"snap":1,"refetch":1}, затем живой кадр раз в секунду с компактными
+//  полями buildWsMessage(). Клиентские кадры читаются только ради close.
+//  Без этого мока UI работал бы в вечном polling и живой путь (mergeLive)
+//  оставался бы непроверенным.
+// ---------------------------------------------------------------------------
+const net = require('net');
+const crypto = require('crypto');
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function wsFrame(text) {
+  const p = Buffer.from(text, 'utf8');
+  const n = p.length;
+  let head;
+  if (n < 126) { head = Buffer.from([0x81, n]); }
+  else if (n < 65536) { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 126; head.writeUInt16BE(n, 2); }
+  else { head = Buffer.alloc(10); head[0] = 0x81; head[1] = 127; head.writeBigUInt64BE(BigInt(n), 2); }
+  return Buffer.concat([head, p]);
+}
+
+let wsSeq = 0;
+function wsLive() {
+  const st = STATUS;
+  return JSON.stringify({
+    seq: ++wsSeq,
+    t: st.temperature, tf: st.filteredTemperature, sp: st.setpoint,
+    hy: st.hysteresis, k: st.k, r: st.relay, m: st.mode,
+    cs: (st.currentCycleSeconds || 0) + 1, am: st.autoMode,
+    s0: st.sensor0, s1: st.sensor1, rs: 0, rc: 0, bt: st.system.uptimeSeconds + wsSeq,
+    ph: 'H', pd: 2248, pe: 600, pr: 1648, bs: false,
+    lhv: st.lastHeatingSeconds, lcv: st.lastCoolingSeconds,
+    s0t: st.sensors.raw0, s1t: st.sensors.raw1,
+    s0o: st.sensors.online0, s1o: st.sensors.online1,
+    s0f: 0, s1f: 0, sl0: 0, sl1: 1,
+    fo: false, ol: false, dv: 0, do: -1, lr: 0, sv: 0,
+    bc: 0, bv: 1, bl: 0, hf: st.system.freeHeap,
+    cv: 1, ce: Math.floor(Date.now() / 1000),
+    // Как в прошивке: при выключенном расписании activeSetpoint = ручная
+    // уставка (schedule.activeSetpoint в моке заморожен в момент старта).
+    as: (st.schedule && st.schedule.state === 'active' && st.schedule.count)
+      ? st.schedule.activeSetpoint : st.setpoint,
+    sc: st.schedule && st.schedule.state === 'active' ? 1 : 0, nc: 0,
+  });
+}
+
+try {
+  net.createServer((sock) => {
+    let handshaken = false;
+    let buf = Buffer.alloc(0);
+    let timer = null;
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!handshaken) {
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const head = buf.slice(0, end).toString('latin1');
+        const m = /Sec-WebSocket-Key:\s*(\S+)/i.exec(head);
+        if (!m) { sock.destroy(); return; }
+        const accept = crypto.createHash('sha1').update(m[1] + WS_GUID).digest('base64');
+        sock.write('HTTP/1.1 101 Switching Protocols\r\n'
+          + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+          + 'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+        buf = buf.slice(end + 4);
+        handshaken = true;
+        sock.write(wsFrame('{"snap":1,"refetch":1}'));
+        timer = setInterval(() => {
+          // Небольшой дрейф температуры, чтобы было видно живое обновление.
+          STATUS.temperature = Math.round((STATUS.temperature + 0.01) * 100) / 100;
+          sock.write(wsFrame(wsLive()));
+        }, 1000);
+        return;
+      }
+      // После рукопожатия клиентские кадры (ping/close) просто смотрим
+      // на opcode: на close отвечаем close и закрываемся.
+      if (buf.length >= 2) {
+        const op = buf[0] & 0x0f;
+        if (op === 0x8) { try { sock.end(Buffer.from([0x88, 0])); } catch (e) { } }
+        buf = Buffer.alloc(0);
+      }
+    });
+    const bye = () => { if (timer) clearInterval(timer); };
+    sock.on('close', bye);
+    sock.on('error', bye);
+  }).listen(81, () => console.log('mock websocket on ws://127.0.0.1:81'));
+} catch (e) {
+  console.warn('mock websocket disabled:', e.message);
+}

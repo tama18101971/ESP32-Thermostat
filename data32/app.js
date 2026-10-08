@@ -1,0 +1,1259 @@
+'use strict';
+
+// ===========================================================================
+//  Thermostat UI 3.x — ядро (для ESP32 / ESP32-C3, каталог data32/).
+//
+//  Слои: утилиты → тосты → авторизация → HTTP → модалки → тема → состояние →
+//  роутер → WebSocket → страница «Главная» (циферблат).
+//
+//  КОНТРАКТ С ПРОШИВКОЙ (менять запрещено, он общий с UI 2.x на ESP8266):
+//    GET  /api/status            — полный снимок (раз в 30 с и по snap-кадру)
+//    GET  /api/settings          — настройки + limits
+//    PUT  /api/settings          — {setpoint, hysteresis, k, autoMode,
+//                                   utcOffsetMin, ssid, password, hostname,
+//                                   staChannel} (все ключи опциональны)
+//    POST /api/update/confirm    — снятие OTA-блокировки реле
+//    GET  /update                — OTA-форма (HTML генерирует прошивка)
+//    POST /api/update[?fs=1]     — загрузка прошивки / образа FS
+//    WS   ws://<host>:81/        — сервер только шлёт: {"snap":1,"refetch":1}
+//                                  после рукопожатия, далее живой кадр 1/с.
+//  Изменяющие запросы требуют заголовок X-Auth-Token (16 hex из Serial-лога).
+//  Живой кадр и снимок — РАЗНЫЕ имена полей: кадр компактный (t, sp, m, …),
+//  слияние делает mergeLive(). Ничего не выдумывать: см. buildWsMessage()
+//  в src/web/web.cpp.
+// ===========================================================================
+
+const UI_VERSION = '3.0.0';
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? '' : s)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+// Пишет текст, только если он изменился: живой кадр приходит раз в секунду,
+// и без этой защиты DOM дёргался бы даже на неизменных значениях.
+function setText(el, txt) {
+  if (el && el.textContent !== txt) el.textContent = txt;
+}
+
+// ------------------------------------------------------------- форматчики
+function fmtDur(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+function fmtMin(sec) {
+  if (!sec) return '—';
+  if (sec < 60) return `${sec} с`;
+  return `${Math.round(sec / 60)} мин`;
+}
+function fmtUptime(sec) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d) return `${d} д ${h} ч ${m} м`;
+  if (h) return `${h} ч ${m} м`;
+  return `${m} м ${Math.floor(sec % 60)} с`;
+}
+function dateStr(epoch) {
+  if (!epoch) return '—';
+  const d = new Date((epoch + state.clock.offsetMin * 60) * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
+}
+function timeStr(epoch) {
+  if (!epoch) return '—';
+  const d = new Date((epoch + state.clock.offsetMin * 60) * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+function dateTimeStr(epoch) { return !epoch ? '—' : `${dateStr(epoch)} ${timeStr(epoch)}`; }
+function minStr(minute) {
+  if (minute === undefined || minute === null || isNaN(minute)) return '—';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(Math.floor(minute / 60) % 24)}:${p(minute % 60)}`;
+}
+function parseMinStr(text) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(text || '').trim());
+  if (!m) return null;
+  const h = parseInt(m[1], 10), mi = parseInt(m[2], 10);
+  if (h > 23 || mi > 59) return null;
+  return h * 60 + mi;
+}
+function offsetStr(min) {
+  const sign = min < 0 ? '-' : '+';
+  const a = Math.abs(min);
+  const p = (n) => String(n).padStart(2, '0');
+  return `UTC${sign}${p(Math.floor(a / 60))}:${p(a % 60)}`;
+}
+
+// --------------------------------------------------------------- тосты
+// error не скрывается сам: потерянная ошибка отопления — это отопление,
+// о котором владелец не узнал.
+const TOAST_TTL = { error: 0, warn: 8000, ok: 3500, info: 3500 };
+const MAX_VISIBLE = 3;
+
+function toastEl() {
+  let box = $('toasts');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'toasts'; box.className = 'toasts';
+    box.setAttribute('role', 'status'); box.setAttribute('aria-live', 'polite');
+    document.body.appendChild(box);
+  }
+  return box;
+}
+function toast(msg, level = 'info') {
+  const box = toastEl();
+  const kind = TOAST_TTL[level] === undefined ? 'info' : level;
+  for (const n of box.children) {
+    if (n.dataset.msg === msg) {
+      clearTimeout(parseInt(n.dataset.timer || '0', 10));
+      if (kind === 'error') return;
+      n.dataset.timer = String(setTimeout(() => n.remove(), TOAST_TTL[kind]));
+      return;
+    }
+  }
+  const node = document.createElement('div');
+  node.className = 'toast toast-' + kind;
+  node.dataset.msg = msg;
+  node.textContent = msg;
+  if (kind === 'error') {
+    const close = document.createElement('button');
+    close.className = 'toast-x'; close.type = 'button';
+    close.setAttribute('aria-label', 'Закрыть'); close.textContent = '×';
+    close.addEventListener('click', () => node.remove());
+    node.appendChild(close);
+  }
+  box.appendChild(node);
+  while (box.children.length > MAX_VISIBLE) box.firstChild.remove();
+  if (kind !== 'error') node.dataset.timer = String(setTimeout(() => node.remove(), TOAST_TTL[kind]));
+}
+
+// ---------------------------------------------------------- авторизация
+// Токен — общий секрет из NVS, печатается в Serial при старте и при подъёме
+// AP. GET-маршруты открыты, изменяющие требуют X-Auth-Token.
+const TOKEN_KEY = 'th.auth.token';
+function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
+function setToken(v) {
+  try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); } catch (e) { }
+}
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const t = getToken();
+  if (t) h['X-Auth-Token'] = t;
+  return h;
+}
+
+let tokenAskPending = null;
+function askToken() {
+  if (tokenAskPending) return tokenAskPending;
+  tokenAskPending = new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    const box = document.createElement('div');
+    box.className = 'modal';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', 'Ключ доступа');
+    const h = document.createElement('h3');
+    h.textContent = 'Ключ доступа';
+    const p = document.createElement('p');
+    p.className = 'modal-hint';
+    p.textContent = 'Введите токен, напечатанный в Serial-порту при первом запуске '
+      + 'или при подъёме точки доступа Wi-Fi. Два блока по 8 символов, '
+      + 'разделитель вводить не нужно.';
+    const fields = [makeTokenField(), makeTokenField()];
+    const err = document.createElement('div');
+    err.className = 'ota-status';
+    err.setAttribute('role', 'alert');
+    const row = document.createElement('div');
+    row.className = 'row';
+    const ok = document.createElement('button'); ok.className = 'btn primary'; ok.textContent = 'ОК';
+    const cancel = document.createElement('button'); cancel.className = 'btn ghost'; cancel.textContent = 'Отмена';
+    row.append(ok, cancel);
+    const joined = () => fields[0].input.value + fields[1].input.value;
+    const accept = () => {
+      const v = joined();
+      if (v.length !== 16) {
+        err.textContent = `Введено ${v.length} из 16 символов`;
+        (v.length < 8 ? fields[0].input : fields[1].input).focus();
+        return;
+      }
+      finish(v);
+    };
+    function finish(v) { back.remove(); tokenAskPending = null; resolve(v); }
+    ok.addEventListener('click', accept);
+    cancel.addEventListener('click', () => finish(null));
+    back.addEventListener('click', (ev) => { if (ev.target === back) finish(null); });
+    fields.forEach((f, i) => {
+      const el = f.input;
+      el.addEventListener('paste', (ev) => {
+        ev.preventDefault();
+        const text = (ev.clipboardData || window.clipboardData).getData('text') || '';
+        const hex = text.toLowerCase().replace(/[^0-9a-f]/g, '');
+        if (!hex) return;
+        el.value = hex.slice(i * 8, i * 8 + 8);
+        f.sanitize();
+        if (hex.length > (i + 1) * 8 && i === 0) {
+          fields[1].input.value = hex.slice(8, 16);
+          fields[1].sanitize(); fields[1].input.focus(); fields[1].input.select();
+        }
+      });
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); accept(); return; }
+        if (ev.key === 'Escape') { ev.preventDefault(); finish(null); return; }
+        if (ev.key === 'Backspace' && !el.value && i === 1) { ev.preventDefault(); fields[0].input.focus(); }
+        if (ev.key === 'ArrowLeft' && i === 1 && el.selectionStart === 0) { ev.preventDefault(); fields[0].input.focus(); }
+        if (ev.key === 'ArrowRight' && i === 0 && el.selectionStart === el.value.length) { ev.preventDefault(); fields[1].input.focus(); }
+      });
+      el.addEventListener('input', () => {
+        f.sanitize();
+        if (el.value.length === 8 && i === 0) { fields[1].input.focus(); fields[1].input.select(); }
+      });
+    });
+    const sep = document.createElement('span'); sep.className = 'token-sep'; sep.textContent = '—';
+    const wrap = document.createElement('div'); wrap.className = 'token-fields';
+    wrap.append(fields[0].input, sep, fields[1].input);
+    box.append(h, p, wrap, err, row);
+    back.appendChild(box);
+    document.body.appendChild(back);
+    try { fields[0].input.focus(); } catch (e) { }
+  });
+  return tokenAskPending;
+}
+function makeTokenField() {
+  const input = document.createElement('input');
+  input.type = 'text'; input.className = 'token'; input.maxLength = 8;
+  input.placeholder = '••••••••';
+  input.autocomplete = 'off'; input.spellcheck = false;
+  input.setAttribute('autocapitalize', 'off');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('aria-label', 'Блок токена');
+  const sanitize = () => {
+    const v = input.value.toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 8);
+    if (v !== input.value) input.value = v;
+  };
+  return { input, sanitize };
+}
+async function authError(r, url) {
+  if (r.status !== 401) return null;
+  const v = await askToken();
+  if (v === null) return new Error(`${url} — HTTP 401, токен не введён`);
+  if (!v) return new Error(`${url} — HTTP 401, токен пуст`);
+  setToken(v);
+  return 'retry';
+}
+
+// -------------------------------------------------------------- запросы
+async function getJSON(url, timeoutMs = 12000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { cache: 'no-store', signal: ac.signal });
+    if (!r.ok) throw new Error(`${url} — HTTP ${r.status}${await errorDetail(r)}`);
+    return await r.json();
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error(`${url} — нет ответа ${timeoutMs / 1000} с`);
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+async function errorDetail(r) {
+  try {
+    const b = await r.json();
+    return b && typeof b.error === 'string' && b.error ? `, ${b.error}` : '';
+  } catch (e) { return ''; }
+}
+async function putJSON(url, body, prompted) {
+  const r = await fetch(url, {
+    method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(body), cache: 'no-store',
+  });
+  if (!r.ok) {
+    if (r.status === 401 && !prompted) {
+      const e = await authError(r, url);
+      if (e === 'retry') return putJSON(url, body, true);
+      if (e) throw e;
+    }
+    throw new Error(r.status === 401
+      ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
+      : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
+  }
+  return r.json();
+}
+async function post(url, prompted) {
+  const r = await fetch(url, { method: 'POST', headers: authHeaders(), cache: 'no-store' });
+  if (!r.ok) {
+    if (r.status === 401 && !prompted) {
+      const e = await authError(r, url);
+      if (e === 'retry') return post(url, true);
+      if (e) throw e;
+    }
+    throw new Error(r.status === 401
+      ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
+      : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
+  }
+  return r.json();
+}
+
+// ------------------------------------------------------ диалог-подтверждение
+let confirmPending = null;
+function askConfirm(opts) {
+  if (confirmPending) return confirmPending;
+  const o = opts || {};
+  confirmPending = new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    const box = document.createElement('div');
+    box.className = 'modal';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', o.title || 'Подтвердите действие');
+    const h = document.createElement('h3');
+    h.textContent = o.title || 'Подтвердите действие';
+    const p = document.createElement('p');
+    p.className = 'modal-hint';
+    p.textContent = o.text || '';
+    const row = document.createElement('div');
+    row.className = 'row';
+    const ok = document.createElement('button');
+    ok.className = 'btn primary'; ok.textContent = o.okText || 'Удалить';
+    const cancel = document.createElement('button');
+    cancel.className = 'btn ghost'; cancel.textContent = 'Отмена';
+    row.append(ok, cancel);
+    box.append(h, p, row);
+    back.append(box);
+    document.body.appendChild(back);
+    function finish(v) { back.remove(); confirmPending = null; resolve(!!v); }
+    ok.addEventListener('click', () => finish(true));
+    cancel.addEventListener('click', () => finish(false));
+    back.addEventListener('click', (ev) => { if (ev.target === back) finish(false); });
+    document.addEventListener('keydown', function onKey(ev) {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      document.removeEventListener('keydown', onKey);
+      finish(false);
+    });
+    cancel.focus();
+  });
+  return confirmPending;
+}
+
+// -------------------------------------------------- OTA-модал (общий)
+// Форма приходит от устройства с data-platform/data-fssize; успех
+// определяется ТЕКСТОМ ответа, а не HTTP-кодом (устройство отвечает 200 и на
+// неудачу). Логика вынесена в ядро: она не зависит от страницы открытия.
+function openHtmlModal(title, html) {
+  const back = document.createElement('div');
+  back.className = 'modal-back';
+  const box = document.createElement('div');
+  box.className = 'modal';
+  box.setAttribute('role', 'dialog');
+  const body = document.createElement('div');
+  body.innerHTML = html;
+  let uploading = false;
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'btn'; closeBtn.textContent = 'Закрыть';
+  const closeModal = async () => {
+    if (uploading) return;
+    back.remove();
+    try {
+      await fetch('/api/update/confirm', { method: 'POST', headers: authHeaders(), cache: 'no-store' });
+    } catch (e) { }
+  };
+  closeBtn.addEventListener('click', closeModal);
+  window.addEventListener('pagehide', () => {
+    if (uploading) return;
+    const done = (r) => { if (r && r.status === 401) console.warn('OTA: снятие блокировки отвергнуто (401)'); };
+    let p;
+    try {
+      p = fetch('/api/update/confirm', {
+        method: 'POST', headers: authHeaders(), cache: 'no-store', keepalive: true,
+      }).then(done).catch(() => {});
+    } catch (e) { p = null; }
+    if (!p && navigator.sendBeacon) navigator.sendBeacon('/api/update/confirm');
+  }, { once: true });
+  const form = body.querySelector('form');
+  if (form) {
+    const input = form.querySelector('input[type=file]');
+    const btn = form.querySelector('button[type=submit], button');
+    const status = document.createElement('div');
+    status.className = 'ota-status';
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!input || !input.files || !input.files[0]) {
+        status.textContent = 'Выберите файл прошивки (.bin)'; return;
+      }
+      const isFs = /\.littlefs\.bin$/i.test(input.files[0].name)
+                || /(^|\/)littlefs\.bin$/i.test(input.files[0].name);
+      if (form.dataset.platform && isFs && input.files[0].size !== Number(form.dataset.fssize)) {
+        status.textContent = 'Это образ другой платы (ожидался размер '
+          + form.dataset.fssize + ' Б, файл ' + input.files[0].size
+          + ' Б). littlefs.bin должен быть собран для ЭТОЙ платы: '
+          + form.dataset.platform + '.';
+        return;
+      }
+      const target = isFs ? '/api/update?fs=1' : '/api/update';
+      const fd = new FormData();
+      fd.append('firmware', input.files[0]);
+      uploading = true;
+      if (btn) btn.disabled = true;
+      closeBtn.disabled = true;
+      status.textContent = isFs
+        ? 'Отправка образа файловой системы… не закрывайте страницу'
+        : 'Отправка… не закрывайте страницу';
+      try {
+        const r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
+        const txt = await r.text();
+        const okMsg = isFs
+          ? (txt.indexOf('Файловая система обновлена') >= 0)
+          : (txt.indexOf('Прошивка установлена') >= 0);
+        status.innerHTML = okMsg
+          ? (isFs ? 'Файловая система принята, устройство перезагружается.'
+                  : 'Прошивка принята, устройство перезагружается.')
+          : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
+        uploading = false; closeBtn.disabled = false; if (btn) btn.disabled = false;
+      } catch (e) {
+        status.textContent = 'Ошибка сети: ' + e.message;
+        uploading = false; closeBtn.disabled = false; if (btn) btn.disabled = false;
+      }
+    });
+    form.appendChild(status);
+  }
+  if (title) box.appendChild(Object.assign(document.createElement('h3'), { textContent: title }));
+  box.append(body, closeBtn);
+  back.appendChild(box);
+  back.addEventListener('click', (e) => { if (e.target === back) closeModal(); });
+  document.body.appendChild(back);
+}
+
+// ------------------------------------------------------------- тема
+const THEME_KEY = 'th.theme';
+const THEME_COLORS = { dark: '#10141b', light: '#eef1f5' };
+const THEME_ORDER = ['system', 'light', 'dark'];
+const THEME_LABEL = { system: 'Системная', light: 'Светлая', dark: 'Тёмная' };
+
+function currentTheme() {
+  try { return localStorage.getItem(THEME_KEY) || 'system'; } catch (e) { return 'system'; }
+}
+function effectiveTheme() {
+  const t = currentTheme();
+  if (t === 'light' || t === 'dark') return t;
+  return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+}
+function applyTheme() {
+  const t = currentTheme();
+  const el = document.documentElement;
+  if (t === 'system') el.removeAttribute('data-theme');
+  else el.setAttribute('data-theme', t);
+  const meta = $('themeColor');
+  if (meta) meta.setAttribute('content', THEME_COLORS[effectiveTheme()]);
+  const btn = $('themeBtn');
+  if (btn) {
+    const eff = effectiveTheme();
+    btn.innerHTML = `<svg aria-hidden="true"><use href="#ic-${eff === 'dark' ? 'moon' : 'sun'}"></use></svg>`;
+    btn.dataset.theme = t;
+    btn.setAttribute('aria-label', `Тема: ${THEME_LABEL[t]}. Нажмите, чтобы сменить`);
+    btn.title = `Тема: ${THEME_LABEL[t]}`;
+  }
+}
+function cycleTheme() {
+  const cur = currentTheme();
+  const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
+  try { next === 'system' ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, next); } catch (e) { }
+  applyTheme();
+  toast(`Тема: ${THEME_LABEL[next]}`, 'info');
+}
+
+// ------------------------------------------------------------- состояние
+const state = {
+  last: null,              // последний снимок, слитый с живыми кадрами
+  lastMode: undefined,
+  lastReason: undefined,
+  clock: { epoch: 0, valid: false, offsetMin: 0, source: 'none' },
+  ws: null, wsRetry: 1000, wsPending: false, wsRetryTimer: null, wsFails: 0,
+  pollTimer: null,
+  httpAlive: false,
+  warnedOtaLock: false, warnedLatched: false, warnedForcedOff: false,
+  warnedStuck: false, sensorsOk: undefined, lastRebinds: undefined,
+  cyc: { heating: 0, cooling: 0, weights: '—' },
+  limits: null,            // границы уставки из GET /api/settings (fallback 10..30)
+};
+
+const CLOCK_SOURCE_NAME = { rtc: 'RTC DS3231', sntp: 'NTP (сеть)', none: 'нет' };
+// sc живого кадра: 0 off, 1 active, 2 no-time, 3 unverified-time.
+// Обязаны совпадать с scheduleStateName() в прошивке.
+const SCHED_STATE_TEXT = {
+  off: 'Расписание выключено — действует ручная уставка.',
+  active: 'Расписание действует: уставка меняется по точкам.',
+  'no-time': 'Расписание включено, но ВРЕМЕНИ НЕТ: действует ручная уставка. '
+    + 'Расписание заработает само, как только появятся часы (RTC или сеть).',
+  'unverified-time': 'Время НЕ ПОДТВЕРЖДЕНО: RTC работал без батарейки, дата '
+    + 'правдоподобна, но часы стояли. Действует ручная уставка. '
+    + 'Поставьте батарейку в DS3231 или дождитесь синхронизации по сети.',
+};
+const SCHED_STATE_SHORT = { off: 'выключено', active: 'включено', 'no-time': 'нет времени', 'unverified-time': 'время не подтверждено' };
+
+// activeSetpoint лежит в ДВУХ местах (живой кадр — верхний уровень, снимок —
+// schedule.activeSetpoint). Чтение только одного давало мигание раз в 30 с,
+// поэтому единственная точка чтения — эта функция.
+function activeSetpointOf(s) {
+  if (!s) return null;
+  if (typeof s.activeSetpoint === 'number') return s.activeSetpoint;
+  const sc = s.schedule;
+  if (sc && typeof sc.activeSetpoint === 'number') return sc.activeSetpoint;
+  return null;
+}
+function nextPointMinute(epoch) {
+  if (!epoch) return 0;
+  return Math.floor(((epoch + state.clock.offsetMin * 60) % 86400) / 60);
+}
+
+// ===========================================================================
+//  Роутер и навигация
+// ===========================================================================
+const ROUTES = {
+  home:     { title: 'Главная',    icon: 'home',     core: true },
+  climate:  { title: 'Климат',     icon: 'climate',  module: 'climate' },
+  graph:    { title: 'График',     icon: 'graph',    module: 'graph' },
+  history:  { title: 'История',    icon: 'history',  module: 'history' },
+  schedule: { title: 'Расписание', icon: 'schedule', module: 'schedule', more: true },
+  sensors:  { title: 'Датчики',    icon: 'sensors',  module: 'sensors',  more: true },
+  system:   { title: 'Система',    icon: 'system',   module: 'system',   more: true },
+};
+const BOTTOM_ROUTES = ['home', 'climate', 'graph', 'history'];
+
+function icon(id) { return `<svg aria-hidden="true"><use href="#ic-${id}"></use></svg>`; }
+
+function buildNav() {
+  const top = $('navTop');
+  const bottom = $('navBottom');
+  const more = $('moreItems');
+  if (top) {
+    top.innerHTML = Object.entries(ROUTES)
+      .map(([k, r]) => `<a href="#/${k}" data-route="${k}">${icon(r.icon)}<span>${r.title}</span></a>`)
+      .join('');
+  }
+  if (bottom) {
+    bottom.innerHTML = BOTTOM_ROUTES
+      .map((k) => `<a href="#/${k}" data-route="${k}">${icon(ROUTES[k].icon)}<span>${ROUTES[k].title}</span></a>`)
+      .join('')
+      + `<button type="button" id="btnMore" data-more="1">${icon('more')}<span>Ещё</span></button>`;
+  }
+  if (more) {
+    more.innerHTML = Object.entries(ROUTES).filter(([, r]) => r.more)
+      .map(([k, r]) => `<a href="#/${k}" data-route="${k}">${icon(r.icon)}<span>${r.title}</span></a>`)
+      .join('');
+  }
+  const btnMore = $('btnMore');
+  if (btnMore) btnMore.addEventListener('click', () => openMore(true));
+  const back = $('moreBack');
+  if (back) back.addEventListener('click', (ev) => { if (ev.target === back) openMore(false); });
+  if (more) more.addEventListener('click', (ev) => { if (ev.target.closest('a')) openMore(false); });
+}
+function openMore(on) { const b = $('moreBack'); if (b) b.hidden = !on; }
+
+function highlightNav(route) {
+  document.querySelectorAll('[data-route]').forEach((a) => {
+    a.classList.toggle('on', a.dataset.route === route);
+  });
+  const btnMore = $('btnMore');
+  if (btnMore) btnMore.classList.toggle('on', !!(ROUTES[route] && ROUTES[route].more));
+}
+
+function currentRoute() {
+  const h = (location.hash || '').replace(/^#\/?/, '').trim();
+  return ROUTES[h] ? h : 'home';
+}
+
+// Загрузка страницы-модуля ровно один раз. ?v= = UI_VERSION → на устройстве
+// serveFile выдаёт долгий immutable-кэш для версионных URL.
+const modulesLoaded = {};
+const modulePromises = {};
+function loadModule(name) {
+  if (modulesLoaded[name]) return Promise.resolve();
+  if (modulePromises[name]) return modulePromises[name];
+  modulePromises[name] = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = `/${name}.js?v=${UI_VERSION}`;
+    s.async = true;
+    s.onload = () => { modulesLoaded[name] = true; resolve(); };
+    s.onerror = () => reject(new Error(
+      `не удалось загрузить /${name}.js — вероятно, образ файловой системы устройства `
+      + `старше этого UI. Обновите LittleFS (pio run -t uploadfs).`));
+    document.head.appendChild(s);
+  });
+  return modulePromises[name];
+}
+
+const pages = {};                  // зарегистрированные страницы
+let currentPage = null;
+let currentPageName = null;
+let navToken = 0;                  // защита от гонок при быстром переключении
+
+async function navigate(route, force) {
+  const r = ROUTES[route] ? route : 'home';
+  if (currentPageName === r && !force) { highlightNav(r); return; }
+  const token = ++navToken;
+
+  if (currentPage && currentPage.unmount) { try { currentPage.unmount(); } catch (e) { } }
+  currentPage = null; currentPageName = null;
+
+  const view = $('view');
+  view.innerHTML = '';
+
+  const def = ROUTES[r];
+  let loadErr = null;
+  try {
+    if (!def.core && def.module && !pages[def.module]) await loadModule(def.module);
+  } catch (e) {
+    loadErr = e;
+    toast(e.message, 'error');
+  }
+  if (token !== navToken) return;          // пользователь уже ушёл на другую вкладку
+
+  const page = def.core ? pages.home : pages[def.module];
+  if (!page) {
+    view.innerHTML = '<section class="card"><h2>Раздел недоступен</h2>'
+      + `<p class="small">${loadErr ? esc(loadErr.message) : 'Модуль страницы не зарегистрировался.'}</p>`
+      + '<p class="small">Прошивка и Web UI должны быть из одной сборки: '
+      + 'после смены версии UI нужны <b>pio run -t upload</b> и <b>-t uploadfs</b>.</p>'
+      + '<div class="row"><button class="btn" id="retryPage">Обновить страницу</button></div></section>';
+    const rb = view.querySelector('#retryPage');
+    if (rb) rb.addEventListener('click', () => location.reload());
+    return;
+  }
+  currentPage = page; currentPageName = r;
+  highlightNav(r);
+  openMore(false);
+  document.title = `${def.title} · Thermostat`;
+  try { page.mount(view); } catch (e) { console.warn('mount', r, e); }
+  if (page.live && state.last) { try { page.live(state.last); } catch (e) { } }
+  applyLink();                     // свежая точка связи сразу после монтирования
+  window.scrollTo(0, 0);
+}
+
+function onHashChange() { navigate(currentRoute()); }
+
+// Регистрация страницы модулем (или ядром). Модуль вызывает это синхронно
+// при исполнении <script>; navigate() ждёт loadModule() и затем берёт pages[].
+function register(name, page) { pages[name] = page; }
+
+// ===========================================================================
+//  WebSocket: живой кадр раз в секунду; REST — снимок раз в 30 с.
+// ===========================================================================
+function applyLink() {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) setLink('ws');
+  else if (state.httpAlive) setLink('poll');
+  else setLink('offline');
+}
+// Единый индикатор связи: и верхняя панель, и точка на карточке «Главная».
+function setLink(name) {
+  const map = {
+    ws: { dot: 'dot on', text: 'live' },
+    poll: { dot: 'dot hb', text: 'polling' },
+    offline: { dot: 'dot', text: 'offline' },
+  };
+  const m = map[name] || map.offline;
+  const d = $('linkDot'), t = $('connText');
+  if (d) d.className = m.dot;
+  if (t) setText(t, m.text);
+  const hd = document.querySelector('[data-role="hdot"]');
+  const ht = document.querySelector('[data-role="hconn"]');
+  if (hd) hd.className = m.dot;
+  if (ht) setText(ht, m.text);
+}
+function connectWS() {
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
+                   state.ws.readyState === WebSocket.CONNECTING)) return;
+  if (state.ws) {
+    state.ws.onmessage = null; state.ws.onclose = null; state.ws.onerror = null;
+    try { state.ws.close(); } catch (e) { }
+    state.ws = null;
+  }
+  let ws;
+  try { ws = new WebSocket(`ws://${location.hostname}:81/`); }
+  catch (e) { applyLink(); scheduleReconnect(); return; }
+  state.ws = ws;
+  ws.onopen = () => {
+    state.wsRetry = 1000; state.wsFails = 0;
+    applyLink(); stopPolling();
+    refreshStatus();
+  };
+  ws.onmessage = (ev) => {
+    let d;
+    try { d = JSON.parse(ev.data); } catch (e) { return; }
+    if (d.snap) { state.httpAlive = true; refreshStatus(); return; }
+    mergeLive(d);
+  };
+  ws.onclose = () => {
+    if (ws !== state.ws) return;
+    applyLink();
+    state.wsFails = (state.wsFails || 0) + 1;
+    startPolling();
+    scheduleReconnect();
+  };
+  ws.onerror = () => { try { ws.close(); } catch (e) { } };
+}
+function scheduleReconnect() {
+  if (state.wsPending) return;
+  state.wsPending = true;
+  const delay = state.wsRetry;
+  state.wsRetry = Math.min(state.wsRetry * 2, 10000);
+  clearTimeout(state.wsRetryTimer);
+  state.wsRetryTimer = setTimeout(() => { state.wsPending = false; connectWS(); }, delay);
+}
+
+// Слияние живого кадра со снимком. Имена полей кадра — buildWsMessage()
+// в src/web/web.cpp; поля снимка — streamStatusStep(). Оба источника
+// авторитетны в своих полях; блок UI не должен смешивать в одном вердикте
+// живое поле и поле 30-секундного снимка (BUG-043).
+function mergeLive(d) {
+  const last = state.last;
+  const merged = Object.assign({}, last || {}, {
+    mode: d.m,
+    temperature: d.t,
+    temperatureValid: d.s0 || d.s1,
+    filteredTemperature: d.tf,
+    setpoint: d.sp,
+    hysteresis: d.hy,
+    k: d.k,
+    relay: d.r,
+    autoMode: d.am,
+    currentCycleSeconds: d.cs,
+    currentCycle: fmtDur(d.cs),
+    lastHeating: fmtDur(d.lhv), lastHeatingSeconds: d.lhv,
+    lastCooling: fmtDur(d.lcv), lastCoolingSeconds: d.lcv,
+    recoverySamples: d.rs,
+    recoveryInProgress: !!d.rc,
+    backup: Object.assign({}, (last && last.backup) || {}, {
+      phase: d.ph === 'H' ? 'HEATING' : 'COOLING',
+      phaseDuration: fmtDur(d.pd), phaseElapsed: fmtDur(d.pe), phaseRemaining: fmtDur(d.pr),
+      suspended: d.bs !== undefined ? !!d.bs : false,
+      coldStart: d.bc !== undefined ? !!d.bc : false,
+      lastTempValid: d.bv !== undefined ? !!d.bv : false,
+      lastTempAgeMinutes: d.bl,
+    }),
+    system: last ? Object.assign({}, last.system, { uptimeSeconds: d.bt }) : undefined,
+    wifi: last ? last.wifi : undefined,
+    sensors: last ? last.sensors : undefined,
+    interruptedCycleSeconds: last ? last.interruptedCycleSeconds : 0,
+  });
+  if (d.hf !== undefined) merged.liveHeapBytes = d.hf;
+  if (merged.sensors) {
+    merged.sensors.valid0 = !!d.s0; merged.sensors.valid1 = !!d.s1;
+    merged.sensors.raw0 = d.s0t; merged.sensors.raw1 = d.s1t;
+    merged.sensors.online0 = d.s0o !== undefined ? !!d.s0o : !!d.s0;
+    merged.sensors.online1 = d.s1o !== undefined ? !!d.s1o : !!d.s1;
+    if (d.s0f !== undefined) merged.sensors.failures0 = d.s0f;
+    if (d.s1f !== undefined) merged.sensors.failures1 = d.s1f;
+    if (d.sl0 !== undefined) merged.sensors.slot0 = d.sl0;
+    if (d.sl1 !== undefined) merged.sensors.slot1 = d.sl1;
+  }
+  merged.sensor0 = !!d.s0; merged.sensor1 = !!d.s1;
+  merged.s0o = d.s0o !== undefined ? !!d.s0o : !!d.s0;
+  merged.s1o = d.s1o !== undefined ? !!d.s1o : !!d.s1;
+  merged.relayForcedOff = !!d.fo;
+  merged.otaLocked = !!d.ol;
+  merged.divergenceSeconds = d.dv !== undefined ? d.dv : 0;
+  merged.outlierChannel = d.do !== undefined ? d.do : -1;
+  merged.lastReason = d.lr !== undefined ? d.lr : merged.lastReason;
+  merged.stuckVerifying = d.sv !== undefined ? !!d.sv : !!merged.stuckVerifying;
+  if (d.cv !== undefined) merged.clockLiveValid = !!d.cv;
+  if (d.ce !== undefined) merged.clockLiveEpoch = d.ce;
+  if (d.as !== undefined) {
+    merged.activeSetpoint = d.as;
+    merged.schedule = Object.assign({}, (last && last.schedule) || {}, {
+      activeSetpoint: d.as,
+      state: d.sc === 0 ? 'off' : (d.sc === 2 ? 'no-time' : (d.sc === 3 ? 'unverified-time' : 'active')),
+    });
+  }
+  if (d.nc !== undefined) {
+    merged.schedule = Object.assign({}, (last && last.schedule) || {}, { nextChange: d.nc });
+  }
+  if (merged.schedule && merged.schedule.activeSetpoint === undefined) {
+    merged.schedule.activeSetpoint = merged.activeSetpoint;
+  }
+  state.last = merged;
+  onState();
+}
+
+// Единая точка обновления после любого источника данных.
+function onState() {
+  const s = state.last;
+  if (!s) return;
+  if (s.clock) {
+    state.clock.offsetMin = s.clock.utcOffsetMin || state.clock.offsetMin;
+    state.clock.source = s.clock.source || 'none';
+  }
+  // Часы обновляются в ЯДРЕ, а не только на странице «Система»: от них зависят
+  // ось времени графика и даты в журнале.
+  const cvalid = (s.clockLiveValid !== undefined) ? s.clockLiveValid
+    : (s.clock ? s.clock.valid : state.clock.valid);
+  const cepoch = (s.clockLiveEpoch !== undefined) ? s.clockLiveEpoch
+    : (s.clock ? s.clock.epochUtc : state.clock.epoch);
+  state.clock.valid = !!cvalid;
+  state.clock.epoch = cvalid ? (cepoch || 0) : 0;
+  renderGlobals(s);
+  if (pages.home && currentPageName === 'home') { try { pages.home.live(s); } catch (e) { } }
+  if (currentPage && currentPageName !== 'home' && currentPage.live) {
+    try { currentPage.live(s); } catch (e) { }
+  }
+  applyLink();
+}
+
+// Глобальные элементы: режим, баннер OTA-замка, footer, связь, тосты смены режима.
+function renderGlobals(s) {
+  const badge = $('modeBadge');
+  if (badge) {
+    setText(badge, s.mode || 'BOOT');
+    badge.className = 'badge ' + (
+      s.mode === 'NORMAL' ? 'normal'
+        : s.mode === 'SENSOR BACKUP' ? 'backup'
+          : s.mode === 'SAFE MODE' ? 'safe' : 'boot');
+  }
+
+  const otaLock = !!s.otaLocked;
+  const banner = $('otaLockBanner');
+  if (banner) banner.hidden = !otaLock;
+  if (otaLock && !state.warnedOtaLock) toast('Реле заблокировано: открыто обновление прошивки', 'warn');
+  state.warnedOtaLock = otaLock;
+
+  const sy = s.system || {};
+  const bi = $('buildInfo');
+  if (bi) setText(bi, `UI v${UI_VERSION} · прошивка ${sy.firmware || '—'} · собрана ${sy.buildTime || '—'}`);
+
+  // Смена режима — важное событие, показываем из любого раздела.
+  // lr: 2 = нет измерений и нет истории, 4 = stuck-детектор (см. прошивку).
+  const prevMode = state.lastMode;
+  if (prevMode !== undefined && prevMode !== s.mode) {
+    const reason = s.lastReason !== undefined ? s.lastReason : state.lastReason;
+    if (s.mode === 'SAFE MODE') {
+      if (reason === 4) toast('Датчик не реагирует на нагрев и охлаждение — отопление выключено', 'error');
+      else if (reason === 2) toast('Нет измерений и нет истории циклов — отопление выключено', 'error');
+      else toast('Оба датчика недоступны, отопление выключено', 'error');
+    } else if (s.mode === 'SENSOR BACKUP') {
+      toast('Оба датчика потеряны — работа по статистике циклов', 'warn');
+    } else if (s.mode === 'NORMAL') {
+      toast('Датчики восстановлены, режим NORMAL', 'ok');
+    }
+  }
+  state.lastMode = s.mode;
+  state.lastReason = s.lastReason;
+
+  const sen = s.sensors || {};
+  const online0 = s.s0o !== undefined ? s.s0o : !!sen.online0;
+  const online1 = s.s1o !== undefined ? s.s1o : !!sen.online1;
+  const anySensor = online0 || online1;
+  if (state.sensorsOk === true && !anySensor) toast('Один из датчиков перестал отвечать — работаем на оставшемся', 'warn');
+  else if (state.sensorsOk === false && anySensor) toast('Датчики снова на связи', 'ok');
+  state.sensorsOk = anySensor;
+
+  // relayLatchedNoData в живой кадр не выводится (AUD-02): состояние
+  // восстанавливается из fo + mode, которые в кадре уже есть.
+  const latchedNoData = s.relayLatchedNoData !== undefined
+    ? !!s.relayLatchedNoData
+    : (!!s.relayForcedOff && (s.mode === 'SENSOR BACKUP' || s.mode === 'SAFE MODE'));
+  if (latchedNoData && !state.warnedLatched) {
+    toast('Реле выключено защитой: датчиков нет, автомат работает без данных — нужен осмотр датчиков', 'error');
+  }
+  state.warnedLatched = latchedNoData;
+
+  if (s.relayForcedOff && !state.warnedForcedOff) {
+    toast('Реле принудительно выключено контролем живости цикла', 'error');
+  }
+  state.warnedForcedOff = !!s.relayForcedOff;
+
+  if (s.stuckVerifying && !state.warnedStuck) {
+    toast('Проверка датчика: отопление временно выключено, ждём остывания', 'info');
+  }
+  state.warnedStuck = !!s.stuckVerifying;
+
+  if (typeof sen.sensorRebinds === 'number') {
+    if (state.lastRebinds === undefined) state.lastRebinds = sen.sensorRebinds;
+    else if (sen.sensorRebinds > state.lastRebinds) {
+      const roms = [sen.rom0, sen.rom1].filter(Boolean).join(' и ');
+      toast('Датчик подключён: ' + (roms || 'новый адрес') + ' — канал занят', 'ok');
+      state.lastRebinds = sen.sensorRebinds;
+    }
+  }
+}
+
+// --------------------------------------------------- REST-поллинг снимка
+function startPolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(() => {
+    getJSON('/api/status').then(applySnapshot)
+      .catch(() => { state.httpAlive = false; applyLink(); });
+  }, 5000);
+}
+function stopPolling() { if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; } }
+function applySnapshot(s) { state.httpAlive = true; state.last = s; onState(); applyLink(); }
+async function refreshStatus() {
+  try { applySnapshot(await getJSON('/api/status')); }
+  catch (e) { state.httpAlive = false; applyLink(); }
+}
+
+// ===========================================================================
+//  Страница «Главная» (ядро) — циферблат «Прибор».
+//
+//  Шкала SVG: дуга 270° (зазор внизу), штрихи каждый градус, крупные — каждые
+//  пять. Поверх: активная дуга (минимум → текущая), полоса гистерезиса вокруг
+//  уставки, маркер уставки. Центр — HTML-оверлей: крупная текущая температура
+//  (читается с расстояния), действующая уставка, пламя при нагреве.
+//  Геометрию рисует JS: так разметка index.html не тащит координаты, а пределы
+//  шкалы можно перестроить по limits из /api/settings.
+// ===========================================================================
+const DIAL = { cx: 130, cy: 130, r: 104, a0: 135, sweep: 270, vmin: 10, vmax: 30 };
+
+function dialPolar(r, deg) {
+  const a = deg * Math.PI / 180;
+  return [DIAL.cx + r * Math.cos(a), DIAL.cy + r * Math.sin(a)];
+}
+function dialAngle(v) {
+  const f = (v - DIAL.vmin) / (DIAL.vmax - DIAL.vmin);
+  return DIAL.a0 + Math.min(1, Math.max(0, f)) * DIAL.sweep;
+}
+function dialArc(r, degFrom, degTo) {
+  const [x0, y0] = dialPolar(r, degFrom);
+  const [x1, y1] = dialPolar(r, degTo);
+  const large = (degTo - degFrom) > 180 ? 1 : 0;
+  return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+}
+
+function buildDial(svg) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const mk = (tag, attrs, parent) => {
+    const el = document.createElementNS(NS, tag);
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    (parent || svg).appendChild(el);
+    return el;
+  };
+
+  const defs = mk('defs', {});
+  const grad = mk('linearGradient', {
+    id: 'gradArc', gradientUnits: 'userSpaceOnUse',
+    x1: dialPolar(DIAL.r, DIAL.a0)[0], y1: dialPolar(DIAL.r, DIAL.a0)[1],
+    x2: dialPolar(DIAL.r, DIAL.a0 + DIAL.sweep)[0], y2: dialPolar(DIAL.r, DIAL.a0 + DIAL.sweep)[1],
+  }, defs);
+  mk('stop', { offset: '0%', 'class': 'ga-cold' }, grad);
+  mk('stop', { offset: '55%', 'class': 'ga-mid' }, grad);
+  mk('stop', { offset: '100%', 'class': 'ga-heat' }, grad);
+  // Цвета остановок — из CSS-переменных, иначе тёмная/светлая темы разошлись
+  // бы с палитрой (SVG-атрибуты не читают var(), читают CSS-классы).
+  const st = document.createElement('style');
+  st.textContent = '.ga-cold{stop-color:var(--cold)}.ga-mid{stop-color:var(--setp)}.ga-heat{stop-color:var(--heat)}';
+  svg.appendChild(st);
+
+  // Неподвижная шкала: трек + штрихи.
+  mk('path', { 'class': 'dial-track', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
+  const ticks = mk('g', { 'class': 'dial-ticks' });
+  for (let v = DIAL.vmin; v <= DIAL.vmax; v += 1) {
+    const a = dialAngle(v);
+    const major = (v % 5 === 0);
+    const [x0, y0] = dialPolar(major ? 82 : 88, a);
+    const [x1, y1] = dialPolar(96, a);
+    mk('line', { x1: x0, y1: y0, x2: x1, y2: y1, 'class': major ? 'major' : '' }, ticks);
+  }
+
+  // Подписи 10/20/30 — снаружи шкалы: внутри внизу они налезают на строку
+  // уставки в центре циферблата.
+  const labels = mk('g', { 'class': 'dial-nums' });
+  const stl = document.createElement('style');
+  stl.textContent = '.dial-nums text{fill:var(--faint);font:600 10px var(--font);text-anchor:middle}';
+  svg.appendChild(stl);
+  for (const v of [10, 20, 30]) {
+    const [x, y] = dialPolar(117, dialAngle(v));
+    const t = mk('text', { x: x, y: y + 3.5 }, labels);
+    t.textContent = String(v);
+  }
+
+  return {
+    hyst: mk('path', { 'class': 'dial-hyst', d: '', style: 'display:none' }),
+    active: mk('path', { 'class': 'dial-active', d: '', style: 'display:none' }),
+    sp: mk('g', { 'class': 'dial-sp', style: 'display:none' }),
+    mk,
+  };
+}
+
+const dashboard = {
+  mount(root) {
+    root.innerHTML = `
+      <section class="card hero span2" id="cardHero">
+        <div class="hero-head">
+          <span class="label">Термостат</span>
+          <span class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></span>
+        </div>
+        <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
+          <svg class="dial" viewBox="0 0 260 260" data-role="dial" role="img"
+               aria-label="Шкала температуры"></svg>
+          <div class="dial-center">
+            <div class="dial-flame" data-role="flame">${icon('flame')}</div>
+            <div class="dial-temp"><span data-role="temp">--.--</span><span class="unit"> °C</span></div>
+            <div class="dial-target">уставка <b data-role="target">--.--°</b></div>
+          </div>
+        </div>
+        <div class="dial-ctl">
+          <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
+          <span class="step-label">уставка<br>± 0.5°</span>
+          <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
+        </div>
+        <div class="hero-relay" data-role="relaybox">
+          <span class="relay-state" data-role="relay">Ожидание</span>
+          <span class="cycle" data-role="cycle">00:00:00</span>
+        </div>
+        <div class="hero-meta" data-role="meta"></div>
+        <div class="row" data-role="diffRow" hidden style="justify-content:center">
+          <span class="pill warn" data-role="diff"></span>
+        </div>
+        <div class="row" data-role="manualRow" hidden style="justify-content:center">
+          <a class="pill lost" href="#/climate">Регулирование выключено — реле удерживается OFF</a>
+        </div>
+      </section>
+
+      <section class="card span2">
+        <h2>Состояние</h2>
+        <div class="stat-row"><span class="k">Датчик 1</span><span class="v" data-role="s0">—</span></div>
+        <div class="stat-row"><span class="k">Датчик 2</span><span class="v" data-role="s1">—</span></div>
+        <div class="stat-row"><span class="k">Расписание</span><span class="v" data-role="sched">—</span></div>
+        <div class="stat-row"><span class="k">Следующая смена</span><span class="v" data-role="next">—</span></div>
+        <div class="stat-row"><span class="k">Wi-Fi</span><span class="v" data-role="wifi">—</span></div>
+        <div class="stat-row"><span class="k">Время</span><span class="v" data-role="time">—</span></div>
+      </section>
+
+      <section class="card backup span2" data-role="backupWarn" hidden>
+        <h2>Датчики недоступны</h2>
+        <div class="small" data-role="backupWarnText"></div>
+        <div class="row"><a class="btn" href="#/sensors">Подробнее →</a></div>
+      </section>
+
+      <section class="card span2" data-role="otaNote" hidden>
+        <div class="small">Реле принудительно выключено защитой. Смотрите
+          <a href="#/system">Систему</a> и журнал устройства.</div>
+      </section>`;
+    this.rootEl = root;
+    this.dialRefs = buildDial(this.q('dial'));
+    // Маркер уставки: точка на шкале, движется за значением.
+    this.dialRefs.mk('circle', { r: 7 }, this.dialRefs.sp);
+
+    this.spEdit = null;        // локальное (оптимистичное) значение при шагах
+    this.spTimer = null;
+    this.q('spUp').addEventListener('click', () => this.stepSp(+0.5));
+    this.q('spDown').addEventListener('click', () => this.stepSp(-0.5));
+  },
+  unmount() {
+    clearTimeout(this.spTimer);
+    this.rootEl = null;
+    this.dialRefs = null;
+  },
+  q(role) { return this.rootEl ? this.rootEl.querySelector(`[data-role="${role}"]`) : null; },
+
+  // Оптимистичный шаг уставки: рисуем сразу, на устройство — через 600 мс
+  // бездействия; при ошибке — откат к подтверждённому значению и тост.
+  stepSp(delta) {
+    const s = state.last || {};
+    const lim = state.limits || { setpointMin: 10, setpointMax: 30 };
+    const base = (this.spEdit !== null) ? this.spEdit
+      : (typeof s.setpoint === 'number' ? s.setpoint : 25);
+    let v = Math.round((base + delta) * 100) / 100;
+    v = Math.min(lim.setpointMax, Math.max(lim.setpointMin, v));
+    this.spEdit = v;
+    this.paintDial(s, v);
+    clearTimeout(this.spTimer);
+    this.spTimer = setTimeout(async () => {
+      const val = this.spEdit;
+      try {
+        await putJSON('/api/settings', { setpoint: val });
+        this.spEdit = null;    // дальше значения подтвердит живой кадр
+      } catch (e) {
+        this.spEdit = null;
+        toast('Уставка не применена: ' + e.message, 'error');
+        if (state.last) this.live(state.last);   // откат на подтверждённое
+      }
+    }, 600);
+  },
+
+  // Рисует дуги и маркер. editSp — локальное значение во время шагов.
+  paintDial(s, editSp) {
+    const R = this.dialRefs;
+    if (!R) return;
+    const t = (s.temperatureValid && typeof s.temperature === 'number') ? s.temperature : null;
+    const sp = (editSp !== null && editSp !== undefined) ? editSp
+      : (typeof s.setpoint === 'number' ? s.setpoint : null);
+
+    if (t === null) {
+      R.active.style.display = 'none';
+    } else {
+      R.active.style.display = '';
+      R.active.setAttribute('d', dialArc(DIAL.r, DIAL.a0, dialAngle(t)));
+    }
+
+    const hy = (typeof s.hysteresis === 'number') ? s.hysteresis : 0;
+    if (sp === null) {
+      R.sp.style.display = 'none';
+      R.hyst.style.display = 'none';
+    } else {
+      const [x, y] = dialPolar(DIAL.r, dialAngle(sp));
+      R.sp.style.display = '';
+      R.sp.setAttribute('transform', `translate(${x.toFixed(2)} ${y.toFixed(2)})`);
+      if (hy > 0.01) {
+        // «Скобка окна» СНАРУЖИ дуги: при малом гистерезисе (0.5°) дуга на
+        // самой шкале целиком пряталась бы под маркером уставки.
+        R.hyst.style.display = '';
+        R.hyst.setAttribute('d', dialArc(DIAL.r + 9, dialAngle(sp - hy / 2), dialAngle(sp + hy / 2)));
+      } else {
+        R.hyst.style.display = 'none';
+      }
+    }
+
+    const wrap = this.q('dialwrap');
+    if (wrap) wrap.classList.toggle('heating', !!s.relay);
+
+    const svg = this.q('dial');
+    if (svg) {
+      const tTxt = t === null ? 'нет данных' : t.toFixed(2) + ' градусов';
+      const spTxt = sp === null ? '' : `, уставка ${sp.toFixed(2)} градусов`;
+      svg.setAttribute('aria-label', `Температура ${tTxt}${spTxt}`);
+    }
+  },
+
+  live(s) {
+    if (!this.rootEl) return;
+    const q = (r) => this.q(r);
+    setText(q('temp'), s.temperatureValid ? s.temperature.toFixed(2) : '--.--');
+    const active = activeSetpointOf(s);
+    const shownSp = (this.spEdit !== null) ? this.spEdit
+      : (active === null ? s.setpoint : active);
+    setText(q('target'), (typeof shownSp === 'number' ? shownSp.toFixed(2) : '--.--') + '°');
+
+    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
+    const diffRow = q('diffRow');
+    if (manual !== null && active !== null && Math.abs(active - manual) > 0.005) {
+      diffRow.hidden = false;
+      setText(q('diff'), `ручная ${manual.toFixed(2)}°, действует ${active.toFixed(2)}° по расписанию`);
+    } else diffRow.hidden = true;
+
+    const manualRow = q('manualRow');
+    if (manualRow) manualRow.hidden = s.autoMode !== false;
+
+    this.paintDial(s, this.spEdit);
+
+    const on = !!s.relay;
+    const rs = q('relay');
+    setText(rs, on ? 'Нагрев' : 'Ожидание');
+    rs.className = 'relay-state' + (on ? ' on' : '');
+    setText(q('cycle'), s.currentCycle || '00:00:00');
+
+    setText(q('meta'),
+      `filtered ${s.temperatureValid ? s.filteredTemperature.toFixed(2) : '--.--'}°`
+      + ` · гистерезис ${(s.hysteresis || 0).toFixed(2)}° · k ${(s.k || 0).toFixed(2)}`);
+
+    const sen = s.sensors || {};
+    const paintS = (i) => {
+      const valid = (i === 0) ? s.sensor0 : s.sensor1;
+      const online = (i === 0)
+        ? (s.s0o !== undefined ? s.s0o : !!sen.online0)
+        : (s.s1o !== undefined ? s.s1o : !!sen.online1);
+      const raw = (i === 0) ? sen.raw0 : sen.raw1;
+      const el = q('s' + i);
+      if (!el) return;
+      const t = valid ? Number(raw).toFixed(2) + '°' : '--.--°';
+      setText(el, t + (online ? '  ✓' : '  ✕'));
+      el.className = 'v ' + (valid ? 'ok' : (online ? '' : 'bad'));
+    };
+    paintS(0); paintS(1);
+
+    const sc = s.schedule || {};
+    setText(q('sched'), s.scheduleEnabled === undefined
+      ? (SCHED_STATE_SHORT[sc.state] || sc.state || '—')
+      : (s.scheduleEnabled ? 'включено' : 'выключено'));
+    if (sc.state === 'active' && sc.nextChange) {
+      setText(q('next'), minStr(nextPointMinute(sc.nextChange)));
+    } else {
+      setText(q('next'), '—');
+    }
+
+    const wf = s.wifi || {};
+    setText(q('wifi'), wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено');
+
+    const cl = s.clock || {};
+    const liveValid = s.clockLiveValid;
+    const liveEpoch = s.clockLiveEpoch;
+    const valid = (liveValid !== undefined) ? liveValid : cl.valid;
+    const epoch = (liveEpoch !== undefined) ? liveEpoch : cl.epochUtc;
+    setText(q('time'), valid && epoch ? timeStr(epoch).slice(0, 8) : 'нет времени');
+
+    const bw = q('backupWarn');
+    const backupOn = s.mode === 'SENSOR BACKUP' || s.mode === 'SAFE MODE';
+    bw.hidden = !backupOn;
+    if (backupOn) {
+      const b = s.backup || {};
+      setText(q('backupWarnText'), b.suspended
+        ? 'Регулирование выключено, нагрев приостановлен.'
+        : `Фаза ${b.phase || '—'}, прошло ${b.phaseElapsed || '00:00:00'}, `
+          + `осталось ${b.phaseRemaining || '—'}. Подробности — на странице «Датчики».`);
+    }
+
+    const otaNote = q('otaNote');
+    const forced = !!s.relayForcedOff && !backupOn;
+    otaNote.hidden = !forced;
+  },
+};
+
+// ===========================================================================
+//  Инициализация
+// ===========================================================================
+function init() {
+  buildNav();
+  applyTheme();
+  register('home', dashboard);
+
+  const tb = $('themeBtn');
+  if (tb) tb.addEventListener('click', cycleTheme);
+  const unlock = $('btnOtaUnlock');
+  if (unlock) unlock.addEventListener('click', async () => {
+    try { await post('/api/update/confirm'); toast('Блокировка снята, отопление под управлением', 'ok'); }
+    catch (e) { toast('Ошибка: ' + e.message, 'error'); }
+  });
+
+  window.addEventListener('hashchange', onHashChange);
+  navigate(currentRoute(), true);
+
+  refreshStatus();
+  // Границы уставки для шагеров главной (нужны один раз за сессию).
+  getJSON('/api/settings').then((s) => { state.limits = s.limits || null; }).catch(() => { });
+  connectWS();
+  setTimeout(() => {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) { startPolling(); applyLink(); scheduleReconnect(); }
+  }, 6000);
+
+  // Снимок раз в 30 с: поля, которых нет в живом кадре (сеть, часы, диагностика).
+  setInterval(() => {
+    refreshStatus();
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) stopPolling();
+    else scheduleReconnect();
+  }, 30000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') { connectWS(); refreshStatus(); }
+  });
+
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
+      if (currentTheme() === 'system') applyTheme();
+    });
+  }
+}
+
+// Публичный API для страниц-модулей.
+const TH = {
+  UI_VERSION, state, pages, register, toast, askConfirm, askToken,
+  getToken, setToken, authHeaders, getJSON, putJSON, post, openHtmlModal,
+  activeSetpointOf, nextPointMinute, minStr, parseMinStr, offsetStr,
+  fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
+  CLOCK_SOURCE_NAME, SCHED_STATE_TEXT, SCHED_STATE_SHORT,
+  toastLevels: TOAST_TTL,
+};
+window.TH = TH;
+
+document.addEventListener('DOMContentLoaded', init);
