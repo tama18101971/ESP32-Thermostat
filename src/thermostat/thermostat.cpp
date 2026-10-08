@@ -65,10 +65,16 @@ bool Thermostat::begin(uint32_t nowMs) {
     // Settings::setpoint(). Ни одна строка регулирования ниже не меняется.
     regulator_.setpoint   = schedule().activeSetpoint(settings().setpoint());
     regulator_.hysteresis = settings().hysteresis();
-    regulator_.k          = settings().k();
+    // k в порту держим нулём: «заглядывание вперёд» считает lookahead.h
+    // (k × TH_K_HORIZON_S секунд) и подаёт результат как input. Сам порт
+    // не изменён — побитовые тесты эквивалентности остаются валидными.
+    // Пользовательское значение k (0..1) живёт в Settings и ездит в UI/API.
+    regulator_.k          = 0.0f;
     regulator_.input      = 0.0f;
     // prevTime и prevInput остаются равными 0 — как в оригинале, где
     // GyverRelay создаётся глобально с prevTime = 0, prevInput = 0.
+    // laState_ не примингуется: первый тик predict() сделает это сам и
+    // сдвига не даст (см. lookahead.h).
 
     // ШАГ 3: состояние реле и незавершённого цикла из прошлой сессии.
     loadRuntimeState();
@@ -496,16 +502,46 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
     // интервалом переключения.
     regulator_.setpoint   = schedule().activeSetpoint(s.setpoint);
     regulator_.hysteresis = s.hysteresis;
-    regulator_.k          = s.k;
+    // k порта всегда 0: предсказание (k × TH_K_HORIZON_S секунд вперёд)
+    // считает lookahead.h и подаётся как input. Порт не изменён.
+    regulator_.k          = 0.0f;
 
     // [ORIGINAL]
     //   regulator.input = meassured;
     //   relayStatus = regulator.getResult();
     //   digitalWrite(RELAY_PIN, (boolean)relayStatus);
-    regulator_.input = meassured_;
+    //
+    // «Заглядывание вперёд»: input — это meassured_, сдвинутый на
+    // rate_EMA × (k × TH_K_HORIZON_S) вперёд по времени (с ограничением
+    // TH_K_MAX_OFFSET_C). При k = 0 сдвига нет — чистый гистерезис оригинала.
+    regulator_.input = la::predict(meassured_, s.k, laState_, nowMs,
+                                   TH_K_HORIZON_S, TH_K_RATE_TAU_S,
+                                   TH_K_MAX_OFFSET_C);
     const bool want = regulator_.getResultAt(nowMs);
 
+    // Гард минимального цикла: регулятор не переключает реле чаще, чем раз
+    // в TH_MIN_RELAY_INTERVAL_S (по умолчанию 20 мин — антидребезг, решение
+    // владельца). Стоит ЗДЕСЬ, а не в setRelay(): аварийные пути (stuck,
+    // SAFE, watchdog, OTA, ручной режим) и SENSOR_BACKUP зовут setRelay()
+    // напрямую и гард не проходят — они всегда должны суметь погасить реле.
+    // Пропуск этого тика не теряет состояние порта: getResultAt() уже вызван,
+    // время и память производной обновились (см. комментарий выше про dt).
+    if (want != relay_ &&
+        !la::regSwitchAllowed(regSwitchedOnce_, nowMs, lastRegSwitchMs_,
+                              TH_MIN_RELAY_INTERVAL_S)) {
+        return;
+    }
+
+    const bool before = relay_;
     setRelay(want, nowMs);
+    // Считаем только ПЕРЕКЛЮЧЕНИЯ РЕГУЛЯТОРА: если setRelay() отказал
+    // (защёлка безопасности), состояние не изменилось и таймер не двинется —
+    // иначе отказ «съедал» бы окно и следующее легитимное переключение
+    // откладывалось бы ещё на 20 минут.
+    if (relay_ != before) {
+        lastRegSwitchMs_ = nowMs;
+        regSwitchedOnce_ = true;
+    }
 }
 
 // ===========================================================================
@@ -649,9 +685,14 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
         snprintf(where, sizeof(where), " [%s]", thermostatModeName(mode_));
     }
 
+    // k печатаем из Settings, а не из regulator_: в порту k теперь всегда 0
+    // (предсказание считает lookahead.h), а в журнале владельцу нужно видеть
+    // своё значение 0..1. Формат строки не меняется — NORMAL-лог ищут и
+    // сравнивают между прогонами побайтово [BUG-045].
     logPrint(tlog::LVL_INFO, "!RELAY %s! Measured: %s%s, Setpoint: %.2f, Hysteresis: %.2f, k: %.2f",
              on ? "ON" : "OFF", measured, where,
-             (double)regulator_.setpoint, (double)regulator_.hysteresis, (double)regulator_.k);
+             (double)regulator_.setpoint, (double)regulator_.hysteresis,
+             (double)settings().k());
 }
 
 // ===========================================================================
@@ -699,6 +740,10 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // Возврат к датчикам: память производной регулятора могла
             // устареть за время работы без датчиков.
             if (flt::isFiniteValue(meassured_)) regulator_.syncInput(meassured_);
+            // Та же участь памяти предсказания lookahead.h: prevInput старый,
+            // и первый тик дал бы ложный rate. Сброс здесь же, рядом с
+            // syncInput — эти два состояния обязаны жить одной жизнью.
+            if (flt::isFiniteValue(meassured_)) la::reset(laState_, meassured_, nowMs);
             sensors().setSkipFilters(false);
             cycleTrackingArmed_ = true;
             // [8.3 п.2] Возврат к достоверным измерениям сбрасывает и

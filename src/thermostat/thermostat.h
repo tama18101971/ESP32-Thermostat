@@ -53,6 +53,7 @@
 #include "divergence.h"
 #include "mode_debounce.h"
 #include "stuck.h"
+#include "lookahead.h"
 
 namespace th {
 
@@ -332,6 +333,16 @@ private:
     uint8_t checkDivergence(uint32_t nowMs, bool ok0, float t0, bool ok1, float t1);
 
     GyverRelayPort regulator_;   // [ORIGINAL] GyverRelay regulator(REVERSE);
+
+    // --- «заглядывание вперёд» и гард минимального цикла (lookahead.h) ---
+    // Предсказание считается ВНЕ порта и подаётся как regulator_.input;
+    // regulator_.k держится нулём, чтобы порт не добавлял свой rate*k.
+    la::State    laState_;         // EMA производной для predict()
+    // Момент последнего ПЕРЕКЛЮЧЕНИЯ, сделанного РЕГУЛЯТОРОМ, и признак,
+    // что оно было. Гард считает только их: аварийные setRelay(false) и
+    // SENSOR_BACKUP его не обнуляют и сами гард не проходят.
+    uint32_t     lastRegSwitchMs_ = 0;
+    bool         regSwitchedOnce_ = false;
 
     uint8_t  mode_            = THERMOSTAT_MODE_BOOT;
     bool     relay_           = false;    // [ORIGINAL] выключено при старте

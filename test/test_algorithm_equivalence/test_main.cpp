@@ -67,6 +67,12 @@
 // не остаётся следов причины. Эталонные векторы — из FIPS 180-2 (SHA-1) и
 // RFC 4648 (base64).
 #include "port/crypto_portable.h"
+// «Заглядывание вперёд» и гард минимального цикла реле — тоже чистая логика
+// из прошивки. Ошибка в predict() означает либо пустое влияние K (задача
+// владельца не выполнена), либо ложный сдвиг решения; ошибка в
+// regSwitchAllowed() — либо дребезг реле, либо отложенное на 20 минут
+// включение нагрева.
+#include "thermostat/lookahead.h"
 
 #include <string.h>
 
@@ -2448,6 +2454,150 @@ static void test_base64_refuses_short_buffer(void) {
         port::portable::base64Encode(src, 20, tiny, sizeof(tiny)));
 }
 
+// ===========================================================================
+//  «Заглядывание вперёд» (lookahead.h): k масштабирует горизонт предсказания
+// ===========================================================================
+
+// k = 0 — чистый гистерезис оригинала: сдвига нет ни при какой скорости.
+static void test_lookahead_k0_is_plain_hysteresis(void) {
+    th::la::State st;
+    th::la::reset(st, 20.0f, 0);
+
+    // Линейный тренд 0.001 °C/с — при k=0 вход уходит в порт нетронутым.
+    uint32_t t = 0;
+    float in = 20.0f;
+    for (int i = 0; i < 100; i++) {
+        t += 10000;
+        in += 0.01f;                     // 0.001 °C/с за тик 10 с
+        const float out = th::la::predict(in, 0.0f, st, t, 900, 120, 1.0f);
+        TEST_ASSERT_FLOAT_WITHIN(1e-6f, in, out);
+    }
+}
+
+// Постоянный тренд: после сходимости EMA сдвиг ≈ rate × k × horizonS
+// (в реальных величинах: 0.001 × 1 × 900 = 0.9 °C — заметно против
+// гистерезиса 0.5 °C, чего в оригинале не было вовсе).
+static void test_lookahead_constant_rate_offset(void) {
+    th::la::State st;
+    th::la::reset(st, 20.0f, 0);
+
+    const float rate = 0.001f;           // °C/с
+    uint32_t t = 0;
+    float in = 20.0f;
+    float out = in;
+    // 300 тиков = 3000 с ≈ 25 × постоянная EMA (120 с) — EMA сходится.
+    for (int i = 0; i < 300; i++) {
+        t += 10000;
+        in += rate * 10.0f;
+        out = th::la::predict(in, 1.0f, st, t, 900, 120, 10.0f);
+    }
+    const float expected = in + rate * 900.0f;   // = in + 0.9
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, expected, out);
+
+    // Обратный тренд сдвигает вниз.
+    float in2 = in;
+    for (int i = 0; i < 300; i++) {
+        t += 10000;
+        in2 -= rate * 10.0f;
+        out = th::la::predict(in2, 1.0f, st, t, 900, 120, 10.0f);
+    }
+    const float expected2 = in2 - rate * 900.0f;
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, expected2, out);
+}
+
+// Потолок сдвига: выброс датчика не может увести signal дальше maxOffsetC.
+static void test_lookahead_offset_clamped(void) {
+    th::la::State st;
+    th::la::reset(st, 20.0f, 0);
+
+    // Скорость заведомо за пределом: 1 °C за 10 с = 0.1 °C/с × 900 = 90 °C.
+    const float out = th::la::predict(21.0f, 1.0f, st, 10000, 900, 0, 1.0f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 21.0f + 1.0f, out);
+    TEST_ASSERT_TRUE(out <= 22.0f + 1e-6f);
+}
+
+// EMA гасит ступенчатый выброс: сразу после скачка сдвиг далеко не полный.
+static void test_lookahead_ema_smooths_step(void) {
+    th::la::State st;
+    th::la::reset(st, 20.0f, 0);
+
+    // Ступенька +5 °C за один тик: raw rate = 0.5 °C/с, без EMA сдвиг
+    // упёрся бы в clamp сразу; с τ=120 с и dt=10 с alpha ≈ 0.077,
+    // то есть сдвиг ≈ 0.5 × 0.077 × 900 ≈ 34.6 — всё ещё больше clamp.
+    // Проверяем свойство мягче: первый тик после step меньше, чем тик после
+    // многократных обновлений с той же скоростью... Вместо этого проверяем
+    // инвариант, ради которого EMA и стоит: ПОСЛЕ ступеньки rateEma не
+    // прыгает к raw за один тик, то есть |offset первого тика| < |offset
+    // при alpha = 1| (там был бы clamp сразу).
+    const float out1 = th::la::predict(25.0f, 1.0f, st, 10000, 900, 120, 100.0f);
+    // alpha = 10/(120+10) = 0.0769; rateEma = 0.5 × 0.0769 = 0.03846;
+    // offset = 0.03846 × 900 = 34.6 — проверяем именно величину.
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 25.0f + 34.62f, out1);
+    TEST_ASSERT_TRUE(out1 < 25.0f + 0.5f * 900.0f);   // сглаженный < сырого
+}
+
+// Сброс памяти: после reset() первый тик не даёт ложного rate
+// (тот же сценарий, что syncInput() для порта — возврат из потери датчиков).
+static void test_lookahead_reset_reseeds(void) {
+    th::la::State st;
+    th::la::reset(st, 20.0f, 0);
+
+    // Прогреваем состояние ненулевым rate.
+    uint32_t t = 0;
+    for (int i = 0; i < 10; i++) {
+        t += 10000;
+        (void)th::la::predict(20.0f + 0.01f * (float)(i + 1), 1.0f, st, t, 900, 120, 1.0f);
+    }
+    TEST_ASSERT_TRUE(st.rateEma != 0.0f);
+
+    // Сброс на «новом» датчике: первый тик после reset — без сдвига,
+    // даже если prevInput отличается от текущего входа. Важно, что rateEma
+    // обнулён и ложного сдвига на границе смены датчика нет.
+    th::la::reset(st, 26.5f, 500000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0f, st.rateEma);
+    const float out = th::la::predict(26.5f, 1.0f, st, 510000, 900, 120, 1.0f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 26.5f, out);
+}
+
+// ===========================================================================
+//  Гард минимального цикла реле (20 мин по умолчанию)
+// ===========================================================================
+
+// Первое переключение после загрузки не ждёт: фаза «до первой команды»
+// циклом не считается, иначе холодный старт откладывался бы на 20 минут.
+static void test_min_interval_first_switch_free(void) {
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(false, 0, 0, 1200));
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(false, 5000, 0, 1200));
+}
+
+// Второе переключение: блок до 20 мин, разрешено ровно с 20-й минуты.
+static void test_min_interval_blocks_recent(void) {
+    const uint32_t last = 100000;
+    TEST_ASSERT_FALSE(th::la::regSwitchAllowed(true, last + 1199000, last, 1200));
+    TEST_ASSERT_FALSE(th::la::regSwitchAllowed(true, last + 1199999, last, 1200));
+    // Граница: ровно 1200 с.
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(true, last + 1200000, last, 1200));
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(true, last + 3600000, last, 1200));
+}
+
+// Wrap millis (49,7 суток): проверка не должна ломаться на границе.
+static void test_min_interval_millis_wrap(void) {
+    const uint32_t last = 0xFFFFFF00u;          // за 256 мс до wrap
+    // Прошло 1200 с + 512 мс через wrap: разница по модулю 2^32 верна.
+    const uint32_t now = (uint32_t)(last + 1200000u + 512u);
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(true, now, last, 1200));
+    // Ещё не прошло: now через wrap, но интервал меньше.
+    const uint32_t nowEarly = last + 1000u;      // без wrap, 1 с
+    TEST_ASSERT_FALSE(th::la::regSwitchAllowed(true, nowEarly, last, 1200));
+}
+
+// minS == 0 — гард выключен (значение задаётся сборкой).
+static void test_min_interval_zero_disables(void) {
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(true, 0, 0, 0));
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(true, 1, 0, 0));
+    TEST_ASSERT_TRUE(th::la::regSwitchAllowed(true, 1000, 999999, 0));
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -2568,5 +2718,16 @@ int main(int, char**) {
     RUN_TEST(test_base64_rfc4648_vectors);
     RUN_TEST(test_base64_all_symbols_reachable);
     RUN_TEST(test_base64_refuses_short_buffer);
+    // «Заглядывание вперёд»: k масштабирует горизонт предсказания.
+    RUN_TEST(test_lookahead_k0_is_plain_hysteresis);
+    RUN_TEST(test_lookahead_constant_rate_offset);
+    RUN_TEST(test_lookahead_offset_clamped);
+    RUN_TEST(test_lookahead_ema_smooths_step);
+    RUN_TEST(test_lookahead_reset_reseeds);
+    // Гард минимального цикла реле (20 мин по умолчанию).
+    RUN_TEST(test_min_interval_first_switch_free);
+    RUN_TEST(test_min_interval_blocks_recent);
+    RUN_TEST(test_min_interval_millis_wrap);
+    RUN_TEST(test_min_interval_zero_disables);
     return UNITY_END();
 }
