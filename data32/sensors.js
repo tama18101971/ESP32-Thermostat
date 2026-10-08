@@ -26,7 +26,7 @@
 
     const p = q(`sensor${idx}State`);
     if (!romKnown) { T.setText(p, 'нет связи'); p.className = 'pill'; }
-    else if (freeChannel) { T.setText(p, 'канал свободен — вставьте датчик'); p.className = 'pill warn'; }
+    else if (freeChannel) { T.setText(p, 'Проверьте датчик'); p.className = 'pill warn'; }
     else if (!rom) { T.setText(p, 'нет адреса'); p.className = 'pill'; }
     else if (online && valid) { T.setText(p, 'OK'); p.className = 'pill ok'; }
     else if (absent > 0) { T.setText(p, `нет на шине, ждём (${absent})`); p.className = 'pill lost'; }
@@ -45,8 +45,6 @@
     paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0, sen.slot0, sen.absentScans0);
     paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1, sen.slot1, sen.absentScans1);
 
-    const filtered = q('sensorsFiltered');
-    if (filtered) T.setText(filtered, s.temperatureValid ? s.filteredTemperature.toFixed(2) + ' °C' : '--.-- °C');
     const avg = q('sensorsAvg');
     if (avg) T.setText(avg, s.temperatureValid ? s.temperature.toFixed(2) + ' °C' : '--.-- °C');
 
@@ -132,7 +130,6 @@
         </div>
         <div class="row"><span class="pill warn" id="sensorDivergence" hidden></span></div>
         <div class="stat-row"><span class="k">Средняя (регулятор)</span><span class="v" id="sensorsAvg">—</span></div>
-        <div class="stat-row"><span class="k">Filtered</span><span class="v" id="sensorsFiltered">—</span></div>
       </section>
 
       <section class="card span2">

@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.0.4';
+const UI_VERSION = '3.0.5';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -564,13 +564,13 @@ function nextPointMinute(epoch) {
 const ROUTES = {
   home:     { title: 'Главная',    icon: 'home',     core: true },
   climate:  { title: 'Климат',     icon: 'climate',  module: 'climate' },
+  schedule: { title: 'Расписание', icon: 'schedule', module: 'schedule' },
   graph:    { title: 'График',     icon: 'graph',    module: 'graph' },
-  history:  { title: 'История',    icon: 'history',  module: 'history' },
-  schedule: { title: 'Расписание', icon: 'schedule', module: 'schedule', more: true },
+  history:  { title: 'История',    icon: 'history',  module: 'history',  more: true },
   sensors:  { title: 'Датчики',    icon: 'sensors',  module: 'sensors',  more: true },
   system:   { title: 'Система',    icon: 'system',   module: 'system',   more: true },
 };
-const BOTTOM_ROUTES = ['home', 'climate', 'graph', 'history'];
+const BOTTOM_ROUTES = ['home', 'climate', 'schedule', 'graph'];
 
 function icon(id) { return `<svg aria-hidden="true"><use href="#ic-${id}"></use></svg>`; }
 

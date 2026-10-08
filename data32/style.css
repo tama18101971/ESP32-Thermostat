@@ -331,6 +331,7 @@ main:focus { outline: none; }
 .foot {
   max-width: 1080px;
   margin: 0 auto;
+  text-align: center;
   /* Клиренс фиксированной нижней навигации (~62px + safe-area) живёт здесь:
      footer — последний блок страницы, и только он обязан её обходить. */
   padding: 6px 16px calc(70px + env(safe-area-inset-bottom));
