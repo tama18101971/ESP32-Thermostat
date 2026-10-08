@@ -134,6 +134,9 @@ h2 { font-size: 17px; letter-spacing: .01em; }
 a { color: var(--cold); text-decoration: none; }
 a:hover { text-decoration: underline; }
 button { font: inherit; color: inherit; }
+/* Двойной быстрый тап по кнопке — не зум, а нажатие: без этого мобильный
+   браузер съедал второй клик по шагерам уставки. */
+button, a, input[type="range"] { touch-action: manipulation; }
 
 :focus-visible {
   outline: 2px solid var(--focus);
@@ -679,15 +682,18 @@ input[type="range"]::-moz-range-thumb {
 .modal .row { justify-content: flex-end; }
 .ota-status { font-size: 13px; color: var(--muted); margin-top: 10px; min-height: 1em; overflow-wrap: anywhere; }
 
-/* Поля токена: два блока по 8 hex-символов. */
+/* Поля токена: два блока по 8 hex-символов. Флекс, а не фиксированная ширина:
+   на 360px-телефоне два 9.5em-поля с паддингами не помещались в модал. */
 .token-fields { display: flex; align-items: center; gap: 10px; justify-content: center; margin: 6px 0 4px; }
-.token-sep { color: var(--faint); }
+.token-sep { color: var(--faint); flex: none; }
 input.token {
-  width: 9.5em;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 9em;
   text-align: center;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  font-size: 16px;
-  letter-spacing: .18em;
+  font-size: 15px;
+  letter-spacing: .12em;
   text-transform: lowercase;
 }
 
