@@ -319,14 +319,18 @@ main {
   display: block;
   max-width: 1080px;
   margin: 0 auto;
-  padding: 16px 14px calc(96px + env(safe-area-inset-bottom));
+  /* Отступ снизу маленький: за main сразу идёт footer, а клиренс нижней
+     навигации несёт он сам (см. .foot). */
+  padding: 16px 14px 12px;
 }
 main:focus { outline: none; }
 
 .foot {
   max-width: 1080px;
   margin: 0 auto;
-  padding: 0 16px calc(104px + env(safe-area-inset-bottom));
+  /* Клиренс фиксированной нижней навигации (~62px + safe-area) живёт здесь:
+     footer — последний блок страницы, и только он обязан её обходить. */
+  padding: 6px 16px calc(70px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -739,7 +743,7 @@ input.token {
   text-align: center;
 }
 .dial-temp {
-  font-size: clamp(56px, 17vw, 76px);
+  font-size: clamp(50px, 15vw, 68px);
   font-weight: 650;
   letter-spacing: -.03em;
   line-height: 1;
