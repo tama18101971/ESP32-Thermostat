@@ -147,6 +147,14 @@ private:
     // замечено», а этот — «строка в журнале уже была», иначе при негодной дате
     // в журнал уходила бы строка каждые TH_RTC_RETRY_MS.
     bool     rtcReadWarned_ = false;
+    // Неудачных обращений к шине (kBusError) ПОДРЯД. Ноль после любого
+    // ответа модуля; чтение в begin() засчитывается как первая попытка.
+    // При достижении TH_RTC_MAX_BUS_ATTEMPTS выставляется rtcPollOff_.
+    uint8_t  rtcBusAttempts_ = 0;
+    // Опрос RTC отключён: TH_RTC_MAX_BUS_ATTEMPTS попыток подряд без ответа.
+    // До перезагрузки к шине не обращаемся вовсе — иначе плата без модуля
+    // каждые TH_RTC_RETRY_MS сыпала бы ошибки Wire в журнал весь сеанс.
+    bool     rtcPollOff_     = false;
     int32_t  rtcDriftSec_  = 0;
     uint32_t rtcReads_     = 0;
     uint32_t rtcErrors_    = 0;

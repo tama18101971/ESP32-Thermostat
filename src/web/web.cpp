@@ -4866,6 +4866,38 @@ bool begin() {
     // принимать соединения (устройство пингуется, но HTTP не отвечает).
     settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass), g_host, sizeof(g_host));
 
+#if WIFI_POWER_7DBM
+    // Ограничение TX-мощности до 7 дБм вместо максимальной.
+    // Включается только флагом сборки -D WIFI_POWER_7DBM (env:esp32-c3 в
+    // platformio.ini); без флага здесь ничего не компилируется и мощность
+    // остаётся максимальной (PHY default).
+    // Вызов ставится именно в onEvent, а не сразу после WiFi.mode():
+    // WiFi.setTxPower() до старта STA/AP возвращает false, а STA_STARTED_BIT
+    // выставляется только по событию STA_START (ядро, WiFiGeneric.cpp).
+    // Обработчик регистрируется ДО WiFi.mode(), чтобы события не пролететь.
+    // Мощность одна на STA и AP, на приём и скан не влияет.
+    WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t) {
+        if (event != ARDUINO_EVENT_WIFI_STA_START &&
+            event != ARDUINO_EVENT_WIFI_AP_START) {
+            return;
+        }
+        // Событий старта за бут несколько (mode(STA) в setup, затем режим
+        // AP_STA и конфигурация точки в startApFallback), вызовы идемпотентны,
+        // поэтому применяем каждый раз, а ПЕЧАТАЕМ ОДИН раз — иначе в журнале
+        // одно и то же сообщение повторяется троекратно.
+        const bool ok = WiFi.setTxPower(WIFI_POWER_7dBm);
+        static bool okLogged = false;
+        static bool failLogged = false;
+        if (ok && !okLogged) {
+            okLogged = true;
+            logPrint(tlog::LVL_INFO, "WiFi: TX power limited to 7 dBm");
+        } else if (!ok && !failLogged) {
+            failLogged = true;
+            logPrint(tlog::LVL_WARN, "WiFi: setTxPower(7dBm) failed");
+        }
+    });
+#endif
+
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);

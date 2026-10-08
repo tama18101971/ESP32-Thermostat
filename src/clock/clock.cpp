@@ -238,6 +238,12 @@ void Clock::begin() {
         // Модуля может не быть вовсе — это не поломка устройства: без него
         // время берётся по SNTP, а если нет и сети, устройство живёт без
         // часов и говорит об этом.
+        //
+        // Чтение на старте — ПЕРВАЯ из TH_RTC_MAX_BUS_ATTEMPTS попыток:
+        // rtcService доведёт счётчик до предела и выключит опрос, чтобы
+        // отсутствующий модуль не сыпал ошибки Wire в журнал каждые
+        // TH_RTC_RETRY_MS весь сеанс.
+        rtcBusAttempts_ = 1;
         logPrint(tlog::LVL_WARN, "Clock: DS3231 not found on I2C (SDA=%d SCL=%d)",
                  TH_RTC_SDA_PIN, TH_RTC_SCL_PIN);
     }
@@ -407,6 +413,11 @@ void Clock::onSystemTime(uint32_t epochUtc, uint32_t nowMs, int32_t jumpSeconds)
 //  RTC: сверка и перезапись часов
 // ---------------------------------------------------------------------------
 void Clock::rtcService(uint32_t nowMs) {
+    // Опрос отключён: TH_RTC_MAX_BUS_ATTEMPTS попыток подряд прошли без
+    // ответа. Ранний выход ДО обращения к шине — на этом борту главное:
+    // каждая попытка печатала ошибку Wire, и журнальный шум был целью
+    // отключения, а не побочным эффектом.
+    if (rtcPollOff_) return;
     if (nextRtcMs_ != 0 && (int32_t)(nowMs - nextRtcMs_) < 0) return;
     nextRtcMs_ = nowMs + TH_RTC_POLL_MS;
 
@@ -422,9 +433,23 @@ void Clock::rtcService(uint32_t nowMs) {
                 logWarn(F("Clock: DS3231 stopped answering (check I2C wiring)"));
             }
             // Модуль мог быть воткнут позже: следующая попытка через
-            // TH_RTC_RETRY_MS, а не через полный период опроса.
+            // TH_RTC_RETRY_MS, а не через полный период опроса. Но не
+            // бесконечно: TH_RTC_MAX_BUS_ATTEMPTS неудач подряд (счётчик
+            // начался чтением в begin()) — опрос выключается до перезагрузки,
+            // иначе плата без модуля каждые TH_RTC_RETRY_MS сыпала бы в
+            // журнал ошибку Wire весь сеанс.
+            if (++rtcBusAttempts_ >= TH_RTC_MAX_BUS_ATTEMPTS) {
+                rtcPollOff_ = true;
+                logPrint(tlog::LVL_WARN,
+                         "Clock: DS3231 not answering after %u attempts,"
+                         " I2C polling OFF until reboot",
+                         (unsigned)rtcBusAttempts_);
+                return;
+            }
             nextRtcMs_ = nowMs + TH_RTC_RETRY_MS;
         } else {
+            // Модуль отвечает — шина исправна, счётчик неудач не его дело.
+            rtcBusAttempts_ = 0;
             // Модуль отвечает, но дата негодна: чинить надо его содержимое
             // (уточнить время на стенде или дождаться SNTP), а не провода.
             // Попытку повторяем часто: как только SNTP даст время, часы будут
@@ -477,6 +502,7 @@ void Clock::rtcService(uint32_t nowMs) {
     }
 
     rtcBadData_ = false;
+    rtcBusAttempts_ = 0;           // модуль ответил — счётчик неудач сброшен
     if (!rtcPresent_) {
         rtcPresent_ = true;
         logPrint(tlog::LVL_INFO, "Clock: DS3231 answering again after %u errors",
