@@ -201,7 +201,7 @@ static void drop(uint8_t i) {
     s_clients[i].hsLen = 0;
     s_clients[i].stallMs = 0;   // [BUG-033] клиент отключён — счётчик простоя не нужен
     if (s_count) s_count--;
-    logPrint(tlog::LVL_DEBUG, "WebSocket: client %u disconnected", (unsigned)i);
+    LOG_D("WS", "client %u disconnected", (unsigned)i);
 }
 
 /** true, если в буфере накопился конец заголовков «\r\n\r\n». */
@@ -329,7 +329,7 @@ static bool handshake(uint8_t i) {
     free(c.hsBuf);
     c.hsBuf = nullptr;
 
-    logPrint(tlog::LVL_DEBUG, "WebSocket: client %u connected", (unsigned)i);
+    LOG_D("WS", "client %u connected", (unsigned)i);
     return true;
 }
 
@@ -410,14 +410,14 @@ static void service(uint8_t i) {
                 // молча уходил в опрос, в журнале не было ничего. По счётчику
                 // видно, что клиент подключался и сразу отвалился.
                 if (c.hsLen >= c.hsCap) {
-                    logPrint(tlog::LVL_WARN,
-                             "WebSocket: client %u sent %u+ B of headers, buffer is %u B"
-                             " - increase WS_HS_BUF in ws.cpp",
-                             (unsigned)i, (unsigned)c.hsLen, (unsigned)c.hsCap);
+                    LOG_W("WS",
+                          "client %u sent %u+ B of headers, buffer is %u B"
+                          " - increase WS_HS_BUF in ws.cpp",
+                          (unsigned)i, (unsigned)c.hsLen, (unsigned)c.hsCap);
                 } else {
-                    logPrint(tlog::LVL_DEBUG,
-                             "WebSocket: client %u handshake incomplete (%u B), dropping",
-                             (unsigned)i, (unsigned)c.hsLen);
+                    LOG_D("WS",
+                          "client %u handshake incomplete (%u B), dropping",
+                          (unsigned)i, (unsigned)c.hsLen);
                 }
                 drop(i);
             }
@@ -499,9 +499,8 @@ static void acceptNew() {
         // «устройство живо, но вкладка показывает offline» была невидима: для
         // браузера отказ в рукопожатии неотличим от обрыва сети, а в журнале
         // не появлялось ничего.
-        logPrint(tlog::LVL_WARN,
-                 "WebSocket: no free slot (limit %u), rejecting client",
-                 (unsigned)WsServer::MAX_CLIENTS);
+        LOG_W("WS", "no free slot (limit %u), rejecting client",
+              (unsigned)WsServer::MAX_CLIENTS);
         incoming.print(F("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"));
         incoming.stop();
         return;
@@ -513,9 +512,8 @@ static void acceptNew() {
     // попадаем редко: рукопожатие — одно на подключение.
     s_clients[slot].hsBuf = (uint8_t*)malloc(WS_HS_BUF);
     if (!s_clients[slot].hsBuf) {
-        logPrint(tlog::LVL_WARN,
-                 "WebSocket: no heap for handshake buffer (%u B), rejecting client",
-                 (unsigned)WS_HS_BUF);
+        LOG_W("WS", "no heap for handshake buffer (%u B), rejecting client",
+              (unsigned)WS_HS_BUF);
         incoming.print(F("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"));
         incoming.stop();
         return;
@@ -554,7 +552,7 @@ bool WsServer::begin(uint16_t port) {
     }
     s_server.setNoDelay(true);
     s_count = 0;
-    logPrint(tlog::LVL_INFO, "WebSocket: listening on port %u", (unsigned)port);
+    LOG_I("WS", "listening on port %u", (unsigned)port);
     return true;
 }
 
@@ -599,9 +597,8 @@ bool WsServer::broadcastText(const char* text) {
         static uint32_t s_skipLogMs = 0;
         if ((uint32_t)(now - s_skipLogMs) >= 5000u) {
             s_skipLogMs = now;
-            logPrint(tlog::LVL_WARN,
-                     "WebSocket: broadcast skipped (low heap, free=%u B)",
-                     (unsigned)ESP.getFreeHeap());
+            LOG_W("WS", "broadcast skipped (low heap, free=%u B)",
+                  (unsigned)ESP.getFreeHeap());
         }
         // [AUD-030] При АВАРИЙНОМ провале (heapCritical — резерв уже отдан)
         // застоявшийся клиент отключается НЕМЕДЛЕННО: его полная очередь
@@ -612,9 +609,9 @@ bool WsServer::broadcastText(const char* text) {
             Client& c = s_clients[i];
             if (!c.handshaked || c.stallMs == 0) continue;
             if ((uint32_t)(now - c.stallMs) >= dropAfter) {
-                logPrint(tlog::LVL_WARN,
-                         "WebSocket: client %u not draining (%s), dropping",
-                         (unsigned)i, port::heapCritical() ? "heap critical" : "low heap");
+                LOG_W("WS",
+                      "client %u not draining (%s), dropping",
+                      (unsigned)i, port::heapCritical() ? "heap critical" : "low heap");
                 drop(i);
             }
         }
@@ -637,9 +634,8 @@ bool WsServer::broadcastText(const char* text) {
         // простоя ниже рассчитан на «окно не освободилось», а это другая
         // причина, и промедление на 30 с только добавит мусорных кадров.
         if (broken) {
-            logPrint(tlog::LVL_WARN,
-                     "WebSocket: client %u truncated the frame, dropping at once",
-                     (unsigned)i);
+            LOG_W("WS", "client %u truncated the frame, dropping at once",
+                  (unsigned)i);
             drop(i);
             continue;
         }
@@ -654,13 +650,13 @@ bool WsServer::broadcastText(const char* text) {
         Client& c = s_clients[i];
         if (c.stallMs == 0) {
             c.stallMs = now;
-            logPrint(tlog::LVL_INFO,
-                     "WebSocket: frame of %u bytes does not fit %u B of send window",
-                     (unsigned)(len + 10), (unsigned)sendWindow(c.sock));
+            LOG_I("WS",
+                  "frame of %u bytes does not fit %u B of send window",
+                  (unsigned)(len + 10), (unsigned)sendWindow(c.sock));
         } else if ((uint32_t)(now - c.stallMs) >= WS_DROP_AFTER_MS) {
-            logPrint(tlog::LVL_WARN,
-                     "WebSocket: client %u not draining for %u s, dropping",
-                     (unsigned)i, (unsigned)(WS_DROP_AFTER_MS / 1000));
+            LOG_W("WS",
+                  "client %u not draining for %u s, dropping",
+                  (unsigned)i, (unsigned)(WS_DROP_AFTER_MS / 1000));
             drop(i);
         }
     }
@@ -711,13 +707,13 @@ void onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
     switch (type) {
         case WS_EVT_CONNECT:
             s_snapshotPending = true;
-            logPrint(tlog::LVL_DEBUG, "WebSocket: client %u connected",
-                     (unsigned)client->id());
+            LOG_D("WS", "client %u connected",
+                  (unsigned)client->id());
             break;
 
         case WS_EVT_DISCONNECT:
-            logPrint(tlog::LVL_DEBUG, "WebSocket: client %u disconnected",
-                     (unsigned)client->id());
+            LOG_D("WS", "client %u disconnected",
+                  (unsigned)client->id());
             break;
 
         case WS_EVT_ERROR:
@@ -726,10 +722,10 @@ void onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
             // приходит указателем в arg, причина — в data/len.
             // [5.1] Причина видна в журнале, а не только на экране: без неё
             // «вкладка offline» неотличима от «устройство выключено».
-            logPrint(tlog::LVL_WARN, "WebSocket: client %u closed, code %u, reason \"%s\"",
-                     (unsigned)client->id(),
-                     (unsigned)(arg ? *(const uint16_t*)arg : 0),
-                     (data && len) ? (const char*)data : "");
+LOG_W("WS", "client %u closed, code %u, reason \"%s\"",
+              (unsigned)client->id(),
+              (unsigned)(arg ? *(const uint16_t*)arg : 0),
+              (data && len) ? (const char*)data : "");
             break;
 
         default:
@@ -758,8 +754,8 @@ bool WsServer::begin(uint16_t port) {
         s_wsHttp->begin();
         s_listening = true;
     }
-    logPrint(tlog::LVL_INFO, "WebSocket: listening on port %u (AsyncWebSocket)",
-             (unsigned)port);
+    LOG_I("WS", "listening on port %u (AsyncWebSocket)",
+          (unsigned)port);
     return true;
 }
 
@@ -786,9 +782,9 @@ void WsServer::poll() {
     // взят замок списка клиентов, и count() в нём — висящая задача.
     const size_t live = s_ws->count();
     if (live > MAX_CLIENTS) {
-        logPrint(tlog::LVL_WARN,
-                 "WebSocket: %u clients over limit %u, dropping the oldest",
-                 (unsigned)live, (unsigned)MAX_CLIENTS);
+        LOG_W("WS",
+              "%u clients over limit %u, dropping the oldest",
+              (unsigned)live, (unsigned)MAX_CLIENTS);
         s_ws->cleanupClients(MAX_CLIENTS);
     }
 }
@@ -825,10 +821,10 @@ bool WsServer::broadcastText(const char* text) {
     if (!sent && anyClient) {
         if (!s_queueFullLogged) {
             s_queueFullLogged = true;
-            logPrint(tlog::LVL_WARN,
-                     "WebSocket: frame of %u bytes dropped, send queue is full"
-                     " (client is not draining)",
-                     (unsigned)(len + 10));
+            LOG_W("WS",
+                  "frame of %u bytes dropped, send queue is full"
+                  " (client is not draining)",
+                  (unsigned)(len + 10));
         }
     } else {
         s_queueFullLogged = false;

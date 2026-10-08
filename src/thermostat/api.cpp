@@ -238,7 +238,7 @@ void ThermostatApi::setNetworkInfo(bool connected, int8_t rssi, const char* ip, 
 void ThermostatApi::service() {
     if (factoryResetRequested_) {
         factoryResetRequested_ = false;
-        logWarn(F("Factory reset requested"));
+        LOG_W("API", "factory reset requested");
         // [BUG-019] Сначала стираем журнал, ПОТОМ пишем заводские значения.
         //
         // Раньше было наоборот: settings().factoryReset() и
@@ -256,14 +256,14 @@ void ThermostatApi::service() {
         // отображения — ровно тот класс дефекта, который в проекте уже
         // находили дважды.
         schedule().factoryReset();
-        logWarn(F("Factory reset complete, restarting"));
+        LOG_W("API", "factory reset complete, restarting");
         delay(100);
         port::sysRestart();
     }
 
     if (rebootRequested_) {
         rebootRequested_ = false;
-        logWarn(F("Reboot requested"));
+        LOG_W("API", "reboot requested");
         // [AUD-04] Перед перезагрузкой сбрасываем на Flash ВСЁ, что ещё
         // живёт только в ОЗУ.
         //
@@ -287,7 +287,7 @@ void ThermostatApi::service() {
         // снимает его только после успеха. Молча уходить на перезагрузку с
         // несохранёнными настройками ровно и нельзя.
         if (settings().dirty()) {
-            logError(F("Reboot: settings NOT saved (storage error), proceeding anyway"));
+            LOG_E("API", "reboot: settings NOT saved (storage error), proceeding anyway");
         }
         delay(100);
         port::sysRestart();

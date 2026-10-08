@@ -8,6 +8,39 @@
  * Пространство имён называется tlog, а не log, потому что math.h уже
  * объявляет глобальную функцию log() — пересечение привело бы к ошибке
  * компиляции при включении <math.h> в filters.h.
+ *
+ * ФОРМАТ СТРОКИ (единый для всех трёх платформ):
+ *
+ *     I 08.10 23:18:12  [CORE]   - boot ready in 3024 ms
+ *     W up 0:00:15.484  [SENSOR] - DS18B20: 0 devices on bus
+ *
+ * Поля слева направо:
+ *   * уровень — один символ E/W/I/D (error/warn/info/debug);
+ *   * время — фиксированная ширина 14 символов: либо "ДД.ММ ЧЧ:ММ:СС"
+ *     (местное время, когда оно известно), либо "up Ч:ММ:СС.мс"
+ *     (uptime от включения питания, пока часы не синхронизированы);
+ *   * модуль — стабильный тег 2..6 символов в квадратных скобках,
+ *     дополненный пробелами до одинаковой ширины, чтобы столбец читался;
+ *   * разделитель " - ".
+ *
+ * Источник времени поставляется снаружи через setTimeSource(): слой лога
+ * нижний, а часы (clock) сами пишут в лог, поэтому обратной зависимости
+ * быть не должно. Пока провайдер не зарегистрирован или время неизвестно,
+ * печатается uptime.
+ *
+ * УРОВНИ И СБОРКА:
+ *   * E и W — компилируются и печатаются всегда;
+ *   * I — всегда компилируется, включён по умолчанию;
+ *   * D — компилируется ТОЛЬКО при сборке с -D TH_DEBUG_LOG=1, иначе макрос
+ *     LOG_D превращается в пустоту и не занимает flash вовсе.
+ * Раскраска уровней ANSI — опциональный флаг сборки TH_LOG_COLOR=1,
+ * по умолчанию выключена (логи обязаны оставаться текстом для захвата
+ * в файл и парсинга скриптами).
+ *
+ * ВЫЗОВЫ: printf-путь принимает ОБЫЧНЫЕ строковые литералы (не F()).
+ * Литералы на ESP8266 лежат во flash и читаются компилятором выровненно,
+ * это проверено на стенде. Передавать __FlashStringHelper* (F("...")) в
+ * printf нельзя: чтение PROGMEM обычной инструкцией даёт Exception 3.
  */
 #ifndef TH_LOG_H
 #define TH_LOG_H
@@ -24,6 +57,19 @@ enum Level : uint8_t {
     LVL_DEBUG = 4
 };
 
+/** Снимок времени для префикса строки. */
+struct Stamp {
+    bool     valid;        // время известно (часы есть и заданы)
+    uint32_t epochUtc;     // системное время UTC, секунды с эпохи
+    int32_t  offsetMin;    // смещение к местному, минуты
+};
+
+/** Поставщик времени. Возвращает false, если времени нет — тогда tlog
+ *  печатает uptime от millis(). Регистрируется из main.cpp сразу после
+ *  begin(); до этого и при отсутствии часов печатается uptime. */
+typedef bool (*TimeSourceFn)(Stamp& out);
+void setTimeSource(TimeSourceFn fn);
+
 void begin();
 void setLevel(Level lvl);
 Level level();
@@ -32,21 +78,26 @@ Level level();
  *  суммарное время вывода ограничено. Вызывается из loop() перед работой. */
 void loopBegin();
 
-/** Печатает строку с переводом строки, если lvl <= текущего уровня. */
-void println(Level lvl, const __FlashStringHelper* msg);
+/** printf-подобный вывод с префиксом времени и модуля.
+ *  Используется только для событий, не в горячем цикле. */
+void printf(Level lvl, const char* mod, const char* fmt, ...);
 
-/** printf-подобный вывод. Используется только для событий, не в горячем цикле. */
-void printf(Level lvl, const char* fmt, ...);
-
+/** Сырая строка БЕЗ префикса (баннер, блок токена, служебные сообщения
+ *  о потере строк). Оборачивается в F() вызывающим кодом. */
 void raw(const __FlashStringHelper* msg);
 
 } // namespace tlog
 
-// Короткие макросы для читаемости кода.
-#define logPrint(lvl, ...) ::tlog::printf(lvl, __VA_ARGS__)
-#define logError(msg) ::tlog::println(::tlog::LVL_ERROR, msg)
-#define logWarn(msg)  ::tlog::println(::tlog::LVL_WARN,  msg)
-#define logInfo(msg)  ::tlog::println(::tlog::LVL_INFO,  msg)
-#define logDebug(msg) ::tlog::println(::tlog::LVL_DEBUG, msg)
+// Короткие макросы: уровень + модуль + printf-формат.
+#define LOG_E(mod, ...) ::tlog::printf(::tlog::LVL_ERROR, mod, __VA_ARGS__)
+#define LOG_W(mod, ...) ::tlog::printf(::tlog::LVL_WARN,  mod, __VA_ARGS__)
+#define LOG_I(mod, ...) ::tlog::printf(::tlog::LVL_INFO,  mod, __VA_ARGS__)
+
+#ifdef TH_DEBUG_LOG
+#define LOG_D(mod, ...) ::tlog::printf(::tlog::LVL_DEBUG, mod, __VA_ARGS__)
+#else
+// В релизе debug-логи не занимают flash: ни строк, ни кода вызова.
+#define LOG_D(mod, ...) do {} while (0)
+#endif
 
 #endif // TH_LOG_H

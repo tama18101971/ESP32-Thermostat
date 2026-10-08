@@ -51,8 +51,8 @@ bool begin() {
     s_otaLock     = false;
     s_otaLockUntil = 0;
     s_forcedCount = 0;
-    logPrint(tlog::LVL_INFO, "Safety: relay forced OFF at boot (GPIO%d, %s)",
-             (int)TH_RELAY_PIN, port::kPlatformName);
+LOG_I("SAFE", "relay forced OFF at boot (GPIO%d, %s)",
+        (int)TH_RELAY_PIN, port::kPlatformName);
     return true;
 }
 
@@ -64,7 +64,7 @@ void relayOff() {
     if (s_forcedOff) return;
     s_forcedOff   = true;
     s_forcedCount++;
-    logError(F("Safety: relay lock set (watchdog)"));
+    LOG_E("SAFE", "relay lock set (watchdog)");
 }
 
 void rearm() {
@@ -72,7 +72,7 @@ void rearm() {
     // подтверждение пользователя (otaLock(false)) [BUG-002].
     if (!s_forcedOff) return;
     s_forcedOff = false;
-    logWarn(F("Safety: relay re-armed (main loop alive)"));
+    LOG_W("SAFE", "relay re-armed (main loop alive)");
 }
 
 void otaLock(bool on) {
@@ -83,8 +83,8 @@ void otaLock(bool on) {
     if (s_otaLock == on) return;
     s_otaLock = on;
     if (!on) s_otaLockUntil = 0;
-    logPrint(tlog::LVL_WARN, "Safety: OTA relay lock %s",
-             on ? "ENGAGED" : "released");
+    LOG_W("SAFE", "OTA relay lock %s",
+          on ? "ENGAGED" : "released");
 }
 
 void otaTouch() {
@@ -119,7 +119,7 @@ void tick() {
     if (s_otaLock && (int32_t)(now - s_otaLockUntil) >= 0) {
         s_otaLock      = false;
         s_otaLockUntil = 0;
-        logWarn(F("Safety: OTA lock released (timeout)"));
+        LOG_W("SAFE", "OTA lock released (timeout)");
     }
 }
 

@@ -53,8 +53,8 @@ void heapGuardBegin() {
     s_heapReserve = (uint8_t*)malloc(TH_HEAP_RESERVE_BYTES);
     s_reserveHeld = (s_heapReserve != nullptr);
     if (!s_reserveHeld) {
-        logPrint(tlog::LVL_WARN, "heap reserve: failed to allocate %u bytes at boot",
-                 (unsigned)TH_HEAP_RESERVE_BYTES);
+        LOG_W("HEAP", "heap reserve: failed to allocate %u bytes at boot",
+              (unsigned)TH_HEAP_RESERVE_BYTES);
     }
 }
 
@@ -74,9 +74,9 @@ void heapGuardTick() {
             free(s_heapReserve);
             s_heapReserve   = nullptr;
             s_reserveHeld   = false;
-            logPrint(tlog::LVL_WARN,
-                     "heap reserve: %u bytes released (free=%u B) - emergency cushion given back",
-                     (unsigned)TH_HEAP_RESERVE_BYTES, (unsigned)freeNow);
+            LOG_W("HEAP",
+                  "heap reserve: %u bytes released (free=%u B) - emergency cushion given back",
+                  (unsigned)TH_HEAP_RESERVE_BYTES, (unsigned)freeNow);
         }
         return;
     }
@@ -93,14 +93,13 @@ void heapGuardTick() {
             if (p) {
                 s_heapReserve = p;
                 s_reserveHeld = true;
-                logPrint(tlog::LVL_INFO, "heap reserve: re-armed (%u bytes, free=%u B)",
-                         (unsigned)TH_HEAP_RESERVE_BYTES, (unsigned)freeNow);
+                LOG_I("HEAP", "heap reserve: re-armed (%u bytes, free=%u B)",
+                      (unsigned)TH_HEAP_RESERVE_BYTES, (unsigned)freeNow);
             } else {
                 // Куча ещё не позволила — повтор через TH_HEAP_REARM_MS.
                 s_reserveLostMs = millis();
-                logPrint(tlog::LVL_WARN,
-                         "heap reserve: re-arm failed (free=%u B), will retry",
-                         (unsigned)freeNow);
+                LOG_W("HEAP", "heap reserve: re-arm failed (free=%u B), will retry",
+                      (unsigned)freeNow);
             }
         }
     }

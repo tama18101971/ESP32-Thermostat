@@ -517,8 +517,8 @@ static size_t streamChunkRoom() {
             port::sysMaxFreeBlock() >= TH_HEAP_MIN_BLOCK) {
             s_streamHeapPaused = false;
             if (millis() - s_streamHeapPauseMs >= 1000u) {
-                logPrint(tlog::LVL_INFO, "HTTP: heap recovered to %u B, stream resumed",
-                         (unsigned)heapNow);
+                LOG_I("HTTP", "heap recovered to %u B, stream resumed",
+                      (unsigned)heapNow);
             }
         } else {
             return 0;   // ждём: очередь ACK'ается, pbuf'ы освобождаются
@@ -540,10 +540,10 @@ static size_t streamChunkRoom() {
         // читаемым, а частый UART-вывод не искажает тайминг передачи.
         if (millis() - s_streamHeapLogMs >= 5000u) {
             s_streamHeapLogMs = millis();
-            logPrint(tlog::LVL_WARN,
-                     "HTTP: heap floor %u B hit (free=%u B, maxBlock=%u B), stream paused - TCP TX queue is draining",
-                     (unsigned)TH_HTTP_STREAM_HEAP_FLOOR, (unsigned)heapNow,
-                     (unsigned)port::sysMaxFreeBlock());
+            LOG_W("HTTP",
+                  "heap floor %u B hit (free=%u B, maxBlock=%u B), stream paused - TCP TX queue is draining",
+                  (unsigned)TH_HTTP_STREAM_HEAP_FLOOR, (unsigned)heapNow,
+                  (unsigned)port::sysMaxFreeBlock());
         }
         return 0;
     }
@@ -682,7 +682,7 @@ static void txAdd(const char* fmt, ...) {
     const int n = vsnprintf(g_txBuf + g_txLen, sizeof(g_txBuf) - g_txLen, fmt, ap);
     va_end(ap);
     if (n <= 0 || (size_t)n >= sizeof(g_txBuf) - g_txLen) {
-        logPrint(tlog::LVL_ERROR, "HTTP: %s: item does not fit stream buffer", g_stream.path);
+        LOG_E("HTTP", "%s: item does not fit stream buffer", g_stream.path);
         g_stream.ovf = true;
         return;
     }
@@ -888,8 +888,8 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
         if (!port::beginChunkedStream(200, contentType, cache,
                                       extra.contentEncoding,
                                       streamContentProvider)) {
-            logPrint(tlog::LVL_WARN, "HTTP: %s: cannot open chunked response",
-                     g_stream.path);
+            LOG_W("HTTP", "%s: cannot open chunked response",
+                  g_stream.path);
             streamAbort();
             return false;
         }
@@ -942,7 +942,7 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
                       "Transfer-Encoding: chunked\r\n");
     }
     if (n <= 0 || n >= (int)sizeof(hdr)) {
-        logError(F("HTTP: stream response header overflow"));
+        LOG_E("HTTP", "stream response header overflow");
         streamAbort();
         return false;
     }
@@ -958,12 +958,11 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
     // [BUG-040] Тот же молчаливый обрыв, что и в pumpStream(): клиент уже
     // отвалился к моменту ответа. Логируем, иначе в логе не остаётся следов.
     if (!cl.connected()) {
-        logPrint(tlog::LVL_WARN,
-                 "HTTP: client gone before response headers (%s)", g_stream.path);
+        LOG_W("HTTP", "client gone before response headers (%s)", g_stream.path);
         streamAbort(); return false;
     }
     if (cl.write(reinterpret_cast<const uint8_t*>(hdr), (size_t)n) != (size_t)n) {
-        logPrint(tlog::LVL_WARN, "HTTP: %s: cannot send response headers", g_stream.path);
+        LOG_W("HTTP", "%s: cannot send response headers", g_stream.path);
         streamAbort();
         return false;
     }
@@ -1000,9 +999,9 @@ static void streamFinishState() {
     g_stream.file.close();
 
     if (isGraph && !tailOk) {
-        logPrint(tlog::LVL_ERROR,
-                 "HTTP: %s: document terminator was never written - response is truncated",
-                 g_stream.path);
+        LOG_E("HTTP",
+              "%s: document terminator was never written - response is truncated",
+              g_stream.path);
     }
 }
 
@@ -1051,8 +1050,7 @@ static void streamFinish() {
     // ответа и повторит запрос сам (fetch это умеет). Молчаливый возврат при
     // неудаче означал ровно то, ради чего класс вынесен отдельным пунктом.
     if (chunkedFramed && !writeChunked("", 0)) {
-        logPrint(tlog::LVL_WARN,
-                 "HTTP: %s: final chunk not sent, aborting connection", g_stream.path);
+        LOG_W("HTTP", "%s: final chunk not sent, aborting connection", g_stream.path);
         streamAbort();
         return;
     }
@@ -1101,7 +1099,7 @@ static bool streamBudgetLeft() {
 }
 
 static void streamStop(const __FlashStringHelper* why) {
-    logPrint(tlog::LVL_WARN, "HTTP: %s (%s)", why, g_stream.path);
+    LOG_W("HTTP", "%s (%s)", why, g_stream.path);
     streamAbort();
 }
 
@@ -1190,9 +1188,8 @@ static void streamGraphHistoryStep() {
             // чтобы журнал не засорялся на каждом элементе.
             static bool reportedSkip = false;
             if (!reportedSkip) {
-                logPrint(tlog::LVL_WARN,
-                         "HTTP: graph history hour %u unreadable, skipped",
-                         (unsigned)g_stream.index);
+                LOG_W("HTTP", "graph history hour %u unreadable, skipped",
+                      (unsigned)g_stream.index);
                 reportedSkip = true;
             }
             g_stream.index++;
@@ -1484,8 +1481,8 @@ static void streamService() {
         // месте, а запись всё-таки не прошла». Это настоящая ошибка записи,
         // а не признак слабого канала: медленный клиент сюда не приходит
         // вовсе, он просто замедляет поток (см. streamChunkRoom).
-        logPrint(tlog::LVL_WARN, "HTTP: write failed despite free socket space (%s), response aborted",
-                 g_stream.path);
+        LOG_W("HTTP", "write failed despite free socket space (%s), response aborted",
+             g_stream.path);
         streamAbort();
         return;
     }
@@ -1512,9 +1509,9 @@ static void streamService() {
     // исключение, и график пропадает. Именно из-за этой немоты симптом
     // пришлось ловить по косвенным признакам. Теперь обрыв виден всегда.
     if (!g_server.rawClient().connected()) {
-        logPrint(tlog::LVL_WARN,
-                 "HTTP: client gone mid-stream (%s), delivered %u of %u items - response truncated",
-                 g_stream.path, (unsigned)g_stream.index, (unsigned)g_stream.total);
+        LOG_W("HTTP",
+              "client gone mid-stream (%s), delivered %u of %u items - response truncated",
+              g_stream.path, (unsigned)g_stream.index, (unsigned)g_stream.total);
         streamAbort();
         return;
     }
@@ -2034,14 +2031,14 @@ static void onWifiConnected() {
     if (MDNS.begin(g_host)) {
         MDNS.addService("http", "tcp", TH_MDNS_DEFAULT_PORT);
         g_mdnsStarted = true;
-        logPrint(tlog::LVL_INFO, "mDNS: http://%s.local", g_host);
+        LOG_I("MDNS", "http://%s.local", g_host);
     } else {
-        logWarn(F("mDNS: begin failed"));
+        LOG_W("MDNS", "begin failed");
     }
 #else
-    logPrint(tlog::LVL_INFO, "mDNS: disabled by TH_MDNS_USE=0");
+    LOG_I("MDNS", "disabled by TH_MDNS_USE=0");
 #endif
-    logPrint(tlog::LVL_INFO, "WiFi connected, IP: %s", g_ip);
+    LOG_I("WIFI", "connected, IP: %s", g_ip);
 
     // [v2] Сеть поднялась — часам пора запрашивать SNTP. Ставится именно
     // здесь, а не по таймеру в clock: подъём сети это единственный момент,
@@ -2062,8 +2059,8 @@ static void onWifiConnected() {
     // сеть»): тогда она живёт долго, и в AP_STA ESP8266 обязан держать оба
     // интерфейса на одном канале, иначе чип прыгает между ними и рвёт STA.
     if (g_apActive && g_apForced && g_apChannel != g_staChannel) {
-        logPrint(tlog::LVL_INFO, "AP channel %u -> %u (match router)",
-                 (unsigned)g_apChannel, (unsigned)g_staChannel);
+        LOG_I("WIFI", "AP channel %u -> %u (match router)",
+              (unsigned)g_apChannel, (unsigned)g_staChannel);
         g_apChannel = g_staChannel;
         g_apActive  = false;   // разрешаем startApFallback() создать AP заново
         startApFallback(F("channel synced with router"));
@@ -2088,7 +2085,7 @@ static void onWifiDisconnected() {
     // (RTC на батарейке либо уже выставленное системное), но новых запросов
     // не будет, пока сеть не вернётся.
     clock().onNetworkDown();
-    logWarn(F("WiFi disconnected, thermostat keeps working"));
+    LOG_W("WIFI", "disconnected, thermostat keeps working");
 }
 
 // ---------------------------------------------------------------------------
@@ -2131,7 +2128,7 @@ static void selfTestTick(uint32_t nowMs) {
     if (!port::serverSelfCheckPossible()) {
         if (!g_selfTestSkipped) {
             g_selfTestSkipped = true;
-            logInfo(F("Self-test: skipped, this platform cannot connect to itself"));
+            LOG_I("WIFI", "self-test skipped: this platform cannot connect to itself");
         }
         g_selfTestAsked = false;
         g_selfTestDone  = true;
@@ -2154,15 +2151,15 @@ static void selfTestTick(uint32_t nowMs) {
     if (g_selfTestDone) return;
 
     if (g_selfClient.connected()) {
-        logPrint(tlog::LVL_INFO, "Self-test: TCP to self OK (mode=0x%02X)",
-                 (unsigned)WiFi.getMode());
+        LOG_I("WIFI", "self-test: TCP to self OK (mode=0x%02X)",
+              (unsigned)WiFi.getMode());
         g_selfClient.stop();
         g_selfTestDone = true;
         return;
     }
     if ((uint32_t)(nowMs - g_selfTestStartMs) > 4000) {
-        logPrint(tlog::LVL_WARN, "Self-test: TCP to self FAILED (mode=0x%02X, ip=%s)",
-                 (unsigned)WiFi.getMode(), WiFi.localIP().toString().c_str());
+        LOG_W("WIFI", "self-test: TCP to self FAILED (mode=0x%02X, ip=%s)",
+              (unsigned)WiFi.getMode(), WiFi.localIP().toString().c_str());
         g_selfClient.stop();
         g_selfTestDone = true;
     }
@@ -2245,20 +2242,20 @@ static void startApFallback(const __FlashStringHelper* reason) {
                       IPAddress(TH_WIFI_AP_MASK));
     const bool ok = WiFi.softAP(g_apSsid, g_apPassword, g_apChannel);
     if (!ok) {
-        logError(F("AP fallback: softAP failed"));
+        LOG_E("WIFI", "AP fallback: softAP failed");
         WiFi.mode(WIFI_STA);        // возвращаемся в исходный режим
         return;
     }
 
     g_apActive = true;
     g_apOnSinceMs = millis();
-    logPrint(tlog::LVL_WARN, "AP fallback ON: ssid=\"%s\" ip=192.168.4.1 (%s)",
-             g_apSsid, reason ? reason : F(""));
+    LOG_W("WIFI", "AP fallback ON: ssid=\"%s\" ip=192.168.4.1 (%s)",
+          g_apSsid, reason ? reason : F(""));
     // [BUG-004] Пароль печатается в Serial: он уникален для
     // микросхемы, иначе пользователь не смог
     // подключиться к своему AP.
-    logPrint(tlog::LVL_WARN, "AP password: %s", g_apPassword);
-    logPrint(tlog::LVL_WARN, "API token REQUIRED for write ops (PUT/POST)");
+    LOG_W("WIFI", "AP password: %s", g_apPassword);
+    LOG_W("AUTH", "API token REQUIRED for write ops (PUT/POST)");
 
     // Серверы поднимаются ПОСЛЕ подъёма точки доступа, но прослушивание снято
     // ДО: у ESP8266 listening-сокет, созданный до полной инициализации AP, не
@@ -2447,9 +2444,9 @@ static void serviceServerVerify() {
     // И только там, где проверка вообще способна дать верный ответ.
     if (!port::serverSelfCheckPossible()) {
         g_serverVerifyPending = false;
-        logPrint(tlog::LVL_DEBUG,
-                 "Server verify: skipped, this platform cannot connect to itself;"
-                 " incoming requests in the log are the source of truth");
+        LOG_D("HTTP",
+              "server verify skipped: this platform cannot connect to itself;"
+              " incoming requests in the log are the source of truth");
         return;
     }
 
@@ -2458,26 +2455,26 @@ static void serviceServerVerify() {
         g_verifyClient.stop();
         g_serverVerifyPending = false;
         g_serverVerifyAttempts = 0;
-        logPrint(tlog::LVL_INFO, "Server is listening on %s:%u (verified)",
-                 WiFi.localIP().toString().c_str(),
-                 (unsigned)TH_MDNS_DEFAULT_PORT);
+        LOG_I("HTTP", "server is listening on %s:%u (verified)",
+              WiFi.localIP().toString().c_str(),
+              (unsigned)TH_MDNS_DEFAULT_PORT);
         return;
     }
     g_verifyClient.stop();
 
     if (++g_serverVerifyAttempts >= TH_SERVER_VERIFY_ATTEMPTS) {
         g_serverVerifyPending = false;
-        logPrint(tlog::LVL_ERROR,
-                 "Server is NOT listening on %s:%u after %u attempts - "
-                 "web interface is unavailable",
-                 WiFi.localIP().toString().c_str(),
-                 (unsigned)TH_MDNS_DEFAULT_PORT,
-                 (unsigned)TH_SERVER_VERIFY_ATTEMPTS);
+        LOG_E("HTTP",
+              "server is NOT listening on %s:%u after %u attempts - "
+              "web interface is unavailable",
+              WiFi.localIP().toString().c_str(),
+              (unsigned)TH_MDNS_DEFAULT_PORT,
+              (unsigned)TH_SERVER_VERIFY_ATTEMPTS);
         return;
     }
-    logPrint(tlog::LVL_WARN, "Server is not listening, restart attempt %u/%u",
-             (unsigned)g_serverVerifyAttempts,
-             (unsigned)TH_SERVER_VERIFY_ATTEMPTS);
+    LOG_W("HTTP", "server is not listening, restart attempt %u/%u",
+          (unsigned)g_serverVerifyAttempts,
+          (unsigned)TH_SERVER_VERIFY_ATTEMPTS);
     // Повтор идёт через stopServers() -> startServers(), а не через один
     // begin(). Порт мог быть занят предыдущим pcb: освободить его может только
     // close, а не повторный bind.
@@ -2494,7 +2491,7 @@ static void serviceServerVerify() {
 static void serviceServerRestart() {
     if (!g_serverRestartPending || !serverBindReady()) return;
     g_serverRestartPending = false;
-    logWarn(F("Servers restarted: interface address is ready"));
+    LOG_W("HTTP", "servers restarted: interface address is ready");
     restartServersNow(true);
 }
 
@@ -2528,7 +2525,7 @@ static void stopApFallback() {
 
     WiFi.softAPdisconnect(false);
     WiFi.mode(WIFI_STA);
-    logWarn(F("AP fallback OFF (connected to STA network)"));
+    LOG_W("WIFI", "AP fallback OFF (connected to STA network)");
 
     startServers(true);
 }
@@ -2560,7 +2557,7 @@ static void wifiTick(uint32_t nowMs) {
         if (g_apForced &&
             (uint32_t)(nowMs - g_apForcedSinceMs) >= TH_WIFI_AP_FORCED_MAX_MS) {
             g_apForced = false;
-            logWarn(F("AP: user-held access point released"));
+            LOG_W("WIFI", "AP: user-held access point released");
         }
 
         // Точку доступа гасим только если её не удерживает пользователь и
@@ -2603,9 +2600,9 @@ static void wifiTick(uint32_t nowMs) {
             // Сообщаем ПРИЧИНУ: без неё пользователь видит только молчание.
             g_lastStatus = WiFi.status();
             g_staFailCount++;
-            logPrint(tlog::LVL_WARN, "WiFi connect timeout #%u to \"%s\": %s (code %d)",
-                     (unsigned)g_staFailCount, g_ssid,
-                     wlStatusName(g_lastStatus), (int)g_lastStatus);
+            LOG_W("WIFI", "connect timeout #%u to \"%s\": %s (code %d)",
+                  (unsigned)g_staFailCount, g_ssid,
+                  wlStatusName(g_lastStatus), (int)g_lastStatus);
             WiFi.disconnect();
             g_wifiState = WST_IDLE;
         }
@@ -2619,8 +2616,8 @@ static void wifiTick(uint32_t nowMs) {
     g_wifiConnectStartMs = nowMs;   // ОБЯЗАТЕЛЬНО: отсчёт таймаута идёт отсюда
     g_wifiState         = WST_CONNECTING;
     if (g_staFirstFailMs == 0) g_staFirstFailMs = nowMs;
-    logPrint(tlog::LVL_INFO, "WiFi connecting to \"%s\" (known channel %u, not forced)...",
-             g_ssid, (unsigned)g_staChannel);
+    LOG_I("WIFI", "connecting to \"%s\" (known channel %u, not forced)...",
+          g_ssid, (unsigned)g_staChannel);
 
     // Канал намеренно НЕ передаётся. Обращение WiFi.begin(..., channel)
     // жёстко фиксирует канал: если роутер сменит канал (или сохранённое
@@ -2853,7 +2850,7 @@ static bool buildWsMessage(char* buf, size_t cap) {
     // выглядело бы как «устройство перестало обновлять интерфейс».
     // Теперь такой кадр не отправляется, а причина печатается в журнал.
     if (j.overflow()) {
-        logError(F("WS: message overflow, frame skipped"));
+        LOG_E("WS", "message overflow, frame skipped");
         return false;
     }
     return true;
@@ -2914,8 +2911,8 @@ static void wifiScanTick(uint32_t nowMs) {
         // меняется тут НИКОГДА: скан завершает wifiScanTick(), и до него
         // запрос отложен. Значит это заедание, и молчать о нём нельзя —
         // иначе кнопка сканирования просто ничего не делает.
-        logPrint(tlog::LVL_WARN, "scan: request pending but state=%d, not starting",
-                 (int)g_scanState);
+        LOG_W("WIFI", "scan: request pending but state=%d, not starting",
+              (int)g_scanState);
         g_scanRequested = false;
     }
     if (g_scanRequested && g_scanState == SCAN_IDLE) {
@@ -2952,13 +2949,13 @@ static void wifiScanTick(uint32_t nowMs) {
             g_resultFresh = true;
             g_resultMs    = nowMs;
             for (int i = 0; i < done && i < 16; i++) g_resultCh[i] = (uint8_t)WiFi.channel(i);
-            logPrint(tlog::LVL_INFO, "WiFi scan done: %d network(s)", done);
+            LOG_I("WIFI", "scan done: %d network(s)", done);
             return;
         }
         case port::WifiScanState::kFailed:
             // Отказ чипа, а не пустой список. Кэш НЕ ставим: иначе все
             // запросы до истечения TH_WIFI_SCAN_KEEP_MS видели бы «0 сетей».
-            logWarn(F("WiFi scan failed (radio refused)"));
+            LOG_W("WIFI", "scan failed (radio refused)");
             g_scanState = SCAN_FAILED;
             return;
         case port::WifiScanState::kRunning:
@@ -2969,7 +2966,7 @@ static void wifiScanTick(uint32_t nowMs) {
     // канал, и если STA не видит ни одной сети, скан не завершается.
     if ((uint32_t)(nowMs - g_scanStartMs) > TH_WIFI_SCAN_TIMEOUT_MS) {
         WiFi.scanDelete();
-        logWarn(F("WiFi scan timeout (AP may interfere)"));
+        LOG_W("WIFI", "scan timeout (AP may interfere)");
         g_scanState = SCAN_FAILED;
     }
 }
@@ -3035,9 +3032,9 @@ static bool requireAuth() {
                           ? g_server.req().header("Origin").c_str() : nullptr,
                       g_server.req().hasHeader("Host")
                           ? g_server.req().header("Host").c_str() : nullptr)) {
-        logPrint(tlog::LVL_WARN, "CSRF: rejected %s from Origin=%s",
-                 g_server.req().uri().c_str(),
-                 g_server.req().hasHeader("Origin") ? g_server.req().header("Origin").c_str() : "");
+        LOG_W("AUTH", "CSRF: rejected %s from Origin=%s",
+              g_server.req().uri().c_str(),
+              g_server.req().hasHeader("Origin") ? g_server.req().header("Origin").c_str() : "");
         g_server.res().send(403, "application/json",
                       "{\"ok\":false,\"error\":\"forbidden origin\"}");
         return false;
@@ -3056,12 +3053,12 @@ static void handleWifiScan() {
     // он и раньше описывал запрос, а не результат.
     if (g_scanState == SCAN_IDLE && !g_resultFresh) {
         if (!postCommand(Command{Cmd::kScanWifiRequest, 0})) {
-            logWarn(F("scan: queue busy"));
+            LOG_W("WIFI", "scan: queue busy");
             g_server.res().send(503, "application/json",
                                 "{\"ok\":false,\"error\":\"queue busy\"}");
             return;
         }
-        logPrint(tlog::LVL_INFO, "scan: queued (state=%d)", (int)g_scanState);
+        LOG_I("WIFI", "scan: queued (state=%d)", (int)g_scanState);
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
         j.add("{\"scanning\":true,\"started\":true}");
@@ -3082,7 +3079,7 @@ static void handleWifiScan() {
     // владельца настроить несуществующую сеть. Поэтому error без networks[]
     // и БЕЗ кэша — следующий запрос повторит попытку.
     if (g_scanState == SCAN_FAILED) {
-        logWarn(F("scan: report failure"));
+        LOG_W("WIFI", "scan: report failure");
         g_scanState = SCAN_IDLE;
         Json j;
         j.begin(g_jsonBuf, sizeof(g_jsonBuf));
@@ -3198,9 +3195,9 @@ static void logRequest(const char* uri) {
     // и его remoteIP() возвращает мусор: в журнал попадали 220.171.253.63,
     // 32.137.253.63 и 0.0.0.255 вместо адреса телефона. На ответ клиенту это не
     // влияло, но журнал с адресом — основной инструмент разбора «кто ходил».
-    logPrint(tlog::LVL_INFO, "HTTP %s from %s (mode=0x%02X)", uri,
-             g_server.res().clientIp().c_str(),
-             (unsigned)WiFi.getMode());
+    LOG_I("HTTP", "%s from %s (mode=0x%02X)", uri,
+          g_server.res().clientIp().c_str(),
+          (unsigned)WiFi.getMode());
 }
 
 // --- GET /api/ping: простейшая проверка доступности сервера ---
@@ -3311,13 +3308,13 @@ static void handlePutSettings() {
     // то есть до 1 КБ временной памяти, которой на ESP8266 и так мало.
     // Тело разбирается ниже синхронно, аргумент живёт до конца обработчика.
     const String& body = g_server.req().arg("plain");
-    logPrint(tlog::LVL_DEBUG, "PUT /api/settings: declared %d, received %u bytes",
-             g_server.req().hasHeader("Content-Length")
-                 ? g_server.req().header("Content-Length").toInt() : -1,
-             (unsigned)body.length());
+    LOG_D("API", "PUT /api/settings: declared %d, received %u bytes",
+          g_server.req().hasHeader("Content-Length")
+              ? g_server.req().header("Content-Length").toInt() : -1,
+          (unsigned)body.length());
     if (body.length() > TH_HTTP_MAX_BODY) {
-        logPrint(tlog::LVL_WARN, "PUT /api/settings: body %u bytes > %u, rejected",
-                 (unsigned)body.length(), (unsigned)TH_HTTP_MAX_BODY);
+        LOG_W("API", "PUT /api/settings: body %u bytes > %u, rejected",
+              (unsigned)body.length(), (unsigned)TH_HTTP_MAX_BODY);
         g_server.res().send(413, "application/json", "{\"ok\":false,\"error\":\"body too large\"}");
         return;
     }
@@ -3582,8 +3579,8 @@ static void handleHistory() {
     // проверка переполнения здесь обязательна по общему правилу проекта:
     // молча обрезанный JSON выглядит снаружи как «поля просто нет».
     if (j.overflow()) {
-        logPrint(tlog::LVL_ERROR, "history: JSON overflow (%u of %u bytes)",
-                 (unsigned)j.size(), (unsigned)j.capacity());
+        LOG_E("API", "history: JSON overflow (%u of %u bytes)",
+              (unsigned)j.size(), (unsigned)j.capacity());
         g_server.res().send(503, "application/json",
                       "{\"ok\":false,\"error\":\"buffer\"}");
         return;
@@ -3648,8 +3645,8 @@ static void handleGetSchedule() {
     j.addF(TH_SETPOINT_MAX, 2);
     j.add("}}");
     if (j.overflow()) {
-        logPrint(tlog::LVL_ERROR, "schedule: JSON overflow (%u of %u bytes)",
-                 (unsigned)j.size(), (unsigned)j.capacity());
+        LOG_E("API", "schedule: JSON overflow (%u of %u bytes)",
+              (unsigned)j.size(), (unsigned)j.capacity());
         g_server.res().send(503, "application/json",
                       "{\"ok\":false,\"error\":\"buffer\"}");
         return;
@@ -3768,7 +3765,7 @@ static void handleGraph() {
     j.add("{\"intervalSec\":%u,\"count\":%u,\"capacity\":%u,\"points\":[",
           (unsigned)(TH_GRAPH_SAMPLE_MS / 1000UL), (unsigned)g.count(), (unsigned)g.capacity());
     if (j.overflow()) {
-        logError(F("graph: head overflow"));
+        LOG_E("API", "graph: head overflow");
         g_server.res().send(500, "application/json", "{\"error\":\"buffer\"}");
         return;
     }
@@ -3868,7 +3865,7 @@ static void handleGraphHistory() {
           (unsigned)n, (unsigned)TH_GRAPH_PERSIST_HOURS,
           (unsigned)g.persistCount());
     if (j.overflow()) {
-        logError(F("graph/history: head overflow"));
+        LOG_E("API", "graph/history: head overflow");
         g_server.res().send(500, "application/json", "{\"error\":\"buffer\"}");
         return;
     }
@@ -3924,7 +3921,7 @@ static void otaPrepare() {
     // и не будет успешно прошита прошивка.
     safety::otaLock(true);
     settings().flush();          // не потерять правки, ждущие debounce
-    logWarn(F("OTA: relay LOCKED until user confirms (firmware update)"));
+    LOG_W("OTA", "relay LOCKED until user confirms (firmware update)");
 }
 
 // [A-H2] Продление срока OTA-блокировки во время загрузки файла.
@@ -4047,7 +4044,7 @@ static void handleUpdatePost() {
     const bool ok = g_otaActive && !Update.hasError() && Update.isFinished();
 
     if (ok) {
-        logWarn(F("OTA: update finished, restarting"));
+        LOG_W("OTA", "update finished, restarting");
         // Страница ответа собирается вручную: send() ждёт одну строку, а
         // макрос F() не допускает запятых внутри аргумента.
         g_server.res().setHeader("Connection", "close");
@@ -4082,7 +4079,7 @@ static void handleUpdatePost() {
             }
             g_server.res().endChunked();
         } else {
-            logWarn(F("OTA: client stalled on result page"));
+            LOG_W("OTA", "client stalled on result page");
         }
         // Отключаем клиент и перезагружаемся. delay(100) — единственное
         // исключение из правила «без delay»: без него ответ не успевает
@@ -4095,7 +4092,7 @@ static void handleUpdatePost() {
         // очередь команд — он случится из loop(), когда задача AsyncTCP
         // уже выльет ответ. На ESP8266 порядок прежний: там send синхронный.
         g_server.rawClient().stop();
-        logPrint(tlog::LVL_INFO, "OTA: restart seq 1/5: client stopped");
+        LOG_I("OTA", "restart seq 1/5: client stopped");
 
         // [AUD-04] Перед перезагрузкой сбрасываем на Flash всё, что ещё
         // живёт только в ОЗУ. Здесь это не «вежливость»: смена прошивки —
@@ -4110,14 +4107,14 @@ static void handleUpdatePost() {
         // пронумерованных строк в журнале показывают ТОЧНОЕ место остановки,
         // не требуется воспроизводить под отладчиком.
         settings().flush();
-        logPrint(tlog::LVL_INFO, "OTA: restart seq 2/5: settings flushed");
+        LOG_I("OTA", "restart seq 2/5: settings flushed");
         cycleHistory().save();
-        logPrint(tlog::LVL_INFO, "OTA: restart seq 3/5: cycle history saved");
+        LOG_I("OTA", "restart seq 3/5: cycle history saved");
         thermostat().flushRuntimeState(millis());
         graphHistory().flushPending();
-        logPrint(tlog::LVL_INFO, "OTA: restart seq 4/5: runtime + graphs flushed");
+        LOG_I("OTA", "restart seq 4/5: runtime + graphs flushed");
         if (settings().dirty()) {
-            logError(F("OTA: settings NOT saved before restart (storage error)"));
+            LOG_E("OTA", "settings NOT saved before restart (storage error)");
         }
         // [BUG-056] Выбор пути рестарта решает порт (sysRestartSafeFromHandler):
         // ESP8266 — синхронно из обработчика (send синхронный), ESP32 —
@@ -4125,15 +4122,15 @@ static void handleUpdatePost() {
         // AsyncTCP уже выльет страницу успеха.
         if (port::sysRestartSafeFromHandler()) {
             delay(200);
-            logPrint(tlog::LVL_INFO, "OTA: restart seq 5/5: restarting now");
+            LOG_I("OTA", "restart seq 5/5: restarting now");
             port::sysRestart();
         } else if (!postCommand(Command{Cmd::kReboot, 0})) {
             // Очередь переполнена — аварийный, но безопасный случай:
             // рестарт в лоб, страница успеха может не уйти.
-            logError(F("OTA: queue busy - falling back to inline restart"));
+            LOG_E("OTA", "queue busy - falling back to inline restart");
             port::sysRestart();
         } else {
-            logPrint(tlog::LVL_INFO, "OTA: restart seq 5/5: reboot queued from loop");
+            LOG_I("OTA", "restart seq 5/5: reboot queued from loop");
         }
         // [BUG-057] ОБЯЗАТЕЛЬНЫЙ return. Ниже идёт общий хвост «update
         // failed» (снятие блокировки реле + страница ошибки), и без
@@ -4156,9 +4153,9 @@ static void handleUpdatePost() {
     g_otaRelayOff = false;
     g_otaActive   = false;
     safety::otaLock(false);
-    logWarn(F("OTA: relay lock released after failed update"));
+    LOG_W("OTA", "relay lock released after failed update");
 
-    logError(F("OTA: update failed"));
+    LOG_E("OTA", "update failed");
     const String err = port::otaErrorString();
     // [BUG-059] Код 500, а не 200: страница отказа с HTTP 200 вводила в
     // обман ЛЮБОГО клиента — браузерный интерфейс показывал «Файловая
@@ -4197,7 +4194,7 @@ static void handleUpdateConfirm() {
     // страницы обновления.
     safety::otaLock(false);
 
-    logWarn(F("OTA: relay control restored by user"));
+    LOG_W("OTA", "relay control restored by user");
     sendJson("{\"ok\":true,\"relayRestored\":true}");
 }
 
@@ -4437,12 +4434,12 @@ static void serveFile(const char* path, const char* contentType) {
         // приходит текстом без стилей, а в журнале нет ни слова. Строка с
         // выбранным путём и размером — единственное, что отличает «файла нет
         // в образе» от «ядро не смогло отдать».
-        logPrint(tlog::LVL_WARN, "ui: %s -> %s NOT FOUND", path, realPath);
+        LOG_W("HTTP", "ui: %s -> %s NOT FOUND", path, realPath);
         g_server.res().send(404, "text/plain", "not found");
         return;
     }
-    logPrint(tlog::LVL_INFO, "ui: %s -> %s, %u B%s", path, realPath,
-             (unsigned)f.size(), gzip ? " gzip" : "");
+    LOG_I("HTTP", "ui: %s -> %s, %u B%s", path, realPath,
+          (unsigned)f.size(), gzip ? " gzip" : "");
 
     // --- политика кэша ---
     //
@@ -4523,7 +4520,7 @@ static void ensureServers() {
     // открывается», при живом пинге.
     restartServers();
 
-    logPrint(tlog::LVL_WARN, "Servers restarted for WiFi mode 0x%02X", (unsigned)mode);
+    LOG_W("HTTP", "servers restarted for WiFi mode 0x%02X", (unsigned)mode);
 }
 
 // ===========================================================================
@@ -4541,12 +4538,12 @@ bool begin() {
     // Подробности и история дефекта - в src/port/fs.h.
     g_fsMounted = port::fsBegin();
     if (g_fsMounted) {
-        logInfo(F("LittleFS mounted"));
+        LOG_I("FS", "LittleFS mounted");
         if (!LittleFS.exists("/index.html")) {
-            logWarn(F("LittleFS: /index.html missing - upload with: pio run -t uploadfs"));
+            LOG_W("FS", "/index.html missing - upload with: pio run -t uploadfs");
         }
     } else {
-        logError(F("LittleFS mount failed - Web UI unavailable"));
+        LOG_E("FS", "LittleFS mount failed - Web UI unavailable");
     }
 
     // Сервер поднимается ПОСЛЕ регистрации маршрутов и ПОСЛЕ настройки Wi-Fi:
@@ -4676,7 +4673,7 @@ bool begin() {
                                              ? g_server.req().header(TH_AUTH_HEADER).c_str()
                                              : nullptr,
                                          g_server.req().uri().c_str())) {
-                        logError(F("OTA: unauthorized upload attempt"));
+                        LOG_E("OTA", "unauthorized upload attempt");
                         // Ничего не начинаем: Update.begin() не вызывается,
                         // значит ни один байт не будет записан.
                         return;
@@ -4712,11 +4709,11 @@ bool begin() {
                     const size_t minSize = g_otaIsFs ? TH_OTA_FS_MIN_SIZE
                                                      : TH_OTA_MIN_SIZE;
                     if (total < minSize || total > startMax) {
-                        logPrint(tlog::LVL_ERROR,
-                                 "OTA: rejected %s size %u bytes (expected %u..%u)",
-                                 g_otaIsFs ? "filesystem image" : "firmware",
-                                 (unsigned)total, (unsigned)minSize,
-                                 (unsigned)startMax);
+                        LOG_E("OTA",
+                              "rejected %s size %u bytes (expected %u..%u)",
+                              g_otaIsFs ? "filesystem image" : "firmware",
+                              (unsigned)total, (unsigned)minSize,
+                              (unsigned)startMax);
                         return;
                     }
 
@@ -4730,10 +4727,10 @@ bool begin() {
                     // ESP8266 — штатный путь ядра HTTPUpdateServer), повтор
                     // через минуту — нормальный сценарий.
                     if (port::heapLow()) {
-                        logPrint(tlog::LVL_ERROR,
-                                 "OTA: rejected, heap low (free=%u B, maxBlock=%u B)",
-                                 (unsigned)port::sysFreeHeap(),
-                                 (unsigned)port::sysMaxFreeBlock());
+                        LOG_E("OTA",
+                              "rejected, heap low (free=%u B, maxBlock=%u B)",
+                              (unsigned)port::sysFreeHeap(),
+                              (unsigned)port::sysMaxFreeBlock());
                         res.send(503, "text/plain", "heap low, retry later");
                         return;
                     }
@@ -4753,7 +4750,7 @@ bool begin() {
                         // успеха мост обратно — только рестарт (fsBegin()
                         // вызывается заново из begin()).
                         LittleFS.end();
-                        logWarn(F("OTA: filesystem image incoming - FS unmounted"));
+                        LOG_W("OTA", "filesystem image incoming - FS unmounted");
                     }
 
                     const bool okBegin = g_otaIsFs ? port::otaBeginFs(total)
@@ -4762,15 +4759,15 @@ bool begin() {
                         // [BUG-005] Раньше здесь был только logError без return.
                         // Запись при неудачном begin() идёт «в никуда», а
                         // Update.end(true) рапортует об успехе.
-                        logPrint(tlog::LVL_ERROR, "OTA: Update.begin failed: %s",
-                                 port::otaErrorString());
+                        LOG_E("OTA", "Update.begin failed: %s",
+                              port::otaErrorString());
                         g_otaActive = false;
                         return;
                     }
 
-                    logPrint(tlog::LVL_WARN, "OTA: receiving %s %s (%u bytes)",
-                             g_otaIsFs ? "filesystem image" : "firmware",
-                             res.uploadName().c_str(), (unsigned)total);
+                    LOG_W("OTA", "receiving %s %s (%u bytes)",
+                          g_otaIsFs ? "filesystem image" : "firmware",
+                          res.uploadName().c_str(), (unsigned)total);
                 } else if (res.uploadStage() == port::UploadStage::kWrite) {
                 // [A-H2] Продлеваем срок блокировки: идёт загрузка, значит
                 // пользователь на месте и снимать её рано.
@@ -4781,8 +4778,8 @@ bool begin() {
                 const size_t wrote = Update.write(res.uploadBuffer(), chunk);
                 g_otaWritten += wrote;
                 if (wrote != chunk) {
-                    logPrint(tlog::LVL_ERROR, "OTA: write failed: %s",
-                             port::otaErrorString());
+                    LOG_E("OTA", "write failed: %s",
+                          port::otaErrorString());
                     Update.end();
                     g_otaActive = false;
                 }
@@ -4806,11 +4803,11 @@ bool begin() {
                 const uint32_t expectMax = g_otaIsFs ? TH_OTA_FS_MAX_SIZE
                                                      : TH_OTA_MAX_SIZE;
                 if (g_otaWritten < expectMin || g_otaWritten > expectMax) {
-                    logPrint(tlog::LVL_ERROR,
-                             "OTA: received %u bytes, expected %s%u..%u - rejected",
-                             (unsigned)g_otaWritten,
-                             g_otaIsFs ? "exactly " : "",
-                             (unsigned)expectMin, (unsigned)expectMax);
+                    LOG_E("OTA",
+                          "received %u bytes, expected %s%u..%u - rejected",
+                          (unsigned)g_otaWritten,
+                          g_otaIsFs ? "exactly " : "",
+                          (unsigned)expectMin, (unsigned)expectMax);
                     Update.end();
                     g_otaActive = false;
                     return;
@@ -4820,13 +4817,13 @@ bool begin() {
                     // вызывает _reset(), и после него size() всегда ноль. На
                     // стенде это печатало «0 bytes written» при удачной
                     // прошивке — то есть журнал врал о главном событии.
-                    logPrint(tlog::LVL_WARN, "OTA: %u bytes written (%s)",
-                             (unsigned)g_otaWritten,
-                             g_otaIsFs ? "filesystem" : "firmware");
+                    LOG_W("OTA", "%u bytes written (%s)",
+                          (unsigned)g_otaWritten,
+                          g_otaIsFs ? "filesystem" : "firmware");
                     if (g_otaIsFs) port::otaFsFinish();
                 } else {
-                    logPrint(tlog::LVL_ERROR, "OTA: Update.end failed: %s",
-                             port::otaErrorString());
+                    LOG_E("OTA", "Update.end failed: %s",
+                          port::otaErrorString());
                     g_otaActive = false;
                 }
             }
@@ -4838,24 +4835,24 @@ bool begin() {
     // должен совпадать с реально зарегистрированными: забытый здесь маршрут
     // выглядит так, будто его нет вовсе.
     //
-    // ВАЖНО: tlog::printf собирает строку в буфере 192 байта и обрезает по
-    // vsnprintf. Более длинный список молча упирался в «update(PO» — то
-    // есть диагностика врёт, а ошибки не видно. Отсюда короткая запись без
-    // методов у второстепенных маршрутов.
-    logPrint(tlog::LVL_INFO,
-             "API routes: ping, status, settings(GET/PUT/POST), sensors, history, "
-             "schedule(GET/PUT), graph, graph/history, export, wifi, wifi/scan, "
-             "reboot, ap/enable, factory-reset, update, update/confirm");
+    // ВАЖНО: буфер tlog — 192 байта, префикс формата съедает ~28, и
+    // vsnprintf обрезает молча — на стенде список обрывался на «factory-reset,»
+    // и диагностика врала. Отсюда короткая запись: без методов и без пробелов
+    // после запятых (150 символов, запас 13).
+    LOG_I("API",
+          "routes: ping,status,settings,sensors,history,schedule,graph,"
+          "graph/history,export,wifi,wifi/scan,reboot,ap/enable,"
+          "factory-reset,update,update/confirm");
 
     g_server.onNotFound([]() {
         // Очень полезно для диагностики: сразу видно, КАКОЙ именно запрос
         // не совпал ни с одним маршрутом (метод, путь, откуда).
-        logPrint(tlog::LVL_WARN, "404 no route: %s %s from %s",
-                 g_server.req().method() == port::Method::kGet  ? "GET" :
-                 g_server.req().method() == port::Method::kPost ? "POST" :
-                 g_server.req().method() == port::Method::kPut  ? "PUT" : "?",
-                 g_server.req().uri().c_str(),
-                 g_server.rawClient().remoteIP().toString().c_str());
+        LOG_W("HTTP", "404 no route: %s %s from %s",
+              g_server.req().method() == port::Method::kGet  ? "GET" :
+              g_server.req().method() == port::Method::kPost ? "POST" :
+              g_server.req().method() == port::Method::kPut  ? "PUT" : "?",
+              g_server.req().uri().c_str(),
+              g_server.rawClient().remoteIP().toString().c_str());
         g_server.res().send(404, "application/json", "{\"ok\":false,\"error\":\"not found\"}");
     });
 
@@ -4890,10 +4887,10 @@ bool begin() {
         static bool failLogged = false;
         if (ok && !okLogged) {
             okLogged = true;
-            logPrint(tlog::LVL_INFO, "WiFi: TX power limited to 7 dBm");
+            LOG_I("WIFI", "TX power limited to 7 dBm");
         } else if (!ok && !failLogged) {
             failLogged = true;
-            logPrint(tlog::LVL_WARN, "WiFi: setTxPower(7dBm) failed");
+            LOG_W("WIFI", "setTxPower(7dBm) failed");
         }
     });
 #endif
@@ -4906,7 +4903,7 @@ bool begin() {
     g_wifiAttemptMs = 0;           // первая попытка — сразу, но НЕ блокируя
 
     if (g_ssid[0] == '\0') {
-        logWarn(F("WiFi: no SSID configured, starting setup access point"));
+        LOG_W("WIFI", "no SSID configured, starting setup access point");
         startApFallback(F("no SSID configured"));
     } else {
         // Канал сохранённой сети берём из NVS только для отчёта и стартовой
@@ -4918,8 +4915,8 @@ bool begin() {
             g_staChannel = ch;
             g_apChannel  = ch;
         }
-        logPrint(tlog::LVL_INFO, "WiFi: saved SSID \"%s\" on channel %u",
-                 g_ssid, (unsigned)g_staChannel);
+        LOG_I("WIFI", "saved SSID \"%s\" on channel %u",
+              g_ssid, (unsigned)g_staChannel);
     }
     g_ws.begin(port::WsServer::WS_PORT);
     g_serverMode = (uint8_t)WiFi.getMode();
@@ -4934,8 +4931,8 @@ bool begin() {
     g_server.begin(TH_MDNS_DEFAULT_PORT);
     g_server.prepareRequestHeaders();
 
-    logPrint(tlog::LVL_INFO, "Web: HTTP on port %d, WebSocket on port 81, mode 0x%02X",
-             TH_MDNS_DEFAULT_PORT, (unsigned)g_serverMode);
+    LOG_I("HTTP", "HTTP on port %d, WebSocket on port 81, mode 0x%02X",
+          TH_MDNS_DEFAULT_PORT, (unsigned)g_serverMode);
     return true;
 }
 
@@ -4961,8 +4958,8 @@ void serviceCommands() {
         ++done;
         switch (c.kind) {
             case Cmd::kScanWifiRequest:
-                logPrint(tlog::LVL_INFO, "scan: dispatch (state=%d resultFresh=%d)",
-                         (int)g_scanState, (int)g_resultFresh);
+                LOG_I("WIFI", "scan: dispatch (state=%d resultFresh=%d)",
+                      (int)g_scanState, (int)g_resultFresh);
                 g_scanRequested = true;
                 break;
 
@@ -5019,8 +5016,8 @@ void serviceCommands() {
                     // попасть только при изменении правил валидации после его
                     // проверки. Молчать об этом нельзя: интерфейс показал бы
                     // «сохранено», а устройство не применило.
-                    logPrint(tlog::LVL_ERROR, "queue: schedule rejected at apply: %s",
-                             err[0] ? err : "rejected");
+                    LOG_E("API", "schedule rejected at apply: %s",
+                          err[0] ? err : "rejected");
                 }
                 break;
             }
@@ -5056,9 +5053,9 @@ void loop() {
     // ПРИНУДИТЕЛЬНО: stop() закрывает PCB вместе со всеми pbuf'ами, и эти
     // килобайты возвращаются куче немедленно, а не по ACK клиента.
     if (port::heapCritical() && g_stream.kind != STREAM_NONE) {
-        logPrint(tlog::LVL_ERROR,
-                 "HTTP: heap critical - aborting stream %s, TX queue freed",
-                 g_stream.path);
+        LOG_E("HTTP",
+              "heap critical - aborting stream %s, TX queue freed",
+              g_stream.path);
         streamAbort();
     }
 

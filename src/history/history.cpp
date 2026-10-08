@@ -64,8 +64,8 @@ void CycleHistory::begin() {
             coolingEnd_[i]   = p.coolingEnd[i];
             coolingStart_[i] = p.coolingStart[i];
         }
-        logPrint(tlog::LVL_INFO, "Cycle history: heating=%u cooling=%u",
-                 (unsigned)heatingCount_, (unsigned)coolingCount_);
+LOG_I("CYCLE", "heating=%u cooling=%u",
+          (unsigned)heatingCount_, (unsigned)coolingCount_);
     } else {
         // [D-07] Запись прежней версии (88 байт, начало вычислялось как
         // endEpoch минус длительность). Миграция построчная: длительности и
@@ -92,14 +92,14 @@ void CycleHistory::begin() {
             // пять: циклы живут в памяти, формат у них общий.
             dirty_ = true;
             save();
-            logPrint(tlog::LVL_INFO,
-                     "Cycle history: migrated v2 record, heating=%u cooling=%u"
-                     " (starts computed until rewritten)",
-                     (unsigned)heatingCount_, (unsigned)coolingCount_);
+            LOG_I("CYCLE",
+              "migrated v2 record, heating=%u cooling=%u"
+              " (starts computed until rewritten)",
+              (unsigned)heatingCount_, (unsigned)coolingCount_);
         } else if (storage().exists(REC_CYCLE_HISTORY)) {
-            logWarn(F("Cycle history: old record format, history restarted"));
+            LOG_W("CYCLE", "old record format, history restarted");
         } else {
-            logWarn(F("Cycle history: not found in NVS"));
+            LOG_W("CYCLE", "not found in NVS");
         }
     }
 
@@ -147,7 +147,7 @@ bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
     }
     if (!isPlausible(seconds)) {
         rejected_++;
-        logPrint(tlog::LVL_WARN, "Cycle history: reject heating cycle of %u s", (unsigned)seconds);
+        LOG_W("CYCLE", "reject heating cycle of %u s", (unsigned)seconds);
         return false;
     }
     // Длительность и её метка времени двигаются ВМЕСТЕ, одной операцией.
@@ -162,12 +162,12 @@ bool CycleHistory::addHeating(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
     // выглядит как «резервный режим сломался», поэтому предупреждение идёт
     // сразу — на стенде это видно по журналу, а не по факту «не греет».
     if (seconds > TH_BACKUP_MAX_HEAT_SECONDS) {
-        logPrint(tlog::LVL_WARN,
-                 "Heating cycle %u s exceeds backup cap %u s: stored, but the "
-                 "backup automaton will never hold the relay on this long",
-                 (unsigned)seconds, (unsigned)TH_BACKUP_MAX_HEAT_SECONDS);
+        LOG_W("CYCLE",
+              "heating cycle %u s exceeds backup cap %u s: stored, but the "
+              "backup automaton will never hold the relay on this long",
+              (unsigned)seconds, (unsigned)TH_BACKUP_MAX_HEAT_SECONDS);
     }
-    logPrint(tlog::LVL_INFO, "Heating cycle: %u min %u s", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
+    LOG_I("CYCLE", "heating: %u min %u s", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
     return true;
 }
 
@@ -179,7 +179,7 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
     }
     if (!isPlausible(seconds)) {
         rejected_++;
-        logPrint(tlog::LVL_WARN, "Cycle history: reject cooling cycle of %u s", (unsigned)seconds);
+        LOG_W("CYCLE", "reject cooling cycle of %u s", (unsigned)seconds);
         return false;
     }
     pushCycle(cooling_, coolingStart_, coolingEnd_, coolingCount_, seconds,
@@ -189,12 +189,12 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
     // [AUD-07] См. addHeating(): цикл длиннее потолка автоматики сохранён,
     // но оценка будет обрезана — предупреждаем сразу.
     if (seconds > TH_BACKUP_MAX_COOL_SECONDS) {
-        logPrint(tlog::LVL_WARN,
-                 "Cooling cycle %u s exceeds backup cap %u s: stored, but the "
-                 "backup automaton will never hold the relay off this long",
-                 (unsigned)seconds, (unsigned)TH_BACKUP_MAX_COOL_SECONDS);
+        LOG_W("CYCLE",
+              "cooling cycle %u s exceeds backup cap %u s: stored, but the "
+              "backup automaton will never hold the relay off this long",
+              (unsigned)seconds, (unsigned)TH_BACKUP_MAX_COOL_SECONDS);
     }
-    logPrint(tlog::LVL_INFO, "Cooling cycle: %u min %u s", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
+    LOG_I("CYCLE", "cooling: %u min %u s", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
     return true;
 }
 
@@ -243,7 +243,7 @@ bool CycleHistory::save() {
     }
 
     if (!storage().write(REC_CYCLE_HISTORY, &p, sizeof(p))) {
-        logPrint(tlog::LVL_ERROR, "Cycle history: NVS write failed (err=%u)", (unsigned)storage().lastError());
+        LOG_E("CYCLE", "NVS write failed (err=%u)", (unsigned)storage().lastError());
         return false;
     }
     dirty_      = false;
@@ -263,7 +263,7 @@ void CycleHistory::factoryReset() {
     coolingCount_  = 0;
     dirty_ = true;
     save();
-    logWarn(F("Cycle history: cleared"));
+    LOG_W("CYCLE", "cleared");
 }
 
 // ===========================================================================
@@ -344,8 +344,8 @@ void GraphHistory::begin() {
     baseHourIdx_   = 0;
 
     loadPersisted();
-    logPrint(tlog::LVL_INFO, "GraphHistory: %u persisted hours (%u in flash, %u pending)",
-             (unsigned)outCount_, (unsigned)flashCount_, (unsigned)pageFill_);
+    LOG_I("GRAPH", "%u persisted hours (%u in flash, %u pending)",
+          (unsigned)outCount_, (unsigned)flashCount_, (unsigned)pageFill_);
 }
 
 // [v2] Привязка hourIdx к календарю. [D-04] — с учётом фазы границы.
@@ -379,12 +379,12 @@ void GraphHistory::anchorToClock(int64_t epochUtc, int32_t offsetMin, uint32_t n
                                                baseHourIdx_, pageFill_);
     timeKnown_     = true;
 
-    logPrint(tlog::LVL_INFO,
-             "GraphHistory: anchored to calendar (baseEpochHour=%lu, hourIdx next=%u,"
-             " bucket age %u s)",
-             (unsigned long)baseEpochHour_,
-             (unsigned)((uint32_t)baseHourIdx_ + (uint32_t)pageFill_),
-             (unsigned)bucketAgeSec);
+    LOG_I("GRAPH",
+          "anchored to calendar (baseEpochHour=%lu, hourIdx next=%u,"
+          " bucket age %u s)",
+          (unsigned long)baseEpochHour_,
+          (unsigned)((uint32_t)baseHourIdx_ + (uint32_t)pageFill_),
+          (unsigned)bucketAgeSec);
 }
 
 // [AUD-06] Полный обход страниц: метаданные в ОЗУ + порядок по времени.
@@ -441,12 +441,11 @@ bool GraphHistory::flushPending() {
     if (pageFill_ == 0) return false;
     const uint16_t written = pageFill_;
     if (!flushPage()) {
-        logError(F("GraphHistory: flush pending FAILED"));
+        LOG_E("GRAPH", "flush pending FAILED");
         return false;
     }
-    logPrint(tlog::LVL_INFO,
-             "GraphHistory: flushed %u pending hours to Flash before restart",
-             (unsigned)written);
+    LOG_I("GRAPH", "flushed %u pending hours to Flash before restart",
+          (unsigned)written);
     return true;
 }
 
@@ -607,8 +606,8 @@ bool GraphHistory::flushPage() {
     }
 
     if (!storage().write(graphPageType(target), &page_, sizeof(page_))) {
-        logPrint(tlog::LVL_ERROR, "Graph: NVS write failed (err=%u)",
-                 (unsigned)storage().lastError());
+        LOG_E("GRAPH", "NVS write failed (err=%u)",
+              (unsigned)storage().lastError());
         // Страница остаётся в ОЗУ: при следующей попытке запишем её снова.
         // Метаданные при этом не тронуты, то есть кольцо остаётся
         // согласованным — неверным было бы только записать новую страницу
@@ -635,8 +634,8 @@ bool GraphHistory::flushPage() {
     // Страница ушла в Flash, накопленной больше нет: доступно ровно
     // столько, сколько лежит в Flash.
     outCount_    = flashCount_;
-    logPrint(tlog::LVL_INFO, "Graph: page %u saved (%u hours available)",
-             (unsigned)target, (unsigned)outCount_);
+    LOG_I("GRAPH", "page %u saved (%u hours available)",
+          (unsigned)target, (unsigned)outCount_);
     return true;
 }
 
@@ -661,7 +660,7 @@ void GraphHistory::loadPersisted() {
     scanPages();
 
     if (pageOrderCount_ == 0) {
-        logWarn(F("Graph: no persisted hours yet"));
+        LOG_W("GRAPH", "no persisted hours yet");
         writePage_   = 0;
         baseHourIdx_ = 0;
         haveBase_    = false;
@@ -688,7 +687,7 @@ void GraphHistory::loadPersisted() {
         const uint16_t newestBase = pages_[pageOrder_[0]].baseHourIdx;
         const uint16_t oldestBase = pages_[pageOrder_[pageOrderCount_ - 1]].baseHourIdx;
         if (newestBase < oldestBase) {
-            logWarn(F("Graph: hourIdx wrapped, hourly aggregates restarted from scratch"));
+            LOG_W("GRAPH", "hourIdx wrapped, hourly aggregates restarted from scratch");
             forgetPersistedPages();
             writePage_   = 0;
             baseHourIdx_ = 0;
@@ -709,9 +708,9 @@ void GraphHistory::loadPersisted() {
     baseHourIdx_ = (uint16_t)(pages_[newest].baseHourIdx + pages_[newest].count);
     haveBase_    = true;
 
-    logPrint(tlog::LVL_INFO, "Graph: %u persisted hours, newest base=%u, next page %u",
-             (unsigned)flashCount_, (unsigned)pages_[newest].baseHourIdx,
-             (unsigned)writePage_);
+LOG_I("GRAPH", "%u persisted hours, newest base=%u, next page %u",
+          (unsigned)flashCount_, (unsigned)pages_[newest].baseHourIdx,
+          (unsigned)writePage_);
 }
 
 void GraphHistory::forgetPersistedPages() {

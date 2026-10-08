@@ -60,7 +60,7 @@ void SettingsStore::begin() {
             s_.utcOffsetMin = (int16_t)clampUtcOffsetMin((int32_t)(int16_t)(uint16_t)p.reserved);
         }
         loaded_ = true;
-        logInfo(F("Settings: loaded from NVS"));
+        LOG_I("CFG", "loaded from NVS");
     } else {
         // [BUG-003] Отличаем «записи не было» от «запись есть, но её формат
         // устарел». Второе — это потеря настроек пользователя, и молчать
@@ -72,12 +72,12 @@ void SettingsStore::begin() {
         if (storage().read(REC_SETTINGS, &probe, sizeof(probe)) &&
             probe.structureVersion != 1) {
             dropped_++;
-            logPrint(tlog::LVL_WARN,
-                     "Settings: NVS record REJECTED (structureVersion=%u expected 1)"
-                     " - настройки сброшены к заводским",
-                     (unsigned)probe.structureVersion);
+            LOG_W("CFG",
+                  "NVS record REJECTED (structureVersion=%u expected 1)"
+                  " - settings reset to factory",
+                  (unsigned)probe.structureVersion);
         } else {
-            logWarn(F("Settings: not found in NVS, using defaults"));
+            LOG_W("CFG", "not found in NVS, using defaults");
         }
         s_ = Settings();
     }
@@ -95,10 +95,10 @@ void SettingsStore::begin() {
         if (storage().read(REC_NETWORK, &probe, sizeof(probe)) &&
             probe.structureVersion != 1) {
             dropped_++;
-            logPrint(tlog::LVL_WARN,
-                     "Network: NVS record REJECTED (structureVersion=%u expected 1)"
-                     " - настройки Wi-Fi сброшены к прошивке",
-                     (unsigned)probe.structureVersion);
+            LOG_W("CFG",
+                  "network NVS record REJECTED (structureVersion=%u expected 1)"
+                  " - WiFi reset to firmware defaults",
+                  (unsigned)probe.structureVersion);
         }
         memset(&net_, 0, sizeof(net_));
         strncpy(net_.ssid, TH_WIFI_SSID, sizeof(net_.ssid) - 1);
@@ -125,10 +125,10 @@ void SettingsStore::begin() {
         memset(&probe, 0, sizeof(probe));
         if (storage().read(REC_SENSOR_ADDRS, &probe, sizeof(probe))) {
             dropped_++;
-            logPrint(tlog::LVL_WARN,
-                     "Sensor registry: NVS record REJECTED (structureVersion=%u"
-                     " expected 2) - реестр будет собран заново, привязки потеряны",
-                     (unsigned)probe.structureVersion);
+            LOG_W("CFG",
+                  "sensor registry NVS record REJECTED (structureVersion=%u"
+                  " expected 2) - registry rebuilt, bindings lost",
+                  (unsigned)probe.structureVersion);
         }
         memset(&addrs_, 0, sizeof(addrs_));
     }
@@ -223,10 +223,10 @@ bool SettingsStore::persist() {
         dirtySinceMs_ = now;
         if ((uint32_t)(now - lastFailLogMs_) >= 60000UL) {
             lastFailLogMs_ = now;
-            logPrint(tlog::LVL_ERROR,
-                     "Settings: NVS write failed (err=%u), повтор через %u с",
-                     (unsigned)storage().lastError(),
-                     (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
+            LOG_E("CFG",
+                  "NVS write failed (err=%u), retry in %u s",
+                  (unsigned)storage().lastError(),
+                  (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
         }
         return false;
     }
@@ -237,11 +237,11 @@ bool SettingsStore::persist() {
     saveCount_++;
     saveRetryMs_ = SETTINGS_SAVE_DELAY;
 
-    logPrint(tlog::LVL_INFO,
-             "Settings saved: setpoint=%.2f hysteresis=%.2f k=%.2f auto=%d"
-             " utcOffset=%+d min",
-             (double)s_.setpoint, (double)s_.hysteresis, (double)s_.k,
-             (int)s_.autoMode, (int)s_.utcOffsetMin);
+    LOG_I("CFG",
+         "saved: setpoint=%.2f hysteresis=%.2f k=%.2f auto=%d"
+         " utcOffset=%+d min",
+         (double)s_.setpoint, (double)s_.hysteresis, (double)s_.k,
+         (int)s_.autoMode, (int)s_.utcOffsetMin);
     return true;
 }
 
@@ -262,7 +262,7 @@ void SettingsStore::factoryReset() {
     net_.structureVersion = 1;          // [BUG-018]
     storage().write(REC_NETWORK, &net_, sizeof(net_));
 
-    logWarn(F("Settings: factory reset applied"));
+    LOG_W("CFG", "factory reset applied");
 }
 
 // ---------------------------------------------------------------------------
@@ -286,8 +286,8 @@ void SettingsStore::setNetwork(const char* ssid, const char* pass, const char* h
     net_.staChannel = (staChannel >= 1 && staChannel <= 13) ? staChannel : 0;
     net_.structureVersion = 1;          // [BUG-018]
     storage().write(REC_NETWORK, &net_, sizeof(net_));
-    logPrint(tlog::LVL_INFO, "Settings: network updated, channel=%u, pass=%s",
-             (unsigned)net_.staChannel, keepPassword ? "kept" : "set");
+    LOG_I("CFG", "network updated, channel=%u, pass=%s",
+          (unsigned)net_.staChannel, keepPassword ? "kept" : "set");
 }
 
 bool SettingsStore::getNetwork(char* ssid, size_t ssidLen, char* pass, size_t passLen,
@@ -340,15 +340,15 @@ void SettingsStore::tickAddrs(uint32_t nowMs) {
         addrsRetryMs_ = SENSOR_ADDRS_SAVE_DELAY;
         uint8_t known = 0;
         for (uint8_t k = 0; k < 4; k++) { if (addrs_.known[k]) known++; }
-        logPrint(tlog::LVL_INFO, "Sensor registry saved: %u known address(es)", (unsigned)known);
+        LOG_I("CFG", "sensor registry saved: %u known address(es)", (unsigned)known);
     } else {
         // Отказ не должен превращаться в тысячи попыток: тот же приём, что в
         // persist() для настроек (BUG-013).
         addrsRetryMs_ = nowMs + SETTINGS_SAVE_RETRY_MS;
-        logPrint(tlog::LVL_WARN,
-                 "Sensor registry: NVS write failed (code %u), retry in %u s",
-                 (unsigned)storage().lastError(),
-                 (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
+        LOG_W("CFG",
+              "sensor registry: NVS write failed (code %u), retry in %u s",
+              (unsigned)storage().lastError(),
+              (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
     }
 }
 

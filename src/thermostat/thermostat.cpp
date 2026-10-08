@@ -82,7 +82,7 @@ bool Thermostat::begin(uint32_t nowMs) {
     // ШАГ 4: обнаружение датчиков.
     bool anyDevice = sensors().begin(nowMs);
     if (!anyDevice) {
-        logError(F("No DS18B20 devices found on the bus"));
+        LOG_E("SENSOR", "no DS18B20 devices on bus");
     }
 
     // ШАГ 5: первое преобразование. DS18B20 при включении отдаёт 85 °C,
@@ -92,7 +92,7 @@ bool Thermostat::begin(uint32_t nowMs) {
     bootReadyMs_ = nowMs + TH_TICK_SENSOR_MS + TH_DS18B20_CONVERSION_MS;
     mode_ = THERMOSTAT_MODE_BOOT;
 
-    logPrint(tlog::LVL_INFO, "Thermostat core started, boot ready at %u ms", (unsigned)bootReadyMs_);
+    LOG_I("CORE", "boot ready in %u ms", (unsigned)bootReadyMs_);
     return true;
 }
 
@@ -149,13 +149,13 @@ void Thermostat::loadRuntimeState() {    RuntimePayload rp;
         if (rp.relayOn) {
             // [SPEC §4] Незавершённый цикл НЕ учитывается в истории.
             // Только информируем: нагрев был прерван перезагрузкой.
-            logPrint(tlog::LVL_WARN,
-                     "Previous session ended mid-heating after %u s - cycle NOT counted",
-                     (unsigned)interrupted_);
+            LOG_W("CYCLE",
+                  "previous session ended mid-heating after %u s - cycle NOT counted",
+                  (unsigned)interrupted_);
         } else if (rp.cycleSeconds > 0) {
-            logPrint(tlog::LVL_INFO,
-                     "Previous session ended mid-cooling after %u s - cycle NOT counted",
-                     (unsigned)interrupted_);
+            LOG_I("CYCLE",
+                  "previous session ended mid-cooling after %u s - cycle NOT counted",
+                  (unsigned)interrupted_);
         }
     }
 }
@@ -439,9 +439,9 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
 void Thermostat::onSensorRebound(uint8_t idx) {
     dvg::reset(divergence_);
     stk::reset(stuckState_);
-    logPrint(tlog::LVL_INFO,
-             "Thermostat: channel %u rebound to a new sensor - divergence and"
-             " stuck check reset", (unsigned)idx);
+    LOG_I("SENSOR",
+          "channel %u rebound to a new sensor - divergence and stuck check reset",
+          (unsigned)idx);
 }
 
 void Thermostat::handleRegulatorTick(uint32_t nowMs) {
@@ -687,12 +687,12 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
 
     // k печатаем из Settings, а не из regulator_: в порту k теперь всегда 0
     // (предсказание считает lookahead.h), а в журнале владельцу нужно видеть
-    // своё значение 0..1. Формат строки не меняется — NORMAL-лог ищут и
-    // сравнивают между прогонами побайтово [BUG-045].
-    logPrint(tlog::LVL_INFO, "!RELAY %s! Measured: %s%s, Setpoint: %.2f, Hysteresis: %.2f, k: %.2f",
-             on ? "ON" : "OFF", measured, where,
-             (double)regulator_.setpoint, (double)regulator_.hysteresis,
-             (double)settings().k());
+    // своё значение 0..1. Тело строки !RELAY не меняется — его ищут и
+    // сравнивают между прогонами (serial_watch.ps1, [BUG-045]).
+    LOG_I("CORE", "!RELAY %s! Measured: %s%s, Setpoint: %.2f, Hysteresis: %.2f, k: %.2f",
+          on ? "ON" : "OFF", measured, where,
+          (double)regulator_.setpoint, (double)regulator_.hysteresis,
+          (double)settings().k());
 }
 
 // ===========================================================================
@@ -751,13 +751,13 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // к прошлому эпизоду.
             mdb::reset(debounce_);
             stk::reset(stuckState_);
-            logPrint(tlog::LVL_INFO, "Mode: NORMAL (%s)", reason ? reason : F(""));
+            LOG_I("CORE", "Mode: NORMAL (%s)", reason ? reason : F(""));
             break;
         }
 
         case THERMOSTAT_MODE_SENSOR_BACKUP: {
-            logError(F("WARNING: NO TEMPERATURE READINGS"));
-            logPrint(tlog::LVL_WARN, "Entering SENSOR_BACKUP (%s)", reason ? reason : F(""));
+            LOG_E("SENSOR", "no temperature readings");
+            LOG_W("SENSOR", "entering SENSOR_BACKUP (%s)", reason ? reason : F(""));
 
             // [C-02] Расписание фаз выбирается ОДИН раз, здесь.
             //
@@ -781,23 +781,23 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             backupColdStart_   = !lastTempValid_;
 
             if (backupColdStart_) {
-                logPrint(tlog::LVL_INFO,
-                         "SENSOR_BACKUP: no reading this session - fixed schedule %u min heating"
-                         " / %u min cooling, history not used",
-                         (unsigned)(TH_BACKUP_COLD_HEAT_SECONDS / 60UL),
-                         (unsigned)(TH_BACKUP_COLD_COOL_SECONDS / 60UL));
+                LOG_I("SENSOR",
+                      "no reading this session - fixed schedule %u min heating"
+                      " / %u min cooling, history not used",
+                      (unsigned)(TH_BACKUP_COLD_HEAT_SECONDS / 60UL),
+                      (unsigned)(TH_BACKUP_COLD_COOL_SECONDS / 60UL));
             } else {
-                logPrint(tlog::LVL_INFO,
-                         "SENSOR_BACKUP: last successful cycle - heating %u min %u s%s,"
-                         " cooling %u min %u s%s",
-                         (unsigned)(sched.heatingSeconds / 60),
-                         (unsigned)(sched.heatingSeconds % 60),
-                         mrl::phaseCapped(cycleHistory().lastHeating(),
-                                          TH_BACKUP_MAX_HEAT_SECONDS) ? " (CAPPED)" : "",
-                         (unsigned)(sched.coolingSeconds / 60),
-                         (unsigned)(sched.coolingSeconds % 60),
-                         mrl::phaseCapped(cycleHistory().lastCooling(),
-                                          TH_BACKUP_MAX_COOL_SECONDS) ? " (CAPPED)" : "");
+                LOG_I("SENSOR",
+                      "last successful cycle - heating %u min %u s%s,"
+                      " cooling %u min %u s%s",
+                      (unsigned)(sched.heatingSeconds / 60),
+                      (unsigned)(sched.heatingSeconds % 60),
+                      mrl::phaseCapped(cycleHistory().lastHeating(),
+                                       TH_BACKUP_MAX_HEAT_SECONDS) ? " (CAPPED)" : "",
+                      (unsigned)(sched.coolingSeconds / 60),
+                      (unsigned)(sched.coolingSeconds % 60),
+                      mrl::phaseCapped(cycleHistory().lastCooling(),
+                                       TH_BACKUP_MAX_COOL_SECONDS) ? " (CAPPED)" : "");
             }
 
             // [C-02] Фаза в резерве — СЛЕДУЮЩАЯ, а не текущая.
@@ -816,11 +816,11 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
 
             const uint32_t entrySeconds = backupHeating_ ? backupHeatSeconds_
                                                         : backupCoolSeconds_;
-            logPrint(tlog::LVL_INFO,
-                     "SENSOR_BACKUP: relay was %s at loss -> entry phase %s for %u min %u s",
-                     relay_ ? "ON (heating)" : "OFF (cooling)",
-                     backupHeating_ ? "HEATING" : "COOLING",
-                     (unsigned)(entrySeconds / 60), (unsigned)(entrySeconds % 60));
+            LOG_I("SENSOR",
+                  "relay was %s at loss -> entry phase %s for %u min %u s",
+                  relay_ ? "ON (heating)" : "OFF (cooling)",
+                  backupHeating_ ? "HEATING" : "COOLING",
+                  (unsigned)(entrySeconds / 60), (unsigned)(entrySeconds % 60));
 
             // elapsedInPhase здесь НЕ засчитывается: отработанное время
             // относится к фазе, которая только что закончилась, а расписание
@@ -834,8 +834,8 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
 
         case THERMOSTAT_MODE_SAFE: {
 
-            logError(F("Entering SAFE MODE - relay forced OFF"));
-            logPrint(tlog::LVL_ERROR, "Reason: %s", reason ? reason : F(""));
+            LOG_E("SAFE", "SAFE MODE entered, relay forced OFF");
+            LOG_E("SAFE", "reason: %s", reason ? reason : F(""));
             // Без датчиков и без достоверной истории отопление не включается.
             setRelay(false, nowMs);
             cycleTrackingArmed_ = false;
@@ -900,9 +900,9 @@ void Thermostat::handleBackupTick(uint32_t nowMs) {
         // бы замершие часы без единого признака причины.
         if (!backupSuspended_) {
             backupSuspended_ = true;
-            logPrint(tlog::LVL_WARN,
-                     "Manual mode: SENSOR_BACKUP heating suspended (autoMode=off),"
-                     " relay held OFF, phase frozen");
+            LOG_W("CORE",
+                  "manual mode: SENSOR_BACKUP heating suspended (autoMode=off),"
+                  " relay held OFF, phase frozen");
         }
         return;
     }
@@ -937,9 +937,9 @@ void Thermostat::handleBackupTick(uint32_t nowMs) {
     phaseElapsed_  = 0;
     backupCycles_++;
 
-    logPrint(tlog::LVL_INFO, "SENSOR_BACKUP: phase switch -> %s, duration %u min %u s",
-             backupHeating_ ? "HEATING" : "COOLING",
-             (unsigned)(phaseDuration_ / 60), (unsigned)(phaseDuration_ % 60));
+LOG_I("SENSOR", "phase switch -> %s, duration %u min %u s",
+          backupHeating_ ? "HEATING" : "COOLING",
+          (unsigned)(phaseDuration_ / 60), (unsigned)(phaseDuration_ % 60));
 
     setRelay(backupHeating_, nowMs);
     syncBackupPhase(nowMs);
@@ -960,9 +960,9 @@ void Thermostat::syncBackupPhase(uint32_t nowMs) {
     // Тик, на котором реле не выполнило команду, фазой не засчитывается.
     if (phaseElapsed_ > 0) phaseElapsed_--;
 
-    logPrint(tlog::LVL_WARN,
-             "SENSOR_BACKUP: relay held OFF by safety latch, %s phase suppressed",
-             wasHeating ? F("HEATING") : F("COOLING"));
+LOG_W("SENSOR",
+          "relay held OFF by safety latch, %s phase suppressed",
+          wasHeating ? F("HEATING") : F("COOLING"));
 }
 
 // ===========================================================================
@@ -1077,12 +1077,12 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
             // Признак перехода — sinceMs, равный текущему времени: фаза
             // выставляет его один раз, при входе (stuck.h).
             if (stuckState_.sinceMs == nowMs) {
-                logPrint(tlog::LVL_WARN,
-                         "Stuck check: no rise over %u min while relay was ON "
-                         "(base ch0 %.3f C, ch1 %.3f C) - forcing %u min of cooling to confirm",
-                         (unsigned)(TH_STUCK_CHECK_MS / 60000UL),
-                         (double)stuckState_.base0, (double)stuckState_.base1,
-                         (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
+                LOG_W("SENSOR",
+                      "stuck check: no rise over %u min while relay was ON "
+                      "(base ch0 %.3f C, ch1 %.3f C) - forcing %u min of cooling to confirm",
+                      (unsigned)(TH_STUCK_CHECK_MS / 60000UL),
+                      (double)stuckState_.base0, (double)stuckState_.base1,
+                      (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
             }
             cycleTrackingArmed_ = false;
             setRelay(false, nowMs);
@@ -1093,10 +1093,10 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
             // Окно охлаждения вышло, температура не упала ни на порог.
             // Датчик заморожен: показания не зависят ни от нагрева, ни от
             // охлаждения.
-            logError(F("STUCK SENSOR: no rise while heating, no fall while cooling"));
-            logPrint(tlog::LVL_ERROR,
-                     "Stuck confirmed: no fall over %u min of forced cooling",
-                     (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
+            LOG_E("SENSOR", "STUCK SENSOR: no rise while heating, no fall while cooling");
+            LOG_E("SENSOR",
+                  "stuck confirmed: no fall over %u min of forced cooling",
+                  (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
 
             // Через обычный путь режимов: SAFE выключает реле и запрещает его
             // включение до появления достоверных измерений. Именно датчик и
@@ -1118,11 +1118,11 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
     // изменению температуры на стенде.
     if (stuckState_.falseAlarms > lastFalseAlarmLogged_) {
         lastFalseAlarmLogged_ = stuckState_.falseAlarms;
-        logPrint(tlog::LVL_WARN,
-                 "Stuck check cleared: temperature fell during forced cooling "
-                 "(false alarm #%lu) - sensor is alive, no stuck re-check for %u min",
-                 (unsigned long)stuckState_.falseAlarms,
-                 (unsigned)(TH_STUCK_COOLDOWN_MS / 60000UL));
+        LOG_W("SENSOR",
+              "stuck check cleared: temperature fell during forced cooling "
+              "(false alarm #%lu) - sensor is alive, no stuck re-check for %u min",
+              (unsigned long)stuckState_.falseAlarms,
+              (unsigned)(TH_STUCK_COOLDOWN_MS / 60000UL));
     }
 }
 
@@ -1175,7 +1175,7 @@ uint8_t Thermostat::checkDivergence(uint32_t nowMs, bool ok0, float t0,
     if (!trackable || !divergence_.excluded) {
         // Расхождение кончилось: сообщаем, если канал был исключён.
         if (wasExcluded) {
-            logInfo(F("Sensors agree again, both channels in averaging"));
+            LOG_I("SENSOR", "sensors agree again, both channels in averaging");
         }
         return 0xFF;
     }
@@ -1183,12 +1183,12 @@ uint8_t Thermostat::checkDivergence(uint32_t nowMs, bool ok0, float t0,
     if (!wasExcluded) {
         const float move0 = fabsf(t0 - divergence_.base0);
         const float move1 = fabsf(t1 - divergence_.base1);
-        logPrint(tlog::LVL_WARN,
-                 "Sensors diverged for %u min: ch0 %.2f C (moved %.2f C), "
-                 "ch1 %.2f C (moved %.2f C) - channel %u excluded from averaging",
-                 (unsigned)(TH_SENSOR_DIVERGENCE_TRIP_MS / 60000UL),
-                 (double)t0, (double)move0, (double)t1, (double)move1,
-                 (unsigned)divergence_.channel);
+        LOG_W("SENSOR",
+              "sensors diverged for %u min: ch0 %.2f C (moved %.2f C), "
+              "ch1 %.2f C (moved %.2f C) - channel %u excluded from averaging",
+              (unsigned)(TH_SENSOR_DIVERGENCE_TRIP_MS / 60000UL),
+              (double)t0, (double)move0, (double)t1, (double)move1,
+              (unsigned)divergence_.channel);
     }
 
     return divergence_.channel;
@@ -1216,7 +1216,7 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
         // Через SENSOR_RECOVERY_SAMPLES (3 тика) реле снимет
         // enterMode(NORMAL) и регулятор продолжит работу по живым данным.
         if (relay_) {
-            logWarn(F("Sensor recovery started: relay forced OFF until readings are stable"));
+            LOG_W("SENSOR", "sensor recovery started: relay forced OFF until readings are stable");
             setRelay(false, nowMs);
         }
 
@@ -1230,7 +1230,7 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
             }
         }
         sensors().setSkipFilters(true);
-        logWarn(F("Sensor detected again, waiting for stable readings"));
+        LOG_W("SENSOR", "sensor detected again, waiting for stable readings");
         return;
     }
 
@@ -1266,8 +1266,8 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
         return;
     }
 
-    logPrint(tlog::LVL_INFO, "Sensors stable at %.2f C after %u samples, returning to NORMAL",
-             (double)f, (unsigned)recoverySamples_);
+LOG_I("SENSOR", "sensors stable at %.2f C after %u samples, returning to NORMAL",
+          (double)f, (unsigned)recoverySamples_);
     enterMode(THERMOSTAT_MODE_NORMAL, nowMs, F("sensors stable"),
               MODE_REASON_RECOVERY_DONE);
 }

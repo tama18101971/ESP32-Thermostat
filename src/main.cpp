@@ -54,6 +54,17 @@ static void printBanner() {
     Serial.println(F("================================================="));
 }
 
+// Поставщик времени для префикса лога. Слой лога нижний и не должен
+// зависеть от clock, поэтому main регистрирует этот вызов сразу после
+// tlog::begin(). До clock().begin() и при отсутствии часов valid=false —
+// лог печатает uptime.
+static bool logTimeSource(tlog::Stamp& out) {
+    out.valid     = th::clock().timeValid();
+    out.epochUtc  = th::clock().epochUtc();
+    out.offsetMin = th::settings().utcOffsetMin();
+    return out.valid;
+}
+
 // Этап петли, на котором она выполнялась на последнем проходе. Только для
 // диагностики зависаний, см. [BUG-026] в heartbeat().
 static const char* s_loopStage = "старт";
@@ -88,15 +99,16 @@ static void heartbeat(uint32_t nowMs) {
     s_heartbeatMs = nowMs;
 
     const th::Thermostat& t = th::thermostat();
-    logPrint(tlog::LVL_INFO, "[HB] mode=%s relay=%s temp=%.2f filtered=%.2f fresh=%d cycle=%us heap=%u wifi=%s%s",
-             th::thermostatModeName(t.mode()),
-             t.relayState() ? "ON" : "OFF",
-             (double)t.measured(), (double)t.filtered(),
-             (int)t.measuredFresh(),
-             (unsigned)t.currentCycleSeconds(),
-             (unsigned)port::sysFreeHeap(),
-             th::web::wifiConnected() ? "up" : "down",
-             th::safety::locked() ? " LOCKED" : "");
+    LOG_I("CORE",
+          "mode=%s relay=%s temp=%.2f filtered=%.2f fresh=%d cycle=%us heap=%u wifi=%s%s",
+          th::thermostatModeName(t.mode()),
+          t.relayState() ? "ON" : "OFF",
+          (double)t.measured(), (double)t.filtered(),
+          (int)t.measuredFresh(),
+          (unsigned)t.currentCycleSeconds(),
+          (unsigned)port::sysFreeHeap(),
+          th::web::wifiConnected() ? "up" : "down",
+          th::safety::locked() ? " LOCKED" : "");
 
     // [BUG-026] Диагностика зависаний петли.
     //
@@ -109,14 +121,14 @@ static void heartbeat(uint32_t nowMs) {
     // на котором петля стояла (этап прошлого прохода). Теперь любое
     // повторение опознаётся по одной строке, а не требует археологии.
     if (s_loopMaxGapMs >= TH_LOOP_GAP_REPORT_MS) {
-        logPrint(tlog::LVL_WARN,
-                 "[HB] loop stalled: longest gap %u ms while running \"%s\"%s"
-                 " (watchdog limit %u ms)",
-                 (unsigned)s_loopMaxGapMs, s_loopGapStage,
-                 s_loopPrevDone
-                     ? ", pass finished: stall is inside the ESP8266 core"
-                     : ", pass NOT finished",
-                 (unsigned)TH_SAFETY_LOOP_TIMEOUT_MS);
+        LOG_W("CORE",
+              "loop stalled: longest gap %u ms while running \"%s\"%s"
+              " (watchdog limit %u ms)",
+              (unsigned)s_loopMaxGapMs, s_loopGapStage,
+              s_loopPrevDone
+                  ? ", pass finished: stall is inside the ESP8266 core"
+                  : ", pass NOT finished",
+              (unsigned)TH_SAFETY_LOOP_TIMEOUT_MS);
     }
     s_loopMaxGapMs = 0;   // сообщаем один раз на провал, дальше тишина
 
@@ -129,8 +141,7 @@ static void heartbeat(uint32_t nowMs) {
     // и 3952 Б с двумя, поэтому порог обязан быть ниже 3952, иначе
     // «LOW HEAP» печатается постоянно и не означает проблему.
     if (port::sysFreeHeap() < TH_HEAP_LOW_WARN) {
-        logPrint(tlog::LVL_WARN, "[HB] LOW HEAP: %u bytes free",
-                 (unsigned)port::sysFreeHeap());
+        LOG_W("HEAP", "low heap: %u B free", (unsigned)port::sysFreeHeap());
     }
 }
 
@@ -144,7 +155,7 @@ static void heartbeat(uint32_t nowMs) {
  */
 static void printAuthToken() {
     if (!TH_AUTH_REQUIRED) {
-        logWarn(F("Auth: DISABLED by TH_AUTH_REQUIRED=0 - REST API is OPEN"));
+        LOG_W("AUTH", "DISABLED by TH_AUTH_REQUIRED=0 - REST API is OPEN");
         return;
     }
 
@@ -180,6 +191,7 @@ static void printAuthToken() {
 void setup() {
     // --- Диагностика (ограниченное ожидание, не блокирует термостат) ---
     tlog::begin();
+    tlog::setTimeSource(&logTimeSource);
     printBanner();
 
     // --- ШАГ 0. БЕЗОПАСНОСТЬ: реле ВЫКЛЮЧЕНО до всего остального ---
@@ -220,9 +232,9 @@ void setup() {
     th::thermostat().begin(now);
     th::api().begin();
 
-    logPrint(tlog::LVL_INFO, "Setpoint: %.2f", (double)th::settings().setpoint());
-    logPrint(tlog::LVL_INFO, "Hysteresis: %.2f", (double)th::settings().hysteresis());
-    logPrint(tlog::LVL_INFO, "K: %.2f", (double)th::settings().k());
+    LOG_I("CFG", "setpoint=%.2f", (double)th::settings().setpoint());
+    LOG_I("CFG", "hysteresis=%.2f", (double)th::settings().hysteresis());
+    LOG_I("CFG", "k=%.2f", (double)th::settings().k());
     // [v3] Расписание печатается на старте отдельной строкой. Причина не в
     // красоте: «отопление не переключается по расписанию» — это первые слова
     // владельца при неисправности, и в журнале должно быть видно, действует
@@ -230,11 +242,11 @@ void setup() {
     {
         th::ScheduleInfo si;
         th::schedule().info(si);
-        logPrint(tlog::LVL_INFO, "Schedule: state=%s enabled=%d points=%u active=%.2f",
-                 th::scheduleStateName((th::ScheduleState)si.state),
-                 (int)si.enabled, (unsigned)si.count, (double)si.activeSetpoint);
+        LOG_I("SCHED", "state=%s enabled=%d points=%u active=%.2f",
+              th::scheduleStateName((th::ScheduleState)si.state),
+              (int)si.enabled, (unsigned)si.count, (double)si.activeSetpoint);
     }
-    logPrint(tlog::LVL_INFO, "Mode: %s", th::thermostatModeName(th::thermostat().mode()));
+    LOG_I("CORE", "mode=%s", th::thermostatModeName(th::thermostat().mode()));
 
     printAuthToken();
 

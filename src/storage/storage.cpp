@@ -421,29 +421,27 @@ bool Storage::begin() {
     // Найти область флеша и проверить её размер. Здесь же выясняется,
     // достаточно ли места: capacityBytes() сопоставляется с числом слотов
     // в validateRange() ниже.
-    if (!port::flashJournal().begin()) {
-        logPrint(tlog::LVL_ERROR,
-                 "NVS: journal area unavailable (see earlier message). "
-                 "slots=%u sector=%u",
-                 (unsigned)TH_NVS_SLOT_COUNT,
-                 (unsigned)TH_FLASH_ERASE_BLOCK);
-        lastError_ = ERR_BAD_RANGE;
+if (!port::flashJournal().begin()) {
+        LOG_E("NVS",
+              "journal area unavailable (see earlier message). "
+              "slots=%u sector=%u",
+              (unsigned)TH_NVS_SLOT_COUNT,
+              (unsigned)TH_FLASH_ERASE_BLOCK);
         return false;
     }
 
     base_ = port::flashJournal().regionBase();
 
-    if (!validateRange()) {
+if (!validateRange()) {
         port::FlashJournal& fj = port::flashJournal();
-        logPrint(tlog::LVL_ERROR,
-                 "NVS: invalid range base=0x%08X slots=%u sector=%u capacity=%u "
-                 "need=%u",
-                 (unsigned)base_,
-                 (unsigned)TH_NVS_SLOT_COUNT,
-                 (unsigned)fj.blockSize(),
-                 (unsigned)fj.capacityBytes(),
-                 (unsigned)(TH_NVS_SLOT_COUNT * TH_NVS_SECTOR_SIZE));
-        lastError_ = ERR_BAD_RANGE;
+        LOG_E("NVS",
+              "invalid range base=0x%08X slots=%u sector=%u capacity=%u "
+              "need=%u",
+              (unsigned)base_,
+              (unsigned)TH_NVS_SLOT_COUNT,
+              (unsigned)TH_FLASH_ERASE_BLOCK,
+              (unsigned)fj.capacityBytes(),
+              (unsigned)((uint32_t)TH_NVS_SLOT_COUNT * TH_FLASH_ERASE_BLOCK));
         return false;
     }
 
@@ -464,10 +462,10 @@ bool Storage::begin() {
     ready_ = true;
     // Смещение первого слота внутри области и сама область — разные вещи,
     // поэтому в журнал выводятся обе величины.
-    logPrint(tlog::LVL_INFO,
-             "NVS: base=0x%08X slot0@+0x%06X slots=%u sector=%u capacity=%u "
-             "active=%d nextSeq=%u erases=%u",
-             (unsigned)base_, (unsigned)slotAddr(0),
+    LOG_I("NVS",
+         "base=0x%08X slot0@+0x%06X slots=%u sector=%u capacity=%u "
+         "active=%d nextSeq=%u erases=%u",
+         (unsigned)base_, (unsigned)slotAddr(0),
              (unsigned)TH_NVS_SLOT_COUNT,
              (unsigned)TH_NVS_SECTOR_SIZE,
              (unsigned)port::flashJournal().capacityBytes(),

@@ -123,10 +123,10 @@ bool FlashJournal::begin() {
                                       ESP_PARTITION_SUBTYPE_ANY,
                                       TH_NVS_PARTITION);
     if (s_part == nullptr) {
-        logPrint(tlog::LVL_ERROR,
-                 "NVS: partition '%s' not found. Check board_build.partitions "
-                 "in platformio.ini and the name in partitions.csv.",
-                 TH_NVS_PARTITION);
+        LOG_E("NVS",
+              "partition '%s' not found. Check board_build.partitions "
+              "in platformio.ini and the name in partitions.csv.",
+              TH_NVS_PARTITION);
         return false;
     }
 
@@ -140,11 +140,11 @@ bool FlashJournal::begin() {
     // невозможно, поэтому эта проверка исчерпывающая.
     const uint32_t need = TH_NVS_SLOT_COUNT * blockSize_;
     if (capacity_ < need) {
-        logPrint(tlog::LVL_ERROR,
-                 "NVS: partition '%s' is %u bytes, need at least %u "
-                 "(%u slots x %u). Fix partitions.csv.",
-                 TH_NVS_PARTITION, (unsigned)capacity_, (unsigned)need,
-                 (unsigned)TH_NVS_SLOT_COUNT, (unsigned)blockSize());
+        LOG_E("NVS",
+              "partition '%s' is %u bytes, need at least %u "
+              "(%u slots x %u). Fix partitions.csv.",
+              TH_NVS_PARTITION, (unsigned)capacity_, (unsigned)need,
+              (unsigned)TH_NVS_SLOT_COUNT, (unsigned)blockSize());
         s_part = nullptr;
         return false;
     }

@@ -48,7 +48,7 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
     // оригинальном скетче: sensors.begin(); sensors.getDeviceCount().
     sensors_.begin();
     uint8_t foundCount = sensors_.getDeviceCount();
-    logPrint(tlog::LVL_INFO, "DS18B20: found %u device(s) on bus", (unsigned)foundCount);
+    LOG_I("SENSOR", "DS18B20: found %u device(s) on bus", (unsigned)foundCount);
 
     // [PLAN_SENSOR_HOTSWAP] Поднимаем РЕЕСТР известных адресов. Он хранит
     // больше, чем каналы: адрес помнит и после освобождения канала, чтобы
@@ -62,7 +62,7 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
             memcpy(pool_.rom[k], addrs.rom[k], 8);
             pool_.known[k] = true;
         }
-        logPrint(tlog::LVL_INFO, "Sensor registry: restored from NVS");
+        LOG_I("SENSOR", "registry restored from NVS");
     }
     for (uint8_t i = 0; i < 2; i++) {
         ch_[i].slotOf_ = -1;
@@ -84,11 +84,11 @@ bool TemperatureSensors::begin(uint32_t nowMs) {
             applyResolution(i);
             char rom[20];
             romToString(i, rom, sizeof(rom));
-            logPrint(tlog::LVL_INFO, "Sensor %u: %s", (unsigned)i, rom);
+            LOG_I("SENSOR", "sensor %u: %s", (unsigned)i, rom);
         } else {
             ch_[i].info.online = false;
             ch_[i].info.state  = SENSOR_UNUSED;
-            logPrint(tlog::LVL_WARN, "Sensor %u: not found", (unsigned)i);
+            LOG_W("SENSOR", "sensor %u: not found", (unsigned)i);
         }
     }
 
@@ -186,10 +186,10 @@ void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t n
     if (act == sp::ACT_NONE) return;
 
     if (act == sp::ACT_RELEASE) {
-        logPrint(tlog::LVL_WARN,
-                 "Sensor %u: confirmed absent for %u rescans - channel released"
-                 " (address kept in registry)",
-                 (unsigned)idx, (unsigned)TH_SENSOR_ABSENCE_RESCANS);
+        LOG_W("SENSOR",
+              "sensor %u: confirmed absent for %u rescans - channel released"
+              " (address kept in registry)",
+              (unsigned)idx, (unsigned)TH_SENSOR_ABSENCE_RESCANS);
         c.info.hasAddress = false;
         c.info.online     = false;
         c.info.state      = SENSOR_UNUSED;
@@ -207,7 +207,7 @@ void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t n
     // ACT_ASSIGN_KNOWN / ACT_ASSIGN_NEW — канал получил датчика.
     const int8_t slot = c.slotOf_;   // уже синхронизирован с pool_ выше
     if (slot < 0) {
-        logError(F("Sensor pool: assign without slot - internal inconsistency"));
+        LOG_E("SENSOR", "pool: assign without slot - internal inconsistency");
         return;
     }
     memcpy(c.info.rom, pool_.rom[slot], 8);
@@ -238,11 +238,13 @@ void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t n
     applyResolution(idx);
     char rom[20];
     romToString(idx, rom, sizeof(rom));
-    logPrint(act == sp::ACT_ASSIGN_KNOWN ? tlog::LVL_INFO : tlog::LVL_WARN,
-             "Sensor %u: %s address %s (slot %d), rebind #%lu",
-             (unsigned)idx,
-             act == sp::ACT_ASSIGN_KNOWN ? "known" : "NEW",
-             rom, (int)slot, (unsigned long)rebinds_);
+    if (act == sp::ACT_ASSIGN_KNOWN) {
+        LOG_I("SENSOR", "sensor %u: known address %s (slot %d), rebind #%lu",
+              (unsigned)idx, rom, (int)slot, (unsigned long)rebinds_);
+    } else {
+        LOG_W("SENSOR", "sensor %u: NEW address %s (slot %d), rebind #%lu",
+              (unsigned)idx, rom, (int)slot, (unsigned long)rebinds_);
+    }
 }
 
 // [PLAN_SENSOR_HOTSWAP, R5] Запись реестра. Первое назначение пишем сразу,
@@ -334,9 +336,9 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
         if (inPowerOnWindow) {
             c.info.lastReadValid = false;
             c.hasValue_          = false;
-            logPrint(tlog::LVL_DEBUG,
-                     "Sensor %u: power-on value %.0f C discarded (startup window)",
-                     (unsigned)idx, (double)rawC);
+            LOG_D("SENSOR",
+                  "sensor %u: power-on value %.0f C discarded (startup window)",
+                  (unsigned)idx, (double)rawC);
         } else {
             // Вне окна старта 85 °C — это НЕ измерение, а перезапуск датчика
             // (просадка питания). Ни crcErrors_, ни busErrors_ здесь: по
@@ -344,9 +346,9 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
             // уводится в отказ, чтобы датчик, вечно залипший на 85, был
             // объявлен потерянным, а не молчал в графике.
             powerOnResets_++;
-            logPrint(tlog::LVL_WARN,
-                     "Sensor %u: restarted (85 C outside startup window), count %lu",
-                     (unsigned)idx, (unsigned long)powerOnResets_);
+            LOG_W("SENSOR",
+                  "sensor %u: restarted (85 C outside startup window), count %lu",
+                  (unsigned)idx, (unsigned long)powerOnResets_);
             handleFailure(idx, nowMs);
         }
         return;
@@ -416,7 +418,7 @@ void TemperatureSensors::handleFailure(uint8_t idx, uint32_t nowMs) {
     if (c.info.failCount < 0xFF) c.info.failCount++;
 
     if (c.info.failCount == TH_SENSOR_FAIL_THRESHOLD) {
-        logPrint(tlog::LVL_ERROR, "Error: Could not read temperature data from device %u.", (unsigned)idx);
+        LOG_E("SENSOR", "could not read temperature data from device %u", (unsigned)idx);
     }
 
     if (c.info.failCount >= TH_SENSOR_FAIL_THRESHOLD) {
@@ -438,7 +440,7 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
 
     sensors_.begin();
     uint8_t foundCount = sensors_.getDeviceCount();
-    logPrint(tlog::LVL_DEBUG, "DS18B20: rescan, %u device(s)", (unsigned)foundCount);
+    LOG_D("SENSOR", "DS18B20: rescan, %u device(s)", (unsigned)foundCount);
 
     // [A-M4] + [PLAN_SENSOR_HOTSWAP] Назначение идёт ДО проверки присутствия,
     // и теперь это решение реестра: sp::step() за один проход и подтверждает
@@ -478,11 +480,11 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
             // приятный приоритет, а не основание для вывода.
             registryEvictions_++;
             printRomHex(pool_.evictedRom, evictedRom, sizeof(evictedRom));
-            logPrint(tlog::LVL_WARN,
-                     "Sensor registry full: slot %d (%s) evicted after %u rescans"
-                     " absent - making room for a new sensor",
-                     (int)pool_.evictedSlot, evictedRom,
-                     (unsigned)pool_.slotAbsentScans[pool_.evictedSlot]);
+            LOG_W("SENSOR",
+                  "registry full: slot %d (%s) evicted after %u rescans"
+                  " absent - making room for a new sensor",
+                  (int)pool_.evictedSlot, evictedRom,
+                  (unsigned)pool_.slotAbsentScans[pool_.evictedSlot]);
         }
         pool_.evictedSlot = -1;
     }
@@ -505,9 +507,9 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
             // scratchpad в readChannel(). Так failCount честно накапливается,
             // а канал не «восстанавливается» из ничего.
             if (!c.info.online && !c.presentOnBus_) {
-                logPrint(tlog::LVL_INFO,
-                         "Sensor %u present on the bus, waiting for a valid reading",
-                         (unsigned)i);
+                LOG_I("SENSOR",
+                      "sensor %u present on the bus, waiting for a valid reading",
+                      (unsigned)i);
             }
             c.presentOnBus_ = true;
             applyResolution(i);
@@ -516,10 +518,10 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
             // решает реестр (R1, TH_SENSOR_ABSENCE_RESCANS ресканов). Здесь
             // только состояние канала.
             if (c.info.online) {
-                logPrint(tlog::LVL_WARN,
-                         "Sensor %u disappeared from the bus (absent rescan %u/%u)",
-                         (unsigned)i, (unsigned)c.absentScans_,
-                         (unsigned)TH_SENSOR_ABSENCE_RESCANS);
+                LOG_W("SENSOR",
+                      "sensor %u disappeared from the bus (absent rescan %u/%u)",
+                      (unsigned)i, (unsigned)c.absentScans_,
+                      (unsigned)TH_SENSOR_ABSENCE_RESCANS);
             }
             c.info.online    = false;
             c.info.state     = SENSOR_LOST;
@@ -570,9 +572,9 @@ void TemperatureSensors::tick(uint32_t nowMs) {
             if (!s.online || !s.lastReadValid) continue;
             if (fabsf(s.filtered - s.raw) > TH_FILTER_SETTLE_C) continue;
 
-            logPrint(tlog::LVL_INFO,
-                     "Filters settled (sensor %u, delta %.4f C).", 
-                     (unsigned)i, (double)fabsf(s.filtered - s.raw));
+            LOG_I("SENSOR",
+              "filters settled (sensor %u, delta %.4f C)",
+              (unsigned)i, (double)fabsf(s.filtered - s.raw));
             skipFilters_ = false;
             break;
         }

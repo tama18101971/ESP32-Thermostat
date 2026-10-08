@@ -88,21 +88,13 @@ const char* clockSourceName(ClockSource s) {
 // транзакции. Здесь остаётся только различение «не ответил» и «ответил
 // негодным», потому что чинить эти два случая надо по-разному.
 static bool i2cReadRegs(uint8_t reg, uint8_t* buf, size_t len) {
-    if (!port::i2cReadRegs(TH_RTC_I2C_ADDR, reg, buf, len)) {
-        logPrint(tlog::LVL_DEBUG, "RTC: I2C read of %u bytes failed (addr or bus)",
-                 (unsigned)len);
-        return false;
-    }
-    return true;
+    // Отказы шины журналирует слой port (E [I2C] с адресом, регистром и
+    // кодом) — собственная строка здесь была бы дубликатом.
+    return port::i2cReadRegs(TH_RTC_I2C_ADDR, reg, buf, len);
 }
 
 static bool i2cWriteRegs(uint8_t reg, const uint8_t* buf, size_t len) {
-    if (!port::i2cWriteRegs(TH_RTC_I2C_ADDR, reg, buf, len)) {
-        logPrint(tlog::LVL_DEBUG, "RTC: I2C write of %u bytes failed (addr or bus)",
-                 (unsigned)len);
-        return false;
-    }
-    return true;
+    return port::i2cWriteRegs(TH_RTC_I2C_ADDR, reg, buf, len);
 }
 
 Clock::RtcRead Clock::rtcRead(ds3231::DateTime& out) {
@@ -119,7 +111,7 @@ Clock::RtcRead Clock::rtcRead(ds3231::DateTime& out) {
         // предупреждении вызывающего кода.
         if (!rtcReadWarned_) {
             rtcReadWarned_ = true;
-            logWarn(F("RTC: registers hold impossible date/time, ignored"));
+            LOG_W("TIME", "RTC registers hold impossible date/time, ignored");
         }
         return RtcRead::kBadData;
     }
@@ -190,7 +182,7 @@ void Clock::begin() {
         // вместо неверных показаний.
         rtcPresent_  = true;
         rtcBadData_  = true;
-        logWarn(F("Clock: DS3231 answers at boot but holds an impossible date"));
+        LOG_W("TIME", "DS3231 answers at boot but holds an impossible date");
     } else if (boot == RtcRead::kOk) {
         rtcPresent_ = true;
         const int64_t epoch = ds3231::epochFromUtc(dt);
@@ -203,8 +195,8 @@ void Clock::begin() {
         if (i2cReadRegs(ds3231::REG_STATUS, &status, 1) &&
             (status & ds3231::STATUS_OSF) != 0) {
             rtcOscStopped_ = true;
-            logWarn(F("RTC: oscillator was stopped (no backup power?),"
-                      " время считается недоверенным до синхронизации"));
+            LOG_W("TIME", "RTC oscillator was stopped (no backup power?),"
+                          " time untrusted until sync");
         }
 
         // Часы приводятся к показаниям RTC сразу: дальше по петле
@@ -223,16 +215,16 @@ void Clock::begin() {
 
             char stamp[20];
             ds3231::formatLocal(epoch, settings().utcOffsetMin(), stamp, sizeof(stamp));
-            logPrint(tlog::LVL_INFO, "Clock: time from RTC, %s (utcOffset=%+d min)",
-                     stamp, (int)settings().utcOffsetMin());
+            LOG_I("TIME", "time from RTC, %s (utcOffset=%+d min)",
+                  stamp, (int)settings().utcOffsetMin());
         } else {
             // Дата календарная, но вне 2020..2100: модуль без батарейки мог
             // стоять десятилетия. Показания не принимаются, и признак виден
             // в интерфейсе, а не только в этом сообщении.
             rtcBadData_ = true;
-            logPrint(tlog::LVL_WARN,
-                     "Clock: RTC date %04u-%02u-%02u is out of range, time NOT taken",
-                     (unsigned)dt.year, (unsigned)dt.month, (unsigned)dt.day);
+            LOG_W("TIME",
+                  "RTC date %04u-%02u-%02u is out of range, time NOT taken",
+                  (unsigned)dt.year, (unsigned)dt.month, (unsigned)dt.day);
         }
     } else {
         // Модуля может не быть вовсе — это не поломка устройства: без него
@@ -244,8 +236,8 @@ void Clock::begin() {
         // отсутствующий модуль не сыпал ошибки Wire в журнал каждые
         // TH_RTC_RETRY_MS весь сеанс.
         rtcBusAttempts_ = 1;
-        logPrint(tlog::LVL_WARN, "Clock: DS3231 not found on I2C (SDA=%d SCL=%d)",
-                 TH_RTC_SDA_PIN, TH_RTC_SCL_PIN);
+        LOG_W("TIME", "DS3231 not found on I2C (sda=%d scl=%d)",
+              TH_RTC_SDA_PIN, TH_RTC_SCL_PIN);
     }
 }
 
@@ -276,9 +268,9 @@ void Clock::tick(uint32_t nowMs) {
             const int64_t jump = sys - expected;
             if (jump > TH_CLOCK_JUMP_TOLERANCE_SEC ||
                 jump < -TH_CLOCK_JUMP_TOLERANCE_SEC) {
-                logPrint(tlog::LVL_INFO,
-                         "Clock: time corrected by %+lld s (was %lu, now %lu)",
-                         (long long)jump, (unsigned long)expected, (unsigned long)sys);
+                LOG_I("TIME",
+                      "time corrected by %+lld s (was %lu, now %lu)",
+                      (long long)jump, (unsigned long)expected, (unsigned long)sys);
                 onSystemTime((uint32_t)sys, nowMs, (int32_t)jump);
             } else {
                 lastSysEpoch_ = (uint32_t)sys;
@@ -328,7 +320,7 @@ void Clock::tick(uint32_t nowMs) {
             // Молча проглотили бы и выставили бы 1970 год.
             if (stamp != sntpStampAtRequest_) {
                 sntpStampAtRequest_ = stamp;
-                logWarn(F("Clock: SNTP answered with an implausible date, ignored"));
+                LOG_W("TIME", "SNTP answered with an implausible date, ignored");
             }
         } else if (stamp != sntpStampAtRequest_) {
             sntpStampAtRequest_ = stamp;
@@ -340,8 +332,8 @@ void Clock::tick(uint32_t nowMs) {
                 // молчал бы и время осталось бы неверным до следующей
                 // попытки. Выставляем сами.
                 onSystemTime(stamp, nowMs, diff);
-                logPrint(tlog::LVL_INFO, "Clock: time set from SNTP answer, %+ld s",
-                         (long)diff);
+                LOG_I("TIME", "time set from SNTP answer, %+ld s",
+                      (long)diff);
             } else {
                 // Сервер подтвердил наше время. Это полноценная
                 // синхронизация: поправки нет, и это тоже надо зафиксировать,
@@ -373,7 +365,7 @@ void Clock::onSntpConfirmed(uint32_t epochUtc, uint32_t nowMs) {
 
     char stamp[20];
     ds3231::formatLocal((int64_t)epochUtc, settings().utcOffsetMin(), stamp, sizeof(stamp));
-    logPrint(tlog::LVL_INFO, "Clock: NTP confirmed the time, %s", stamp);
+    LOG_I("TIME", "SNTP confirmed the time, %s", stamp);
 }
 
 // Момент, когда системное время появилось или было поправлено.
@@ -398,8 +390,8 @@ void Clock::onSystemTime(uint32_t epochUtc, uint32_t nowMs, int32_t jumpSeconds)
 
     char stamp[20];
     ds3231::formatLocal((int64_t)epochUtc, settings().utcOffsetMin(), stamp, sizeof(stamp));
-    logPrint(tlog::LVL_INFO, "Clock: time set by %s, %s",
-             clockSourceName(source_), stamp);
+    LOG_I("TIME", "clock synced by %s, %s",
+          clockSourceName(source_), stamp);
 
     // Пока часы не подтверждены ничем, весь разбор (в том числе график)
     // идёт по времени «от включения питания». Как только появилось настоящее
@@ -430,7 +422,7 @@ void Clock::rtcService(uint32_t nowMs) {
         if (res == RtcRead::kBusError) {
             if (rtcPresent_) {
                 rtcPresent_ = false;
-                logWarn(F("Clock: DS3231 stopped answering (check I2C wiring)"));
+                LOG_W("TIME", "DS3231 stopped answering (check I2C wiring)");
             }
             // Модуль мог быть воткнут позже: следующая попытка через
             // TH_RTC_RETRY_MS, а не через полный период опроса. Но не
@@ -440,10 +432,10 @@ void Clock::rtcService(uint32_t nowMs) {
             // журнал ошибку Wire весь сеанс.
             if (++rtcBusAttempts_ >= TH_RTC_MAX_BUS_ATTEMPTS) {
                 rtcPollOff_ = true;
-                logPrint(tlog::LVL_WARN,
-                         "Clock: DS3231 not answering after %u attempts,"
-                         " I2C polling OFF until reboot",
-                         (unsigned)rtcBusAttempts_);
+                LOG_W("TIME",
+                      "DS3231 not answering after %u attempts,"
+                      " I2C polling OFF until reboot",
+                      (unsigned)rtcBusAttempts_);
                 return;
             }
             nextRtcMs_ = nowMs + TH_RTC_RETRY_MS;
@@ -456,7 +448,7 @@ void Clock::rtcService(uint32_t nowMs) {
             // переписаны и модуль оживёт.
             if (!rtcBadData_) {
                 rtcBadData_ = true;
-                logWarn(F("Clock: DS3231 answers but holds impossible date"));
+                LOG_W("TIME", "DS3231 answers but holds impossible date");
             }
             // [04.10.2026, стенд] Обещание выше ДОЛЖНО было выполняться
             // здесь, а возвратом из ветки — не выполнялось. Перезапись стояла
@@ -489,11 +481,11 @@ void Clock::rtcService(uint32_t nowMs) {
                     rtcWrites_++;
                     lastRtcWriteUtc_ = epochUtc_;
                     rtcDriftValid_  = false;
-                    logPrint(tlog::LVL_INFO,
-                             "Clock: RTC held impossible date, time written from %s",
-                             clockSourceName(source_));
+                    LOG_I("TIME",
+                          "RTC held impossible date, time written from %s",
+                          clockSourceName(source_));
                 } else {
-                    logWarn(F("Clock: RTC write failed (was holding impossible date)"));
+                    LOG_W("TIME", "RTC write failed (was holding impossible date)");
                 }
             }
             nextRtcMs_ = nowMs + TH_RTC_RETRY_MS;
@@ -505,8 +497,8 @@ void Clock::rtcService(uint32_t nowMs) {
     rtcBusAttempts_ = 0;           // модуль ответил — счётчик неудач сброшен
     if (!rtcPresent_) {
         rtcPresent_ = true;
-        logPrint(tlog::LVL_INFO, "Clock: DS3231 answering again after %u errors",
-                 (unsigned)rtcErrors_);
+        LOG_I("TIME", "DS3231 answering again after %u errors",
+              (unsigned)rtcErrors_);
     }
     // [v3] Последнее УСПЕШНОЕ чтение. Именно успешное, а не последнее
     // попытка: интерфейс показывает это рядом с «RTC status», и смешивать
@@ -520,7 +512,7 @@ void Clock::rtcService(uint32_t nowMs) {
         // с прошлого включения питания.
         if (!rtcBadData_) {
             rtcBadData_ = true;
-            logWarn(F("Clock: DS3231 date is plausible but stale, waiting for SNTP"));
+            LOG_W("TIME", "DS3231 date is plausible but stale, waiting for SNTP");
         }
         // Перезапись нужна именно здесь, а не только при сверке дрейфа.
         // Протухшая дата — это не расхождение с системным временем, а
@@ -537,11 +529,11 @@ void Clock::rtcService(uint32_t nowMs) {
                 rtcWrites_++;
                 lastRtcWriteUtc_ = epochUtc_;
                 rtcDriftValid_ = false;
-                logPrint(tlog::LVL_INFO, "Clock: RTC was stale, time written from %s",
-                         clockSourceName(source_));
+                LOG_I("TIME", "RTC was stale, time written from %s",
+                      clockSourceName(source_));
             } else {
                 rtcErrors_++;
-                logWarn(F("Clock: RTC write failed"));
+                LOG_W("TIME", "RTC write failed");
             }
         }
         return;
@@ -563,12 +555,12 @@ void Clock::rtcService(uint32_t nowMs) {
         if (rtcWrite(now)) {
             rtcWrites_++;
             lastRtcWriteUtc_ = (uint32_t)sys;
-            logPrint(tlog::LVL_INFO,
-                     "Clock: RTC corrected, drift %+ld s (was %s)",
-                     (long)drift, clockSourceName(source_));
+            LOG_I("TIME",
+                  "RTC corrected, drift %+ld s (was %s)",
+                  (long)drift, clockSourceName(source_));
         } else {
             rtcErrors_++;
-            logWarn(F("Clock: RTC write failed"));
+            LOG_W("TIME", "RTC write failed");
         }
     }
 }
@@ -632,9 +624,9 @@ void Clock::sntpService(uint32_t nowMs) {
     };
     port::timeRequestSntp(kServers, sizeof(kServers) / sizeof(kServers[0]));
 
-    logPrint(tlog::LVL_INFO, "Clock: SNTP requested (%u), next in %lu s, stamp now %lu",
-             (unsigned)sntpAttempts_, (unsigned long)(delayMs / 1000UL),
-             (unsigned long)sntpStampAtRequest_);
+LOG_I("TIME", "SNTP requested (%u), next in %lu s, stamp now %lu",
+          (unsigned)sntpAttempts_, (unsigned long)(delayMs / 1000UL),
+          (unsigned long)sntpStampAtRequest_);
 }
 
 void Clock::anchorGraph(int64_t epochUtc, uint32_t nowMs) {

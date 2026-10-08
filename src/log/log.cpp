@@ -1,5 +1,11 @@
 /**
  * log.cpp — реализация диагностического вывода.
+ *
+ * Формат строки: "L <время 14> [MODULE] - текст". Поле времени — либо
+ * "ДД.ММ ЧЧ:ММ:СС" (когда часы заданы), либо "up Ч:ММ:СС.мс" (uptime).
+ * Вся строка собирается в ОДИН буфер и уходит одним Serial.println():
+ * на ESP32 логи могут вызываться из обработчиков AsyncTCP (другая задача),
+ * и двухчастная запись рвала бы строки.
  */
 #include "log.h"
 #include "config.h"
@@ -110,7 +116,138 @@ static void writeGuarded(const char* text) {
                                 : F("[tlog] line dropped (loop budget)"));
 }
 
+// ---------------------------------------------------------------------------
+//  Префикс строки: время и модуль
+// ---------------------------------------------------------------------------
+
+static TimeSourceFn s_timeSource = nullptr;
+
 static Level g_level = LVL_INFO;
+
+void setTimeSource(TimeSourceFn fn) { s_timeSource = fn; }
+
+/** Дни-с-эпохи → {год, месяц, день}. Алгоритм Говарда Хиннанта
+ *  (civil_from_days), без таблиц и strftime: у ESP8266 их нет, а своя
+ *  таблица месяцев стоила бы flash. */
+static void civilFromDays(int64_t z, int& y, unsigned& m, unsigned& d) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = (unsigned)(z - era * 146097);            // [0, 146096]
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524
+                          - doe / 146096) / 365;                  // [0, 399]
+    y = (int)yoe + (int)era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    const unsigned mp = (5 * doy + 2) / 153;                      // [0, 11]
+    d = doy - (153 * mp + 2) / 5 + 1;                             // [1, 31]
+    m = mp < 10 ? mp + 3 : mp - 9;                                // [1, 12]
+    if (m <= 2) y += 1;
+}
+
+/** "ДД.ММ ЧЧ:ММ:СС" в местном времени (UTC + offsetMin). */
+static void formatStamp(const Stamp& st, char* out) {
+    const int64_t local = (int64_t)st.epochUtc + (int64_t)st.offsetMin * 60;
+    int64_t day = local / 86400;
+    const int64_t tod = local % 86400;
+    if (tod < 0) { day -= 1; }   // отрицательное смещение к западу
+    int y;
+    unsigned mo, d;
+    civilFromDays(day, y, mo, d);
+    const unsigned hh = (unsigned)(tod / 3600);
+    const unsigned mm = (unsigned)((tod % 3600) / 60);
+    const unsigned ss = (unsigned)(tod % 60);
+    out[0] = (char)('0' + d / 10);
+    out[1] = (char)('0' + d % 10);
+    out[2] = '.';
+    out[3] = (char)('0' + mo / 10);
+    out[4] = (char)('0' + mo % 10);
+    out[5] = ' ';
+    out[6] = (char)('0' + hh / 10);
+    out[7] = (char)('0' + hh % 10);
+    out[8] = ':';
+    out[9] = (char)('0' + mm / 10);
+    out[10] = (char)('0' + mm % 10);
+    out[11] = ':';
+    out[12] = (char)('0' + ss / 10);
+    out[13] = (char)('0' + ss % 10);
+    out[14] = '\0';
+}
+
+/** "up Ч:ММ:СС.мс" от включения питания. */
+static void formatUptime(char* out) {
+    const uint32_t ms = millis();
+    const uint32_t h = ms / 3600000UL;
+    const uint32_t rem = ms % 3600000UL;
+    const uint32_t m = rem / 60000UL;
+    const uint32_t s = (rem / 1000UL) % 60UL;
+    const uint32_t f = rem % 1000UL;
+    snprintf(out, 20, "up %lu:%02lu:%02lu.%03lu",
+             (unsigned long)h, (unsigned long)m,
+             (unsigned long)s, (unsigned long)f);
+}
+
+/** Символ уровня для префикса. */
+static char levelChar(Level lvl) {
+    switch (lvl) {
+        case LVL_ERROR: return 'E';
+        case LVL_WARN:  return 'W';
+        case LVL_INFO:  return 'I';
+        case LVL_DEBUG: return 'D';
+        default:        return '?';
+    }
+}
+
+/** Собрать строку целиком в buf и отправить одним println. */
+static void emit(Level lvl, const char* mod, const char* fmt, va_list ap) {
+    if (lvl > g_level) return;
+
+    char buf[192];
+    size_t n = 0;
+
+    buf[n++] = levelChar(lvl);
+    buf[n++] = ' ';
+
+    // Поле времени, фиксированная ширина 14.
+    Stamp st;
+    bool haveTime = false;
+    if (s_timeSource && s_timeSource(st)) haveTime = st.valid;
+    if (haveTime) {
+        char timeField[15];
+        formatStamp(st, timeField);
+        memcpy(buf + n, timeField, 14);
+        n += 14;
+    } else {
+        char timeField[20];
+        formatUptime(timeField);
+        const size_t tl = strlen(timeField);
+        memcpy(buf + n, timeField, tl);
+        n += tl;
+        // Добить пробелами до ширины 14, чтобы столбец не «прыгал» при
+        // переходе uptime → дата (после 10 часов uptime длиннее — рост
+        // допускается: ветка встречается только без RTC/сети).
+        while (n < 2 + 14) buf[n++] = ' ';
+    }
+    buf[n++] = ' ';
+
+    // Модуль в скобках, дополненный до ширины 6.
+    buf[n++] = '[';
+    size_t mi = 0;
+    if (mod) {
+        const size_t ml = strlen(mod);
+        for (; mi < ml && mi < 6; ++mi) buf[n++] = mod[mi];
+    }
+    while (mi < 6) { buf[n++] = ' '; ++mi; }
+    buf[n++] = ']';
+    buf[n++] = ' ';
+    buf[n++] = '-';
+    buf[n++] = ' ';
+
+    // [BUG-020] Формируем строку в буфере, как раньше, но отправляем её
+    // через writeGuarded(), то есть с ограничением по времени. Буфер в ОЗУ,
+    // поэтому writeGuarded() (не _P) уместен. vsnprintf обрезает молча —
+    // это задокументированное ограничение (см. log.h).
+    vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
+    writeGuarded(buf);
+}
 
 void begin() {
     Serial.begin(TH_SERIAL_BAUD);
@@ -121,20 +258,16 @@ void begin() {
     while (!Serial && (millis() - start) < 100) {
         delay(1);
     }
+    // [DEBUG] Сборка с TH_DEBUG_LOG=1 включает debug-вывод с самого старта.
+#ifdef TH_DEBUG_LOG
+    g_level = LVL_DEBUG;
+#else
     g_level = LVL_INFO;
+#endif
 }
 
 void setLevel(Level lvl) { g_level = lvl; }
 Level level()            { return g_level; }
-
-void println(Level lvl, const __FlashStringHelper* msg) {
-    if (lvl > g_level) return;
-    if (!msg) return;
-    // [BUG-020] Пишем с ограничением по времени, см. writeGuarded_P().
-    // Тип __FlashStringHelper* сохраняется: приведение к const char* здесь
-    // означало бы чтение PROGMEM обычной инструкцией и Exception (3).
-    writeGuarded_P(msg);
-}
 
 void raw(const __FlashStringHelper* msg) {
     if (LVL_INFO > g_level) return;
@@ -142,18 +275,12 @@ void raw(const __FlashStringHelper* msg) {
     writeGuarded_P(msg);
 }
 
-void printf(Level lvl, const char* fmt, ...) {
+void printf(Level lvl, const char* mod, const char* fmt, ...) {
     if (lvl > g_level) return;
-
-    // [BUG-020] Формируем строку в буфере, как раньше, но отправляем её
-    // через writeGuarded(), то есть с ограничением по времени.
-    // Здесь буфер в ОЗУ, поэтому writeGuarded() (не _P) уместен.
-    char buf[192];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    emit(lvl, mod, fmt, ap);
     va_end(ap);
-    writeGuarded(buf);
 }
 
 } // namespace tlog

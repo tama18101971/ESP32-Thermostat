@@ -107,8 +107,8 @@ WifiScanState wifiScanBegin(unsigned maxMsPerChannel) {
                                             /*passive=*/false,
                                             /*max_ms_per_chan=*/maxMsPerChannel);
 #endif
-    logPrint(tlog::LVL_INFO, "scan: begin code=%d mode=0x%02X", code,
-             (unsigned)WiFi.getMode());
+    LOG_I("WIFI", "scan: begin code=%d mode=0x%02X", code,
+          (unsigned)WiFi.getMode());
     return (code == WIFI_SCAN_FAILED) ? WifiScanState::kFailed
                                       : WifiScanState::kRunning;
 }
@@ -679,7 +679,7 @@ void Server::on(const char* path, Method method, Handler handler) {
         // и «в журнале пусто» неотличимо от «маршрут не совпал». Уровень INFO,
         // а не WARN: /api/status опрашивается постоянно, и WARN на каждом
         // запросе превратил бы журнал в поток ложной тревоги.
-        logPrint(tlog::LVL_INFO, "ROUTE %s", r->url().c_str());
+        LOG_I("HTTP", "ROUTE %s", r->url().c_str());
         s_req = r;
         handler();
         s_req = nullptr;

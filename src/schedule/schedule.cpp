@@ -62,12 +62,12 @@ void ScheduleManager::begin() {
         // нельзя. indexForMinute() полагается на сортировку.
         count_ = sched::normalize(p.e, n, setpointMinCenti(), setpointMaxCenti());
         memcpy(entries_, p.e, sizeof(entries_));
-        logPrint(tlog::LVL_INFO, "Schedule: loaded, %u points, %s",
-                 (unsigned)count_, enabled_ ? "enabled" : "disabled");
+LOG_I("SCHED", "loaded, %u points, %s",
+              (unsigned)count_, enabled_ ? "enabled" : "disabled");
     } else {
         // Отсутствие расписания — обычное состояние, а не поломка: до первой
         // правки в интерфейсе его просто нет.
-        logPrint(tlog::LVL_INFO, "Schedule: none stored, manual setpoint in use");
+        LOG_I("SCHED", "none stored, manual setpoint in use");
     }
 
     dirty_        = false;
@@ -171,18 +171,18 @@ void ScheduleManager::tick(uint32_t nowMs) {
                     char stamp[20];
                     ds3231::formatLocal((int64_t)clock().epochUtc(),
                                         settings().utcOffsetMin(), stamp, sizeof(stamp));
-                    logPrint(tlog::LVL_INFO,
-                             "Schedule: setpoint %.2f -> %.2f at %s (point %u of %u)",
-                             (double)before, (double)after, stamp,
-                             (unsigned)activeIdx_, (unsigned)count_);
+LOG_I("SCHED",
+             "setpoint %.2f -> %.2f at %s (point %u of %u)",
+             (double)before, (double)after, stamp,
+             (unsigned)activeIdx_, (unsigned)count_);
                 } else if (trustChanged) {
                     // Смена состояния без смены уставки тоже заслуживает строки:
                     // «расписание включено, но времени нет» и «время не
                     // подтверждено» — это отказы, которые иначе видны только
                     // в интерфейсе.
-                    logPrint(tlog::LVL_WARN,
-                             "Schedule: state is now \"%s\", manual setpoint %.2f in use",
-                             scheduleStateName(state_), (double)after);
+LOG_W("SCHED",
+             "state is now \"%s\", manual setpoint %.2f in use",
+             scheduleStateName(state_), (double)after);
                 }
             }
         }
@@ -295,17 +295,17 @@ bool ScheduleManager::persist() {
         dirtySinceMs_ = millis();
         if ((uint32_t)(millis() - lastFailLogMs_) >= 30000UL) {
             lastFailLogMs_ = millis();
-            logPrint(tlog::LVL_ERROR, "Schedule: NVS write failed (err=%u)",
-                     (unsigned)storage().lastError());
+            LOG_E("SCHED", "NVS write failed (err=%u)",
+                  (unsigned)storage().lastError());
         }
         return false;
     }
     dirty_        = false;
     saveCount_++;
     retryMs_      = TH_SCHEDULE_SAVE_DELAY;
-    logPrint(tlog::LVL_INFO, "Schedule: saved (%u points, %s, save #%u)",
-             (unsigned)count_, enabled_ ? "enabled" : "disabled",
-             (unsigned)saveCount_);
+LOG_I("SCHED", "saved (%u points, %s, save #%u)",
+         (unsigned)count_, enabled_ ? "enabled" : "disabled",
+         (unsigned)saveCount_);
     return true;
 }
 
@@ -316,7 +316,7 @@ void ScheduleManager::factoryReset() {
     recompute();
     dirty_ = true;
     persist();
-    logWarn(F("Schedule: cleared"));
+    LOG_W("SCHED", "cleared");
 }
 
 void ScheduleManager::info(ScheduleInfo& out) const {

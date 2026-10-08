@@ -114,7 +114,7 @@ bool begin() {
         memcpy(s_token, p.token, sizeof(s_token));
         s_token[sizeof(s_token) - 1] = '\0';
         s_ready = true;
-        logInfo(F("Auth: API token loaded from NVS"));
+        LOG_I("AUTH", "API token loaded from NVS");
     } else {
         generateToken(s_token, sizeof(s_token));
         s_regenerated = true;
@@ -128,11 +128,11 @@ bool begin() {
         if (!storage().write(REC_AUTH_TOKEN, &p, sizeof(p))) {
             // Секрет есть в ОЗУ, но не сохранён: до перезагрузки работаем,
             // после — будет сгенерирован новый. Сообщаем честно.
-            logError(F("Auth: token generated but NVS write failed"));
+            LOG_E("AUTH", "token generated but NVS write failed");
         }
-        logPrint(tlog::LVL_WARN, "Auth: new API token generated (chip %08X",
-                 (unsigned)((uint32_t)chipForLog[0] | ((uint32_t)chipForLog[1] << 8) |
-                            ((uint32_t)chipForLog[2] << 16) | ((uint32_t)chipForLog[3] << 24)));
+        LOG_W("AUTH", "new API token generated (chip %08X",
+              (unsigned)((uint32_t)chipForLog[0] | ((uint32_t)chipForLog[1] << 8) |
+                         ((uint32_t)chipForLog[2] << 16) | ((uint32_t)chipForLog[3] << 24)));
     }
 
     s_ready = (s_token[0] != '\0');
@@ -207,7 +207,7 @@ bool authorized(const char* headerValue, const char* uri) {
         // fail-open означал бы полностью открытое управление отоплением,
         // если NVS окажется повреждён.
         s_rejected++;
-        logError(F("Auth: token not ready, request rejected"));
+        LOG_E("AUTH", "token not ready, request rejected");
         return false;
     }
     if (!headerValue || !headerValue[0]) {
@@ -216,8 +216,8 @@ bool authorized(const char* headerValue, const char* uri) {
     }
     if (!constantTimeEquals(normalizeIncoming(headerValue))) {
         s_rejected++;
-        logPrint(tlog::LVL_WARN, "Auth: rejected %s (bad or missing token)",
-                 uri ? uri : "?");
+        LOG_W("AUTH", "rejected %s (bad or missing token)",
+              uri ? uri : "?");
         return false;
     }
     return true;
