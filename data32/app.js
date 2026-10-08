@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.0.2';
+const UI_VERSION = '3.0.3';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -353,7 +353,7 @@ function openHtmlModal(title, html) {
   body.innerHTML = html;
   let uploading = false;
   const closeBtn = document.createElement('button');
-  closeBtn.className = 'btn'; closeBtn.textContent = 'Закрыть';
+  closeBtn.className = 'btn modal-close'; closeBtn.textContent = 'Закрыть';
   const closeModal = async () => {
     if (uploading) return;
     back.remove();
@@ -1060,15 +1060,24 @@ const dashboard = {
     this.spEdit = v;
     this.paintDial(s, v);
     clearTimeout(this.spTimer);
+    // val захватывается на момент планирования: гонка «тап во время PUT»
+    // больше не читает обнулённый spEdit (раньше это давало {"setpoint":null}
+    // и HTTP 400 no known fields).
+    const val = v;
     this.spTimer = setTimeout(async () => {
-      const val = this.spEdit;
+      if (this.spEdit !== val) return;  // есть более новая правка — отправит её таймер
       try {
         await putJSON('/api/settings', { setpoint: val });
-        this.spEdit = null;    // дальше значения подтвердит живой кадр
+        if (this.spEdit === val) {
+          this.spEdit = null;  // дальше значения подтвердит живой кадр
+          toast('Уставка: ' + (Math.round(val * 10) / 10) + '°', 'ok');
+        }
       } catch (e) {
-        this.spEdit = null;
-        toast('Уставка не применена: ' + e.message, 'error');
-        if (state.last) this.live(state.last);   // откат на подтверждённое
+        if (this.spEdit === val) {
+          this.spEdit = null;
+          toast('Уставка не применена: ' + e.message, 'error');
+          if (state.last) this.live(state.last);   // откат на подтверждённое
+        }
       }
     }, 600);
   },

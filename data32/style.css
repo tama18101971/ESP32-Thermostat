@@ -668,7 +668,10 @@ input[type="range"]::-moz-range-thumb {
 .modal {
   width: 100%;
   max-width: 440px;
-  max-height: calc(100dvh - 48px);
+  /* vh-fallback: без него на старых мобильных (нет 100dvh) модал OTA
+     растёт выше экрана и не скроллится — кнопка «Закрыть» недостижима. */
+  max-height: calc(100vh - 36px);
+  max-height: calc(100dvh - 36px);
   overflow: auto;
   background: var(--surface);
   border: 1px solid var(--line-strong);
@@ -677,6 +680,17 @@ input[type="range"]::-moz-range-thumb {
   padding: 20px;
   animation: sheet-in .18s ease-out;
 }
+/* Кнопка закрытия модального окна: при переполнении (OTA-страница)
+   прилипает к нижнему краю и остаётся видимой при прокрутке. */
+.modal-close {
+  position: sticky;
+  bottom: 0;
+  width: 100%;
+  margin-top: 12px;
+  background: var(--surface);
+  box-shadow: 0 -8px 12px -10px rgba(0, 0, 0, .5);
+}
+@media (max-height: 620px) { .modal { padding: 14px 16px; } }
 .modal h3 { font-size: 16.5px; margin-bottom: 8px; }
 .modal-hint { font-size: 13.5px; color: var(--muted); line-height: 1.5; margin: 0 0 14px; }
 .modal .row { justify-content: flex-end; }

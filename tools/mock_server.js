@@ -241,6 +241,13 @@ http.createServer((req, res) => {
       try { p = JSON.parse(body); }
       catch (e) { return sendJson(res, 400, { ok: false, error: 'json parse error' }); }
       const st = ROUTES['/api/settings'];
+      // Честность с прошивкой (api.cpp parseSettingsJson): setpoint/hysteresis/k
+      // обязаны быть числом, иначе 400 no known fields.
+      for (const k of ['setpoint', 'hysteresis', 'k']) {
+        if (p[k] !== undefined && (typeof p[k] !== 'number' || !Number.isFinite(p[k]))) {
+          return sendJson(res, 400, { ok: false, error: 'no known fields' });
+        }
+      }
       for (const k of ['setpoint', 'hysteresis', 'k', 'autoMode', 'utcOffsetMin']) {
         if (p[k] !== undefined) { st[k] = p[k]; STATUS[k] = p[k]; }
       }
