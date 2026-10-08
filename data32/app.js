@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.0.3';
+const UI_VERSION = '3.0.4';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -128,8 +128,57 @@ function toast(msg, level = 'info') {
     node.appendChild(close);
   }
   box.appendChild(node);
-  while (box.children.length > MAX_VISIBLE) box.firstChild.remove();
+  evictToasts(box);
   if (kind !== 'error') node.dataset.timer = String(setTimeout(() => node.remove(), TOAST_TTL[kind]));
+}
+
+// Вытеснение по счётчику MAX_VISIBLE. Висячие тосты (dataset.sticky) не
+// трогаем: их снимает смена состояния, а не нехватка места, иначе
+// предупреждение о проверке датчиков исчезло бы под очередью сообщений.
+function evictToasts(box) {
+  while (box.children.length > MAX_VISIBLE) {
+    let victim = null;
+    for (const c of box.children) {
+      if (!c.dataset.sticky) { victim = c; break; }
+    }
+    if (!victim) return;
+    victim.remove();
+  }
+}
+
+// Висячее сообщение: жёлтое (level), БЕЗ таймера — висит, пока состояние
+// не сменится, — с крестиком для ручного закрытия. Снимается явно через
+// dismissSticky(). Нужно фазе проверки охлаждением (stuckVerifying):
+// реле принудительно погашено на 15 минут, и без объяснения это выглядит
+// как «котёл внезапно погас».
+function stickyToast(msg, level = 'warn') {
+  const box = toastEl();
+  for (const n of box.children) {
+    if (n.dataset.msg === msg) return n;   // уже висит — не дублируем
+  }
+  const node = document.createElement('div');
+  node.className = 'toast toast-' + level;
+  node.dataset.msg = msg;
+  node.dataset.sticky = '1';
+  node.textContent = msg;
+  const close = document.createElement('button');
+  close.className = 'toast-x'; close.type = 'button';
+  close.setAttribute('aria-label', 'Закрыть'); close.textContent = '×';
+  close.addEventListener('click', () => node.remove());
+  node.appendChild(close);
+  box.appendChild(node);
+  evictToasts(box);
+  return node;
+}
+
+// Снять висячее сообщение по смене состояния. Если пользователь успел
+// закрыть его сам — тихо выходим.
+function dismissSticky(msg) {
+  const box = document.getElementById('toasts');
+  if (!box) return;
+  for (const n of Array.from(box.children)) {
+    if (n.dataset.msg === msg) n.remove();
+  }
 }
 
 // ---------------------------------------------------------- авторизация
@@ -864,8 +913,18 @@ function renderGlobals(s) {
   }
   state.warnedForcedOff = !!s.relayForcedOff;
 
+  // Фаза проверки охлаждением (stuckVerifying): реле принудительно погашено
+  // на 15 минут — для владельца котёл внезапно погас без объяснения.
+  // Висячее жёлтое сообщение держится ВСЮ фазу (без таймера), снимается
+  // только при смене состояния (проверка закончилась: ложная тревога — нагрев
+  // продолжился, или подтверждение — уходим в SAFE MODE с error-тостом).
+  // Закрыть крестиком можно вручную — повторно не показывается, пока
+  // состояние то же (edge через state.warnedStuck).
+  const STUCK_MSG = 'Нагрев отключен - проверка датчиков.';
   if (s.stuckVerifying && !state.warnedStuck) {
-    toast('Проверка датчика: отопление временно выключено, ждём остывания', 'info');
+    stickyToast(STUCK_MSG, 'warn');
+  } else if (!s.stuckVerifying && state.warnedStuck) {
+    dismissSticky(STUCK_MSG);
   }
   state.warnedStuck = !!s.stuckVerifying;
 
