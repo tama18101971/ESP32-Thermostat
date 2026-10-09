@@ -10,7 +10,7 @@
 //  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
 // ===========================================================================
 
-const UI_VERSION = '2.0.6';
+const UI_VERSION = '2.0.7';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -500,6 +500,8 @@ const state = {
   lastReason: undefined,
   clock: { epoch: 0, valid: false, offsetMin: 0, source: 'none' },
   ws: null, wsRetry: 1000, wsPending: false, wsRetryTimer: null, wsFails: 0,
+  // [BUG-063] Момент последнего кадра WS — для сторожа молчания.
+  wsLastMsg: 0,
   pollTimer: null,
   httpAlive: false,
   warnedOtaLock: false, warnedLatched: false, warnedForcedOff: false,
@@ -666,6 +668,13 @@ function register(name, page) { pages[name] = page; }
 // ===========================================================================
 //  WebSocket: живой кадр раз в секунду; REST — снимок раз в 30 с.
 // ===========================================================================
+// [BUG-063] Лимит молчания живого кадра. Прошивка шлёт кадр каждую секунду
+// (TH_WS_PUSH_INTERVAL_MS, web.cpp), поэтому тишина дольше 10 с — это не
+// «устройство спокойно», а мёртвый сокет: при отключении питания FIN не
+// приходит, readyState остаётся OPEN часами, а опрос выключен (stopPolling
+// на onopen) — индикатор врал «live» вечно. Сторож рвёт такой сокет сам
+// и запускает обычный путь обрыва: опрос, offline, переподключение.
+const WS_SILENCE_LIMIT_MS = 10000;
 function applyLink() {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) setLink('ws');
   else if (state.httpAlive) setLink('poll');
@@ -703,11 +712,13 @@ function connectWS() {
   catch (e) { applyLink(); scheduleReconnect(); return; }
   state.ws = ws;
   ws.onopen = () => {
+    state.wsLastMsg = Date.now();
     state.wsRetry = 1000; state.wsFails = 0;
     applyLink(); stopPolling();
     refreshStatus();
   };
   ws.onmessage = (ev) => {
+    state.wsLastMsg = Date.now();
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
     if (d.snap) { state.httpAlive = true; refreshStatus(); return; }
@@ -730,6 +741,25 @@ function scheduleReconnect() {
   clearTimeout(state.wsRetryTimer);
   state.wsRetryTimer = setTimeout(() => { state.wsPending = false; connectWS(); }, delay);
 }
+
+// [BUG-063] Сторож молчания, см. WS_SILENCE_LIMIT_MS. Проверка раз в 2 с —
+// обрыв ловится за 10-12 с. Хэндлеры снимаются ДО close(), чтобы поздний
+// onclose прошёл мимо (guard ws !== state.ws) и не задублировал очистку;
+// httpAlive сбрасывается — последний успех HTTP относится к началу WS-сессии
+// и про живое устройство ничего не говорит.
+setInterval(() => {
+  const ws = state.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (Date.now() - state.wsLastMsg <= WS_SILENCE_LIMIT_MS) return;
+  state.ws = null;
+  ws.onmessage = null; ws.onclose = null; ws.onerror = null;
+  try { ws.close(); } catch (e) { }
+  state.wsFails = (state.wsFails || 0) + 1;
+  state.httpAlive = false;
+  applyLink();
+  startPolling();
+  scheduleReconnect();
+}, 2000);
 
 function mergeLive(d) {
   const last = state.last;

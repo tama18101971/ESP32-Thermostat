@@ -52,6 +52,10 @@ check('SENSOR BACKUP raises warn',
       /s\.mode === 'SENSOR BACKUP'\) \{\s*toast\([^)]*'warn'\)/.test(js));
 check('mode transition guarded', /prevMode !== undefined && prevMode !== s\.mode/.test(js));
 check('websocket updates sensor0/1', /merged\.sensor0 = !!d\.s0/.test(js));
+// [BUG-063] Молчание живого кадра (питание снято, FIN нет) обязано рвать
+// сокет: индикатор не имеет права врать «live» вечно.
+check('ws silence watchdog drops dead link',
+  /WS_SILENCE_LIMIT_MS/.test(js) && /state\.wsLastMsg/.test(js));
 check('stale #toast removed from html', !html.includes('id="toast"'));
 
 // --- 3. Стили тостов -------------------------------------------------------

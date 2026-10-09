@@ -47,6 +47,12 @@ const STATUS = {
   },
 };
 
+// [BUG-063] Тест: «питание отключено» — кадры WS не уходят, а сокет жив
+// (в реальном отключении FIN тоже не приходит). Включается роутом
+// POST /api/debug/mode {"wsSilent": true}; REST при этом работает,
+// как у устройства, до которого дотянулся Wi-Fi, но не веб.
+let wsSilent = false;
+
 // 288 точек по 5 минут из ОЗУ: [ts, raw*100, filt*100, setp*100, relay, mode]
 const points = [];
 for (let i = 287; i >= 0; i--) {
@@ -278,9 +284,10 @@ http.createServer((req, res) => {
       if (p.modeCode !== undefined) STATUS.modeCode = p.modeCode;
       if (p.lastReason !== undefined) STATUS.lastReason = p.lastReason;
       if (p.stuckVerifying !== undefined) STATUS.stuckVerifying = !!p.stuckVerifying;
+      if (p.wsSilent !== undefined) wsSilent = !!p.wsSilent;
       return sendJson(res, 200, {
         ok: true, mode: STATUS.mode, lastReason: STATUS.lastReason,
-        stuckVerifying: STATUS.stuckVerifying,
+        stuckVerifying: STATUS.stuckVerifying, wsSilent: wsSilent,
       });
     });
     return;
@@ -390,6 +397,7 @@ try {
         handshaken = true;
         sock.write(wsFrame('{"snap":1,"refetch":1}'));
         timer = setInterval(() => {
+          if (wsSilent) return;   // [BUG-063] «питание снято»: кадр не уходит
           // Небольшой дрейф температуры, чтобы было видно живое обновление.
           STATUS.temperature = Math.round((STATUS.temperature + 0.01) * 100) / 100;
           sock.write(wsFrame(wsLive()));

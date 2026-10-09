@@ -75,7 +75,12 @@ check('activeSetpointOf reads both places',
 check('relayLatchedNoData derived from fo+mode',
   /relayForcedOff && \(s\.mode === 'SENSOR BACKUP' \|\| s\.mode === 'SAFE MODE'\)/.test(js));
 check('snap hint handled', /d\.snap/.test(js) && /refetch|refreshStatus/.test(js));
-check('reconnect backoff to 10 s', /state\.wsRetry \* 2, 10000/.test(js));
+  check('reconnect backoff to 10 s', /state\.wsRetry \* 2, 10000/.test(js));
+  // [BUG-063] Молчание живого кадра (питание снято, FIN нет) обязано рвать
+  // сокет: индикатор не имеет права врать «live» вечно.
+  check('ws silence watchdog drops dead link',
+    /WS_SILENCE_LIMIT_MS/.test(js) && /state\.wsLastMsg/.test(js)
+    && /setInterval\(\(\) => \{/.test(js));
 
 // --- 4. Контракт записи настроек и расписания --------------------------------
 check('climate PUT /api/settings', /putJSON\('\/api\/settings'/.test(climate));
