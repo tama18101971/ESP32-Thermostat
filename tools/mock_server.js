@@ -8,10 +8,11 @@ const path = require('path');
 
 // Каталог UI выбирается переменной окружения: по умолчанию эталонный data/
 // (ESP8266), для проверки UI 3.x — UI_DIR=data32 node tools/mock_server.js
+// (или launcher tools/run_mock_ui32.bat, где её не задать иначе).
 const ROOT = path.join(__dirname, '..', process.env.UI_DIR || 'data');
 
 const STATUS = {
-  mode: 'NORMAL', modeCode: 1,
+  mode: 'NORMAL', modeCode: 1, lastReason: 0, stuckVerifying: false,
   temperature: 23.47, temperatureValid: true, filteredTemperature: 23.46,
   setpoint: 25.0, hysteresis: 0.5, k: 0.5,
   relay: true, relayForcedOff: false, autoMode: true,
@@ -263,6 +264,28 @@ http.createServer((req, res) => {
     return;
   }
 
+  // [BUG-062] Тестовый роут: переключить режим для проверки тостов
+  // (флажок NORMAL -> SAFE -> NORMAL). Только в моке, в прошивке его нет.
+  // Тело: { mode?: 'SAFE MODE'|..., lastReason?: 4, stuckVerifying?: bool }.
+  if (url === '/api/debug/mode' && (req.method === 'POST' || req.method === 'PUT')) {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      let p;
+      try { p = JSON.parse(body); }
+      catch (e) { return sendJson(res, 400, { ok: false, error: 'json parse error' }); }
+      if (p.mode !== undefined) STATUS.mode = String(p.mode);
+      if (p.modeCode !== undefined) STATUS.modeCode = p.modeCode;
+      if (p.lastReason !== undefined) STATUS.lastReason = p.lastReason;
+      if (p.stuckVerifying !== undefined) STATUS.stuckVerifying = !!p.stuckVerifying;
+      return sendJson(res, 200, {
+        ok: true, mode: STATUS.mode, lastReason: STATUS.lastReason,
+        stuckVerifying: STATUS.stuckVerifying,
+      });
+    });
+    return;
+  }
+
   if (ROUTES[url]) {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify(ROUTES[url]));
@@ -297,7 +320,7 @@ http.createServer((req, res) => {
 
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('not found');
-}).listen(8099, () => console.log('mock thermostat on http://127.0.0.1:8099'));
+}).listen(8099, () => console.log('mock thermostat on http://127.0.0.1:8099 ROOT=' + ROOT));
 
 // ---------------------------------------------------------------------------
 //  Мок WebSocket на порту 81 — как у прошивки (src/port/ws.h: порт одинаков
@@ -335,7 +358,7 @@ function wsLive() {
     s0t: st.sensors.raw0, s1t: st.sensors.raw1,
     s0o: st.sensors.online0, s1o: st.sensors.online1,
     s0f: 0, s1f: 0, sl0: 0, sl1: 1,
-    fo: false, ol: false, dv: 0, do: -1, lr: 0, sv: 0,
+    fo: false, ol: false, dv: 0, do: -1, lr: st.lastReason || 0, sv: st.stuckVerifying ? 1 : 0,
     bc: 0, bv: 1, bl: 0, hf: st.system.freeHeap,
     cv: 1, ce: Math.floor(Date.now() / 1000),
     // Как в прошивке: при выключенном расписании activeSetpoint = ручная

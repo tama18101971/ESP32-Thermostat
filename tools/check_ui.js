@@ -43,8 +43,11 @@ check('no mojibake in UI', !mojibake.test(js) && !mojibake.test(html) && !mojiba
 check('toast has level param', /function toast\(msg, level = 'info'\)/.test(js));
 check('toast error does not auto-hide', /if \(kind !== 'error'\)/.test(js));
 check('toast has close button', /toast-x/.test(js) && /node\.appendChild\(close\)/.test(js));
-check('SAFE MODE raises error',
-      /s\.mode === 'SAFE MODE'\) \{[\s\S]{0,400}?'error'/.test(js));
+// [BUG-062] SAFE MODE обязан ВЗВОДИТЬ error-тост (показ отложен на
+  // MODE_ERR_DELAY_MS, чтобы флажок SAFE→NORMAL не пугал владельца), а не
+  // молчать: настоящий SAFE держится дольше задержки и тост покажется.
+  check('SAFE MODE raises error',
+        /s\.mode === 'SAFE MODE'\) \{[\s\S]{0,900}?toast\(msg, 'error'\)/.test(js));
 check('SENSOR BACKUP raises warn',
       /s\.mode === 'SENSOR BACKUP'\) \{\s*toast\([^)]*'warn'\)/.test(js));
 check('mode transition guarded', /prevMode !== undefined && prevMode !== s\.mode/.test(js));

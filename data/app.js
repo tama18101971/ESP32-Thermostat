@@ -10,7 +10,7 @@
 //  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
 // ===========================================================================
 
-const UI_VERSION = '2.0.5';
+const UI_VERSION = '2.0.6';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -73,6 +73,14 @@ function offsetStr(min) {
 // --------------------------------------------------------------- тосты
 const TOAST_TTL = { error: 0, warn: 8000, ok: 3500, info: 3500 };
 const MAX_VISIBLE = 3;
+// [BUG-062] Задержка показа error-тоста входа в SAFE MODE. Прошивка коротко
+// уходит в SAFE в конце 15-минутной проверки охлаждением, если падение
+// температуры не подтвердилось на границе фазы, и через 6-9 секунд сама
+// возвращается в NORMAL (handleRecovery: 5 тиков + проверка стабильности).
+// Показывать «отопление выключено» на эти секунды — ложная тревога для
+// владельца. Реальная авария от этого не теряется: показ просто откладывается,
+// а уже показанный тост снимается при следующей смене режима.
+const MODE_ERR_DELAY_MS = 15000;
 
 function toastEl() {
   let box = $('toasts');
@@ -496,6 +504,8 @@ const state = {
   httpAlive: false,
   warnedOtaLock: false, warnedLatched: false, warnedForcedOff: false,
   warnedStuck: false, sensorsOk: undefined, lastRebinds: undefined,
+  // [BUG-062] Взведённый показ error-тоста входа в SAFE MODE (таймер + текст).
+  modeAlertTimer: null, modeAlertMsg: null,
   cyc: { heating: 0, cooling: 0, weights: '—' },
 };
 
@@ -840,11 +850,31 @@ function renderGlobals(s) {
   // Смена режима — важное событие, показываем из любого раздела.
   const prevMode = state.lastMode;
   if (prevMode !== undefined && prevMode !== s.mode) {
+    // [BUG-062] Любая смена режима гасит и взведённый, и уже показанный
+    // error-тост входа в SAFE: текст «отопление выключено» описывает состояние,
+    // которого после выхода из SAFE больше нет, и висеть ему нечем.
+    clearTimeout(state.modeAlertTimer);
+    state.modeAlertTimer = null;
+    if (state.modeAlertMsg) {
+      dismissSticky(state.modeAlertMsg);
+      state.modeAlertMsg = null;
+    }
+
     const reason = s.lastReason !== undefined ? s.lastReason : state.lastReason;
     if (s.mode === 'SAFE MODE') {
-      if (reason === 4) toast('Датчик не реагирует на нагрев и охлаждение — отопление выключено', 'error');
-      else if (reason === 2) toast('Нет измерений и нет истории циклов — отопление выключено', 'error');
-      else toast('Оба датчика недоступны, отопление выключено', 'error');
+      // [BUG-062] Показ отложен: короткий флажок SAFE→NORMAL (ложный трип
+      // stuck-детектора в конце проверки охлаждением) не должен показывать
+      // «отопление выключено». Настоящий SAFE держится дольше
+      // MODE_ERR_DELAY_MS — тост появится на 15 секунд позже, ничего не теряется.
+      const msg = reason === 4
+        ? 'Датчик не реагирует на нагрев и охлаждение — отопление выключено'
+        : (reason === 2 ? 'Нет измерений и нет истории циклов — отопление выключено'
+                        : 'Оба датчика недоступны, отопление выключено');
+      state.modeAlertMsg = msg;
+      state.modeAlertTimer = setTimeout(() => {
+        state.modeAlertTimer = null;
+        if (state.lastMode === 'SAFE MODE') toast(msg, 'error');
+      }, MODE_ERR_DELAY_MS);
     } else if (s.mode === 'SENSOR BACKUP') {
       toast('Оба датчика потеряны — работа по статистике циклов', 'warn');
     } else if (s.mode === 'NORMAL') {
@@ -879,7 +909,8 @@ function renderGlobals(s) {
   // на 15 минут — для владельца котёл внезапно погас без объяснения.
   // Висячее жёлтое сообщение держится ВСЮ фазу (без таймера), снимается
   // только при смене состояния (проверка закончилась: ложная тревога — нагрев
-  // продолжился, или подтверждение — уходим в SAFE MODE с error-тостом).
+  // продолжился, или подтверждение — уходим в SAFE MODE с error-тостом,
+  // отложенным на MODE_ERR_DELAY_MS [BUG-062]).
   // Закрыть крестиком можно вручную — повторно не показывается, пока
   // состояние то же (edge через state.warnedStuck).
   const STUCK_MSG = 'Нагрев отключен - проверка датчиков.';
