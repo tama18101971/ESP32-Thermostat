@@ -10,7 +10,7 @@
 //  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
 // ===========================================================================
 
-const UI_VERSION = '2.0.8';
+const UI_VERSION = '2.0.9';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)

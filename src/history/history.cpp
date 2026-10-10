@@ -64,8 +64,41 @@ void CycleHistory::begin() {
             coolingEnd_[i]   = p.coolingEnd[i];
             coolingStart_[i] = p.coolingStart[i];
         }
-LOG_I("CYCLE", "heating=%u cooling=%u",
-          (unsigned)heatingCount_, (unsigned)coolingCount_);
+        // [D-07] Ремонт устаревших записей: до исправления 10.10.2026 метка
+        // начала ставилась только при включении реле, поэтому цикл ОХЛАЖДЕНИЯ
+        // (он пишется при следующем включении) уходил в историю с началом,
+        // равным концу. Настоящий цикл не короче TH_MIN_CYCLE_SECONDS (60 с),
+        // значит у достоверной записи всегда start < end, и равенство —
+        // почерк именно того дефекта. Обнуляем начало («начало неизвестно»),
+        // и для него работает расчётный путь endEpoch минус длительность.
+        // Санитайзер идемпотентен: у новой записи начало и конец снимаются с
+        // РАЗНЫХ переходов реле, так что start == end невозможно.
+        // Принятая граница: коррекция часов назад ровно на длительность цикла
+        // неотличима от дефекта — такая устаревшая запись тоже получит
+        // расчётное начало.
+        uint8_t repaired = 0;
+        for (uint8_t i = 0; i < heatingCount_; i++) {
+            if (heatingStart_[i] != 0u && heatingStart_[i] == heatingEnd_[i]) {
+                heatingStart_[i] = 0u;
+                repaired++;
+            }
+        }
+        for (uint8_t i = 0; i < coolingCount_; i++) {
+            if (coolingStart_[i] != 0u && coolingStart_[i] == coolingEnd_[i]) {
+                coolingStart_[i] = 0u;
+                repaired++;
+            }
+        }
+        if (repaired != 0u) {
+            // Переписываем сразу, иначе ремонт повторялся бы на каждой
+            // загрузке. Запись одна: циклы живут в памяти, формат у них общий.
+            dirty_ = true;
+            save();
+            LOG_I("CYCLE", "repaired %u cycle starts recorded as start == end",
+                  (unsigned)repaired);
+        }
+        LOG_I("CYCLE", "heating=%u cooling=%u",
+              (unsigned)heatingCount_, (unsigned)coolingCount_);
     } else {
         // [D-07] Запись прежней версии (88 байт, начало вычислялось как
         // endEpoch минус длительность). Миграция построчная: длительности и

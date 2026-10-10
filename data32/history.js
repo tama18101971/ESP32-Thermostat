@@ -32,10 +32,16 @@
     const push = (c, type) => {
       if (!c) return;
       const hasTime = !!c.endEpoch;
+      // [D-07] Начало берётся ТОЛЬКО из startEpoch. Подставлять сюда конец
+      // нельзя: цикл охлаждения писался с началом, равным концу, и таблица
+      // показывала бы «одно и то же время» у нагрева и остывания. Нет начала
+      // (запись устаревшего образца, цикл начат до первой синхронизации) —
+      // прочерк, как в списках выше.
+      const startEpoch = c.startEpoch || 0;
       rows.push({
         epoch: c.endEpoch || 0,
-        date: hasTime ? T.dateStr(c.startEpoch || c.endEpoch) : '—',
-        start: hasTime ? T.timeStr(c.startEpoch || c.endEpoch).slice(0, 8) : '—',
+        date: hasTime ? T.dateStr(startEpoch || c.endEpoch) : '—',
+        start: hasTime && startEpoch ? T.timeStr(startEpoch).slice(0, 8) : '—',
         type,
         dur: c.seconds !== undefined ? T.fmtDur(c.seconds) : (c.duration || '—'),
         cls: type === 'НАГРЕВ' ? 'typ-heat' : 'typ-cool',
@@ -55,13 +61,13 @@
         <td class="${r.cls}">${r.type}</td><td>${r.dur}</td>
       </tr>`).join('');
 
-    const noTime = rows.filter((r) => !r.epoch).length;
+    const noStart = rows.filter((r) => r.start === '—').length;
     const note = q('cycTableNote');
-    if (noTime > 0) {
+    if (noStart > 0) {
       note.hidden = false;
-      T.setText(note, `${noTime} из ${rows.length} циклов без даты: устройство работало без `
-        + `часов (ни RTC, ни сети). Длительность сохранена полностью — на неё `
-        + `опирается резервный режим.`);
+      T.setText(note, `${noStart} из ${rows.length} циклов без даты начала: устройство работало `
+        + `без часов (ни RTC, ни сети) либо запись устаревшего образца. Длительность `
+        + `сохранена полностью — на неё опирается резервный режим.`);
     } else note.hidden = true;
   }
 

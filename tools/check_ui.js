@@ -226,10 +226,21 @@ check('unverified time is told apart from no-time',
       /Время НЕ ПОДТВЕРЖДЕНО/.test(js) &&
       /SCHED_UNVERIFIED = 3/.test(read('src/schedule/schedule.h')) &&
       /timeTrusted\(\)/.test(read('src/schedule/schedule.cpp')));
-check('cycle start is stored, not derived from duration',
-      /uint32_t heatingStart\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
-      /static_assert\(sizeof\(CycleHistoryPayload\) == 128/.test(read('src/storage/storage.h')) &&
-      /cycleStartEpoch_/.test(read('src/thermostat/thermostat.cpp')));
+    check('cycle start is stored, not derived from duration',
+          /uint32_t heatingStart\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
+          /static_assert\(sizeof\(CycleHistoryPayload\) == 128/.test(read('src/storage/storage.h')) &&
+          /cycleStartEpoch_/.test(read('src/thermostat/thermostat.cpp')));
+    // [D-07] Метка начала описывает ТЕКУЩУЮ фазу: штамп на обоих переходах
+    // реле, без гашения при выключении. Иначе цикл охлаждения пишется с
+    // началом, равным концу (он же старт следующего нагрева).
+    check('phase start is stamped on both relay transitions',
+          !/if \(!on\) cycleStartEpoch_ = 0u;/.test(read('src/thermostat/thermostat.cpp')));
+    // Журнал циклов не имеет права подставлять конец вместо начала: именно
+    // этой подстановкой «одинаковое время» нагрева и остывания маскировалось.
+    // Колонка «Начало» — единственное место, где подмена и visible: timeStr()
+    // не получает никакого «||»-фолбэка.
+    check('cycle journal prints no end as start',
+          !/T\.timeStr\([^)]*\|\|/.test(history));
 check('absent time is rendered as absent, not as 1970',
       /if \(!epoch\) return '—'/.test(uiJs) && /время неизвестно/.test(system));
 check('cycle table with calendar dates present',

@@ -133,6 +133,12 @@ check('core does not fetch /api/history', !/getJSON\('\/api\/history/.test(js));
 check('core does not fetch /api/schedule', !/getJSON\('\/api\/schedule/.test(js));
 check('graph fetches only on its page', /getJSON\('\/api\/graph'\)/.test(graph));
 check('history fetches only on its page', /getJSON\('\/api\/history'\)/.test(history));
+// [D-07] Журнал циклов не имеет права подставлять конец вместо начала:
+// именно этой подстановкой «одинаковое время» нагрева и остывания
+// маскировалось, пока цикл охлаждения писался с началом, равным концу.
+// Колонка «Начало» — единственное место, где подмена видна: timeStr()
+// не получает никакого «||»-фолбэка.
+check('cycle journal prints no end as start', !/T\.timeStr\([^)]*\|\|/.test(history));
 
 // --- 9. Символы по кодам, а не литералы (переживают перекодировку) -------------
 check('lock via fromCodePoint', system.includes('String.fromCodePoint(0x1F512)'));
