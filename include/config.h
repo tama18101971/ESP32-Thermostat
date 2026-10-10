@@ -30,7 +30,7 @@
 // отличить прошивку одной платы от прошивки другой на одном и том же стенде,
 // не вскрывая корпус. Значения по умолчанию — ESP8266/nodemcuv2.
 #ifndef TH_FIRMWARE_VERSION
-#define TH_FIRMWARE_VERSION "2.0.4"
+#define TH_FIRMWARE_VERSION "2.0.5"
 #endif
 #ifndef TH_TARGET_NAME
 #define TH_TARGET_NAME "nodemcuv2"
@@ -142,10 +142,14 @@
 #define TH_DEFAULT_K               0.50f
 
 // [ORIGINAL] Границы, в которых скетч позволял менять setpoint/гистерезис.
+// Нижняя граница гистерезиса (0.10) осталась от оригинала: окно уже точности
+// DS18B20 делать нельзя. ВЕРХНЯЯ снижена до 2.00 °C по требованию владельца:
+// окно шире двух градусов домом не нужно, а редкие переключения реле — это
+// длинные фазы нагрева/остывания и растянутые циклы истории.
 #define TH_SETPOINT_MIN            10.00f
 #define TH_SETPOINT_MAX            30.00f
 #define TH_HYSTERESIS_MIN          0.10f
-#define TH_HYSTERESIS_MAX          10.00f
+#define TH_HYSTERESIS_MAX          2.00f
 // Оригинал допускал k в диапазоне [0, 1] (документация GyverRelay).
 // Оставляем тот же диапазон, но с защитой от NaN/inf.
 #define TH_K_MIN                   0.0f

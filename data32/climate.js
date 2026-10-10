@@ -119,10 +119,10 @@
         <div class="row small" id="setpointActiveNote" hidden></div>
 
         <div class="ctrl">
-          <label for="hysteresis">Гистерезис <span class="hint" id="hysteresisHint">0.10 … 10.00 °C</span></label>
+          <label for="hysteresis">Гистерезис <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span></label>
           <div class="ctrl-row">
-            <input type="range" id="hysteresis" min="0.1" max="10" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
-            <input type="number" id="hysteresisNum" min="0.1" max="10" step="0.01" value="0.50" aria-label="Гистерезис, значение">
+            <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
+            <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50" aria-label="Гистерезис, значение">
           </div>
         </div>
 

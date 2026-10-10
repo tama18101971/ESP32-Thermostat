@@ -185,7 +185,7 @@ const ROUTES = {
   '/api/settings': {
     setpoint: 25.0, hysteresis: 0.5, k: 0.5, autoMode: true, dirty: false,
     limits: { setpointMin: 10, setpointMax: 30, hysteresisMin: 0.1,
-              hysteresisMax: 10, kMin: 0, kMax: 1 },
+              hysteresisMax: 2, kMin: 0, kMax: 1 },
   },
   '/api/wifi': {
     connected: true, ssid: 'MyNet', ip: '192.168.1.50', mac: '02:00:00:01:02:03',

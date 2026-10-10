@@ -188,9 +188,13 @@ static void test_kalman_bit_exact(void) {
 //  3. GyverRelay.compute() — ядро регулятора
 // ===========================================================================
 static void test_relay_compute_bit_exact(void) {
-    // Перебор параметров: разные setpoint / hysteresis / k.
+    // Перебор параметров: разные setpoint / hysteresis / k. Значения
+    // гистерезиса берутся из НОВОГО допустимого диапазона 0.10…2.00
+    // (TH_HYSTERESIS_MIN/MAX): прежняя верхняя граница 10.00 больше не
+    // принимается настройками, и держать её в переборе значило бы проверять
+    // состояние, которого устройство не умеет задать.
     const float setpoints[]   = { 10.0f, 18.5f, 25.0f, 30.0f };
-    const float hystereses[]  = { 0.10f, 0.50f, 2.00f, 10.0f };
+    const float hystereses[]  = { 0.10f, 0.50f, 1.00f, 2.00f };
     const float ks[]          = { 0.0f, 0.25f, 0.5f, 1.0f };
     const float dts[]         = { 0.0f, 1.0f, 10.0f, 20.0f };
 
