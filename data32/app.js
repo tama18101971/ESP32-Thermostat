@@ -1115,7 +1115,7 @@ const dashboard = {
         </div>
         <div class="dial-ctl">
           <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
-          <span class="step-label">Шаг<br>± 0.5°</span>
+          <span class="step-label">Уставка<br>± 0.5°</span>
           <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
         </div>
         <div class="hero-relay" data-role="relaybox">
