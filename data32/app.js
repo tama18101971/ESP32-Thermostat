@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.0.9';
+const UI_VERSION = '3.0.10';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -1115,7 +1115,7 @@ const dashboard = {
         </div>
         <div class="dial-ctl">
           <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
-          <span class="step-label">уставка<br>± 0.5°</span>
+          <span class="step-label">Шаг<br>± 0.5°</span>
           <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
         </div>
         <div class="hero-relay" data-role="relaybox">

@@ -14,7 +14,7 @@
     const body = q(id);
     if (!body) return;
     if (!arr.length) { body.innerHTML = '<tr class="empty"><td colspan="2">нет данных</td></tr>'; return; }
-    body.innerHTML = arr.map((c) => {
+    body.innerHTML = arr.slice().reverse().map((c) => {
       const hasTime = !!c.endEpoch;
       const start = hasTime && c.startLocal ? c.startLocal.slice(11) : null;
       const title = hasTime && c.startLocal ? `${c.startLocal} — ${T.fmtDur(c.seconds)}` : 'время неизвестно';
