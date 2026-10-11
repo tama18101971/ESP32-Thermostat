@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.0.10';
+const UI_VERSION = '3.1.1';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -586,6 +586,27 @@ const BOTTOM_ROUTES = ['home', 'climate', 'schedule', 'graph'];
 
 function icon(id) { return `<svg aria-hidden="true"><use href="#ic-${id}"></use></svg>`; }
 
+// ------------------------------------------------------------- оболочка
+// Признак того, что WEB UI открыт в Android-оболочке, а не в браузере:
+// объект ThermostatApp внедряет WebView через addJavascriptInterface до
+// загрузки документа. Держится при любой навигации — интерфейс один
+// документ с hash-роутером, объект переживает и смену страницы, и reload.
+// НЕ признак аутентификации: решает только, показывать ли пункт меню.
+function nativeHost() {
+  try {
+    const b = window.ThermostatApp;
+    return !!b && typeof b.openAppSettings === 'function';
+  } catch (e) { return false; }
+}
+
+// Пункт «Настройки приложения» в меню «Ещё». Это действие, а не маршрут,
+// поэтому он НЕ входит в ROUTES: иначе попал бы в верхнюю навигацию и
+// highlightNav() подсвечивал бы его как активную страницу.
+function appSettingsItem() {
+  if (!nativeHost()) return '';
+  return `<a href="#" role="button" data-app-settings="1">${icon('app')}<span>Настройки приложения</span></a>`;
+}
+
 function buildNav() {
   const top = $('navTop');
   const bottom = $('navBottom');
@@ -604,13 +625,20 @@ function buildNav() {
   if (more) {
     more.innerHTML = Object.entries(ROUTES).filter(([, r]) => r.more)
       .map(([k, r]) => `<a href="#/${k}" data-route="${k}">${icon(r.icon)}<span>${r.title}</span></a>`)
-      .join('');
+      .join('') + appSettingsItem();
   }
   const btnMore = $('btnMore');
   if (btnMore) btnMore.addEventListener('click', () => openMore(true));
   const back = $('moreBack');
   if (back) back.addEventListener('click', (ev) => { if (ev.target === back) openMore(false); });
   if (more) more.addEventListener('click', (ev) => { if (ev.target.closest('a')) openMore(false); });
+  // Пункт настроек оболочки: не маршрут, поэтому href="#" с preventDefault() —
+  // hash не меняется, страница не перерисовывается. Обработчик делегированный.
+  if (more) more.addEventListener('click', (ev) => {
+    if (!ev.target.closest('[data-app-settings]')) return;
+    ev.preventDefault();
+    try { window.ThermostatApp.openAppSettings(); } catch (e) { }
+  });
 }
 function openMore(on) { const b = $('moreBack'); if (b) b.hidden = !on; }
 
@@ -1338,7 +1366,10 @@ function init() {
   register('home', dashboard);
 
   const tb = $('themeBtn');
-  if (tb) tb.addEventListener('click', cycleTheme);
+  // В оболочке тема — одна настройка (Настройки приложения). Кнопка в топбаре
+  // писала бы в тот же localStorage['th.theme'] и конфликтовала с ней, поэтому
+  // в режиме приложения её убираем. В браузере всё как было.
+  if (tb) { if (nativeHost()) tb.remove(); else tb.addEventListener('click', cycleTheme); }
   const unlock = $('btnOtaUnlock');
   if (unlock) unlock.addEventListener('click', async () => {
     try { await post('/api/update/confirm'); toast('Блокировка снята, отопление под управлением', 'ok'); }
@@ -1380,6 +1411,10 @@ const TH = {
   getToken, setToken, authHeaders, getJSON, putJSON, post, openHtmlModal,
   activeSetpointOf, nextPointMinute, minStr, parseMinStr, offsetStr,
   fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
+  // Оболочка пишет th.theme через evaluateJavascript и зовёт applyTheme(),
+  // чтобы вслед за localStorage обновились #themeColor и подпись кнопки —
+  // без этого status-бар и топбар остались бы от старой темы.
+  applyTheme,
   CLOCK_SOURCE_NAME, SCHED_STATE_TEXT, SCHED_STATE_SHORT,
   toastLevels: TOAST_TTL,
 };
