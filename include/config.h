@@ -30,7 +30,7 @@
 // отличить прошивку одной платы от прошивки другой на одном и том же стенде,
 // не вскрывая корпус. Значения по умолчанию — ESP8266/nodemcuv2.
 #ifndef TH_FIRMWARE_VERSION
-#define TH_FIRMWARE_VERSION "2.0.5"
+#define TH_FIRMWARE_VERSION "2.0.6"
 #endif
 #ifndef TH_TARGET_NAME
 #define TH_TARGET_NAME "nodemcuv2"
