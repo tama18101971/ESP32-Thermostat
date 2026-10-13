@@ -10,7 +10,7 @@
 //  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
 // ===========================================================================
 
-const UI_VERSION = '2.0.10';
+const UI_VERSION = '2.0.12';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -278,17 +278,44 @@ async function authError(r, url) {
 }
 
 // -------------------------------------------------------------- запросы
+// [L-04] ОДИН ЗАПРОС ЗА РАЗ. Причина — не стиль, а предел платформы.
+//
+// Замер на стенде 11.10.2026 (ESP8266, 192.0.2.109): один GET /api/status
+// за раз отдавался 10 раз из 10 целиком, куча держалась 6.0–7.5 КБ. Шесть
+// одновременных запросов — ровно столько открывает браузер при обновлении
+// страницы (статика + /api/*) — обрывали его на 50–2999 байтах из 3153:
+// парные TCP-соединения удерживают буферы lwIP, куча уходит за пол
+// TH_HTTP_STREAM_HEAP_FLOOR (3072 Б), и [AUD-030] рвёт поток на середине.
+// Браузер получает заголовки 200 с недописанным chunked-телом и считает
+// ответ успешным — данные просто не появляются, а кода ошибки нет.
+//
+// Поэтому все обращения к устройству выстроены в цепочку: следующий fetch
+// уходит только после того, как предыдущий полностью завершился. Так
+// одновременно открыт РОВНО один интерфейсный запрос, и куча остаётся
+// высокой. Цена — запросы идут последовательно, а не толпой; для READ API
+// это правильно: они мелкие, а устройство всё равно отвечает по одному.
+//
+// Ошибка следующего запроса не блокирует очередь: _reqChain гасится
+// через catch, иначе один сорванный fetch остановил бы все остальные.
+let _reqChain = Promise.resolve();
+function enqueueReq(fn) {
+  const run = _reqChain.then(fn, fn);
+  _reqChain = run.then(() => { }, () => { });
+  return run;
+}
 async function getJSON(url, timeoutMs = 12000) {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    const r = await fetch(url, { cache: 'no-store', signal: ac.signal });
-    if (!r.ok) throw new Error(`${url} — HTTP ${r.status}${await errorDetail(r)}`);
-    return await r.json();
-  } catch (e) {
-    if (e && e.name === 'AbortError') throw new Error(`${url} — нет ответа ${timeoutMs / 1000} с`);
-    throw e;
-  } finally { clearTimeout(timer); }
+  return enqueueReq(async () => {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { cache: 'no-store', signal: ac.signal });
+      if (!r.ok) throw new Error(`${url} — HTTP ${r.status}${await errorDetail(r)}`);
+      return await r.json();
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error(`${url} — нет ответа ${timeoutMs / 1000} с`);
+      throw e;
+    } finally { clearTimeout(timer); }
+  });
 }
 async function errorDetail(r) {
   try {
@@ -297,35 +324,43 @@ async function errorDetail(r) {
   } catch (e) { return ''; }
 }
 async function putJSON(url, body, prompted) {
-  const r = await fetch(url, {
-    method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(body), cache: 'no-store',
-  });
-  if (!r.ok) {
-    if (r.status === 401 && !prompted) {
-      const e = await authError(r, url);
-      if (e === 'retry') return putJSON(url, body, true);
-      if (e) throw e;
+  // [L-04] Запись тоже через очередь, см. getJSON(): параллельный PUT с
+  // читающим потоком — это то же лишнее соединение, из-за которого куча
+  // уходит за пол и поток рвётся на середине.
+  return enqueueReq(async () => {
+    const r = await fetch(url, {
+      method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body), cache: 'no-store',
+    });
+    if (!r.ok) {
+      if (r.status === 401 && !prompted) {
+        const e = await authError(r, url);
+        if (e === 'retry') return putJSON(url, body, true);
+        if (e) throw e;
+      }
+      throw new Error(r.status === 401
+        ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
+        : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
     }
-    throw new Error(r.status === 401
-      ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
-      : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
-  }
-  return r.json();
+    return r.json();
+  });
 }
 async function post(url, prompted) {
-  const r = await fetch(url, { method: 'POST', headers: authHeaders(), cache: 'no-store' });
-  if (!r.ok) {
-    if (r.status === 401 && !prompted) {
-      const e = await authError(r, url);
-      if (e === 'retry') return post(url, true);
-      if (e) throw e;
+  // [L-04] То же правило, что и у putJSON(): одно обращение за раз.
+  return enqueueReq(async () => {
+    const r = await fetch(url, { method: 'POST', headers: authHeaders(), cache: 'no-store' });
+    if (!r.ok) {
+      if (r.status === 401 && !prompted) {
+        const e = await authError(r, url);
+        if (e === 'retry') return post(url, true);
+        if (e) throw e;
+      }
+      throw new Error(r.status === 401
+        ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
+        : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
     }
-    throw new Error(r.status === 401
-      ? `${url} — HTTP 401, токен отвергнут. Проверьте 16 символов в Serial-порту.`
-      : `${url} — HTTP ${r.status}${await errorDetail(r)}`);
-  }
-  return r.json();
+    return r.json();
+  });
 }
 
 // ------------------------------------------------------ диалог-подтверждение
@@ -592,22 +627,61 @@ function currentRoute() {
   return ROUTES[h] ? h : 'home';
 }
 
-// Загрузка страницы-модуля ровно один раз. ?v= = UI_VERSION → immutable-кэш
-// на устройстве (serveFile выдаёт долгий кэш для версионных URL).
+// [L-03] Загрузка страниц-модулей ОДНИМ файлом.
+//
+// Раньше каждый раздел тянул свой /<name>.js — шесть отдельных запросов на
+// шесть разделов. Платформа принимает ОДНО соединение за раз, а очередь lwIP
+// вмещает 5 SYN'ов, поэтому в сумме с index.html, style.css и app.js это девять
+// одновременных запросов: хвост в порт не доходил, и раздел оставался нерабочим.
+// Теперь все страницы лежат в одном /pages.js (?v= = UI_VERSION → immutable-кэш,
+// serveFile выдаёт долгий кэш для версионных URL), и раздел грузится за одно
+// соединение.
+//
+// Незагруженная страница — это по-прежнему возможная ситуация, только причина
+// у неё теперь одна: /pages.js не дошёл. Поэтому повторов здесь нет — файл
+// либо пришёл, либо нет, и «Обновить страницу» перезагрузит его целиком.
 const modulesLoaded = {};
 const modulePromises = {};
 function loadModule(name) {
   if (modulesLoaded[name]) return Promise.resolve();
   if (modulePromises[name]) return modulePromises[name];
   modulePromises[name] = new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = `/${name}.js?v=${UI_VERSION}`;
-    s.async = true;
-    s.onload = () => { modulesLoaded[name] = true; resolve(); };
-    s.onerror = () => reject(new Error(
-      `не удалось загрузить /${name}.js — вероятно, прошивка устройства старше этого UI `
-      + `(страницам-модулям нужны свои маршруты в прошивке). Обновите прошивку.`));
-    document.head.appendChild(s);
+    const finish = () => {
+      if (pages[name]) { modulesLoaded[name] = true; resolve(); }
+      else {
+        modulePromises[name] = null;
+        reject(new Error(`страница «${name}» не зарегистрировалась (pages.js устарел?)`));
+      }
+    };
+    if (modulesLoaded.pages) { finish(); return; }
+
+    // [L-03] Повтор до трёх раз с растущей паузой. Устройство отвечает на
+    // одно соединение за раз, и пока идёт ответ на /api/status или на
+    // предыдущий файл, наш запрос стоит в очереди lwIP. Отказ здесь означает
+    // «не успели ответить», а не «файла нет». Без повтора один сбой очереди
+    // убивал раздел экраном «Раздел недоступен», хотя файл на месте.
+    let tries = 0;
+    const attempt = () => {
+      tries++;
+      const s = document.createElement('script');
+      s.src = `/pages.js?v=${UI_VERSION}`;
+      s.async = true;
+      s.onload = () => { modulesLoaded.pages = true; finish(); };
+      s.onerror = () => {
+        s.remove();
+        if (tries >= 3) {
+          modulePromises[name] = null;
+          reject(new Error(
+            `не удалось загрузить /pages.js — устройства старше этой сборки UI `
+            + `отдают только /app.js и не знают о страницах-модулях. `
+            + `Обновите прошивку устройства.`));
+          return;
+        }
+        setTimeout(attempt, 500 * tries);
+      };
+      document.head.appendChild(s);
+    };
+    attempt();
   });
   return modulePromises[name];
 }
@@ -721,6 +795,11 @@ function connectWS() {
     state.wsLastMsg = Date.now();
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
+    // [L-02] Кадр-признак жизни, который устройство шлёт при придавленной куче
+    // вместо полного кадра. Содержания в нём нет намеренно: mergeLive() с
+    // пустыми полями оборвал бы все показания в undefined. Только отмечаем,
+    // что сокет живой, — этого хватает сторожу молчания ниже.
+    if (d.ka) return;
     if (d.snap) { state.httpAlive = true; refreshStatus(); return; }
     mergeLive(d);
   };

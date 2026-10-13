@@ -36,7 +36,13 @@ Import("env")  # noqa: F821 — предоставляется PlatformIO
 
 # Только файлы, которые serveFile() отдаёт наружу (белый список маршрутов
 # в web::begin()). Модули страниц грузятся лениво, но сжимаются так же.
-GZIP_TARGETS = ("index.html", "style.css", "app.js",
+#
+# [L-03] pages.js — все страницы-модули одним файлом (см. data/pages.js и
+# loadModule в app.js). Отдельные climate.js/graph.js/... остались в списке:
+# во-первых, для ESP32-сборки (data32/ отдаёт свой набор, и serveFile() там
+# Handling по своему), во-вторых для прямых запросов вручную. Если env не
+# содержит файла — os.path.exists() его тихо пропустит.
+GZIP_TARGETS = ("index.html", "style.css", "app.js", "pages.js",
                 "climate.js", "graph.js", "history.js",
                 "schedule.js", "sensors.js", "system.js")
 

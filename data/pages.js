@@ -1,0 +1,1362 @@
+﻿'use strict';
+// [L-03] Все страницы-модули одним файлом. Собрано из climate.js, graph.js,
+// history.js, schedule.js, sensors.js, system.js — файлы остались на месте
+// для разработки, но интерфейс запрашивает только pages.js.
+//
+// ЗАЧЕМ ОДИН ФАЙЛ. Платформа принимает ОДНО соединение за раз, и очередь lwIP
+// вмещает 5 SYN'ов. Шесть отдельных модулей + index.html + style.css + app.js
+// это девять одновременных запросов: седьмой и следующие в порт не доходят
+// вовсе, и раздел интерфейса остаётся нерабочим. Одним файлом файлы
+// запрашиваются одним соединением, а не шестью.
+//
+// ПОВЕДЕНИЕ НЕ МЕНЯЕТСЯ. Каждый модуль — IIFE, который вызывает register():
+// ни один не оставляет имён в общей области, поэтому склейка безопасна.
+
+// ---- climate.js ----
+
+'use strict';
+// Страница «Климат»: ручная уставка, гистерезис, K, автоматический режим.
+// Показывает РУЧНУЮ и ДЕЙСТВУЮЩУЮ уставки раздельно: если расписание меняет
+// уставку, ползунок всё равно остаётся ручным, и это должно быть видно.
+(function () {
+  const T = window.TH;
+  let root = null;
+  let saveTimer = null;
+  const localDirty = new Set();
+  let settingsDirtyLocal = false;
+  let limits = null;
+
+  const q = (id) => root && root.querySelector('#' + id);
+
+  function setInput(name, value) {
+    const r = q(name), n = q(name + 'Num');
+    if (r && document.activeElement !== r) r.value = value;
+    if (n && document.activeElement !== n) n.value = Number(value).toFixed(2);
+  }
+
+  function markSave() { settingsDirtyLocal = true; if (q('saveState')) q('saveState').textContent = 'Изменение ожидает сохранения…'; }
+
+  function scheduleSave(field) {
+    localDirty.add(field);
+    markSave();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(doSave, 500);
+  }
+
+  async function doSave() {
+    const body = {};
+    if (localDirty.has('setpoint')) body.setpoint = parseFloat(q('setpoint').value);
+    if (localDirty.has('hysteresis')) body.hysteresis = parseFloat(q('hysteresis').value);
+    if (localDirty.has('k')) body.k = parseFloat(q('k').value);
+    if (localDirty.has('autoMode')) body.autoMode = q('autoMode').checked;
+    if (!Object.keys(body).length) { settingsDirtyLocal = false; return; }
+    try {
+      const res = await T.putJSON('/api/settings', body);
+      settingsDirtyLocal = false;
+      localDirty.clear();
+      const cur = `${res.settings.setpoint} / ${res.settings.hysteresis} / ${res.settings.k}`;
+      q('saveState').textContent = `Применено (${cur}). Запись во Flash через 5 с…`;
+      setTimeout(async () => {
+        try {
+          const st = await T.getJSON('/api/status');
+          q('saveState').textContent = st.system.settingsDirty
+            ? `Не записано во Flash (устройство сообщает об отказе; ${cur}). Смотрите журнал.`
+            : `Сохранено во Flash (${cur}).`;
+        } catch (e) {
+          q('saveState').textContent = `Применено (${cur}). Состояние записи проверить не удалось.`;
+        }
+      }, 6500);
+    } catch (e) {
+      q('saveState').textContent = 'Ошибка сохранения: ' + e.message;
+    }
+  }
+
+  function applyLimits() {
+    if (!limits) return;
+    q('setpointHint').textContent = `${limits.setpointMin} … ${limits.setpointMax} °C`;
+    q('hysteresisHint').textContent = `${limits.hysteresisMin} … ${limits.hysteresisMax} °C`;
+    q('kHint').textContent = `${limits.kMin.toFixed(2)} … ${limits.kMax.toFixed(2)}`;
+  }
+
+  function bindRange(name) {
+    const r = q(name), n = q(name + 'Num');
+    const onChange = (v) => {
+      const clamped = Math.min(parseFloat(r.max), Math.max(parseFloat(r.min), v));
+      if (!isNaN(clamped)) { r.value = clamped; n.value = clamped.toFixed(2); scheduleSave(name); }
+    };
+    r.addEventListener('input', () => { n.value = parseFloat(r.value).toFixed(2); scheduleSave(name); });
+    n.addEventListener('input', () => { const v = parseFloat(n.value); if (!isNaN(v)) { r.value = v; scheduleSave(name); } });
+    r.addEventListener('change', () => onChange(parseFloat(r.value)));
+    n.addEventListener('change', () => onChange(parseFloat(n.value)));
+  }
+
+  function activeNote(s) {
+    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
+    const active = T.activeSetpointOf(s);
+    const note = q('setpointActiveNote');
+    if (!note) return;
+    if (manual !== null && active !== null && Math.abs(active - manual) > 0.005) {
+      note.hidden = false;
+      note.innerHTML = `Ползунок задаёт ручную уставку <b>${manual.toFixed(2)} °C</b>.`
+        + ` Сейчас действует <b>${active.toFixed(2)} °C</b> — по расписанию.`
+        + ` <a href="#/schedule">Расписание →</a>`;
+    } else {
+      note.hidden = true;
+    }
+    const act = q('activeSp');
+    if (act) act.textContent = (active === null ? '—' : active.toFixed(2) + ' °C');
+  }
+
+  function mount(el) {
+    root = el;
+    root.innerHTML = `
+      <section class="card span2" id="climateCard">
+        <h2>Управление отоплением</h2>
+
+        <div class="ctrl">
+          <label for="setpoint">Ручная уставка <span class="hint" id="setpointHint">10 … 30 °C</span></label>
+          <div class="ctrl-row">
+            <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25">
+            <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00">
+          </div>
+        </div>
+
+        <div class="stat-row"><span class="k">Действующая уставка</span><span class="v" id="activeSp">—</span></div>
+        <div class="row small" id="setpointActiveNote" hidden></div>
+
+        <div class="ctrl">
+          <label for="hysteresis">Гистерезис <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span></label>
+          <div class="ctrl-row">
+            <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5">
+            <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50">
+          </div>
+        </div>
+
+        <div class="ctrl">
+          <label for="k">K <span class="hint" id="kHint">0.00 … 1.00</span></label>
+          <div class="ctrl-row">
+            <input type="range" id="k" min="0" max="1" step="0.01" value="0.5">
+            <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50">
+          </div>
+        </div>
+
+        <div class="ctrl switch">
+          <label for="autoMode">Автоматический режим (регулирование)</label>
+          <input type="checkbox" id="autoMode" class="toggle" checked>
+        </div>
+
+        <div class="row small" id="saveState">Изменения сохраняются в Flash через 5 с после последнего изменения.</div>
+      </section>`;
+
+    bindRange('setpoint');
+    bindRange('hysteresis');
+    bindRange('k');
+    q('autoMode').addEventListener('change', () => scheduleSave('autoMode'));
+
+    if (T.state.last) live(T.state.last);
+    loadSettings();
+  }
+
+  async function loadSettings() {
+    try {
+      const s = await T.getJSON('/api/settings');
+      settingsDirtyLocal = false;
+      localDirty.clear();
+      setInput('setpoint', s.setpoint);
+      setInput('hysteresis', s.hysteresis);
+      setInput('k', s.k);
+      if (q('autoMode')) q('autoMode').checked = !!s.autoMode;
+      limits = s.limits || null;
+      applyLimits();
+    } catch (e) { }
+  }
+
+  function live(s) {
+    if (!root) return;
+    activeNote(s);
+    if (!settingsDirtyLocal) {
+      setInput('setpoint', s.setpoint);
+      setInput('hysteresis', s.hysteresis);
+      setInput('k', s.k);
+      if (q('autoMode') && document.activeElement !== q('autoMode')) q('autoMode').checked = !!s.autoMode;
+    }
+  }
+
+  function unmount() { clearTimeout(saveTimer); root = null; }
+
+  T.register('climate', { mount, unmount, live });
+})();
+
+// ---- graph.js ----
+
+'use strict';
+// Страница «График». Данные грузятся ТОЛЬКО при открытии страницы
+// (/api/graph и /api/graph/history), а не на Dashboard.
+(function () {
+  const T = window.TH;
+  let root = null;
+  let graph = [];
+  let graphInterval = 300;
+  let hours = [];
+  let range = '24h';
+  let graphError = null;
+  let hoursError = null;
+  let timer = null;
+  let lastDraw = 0;
+  let resizeHandler = null;
+
+  const q = (id) => root && root.querySelector('#' + id);
+
+  function hoursLabel(t) {
+    const nowSec = (T.state.last && T.state.last.system) ? (T.state.last.system.uptimeSeconds || 0) : 0;
+    const hoursAgo = Math.round((nowSec - t) / 3600);
+    if (hoursAgo <= 0) return 'сейчас';
+    if (hoursAgo < 24) return `-${hoursAgo} ч`;
+    return `-${Math.round(hoursAgo / 24)} дн`;
+  }
+
+  function dropWrapped(points) {
+    for (let i = 1; i < points.length; i++) {
+      if (points[i][0] < points[i - 1][0]) {
+        console.warn('График: переполнение uptime, оставлено точек', points.length - i, 'из', points.length);
+        return points.slice(i);
+      }
+    }
+    return points;
+  }
+
+  function updateHint() {
+    const el = q('graphHint');
+    if (!el) return;
+    const fail = (range === '6d') ? hoursError : graphError;
+    if (fail) { el.textContent = 'График не обновлён: не удалось получить данные — ' + fail; return; }
+    if (range === '6d') {
+      el.textContent = `6 сут · агрегаты по часам из Flash · доступно ${(hours || []).length} ч · шаг 1 ч`;
+    } else if (!graph.length) {
+      el.textContent = '24 ч · шаг 5 мин, из памяти · данных пока нет '
+        + '(кольцо живёт только в ОЗУ, после перезагрузки начинается заново)';
+    } else {
+      const h = graphInterval * graph.length / 3600;
+      el.textContent = `24 ч · шаг 5 мин, из памяти · доступно ${h.toFixed(1)} ч`;
+    }
+  }
+
+  function draw() {
+    const cv = q('chart');
+    if (!cv) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    if (cv.width !== w * dpr || cv.height !== h * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+
+    const css = getComputedStyle(document.documentElement);
+    const C = (n) => css.getPropertyValue(n).trim();
+    const padL = 38, padR = 34, padT = 12, padB = 18;
+    const iw = w - padL - padR, ih = h - padT - padB;
+
+    let pts, useEpoch = false;
+    if (range === '6d') {
+      const n = hours || [];
+      if (!n.length) {
+        g.fillStyle = C('--muted'); g.font = '12px system-ui'; g.textAlign = 'center';
+        g.fillText('история ещё не накоплена (нужен 1 час работы)', w / 2, h / 2);
+        return;
+      }
+      const baseHour = (T.state.last && T.state.last.graphBaseEpochHour) || 0;
+      useEpoch = !!(T.state.clock.valid && T.state.last && T.state.last.graphTimeKnown && baseHour);
+      pts = n.map((a) => [useEpoch ? (baseHour + a[0]) * 3600 : a[0] * 3600,
+                          a[1], a[1], a[1], a[4] > 0 ? 1 : 0, a[5] ? 1 : 0]);
+    } else {
+      const up = (T.state.last && T.state.last.system) ? T.state.last.system.uptimeSeconds : 0;
+      if (T.state.clock.valid && graph.length) {
+        useEpoch = true;
+        pts = graph.map((p) => [T.state.clock.epoch - (up - p[0]), p[1], p[2], p[3], p[4], p[5]]);
+      } else {
+        pts = graph.slice();
+      }
+      if (T.state.last) {
+        const sp = T.activeSetpointOf(T.state.last);
+        const x = useEpoch ? T.state.clock.epoch : up;
+        pts.push([x, T.state.last.temperature * 100, T.state.last.filteredTemperature * 100,
+                  (sp === null ? T.state.last.setpoint : sp) * 100,
+                  T.state.last.relay ? 1 : 0, 1]);
+      }
+    }
+    if (pts.length < 2) {
+      g.fillStyle = C('--muted'); g.font = '12px system-ui'; g.textAlign = 'center';
+      const fail = (range === '6d') ? hoursError : graphError;
+      g.fillText(fail ? 'не удалось получить график' : 'накопление данных…', w / 2, h / 2);
+      return;
+    }
+
+    let tmin = Infinity, tmax = -Infinity;
+    for (const p of pts) {
+      if (p[1] > -1000) { tmin = Math.min(tmin, p[1]); tmax = Math.max(tmax, p[1]); }
+      if (p[2] > -1000) { tmin = Math.min(tmin, p[2]); tmax = Math.max(tmax, p[2]); }
+      tmin = Math.min(tmin, p[3]); tmax = Math.max(tmax, p[3]);
+    }
+    if (!isFinite(tmin) || !isFinite(tmax)) return;
+    if (tmax - tmin < 1) { tmax += 0.5; tmin -= 0.5; }
+    const pad = (tmax - tmin) * 0.12;
+    tmin -= pad; tmax += pad;
+
+    const t0 = pts[0][0], t1 = pts[pts.length - 1][0];
+    const span = Math.max(1, t1 - t0);
+    const X = (t) => padL + ((t - t0) / span) * iw;
+    const Y = (v) => padT + ih - ((v - tmin) / (tmax - tmin)) * ih;
+
+    g.strokeStyle = C('--line'); g.lineWidth = 1;
+    g.fillStyle = C('--muted'); g.font = '10px system-ui'; g.textAlign = 'right'; g.textBaseline = 'middle';
+    const stepC = ((tmax - tmin) / 4) / 100;
+    const dec = stepC >= 0.1 ? 1 : 2;
+    for (let i = 0; i <= 4; i++) {
+      const v = tmin + (tmax - tmin) * i / 4;
+      const y = Y(v);
+      g.beginPath(); g.moveTo(padL, y); g.lineTo(w - padR, y); g.stroke();
+      g.fillText((v / 100).toFixed(dec), padL - 5, y);
+    }
+    g.textAlign = 'center'; g.textBaseline = 'top';
+    if (useEpoch) {
+      g.fillText(T.timeStr(t0).slice(0, 5), padL, h - padB + 4);
+      g.fillText(T.timeStr(t1).slice(0, 5), w - padR, h - padB + 4);
+      if (range === '24h' && T.dateStr(t0) !== T.dateStr(t1)) {
+        g.fillText(T.dateStr(Math.round((t0 + t1) / 2)).slice(0, 5), padL + iw / 2, h - padB + 4);
+      }
+    } else {
+      g.fillText(range === '6d' ? `${Math.round(span / 3600)} ч назад` : hoursLabel(t0), padL, h - padB + 4);
+      g.fillText(range === '6d' ? 'сейчас' : hoursLabel(t1), w - padR, h - padB + 4);
+    }
+
+    g.fillStyle = C('--bad'); g.globalAlpha = 0.16;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i][4]) {
+        const x0 = X(pts[i - 1][0]), x1 = X(pts[i][0]);
+        g.fillRect(x0, padT, Math.max(1, x1 - x0), ih);
+      }
+    }
+    g.globalAlpha = 1;
+
+    const line = (idx, color, width) => {
+      g.strokeStyle = color; g.lineWidth = width; g.lineJoin = 'round';
+      g.beginPath();
+      let started = false;
+      for (const p of pts) {
+        if (p[idx] <= -1000) { started = false; continue; }
+        const x = X(p[0]), y = Y(p[idx]);
+        if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
+      }
+      g.stroke();
+    };
+    line(3, C('--setp'), 1.5);
+    line(1, C('--raw'), 1.5);
+    line(2, C('--filt'), 2.2);
+
+    const lastP = pts[pts.length - 1];
+    g.fillStyle = lastP[4] ? C('--bad') : C('--filt');
+    g.beginPath(); g.arc(X(lastP[0]), Y(lastP[2]), 3.2, 0, Math.PI * 2); g.fill();
+  }
+
+  async function loadGraph() {
+    try {
+      const g = await T.getJSON('/api/graph');
+      graphInterval = g.intervalSec || 300;
+      graph = dropWrapped(g.points || []);
+      graphError = null;
+    } catch (e) {
+      graphError = (e && e.message) ? e.message : String(e);
+      console.warn('График: не удалось получить /api/graph —', graphError);
+    }
+    if (range === '6d') await loadGraphHistory();
+    else { updateHint(); draw(); }
+  }
+
+  async function loadGraphHistory() {
+    try {
+      const h = await T.getJSON('/api/graph/history');
+      hours = (h.hours || []).slice().sort((a, b) => a[0] - b[0]);
+      hoursError = null;
+    } catch (e) {
+      hours = [];
+      hoursError = (e && e.message) ? e.message : String(e);
+      console.warn('График: не удалось получить /api/graph/history —', hoursError);
+    }
+    updateHint(); draw();
+  }
+
+  function setRange(r) {
+    range = r;
+    q('range24').classList.toggle('on', r === '24h');
+    q('range6d').classList.toggle('on', r === '6d');
+    if (r === '6d') loadGraphHistory();
+    else { updateHint(); draw(); }
+  }
+
+  function mount(el) {
+    root = el;
+    root.innerHTML = `
+      <section class="card span2">
+        <h2>График температуры</h2>
+        <div class="seg" role="group" aria-label="Период графика">
+          <button id="range24" class="segbtn on" type="button">24 ч</button>
+          <button id="range6d" class="segbtn" type="button">6 сут</button>
+        </div>
+        <canvas id="chart" height="240"></canvas>
+        <div class="legend">
+          <span><i class="l-raw"></i>температура</span>
+          <span><i class="l-filt"></i>filtered</span>
+          <span><i class="l-setp"></i>уставка</span>
+          <span><i class="l-relay"></i>реле</span>
+        </div>
+        <div class="row small" id="graphHint">—</div>
+      </section>`;
+    q('range24').addEventListener('click', () => setRange('24h'));
+    q('range6d').addEventListener('click', () => setRange('6d'));
+    resizeHandler = () => { clearTimeout(root._rt); root._rt = setTimeout(draw, 120); };
+    window.addEventListener('resize', resizeHandler);
+    updateHint();
+    loadGraph();
+    timer = setInterval(loadGraph, 30000);
+  }
+
+  function live() {
+    // Живой кадр двигает правую точку: перерисовываем не чаще раза в 5 с.
+    const now = Date.now();
+    if (now - lastDraw > 5000) { lastDraw = now; draw(); }
+  }
+
+  function unmount() {
+    clearInterval(timer); timer = null;
+    if (resizeHandler) window.removeEventListener('resize', resizeHandler);
+    root = null;
+  }
+
+  T.register('graph', { mount, unmount, live });
+})();
+
+// ---- history.js ----
+
+'use strict';
+// Страница «История»: последние циклы, истории нагрева/остывания и общий журнал.
+(function () {
+  const T = window.TH;
+  let root = null;
+  let timer = null;
+  const q = (id) => root && root.querySelector('#' + id);
+
+  function fillList(id, arr) {
+    const body = q(id);
+    if (!body) return;
+    if (!arr.length) { body.innerHTML = '<tr class="empty"><td colspan="2">нет данных</td></tr>'; return; }
+    body.innerHTML = arr.slice().reverse().map((c) => {
+      const hasTime = !!c.endEpoch;
+      const start = hasTime && c.startLocal ? c.startLocal.slice(11) : null;
+      const title = hasTime && c.startLocal ? `${c.startLocal} — ${T.fmtDur(c.seconds)}` : 'время неизвестно';
+      return `<tr title="${T.esc(title)}">
+        <td${hasTime && start ? '' : ' class="no-time"'}>${start || '—'}</td>
+        <td class="ta-r">${T.fmtDur(c.seconds)}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  function fillCycleTable(h) {
+    const body = q('cycTableBody');
+    if (!body) return;
+    const rows = [];
+    const push = (c, type) => {
+      if (!c) return;
+      const hasTime = !!c.endEpoch;
+      // [D-07] Начало берётся ТОЛЬКО из startEpoch. Подставлять сюда конец
+      // нельзя: цикл охлаждения писался с началом, равным концу, и таблица
+      // показывала бы «одно и то же время» у нагрева и остывания. Нет начала
+      // (запись устаревшего образца, цикл начат до первой синхронизации) —
+      // прочерк, как в списках выше.
+      const startEpoch = c.startEpoch || 0;
+      rows.push({
+        epoch: c.endEpoch || 0,
+        date: hasTime ? T.dateStr(startEpoch || c.endEpoch) : '—',
+        start: hasTime && startEpoch ? T.timeStr(startEpoch).slice(0, 8) : '—',
+        type,
+        dur: c.seconds !== undefined ? T.fmtDur(c.seconds) : (c.duration || '—'),
+        cls: type === 'НАГРЕВ' ? 'typ-heat' : 'typ-cool',
+      });
+    };
+    (h.cooling || []).forEach((c) => push(c, 'ОСТЫВАНИЕ'));
+    (h.heating || []).forEach((c) => push(c, 'НАГРЕВ'));
+    rows.sort((a, b) => b.epoch - a.epoch);
+
+    if (!rows.length) {
+      body.innerHTML = '<tr class="empty"><td colspan="4">нет данных</td></tr>';
+      q('cycTableNote').hidden = true;
+      return;
+    }
+    body.innerHTML = rows.map((r) => `<tr>
+        <td>${r.date}</td><td>${r.start}</td>
+        <td class="${r.cls}">${r.type}</td><td>${r.dur}</td>
+      </tr>`).join('');
+
+    const noStart = rows.filter((r) => r.start === '—').length;
+    const note = q('cycTableNote');
+    if (noStart > 0) {
+      note.hidden = false;
+      note.textContent = `${noStart} из ${rows.length} циклов без даты начала: устройство работало `
+        + `без часов (ни RTC, ни сети) либо запись устаревшего образца. Длительность `
+        + `сохранена полностью — на неё опирается резервный режим.`;
+    } else note.hidden = true;
+  }
+
+  async function loadHistory() {
+    try {
+      const h = await T.getJSON('/api/history');
+      fillList('heatingList', h.heating || []);
+      fillList('coolingList', h.cooling || []);
+      T.state.cyc.heating = h.counts ? h.counts.heating : 0;
+      T.state.cyc.cooling = h.counts ? h.counts.cooling : 0;
+      T.state.cyc.weights = h.weights ? `[${h.weights.join(', ')}]` : '—';
+      T.state.clock.offsetMin = h.utcOffsetMin || T.state.clock.offsetMin;
+      fillCycleTable(h);
+      if (T.state.last) live(T.state.last);
+    } catch (e) { }
+  }
+
+  function live(s) {
+    if (!root) return;
+    q('lastHeating').textContent = s.lastHeating ? `${s.lastHeating} (${T.fmtMin(s.lastHeatingSeconds)})` : '—';
+    q('lastCooling').textContent = s.lastCooling ? `${s.lastCooling} (${T.fmtMin(s.lastCoolingSeconds)})` : '—';
+    q('curCycle').textContent = s.currentCycle || '--';
+
+    const intr = q('interrupted');
+    if (s.interruptedCycleSeconds > 0) {
+      intr.hidden = false;
+      intr.textContent = `Предыдущая сессия закончилась незавершённым циклом (${T.fmtDur(s.interruptedCycleSeconds)}). `
+        + `В историю он не записан — только завершённые циклы попадают в статистику.`;
+    } else intr.hidden = true;
+
+    const lost = q('lostCycles');
+    if (s.lostCycleSeconds > 0) {
+      lost.hidden = false;
+      lost.textContent = `Аварийные отключения отняли у отопления ${T.fmtDur(s.lostCycleSeconds)} `
+        + `за текущую сессию. В историю это не записано (только завершённые циклы), `
+        + `но время показано, чтобы потери не были молчаливыми.`;
+    } else lost.hidden = true;
+  }
+
+  function mount(el) {
+    root = el;
+    root.innerHTML = `
+      <section class="card span2">
+        <h2>Последние циклы</h2>
+        <div class="grid2">
+          <div><div class="label">Нагрев</div><div class="value sm" id="lastHeating">--</div></div>
+          <div><div class="label">Остывание</div><div class="value sm" id="lastCooling">--</div></div>
+        </div>
+        <div class="stat-row"><span class="k">Текущий цикл</span><span class="v" id="curCycle">--</span></div>
+        <div class="row small" id="interrupted" hidden></div>
+        <div class="row small" id="lostCycles" hidden></div>
+      </section>
+
+      <section class="card span2">
+        <h2>История циклов</h2>
+        <div class="grid2">
+          <div>
+            <h3 class="label">Нагрев</h3>
+            <div class="tbl-wrap"><table class="tbl">
+              <thead><tr><th>Начало</th><th class="ta-r">Длит.</th></tr></thead>
+              <tbody id="heatingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
+            </table></div>
+          </div>
+          <div>
+            <h3 class="label">Остывание</h3>
+            <div class="tbl-wrap"><table class="tbl">
+              <thead><tr><th>Начало</th><th class="ta-r">Длит.</th></tr></thead>
+              <tbody id="coolingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
+            </table></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card span2">
+        <h2>Журнал циклов</h2>
+        <div class="tbl-wrap">
+          <table class="tbl">
+            <thead><tr><th>Дата</th><th>Начало</th><th>Тип</th><th>Длительность</th></tr></thead>
+            <tbody id="cycTableBody"><tr class="empty"><td colspan="4">нет данных</td></tr></tbody>
+          </table>
+        </div>
+        <div class="row small" id="cycTableNote" hidden></div>
+      </section>`;
+
+    if (T.state.last) live(T.state.last);
+    loadHistory();
+    timer = setInterval(loadHistory, 60000);
+  }
+
+  function unmount() { clearInterval(timer); timer = null; root = null; }
+
+  T.register('history', { mount, unmount, live });
+})();
+
+// ---- schedule.js ----
+
+'use strict';
+// Страница «Расписание». Точки правятся локально и уходят на устройство только
+// по кнопке «Сохранить». Расписание меняет ТОЛЬКО уставку; реле не трогает.
+(function () {
+  const T = window.TH;
+  let root = null;
+  const sched = { points: [], enabled: false, dirty: false, loaded: false };
+  const q = (id) => root && root.querySelector('#' + id);
+
+  function renderEditor() {
+    const box = q('schedPoints');
+    if (!box) return;
+    if (!sched.points.length) {
+      box.innerHTML = '<div class="small">Точек нет. Добавьте первую — расписание станет '
+        + 'суточным: уставка между точками постоянна.</div>';
+      return;
+    }
+    box.innerHTML = sched.points.map((p, i) => `
+      <div class="sched-pt" data-i="${i}">
+        <input type="time" class="sp-min" value="${T.minStr(p.minute)}" step="60"
+               aria-label="Время точки ${i + 1}">
+        <input type="number" class="sp-val" value="${(p.setpoint / 100).toFixed(2)}"
+               step="0.01" min="10" max="30" aria-label="Уставка точки ${i + 1}">
+        <span class="unit">°C</span>
+        <button type="button" class="sched-x" data-del="${i}"
+                aria-label="Удалить точку ${i + 1}">×</button>
+      </div>`).join('');
+  }
+
+  function markDirty() {
+    sched.dirty = true;
+    if (q('schedSaveState')) q('schedSaveState').textContent = 'Есть несохранённые правки. Нажмите «Сохранить».';
+  }
+
+  function renderLive(s) {
+    if (!root) return;
+    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
+    const active = T.activeSetpointOf(s);
+    if (q('schedManual')) q('schedManual').textContent = (manual === null ? '—' : manual.toFixed(2) + ' °C');
+    if (q('schedActive')) q('schedActive').textContent = (active === null ? '—' : active.toFixed(2) + ' °C');
+    const sc = s.schedule || {};
+    if (q('schedState')) q('schedState').textContent = T.SCHED_STATE_TEXT[sc.state] || T.SCHED_STATE_TEXT.off;
+
+    const next = q('schedNext');
+    if (!next) return;
+    if (sc.state === 'active' && sc.nextChange) {
+      next.textContent = `Следующая смена: ${T.dateTimeStr(sc.nextChange)} (${T.minStr(T.nextPointMinute(sc.nextChange))})`;
+    } else if (sc.state === 'no-time') next.textContent = 'Следующая смена неизвестна: нет времени.';
+    else if (sc.state === 'unverified-time') next.textContent = 'Следующая смена неизвестна: время не подтверждено.';
+    else next.textContent = 'Следующая смена: расписание выключено.';
+  }
+
+  async function load() {
+    try {
+      const r = await T.getJSON('/api/schedule');
+      if (!sched.dirty) {
+        sched.points = (r.points || []).map((p) => ({ minute: p.minute, setpoint: p.setpoint }));
+        sched.enabled = !!r.enabled;
+        const en = q('schedEnabled');
+        if (en && document.activeElement !== en) en.checked = !!r.enabled;
+      }
+      sched.loaded = true;
+      renderEditor();
+    } catch (e) {
+      console.warn('Расписание: не удалось получить /api/schedule —', e.message);
+    }
+  }
+
+  async function save() {
+    const minutes = [], setpoints = [];
+    for (const p of sched.points) {
+      if (p.minute === null || p.minute === undefined) { T.toast('У одной из точек не задано время', 'error'); return; }
+      minutes.push(p.minute);
+      setpoints.push(p.setpoint / 100);   // контракт: PUT принимает ГРАДУСЫ
+    }
+    try {
+      const res = await T.putJSON('/api/schedule', {
+        enabled: q('schedEnabled').checked, minutes, setpoints,
+      });
+      sched.dirty = false;
+      await load();
+      q('schedSaveState').textContent =
+        `Принято: точек ${res.count}. Устройство запишет во Flash через 5 с без изменений.`;
+      T.toast('Расписание сохранено', 'ok');
+    } catch (e) {
+      q('schedSaveState').textContent = 'Ошибка сохранения: ' + e.message;
+      T.toast('Ошибка сохранения расписания: ' + e.message, 'error');
+    }
+  }
+
+  function mount(el) {
+    root = el;
+    root.innerHTML = `
+      <section class="card span2">
+        <h2>Расписание</h2>
+        <div class="ctrl switch">
+          <label for="schedEnabled">Расписание включено</label>
+          <input type="checkbox" id="schedEnabled" class="toggle">
+        </div>
+
+        <div class="grid2">
+          <div><div class="label">Ручная уставка</div><div class="value sm" id="schedManual">—</div></div>
+          <div><div class="label">Действующая уставка</div><div class="value sm" id="schedActive">—</div></div>
+        </div>
+
+        <div class="row small" id="schedState">—</div>
+        <div class="row small" id="schedNext">—</div>
+
+        <h3 class="label" style="margin-top:14px">Точки расписания</h3>
+        <div id="schedPoints" class="sched-pts"></div>
+
+        <div class="btnrow">
+          <button id="btnSchedAdd" class="btn" type="button">Добавить точку</button>
+          <button id="btnSchedSave" class="btn primary" type="button">Сохранить</button>
+        </div>
+        <div class="row small" id="schedSaveState">
+          Изменения применяются сразу и записываются во Flash через 5 с без изменений.
+        </div>
+      </section>`;
+
+    q('schedPoints').addEventListener('input', (ev) => {
+      const row = ev.target.closest('.sched-pt');
+      if (!row) return;
+      const i = parseInt(row.dataset.i, 10);
+      if (isNaN(i) || !sched.points[i]) return;
+      if (ev.target.classList.contains('sp-min')) sched.points[i].minute = T.parseMinStr(ev.target.value);
+      else if (ev.target.classList.contains('sp-val')) sched.points[i].setpoint = Math.round(parseFloat(ev.target.value) * 100);
+      markDirty();
+    });
+
+    q('schedPoints').addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('[data-del]');
+      if (!btn) return;
+      const i = parseInt(btn.dataset.del, 10);
+      if (isNaN(i) || !sched.points[i]) return;
+      const p = sched.points[i];
+      const last = sched.points.length <= 1;
+      const ok = await T.askConfirm({
+        title: 'Удалить точку расписания?',
+        text: `${T.minStr(p.minute)} — уставка ${(p.setpoint / 100).toFixed(2)} °C. `
+          + (last
+              ? 'Это последняя точка: расписание станет пустым, и до нового сохранения действует ручная уставка.'
+              : 'Изменение попадёт на устройство только после нажатия «Сохранить».'),
+        okText: 'Удалить',
+      });
+      if (!ok) return;
+      sched.points.splice(i, 1);
+      markDirty();
+      renderEditor();
+    });
+
+    q('btnSchedAdd').addEventListener('click', () => {
+      if (sched.points.length >= 8) { T.toast('Больше восьми точек устройство не хранит', 'warn'); return; }
+      sched.points.push({ minute: 8 * 60, setpoint: 2100 });
+      markDirty();
+      renderEditor();
+    });
+    q('btnSchedSave').addEventListener('click', save);
+    q('schedEnabled').addEventListener('change', markDirty);
+
+    if (T.state.last) renderLive(T.state.last);
+    load();
+  }
+
+  function unmount() { root = null; }
+
+  T.register('schedule', { mount, unmount, live: renderLive });
+})();
+
+// ---- sensors.js ----
+'use strict';
+// Страница «Датчики»: оба датчика подробно и заметный блок SENSOR BACKUP.
+(function () {
+  const T = window.TH;
+  let root = null;
+  let timer = null;
+  const q = (id) => root && root.querySelector('#' + id);
+
+  function paintSensor(idx, online, valid, raw, rom, fails, slot, absent) {
+    const box = q(`sensor${idx}Box`);
+    if (!box) return;
+    const freeChannel = slot === -1;
+    const romKnown = rom !== undefined;
+    const romOk = romKnown && !!rom && !freeChannel;
+
+    box.classList.toggle('lost', !romOk || (!online && romOk));
+    q(`sensor${idx}Temp`).textContent = (valid ? Number(raw).toFixed(2) : '--.--') + ' °C';
+    q(`sensor${idx}Rom`).textContent = romOk ? T.esc(rom) : '—';
+
+    const romX = q(`sensor${idx}RomX`);
+    if (romX) romX.textContent = romOk ? T.esc(rom) : '—';
+
+    const p = q(`sensor${idx}State`);
+    if (!romKnown) { p.textContent = 'нет связи'; p.className = 'pill'; }
+    else if (freeChannel) { p.textContent = 'канал свободен — вставьте датчик'; p.className = 'pill warn'; }
+    else if (!rom) { p.textContent = 'нет адреса'; p.className = 'pill'; }
+    else if (online && valid) { p.textContent = 'OK'; p.className = 'pill ok'; }
+    else if (absent > 0) { p.textContent = `нет на шине, ждём (${absent})`; p.className = 'pill lost'; }
+    else if (online) { p.textContent = 'нет данных'; p.className = 'pill'; }
+    else { p.textContent = `ошибка (${fails || 0})`; p.className = 'pill lost'; }
+
+    const slotEl = q(`sensor${idx}Slot`);
+    if (slotEl) slotEl.textContent = (slot === undefined) ? '—' : (freeChannel ? 'свободен' : String(slot + 1));
+    const failEl = q(`sensor${idx}Fails`);
+    if (failEl) failEl.textContent = (fails === undefined) ? '—' : String(fails);
+  }
+
+  function live(s) {
+    if (!root) return;
+    const sen = s.sensors || {};
+    paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0, sen.slot0, sen.absentScans0);
+    paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1, sen.slot1, sen.absentScans1);
+
+    const filtered = q('sensorsFiltered');
+    if (filtered) filtered.textContent = s.temperatureValid ? s.filteredTemperature.toFixed(2) + ' °C' : '--.-- °C';
+    const avg = q('sensorsAvg');
+    if (avg) avg.textContent = s.temperatureValid ? s.temperature.toFixed(2) + ' °C' : '--.-- °C';
+
+    const recSamples = s.recoverySamples !== undefined ? s.recoverySamples : sen.recoverySamples;
+    const recLine = q('recoveryLine');
+    if (recSamples !== undefined && recSamples > 0 && recSamples < 5) {
+      recLine.hidden = false; q('recoverySamples').textContent = recSamples;
+    } else if (recSamples >= 5 && (s.sensor0 || s.sensor1)) {
+      recLine.hidden = false; q('recoverySamples').textContent = recSamples;
+    } else recLine.hidden = true;
+
+    const dv = q('sensorDivergence');
+    if (dv) {
+      const ch = s.outlierChannel;
+      const excluded = ch === 0 || ch === 1;
+      const has = s.divergenceSeconds > 0 || excluded;
+      dv.hidden = !has;
+      if (has) {
+        dv.textContent = ch === 0 ? 'датчик 1 отклонён'
+          : (ch === 1 ? 'датчик 2 отклонён' : 'расхождение датчиков');
+        dv.className = 'pill warn';
+      }
+    }
+
+    const backupOn = s.mode === 'SENSOR BACKUP' || s.mode === 'SAFE MODE';
+    const card = q('backupCard');
+    card.hidden = !backupOn;
+    if (!backupOn) return;
+
+    const b = s.backup || {};
+    q('backupPhase').textContent = b.phase || '—';
+    if (b.suspended) {
+      q('backupElapsed').textContent = 'нагрев приостановлен';
+      q('backupRemaining').textContent = 'регулирование выключено';
+      q('backupDuration').textContent = '';
+    } else {
+      q('backupElapsed').textContent = 'прошло ' + (b.phaseElapsed || '00:00:00');
+      q('backupRemaining').textContent = b.phaseRemaining || '—';
+      q('backupDuration').textContent = 'из ' + (b.phaseDuration || '00:00:00');
+    }
+
+    const reasonEl = q('backupReason');
+    if (b.coldStart) {
+      reasonEl.textContent = 'Длительности фаз фиксированные: 30 мин нагрев, 30 мин остывание. '
+        + 'История циклов не использовалась — после загрузки не было ни одного измерения.';
+    } else if (b.lastTempValid) {
+      const age = b.lastTempAgeMinutes !== undefined ? T.fmtDur(b.lastTempAgeMinutes * 60) : T.fmtDur(b.lastTempAgeSeconds);
+      reasonEl.textContent = `Обратной связи нет. Последнее измерение ${b.lastTemperature !== undefined ? b.lastTemperature.toFixed(2) : '—'} °C `
+        + `было ${age} назад; фазы идут по длительностям последних успешных циклов.`;
+    } else {
+      reasonEl.textContent = 'Обратной связи нет: ни одного достоверного измерения с загрузки. '
+        + 'Длительности фаз фиксированные.';
+    }
+
+    q('backupCycles').textContent =
+      `Справочно: взвешенная оценка нагрева ${b.estimatedHeating || '—'} · оценка остывания ${b.estimatedCooling || '—'}`
+      + ` · доступных циклов: ${T.state.cyc.heating} нагрев / ${T.state.cyc.cooling} остывание · веса ${T.state.cyc.weights}`;
+  }
+
+  function mount(el) {
+    root = el;
+    root.innerHTML = `
+      <section class="card span2">
+        <h2>Датчики DS18B20</h2>
+        <div class="grid2">
+          <div class="sensor" id="sensor0Box">
+            <div class="sname">Датчик 1</div>
+            <div class="sval" id="sensor0Temp">--.-- °C</div>
+            <div class="srom" id="sensor0Rom">—</div>
+            <span class="pill" id="sensor0State">unknown</span>
+          </div>
+          <div class="sensor" id="sensor1Box">
+            <div class="sname">Датчик 2</div>
+            <div class="sval" id="sensor1Temp">--.-- °C</div>
+            <div class="srom" id="sensor1Rom">—</div>
+            <span class="pill" id="sensor1State">unknown</span>
+          </div>
+        </div>
+        <div class="row small" id="recoveryLine" hidden>
+          Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
+        </div>
+        <div class="row"><span class="pill warn" id="sensorDivergence" hidden></span></div>
+        <div class="stat-row"><span class="k">Средняя (регулятор)</span><span class="v" id="sensorsAvg">—</span></div>
+        <div class="stat-row"><span class="k">Filtered</span><span class="v" id="sensorsFiltered">—</span></div>
+      </section>
+
+      <section class="card span2">
+        <h2>Подробно</h2>
+        <div class="tbl-wrap"><table class="tbl">
+          <thead><tr><th>Датчик</th><th>Канал</th><th>Ром-адрес</th><th class="ta-r">Ошибок</th></tr></thead>
+          <tbody>
+            <tr><td>Датчик 1</td><td id="sensor0Slot">—</td><td id="sensor0RomX">—</td><td class="ta-r" id="sensor0Fails">—</td></tr>
+            <tr><td>Датчик 2</td><td id="sensor1Slot">—</td><td id="sensor1RomX">—</td><td class="ta-r" id="sensor1Fails">—</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section class="card backup span2" id="backupCard" hidden>
+        <h2>⚠ Sensor backup</h2>
+        <div class="warn banner" style="margin:0 0 12px">Оба датчика недоступны. Управление ведётся по
+          таймеру: фазы чередуются по длительностям последних успешных циклов.</div>
+        <div class="grid2">
+          <div>
+            <div class="label">Текущая фаза</div>
+            <div class="value sm" id="backupPhase">—</div>
+            <div class="sub" id="backupElapsed">прошло 00:00:00</div>
+          </div>
+          <div>
+            <div class="label">Осталось</div>
+            <div class="value sm" id="backupRemaining">—</div>
+            <div class="sub" id="backupDuration">из 00:00:00</div>
+          </div>
+        </div>
+        <div class="row small" id="backupReason">—</div>
+        <div class="row small" id="backupCycles"></div>
+      </section>`;
+
+    if (T.state.last) live(T.state.last);
+    timer = setInterval(() => { if (T.state.last) live(T.state.last); }, 10000);
+  }
+
+  function unmount() { clearInterval(timer); timer = null; root = null; }
+
+  T.register('sensors', { mount, unmount, live });
+})();
+
+// ---- system.js ----
+
+'use strict';
+// Страница «Система»: время, сеть, прошивка, OTA, диагностика, опасная зона.
+// Данные: /api/status (часы/система/сеть) и /api/wifi (форма сети).
+(function () {
+  const T = window.TH;
+  let root = null;
+  let wifiPollTimer = null;
+  let wifiInfo = null;               // авторитетный источник AP-флага (/api/wifi)
+  const q = (id) => root && root.querySelector('#' + id);
+
+  // ------------------------------------------------------------------ время
+  function renderClock(s) {
+    const c = s.clock || {};
+    const liveValid = s.clockLiveValid;
+    const liveEpoch = s.clockLiveEpoch;
+    const valid = (liveValid !== undefined) ? liveValid : c.valid;
+    const epoch = (liveEpoch !== undefined) ? liveEpoch : c.epochUtc;
+    T.state.clock.valid = !!valid;
+    T.state.clock.epoch = valid ? (epoch || 0) : 0;
+    if (c.utcOffsetMin !== undefined) T.state.clock.offsetMin = c.utcOffsetMin || 0;
+
+    q('clockNow').textContent = T.state.clock.epoch ? T.dateTimeStr(T.state.clock.epoch) : '— время неизвестно —';
+    q('clockSrcName').textContent = T.CLOCK_SOURCE_NAME[c.source] || (c.source || '—');
+    q('clockLastNtp').textContent = c.lastNtpSyncUtc ? T.dateTimeStr(c.lastNtpSyncUtc) : (c.source === 'sntp' ? 'сейчас' : 'не было');
+
+    let rtc = 'модуль не отвечает';
+    if (c.rtcPresent) {
+      if (c.rtcBadData) rtc = 'отвечает, но дата негодна';
+      else if (c.rtcOscStopped) rtc = 'отвечает, осциллятор останавливался';
+      else rtc = 'отвечает, время достоверно';
+      if (c.rtcDriftValid) rtc += `, расхождение ${c.rtcDriftSeconds > 0 ? '+' : ''}${c.rtcDriftSeconds} с`;
+      if (c.lastRtcCheckUtc) rtc += `, проверка ${T.timeStr(c.lastRtcCheckUtc)}`;
+    }
+    q('clockRtc').textContent = rtc;
+    q('clockOffset').textContent = T.offsetStr(c.utcOffsetMin || 0);
+
+    const warn = q('clockWarn');
+    if (!c.valid) {
+      let why = '';
+      if (c.rtcBadData) why = 'RTC отвечает, но держит негодную дату';
+      else if (!c.rtcPresent) why = 'модуль RTC DS3231 не отвечает';
+      else if (c.source === 'none') why = 'нет ни RTC, ни сети';
+      else why = 'источник времени недоступен';
+      warn.hidden = false;
+      warn.textContent = `Время неизвестно (${why}). Отопление и регулирование работают, но `
+        + `расписание не действует: вместо него применяется ручная уставка. Даты в журнале `
+        + `циклов и на графике недоступны.`;
+    } else warn.hidden = true;
+  }
+
+  // --------------------------------------------------------------- система
+  function renderSystem(s) {
+    const sy = s.system || {};
+    const wf = s.wifi || {};
+    // AP-флаг берём из /api/wifi: снимок /api/status сообщает apActive=false,
+    // когда STA подключён, хотя точка доступа при этом поднята. Именно по
+    // /api/wifi старая UI решала, показывать ли карту настройки сети.
+    const wg = wifiInfo || wf;
+    q('firmware').textContent = sy.firmware || '—';
+    q('uptime').textContent = T.fmtUptime(sy.uptimeSeconds || 0);
+
+    const heapBytes = s.liveHeapBytes !== undefined ? s.liveHeapBytes : sy.freeHeap;
+    q('heap').textContent = heapBytes ? `${(heapBytes / 1024).toFixed(1)} КБ` : '—';
+    q('nvsInfo').textContent = sy.nvsHealthy
+      ? `${sy.nvsWrites} записей / ${sy.nvsErases} стираний`
+      : 'NVS недоступна';
+    q('buildTime').textContent = sy.buildTime || '—';
+
+    const mdns = wf.mdns || '';
+    q('wifiNet').textContent = wf.connected
+      ? `${wf.ip || '—'}${mdns ? ` · http://${mdns}.local` : ''}`
+      : '—';
+
+    const apRow = q('apRow');
+    if (apRow) {
+      apRow.hidden = !wg.apActive;
+      if (wg.apActive) q('apInfo').textContent = `${wg.apSsid} \u2192 ${wg.apIp}`;
+    }
+    // Карта НАСТРОЙКИ сети видна ТОЛЬКО когда страница открыта через точку
+    // доступа (как в исходном UI): настроить сеть можно лишь из AP, а из
+    // обычной сети к ней ведёт кнопка «Изменить сеть».
+    const wc = q('wifiCard');
+    if (wc) wc.hidden = !(wg.apActive && location.hostname === wg.apIp);
+
+    const ns = q('netStatus'), nsText = q('netStatusText');
+    if (wf.connected) {
+      ns.dataset.state = 'ok';
+      nsText.textContent = `подключено к «${wf.ssid}», IP ${wf.ip}` + (wg.apActive ? ' (точка доступа также доступна)' : '');
+    } else if (wf.ssid) {
+      ns.dataset.state = 'bad';
+      nsText.textContent = wf.wlStatus && wf.wlStatus !== 'IDLE' && wf.wlStatus !== 'подключено'
+        ? `не подключено к «${wf.ssid}»: ${wf.wlStatus}` + (wf.fails ? `, попыток: ${wf.fails}` : '')
+          + (wg.apActive ? ' · настройка доступна через точку доступа' : '')
+        : `не подключено к «${wf.ssid}»` + (wg.apActive ? ' · настройка доступна через точку доступа' : '');
+    } else {
+      ns.dataset.state = 'warn';
+      nsText.textContent = 'сеть не настроена';
+    }
+
+    // Диагностика датчиков: единственный источник — system.diagnostics.
+    const sen = s.sensors || {};
+    const ds = (s.system && s.system.diagnostics) || s.diagnostics || {};
+    const hasSen = typeof sen.online0 === 'boolean';
+    const healthy = hasSen ? [0, 1].filter((i) => sen['online' + i] && sen['valid' + i]).length : null;
+    const crc = ds.crcErrors ?? 0, bus = ds.busErrors ?? 0, resets = ds.powerOnResets ?? 0, stuck = ds.stuckTrips ?? 0;
+    const faults = crc + bus + resets + stuck;
+    let diagText;
+    if (!hasSen) diagText = 'нет данных';
+    else {
+      diagText = `Исправно ${healthy}`;
+      if (faults > 0) {
+        diagText += ` · CRC: ${crc} · обрыв: ${bus} · перезапуск: ${resets} · залипаний: ${stuck} (с перезагрузки)`;
+      }
+      if ((ds.stuckFalseAlarms ?? 0) > 0) diagText += ` · ложных тревог: ${ds.stuckFalseAlarms}`;
+    }
+    const diagEl = q('sensorDiag');
+    diagEl.textContent = diagText;
+    diagEl.className = hasSen ? (healthy < 2 ? 'diag-bad' : '') : 'diag-none';
+  }
+
+  // ------------------------------------------------------------------ Wi-Fi
+  async function loadWifiForm() {
+    try {
+      const w = await T.getJSON('/api/wifi');
+      wifiInfo = w;                       // AP-флаг и mDNS — авторитетно отсюда
+      if (w.ssid) q('ssid').value = w.ssid;
+      q('wifiHost').value = w.mdns || 'thermostat';
+      // При TH_MDNS_USE=0 /api/wifi отдаёт пустой mdnsUrl — поле скрывается.
+      q('wifiHostRow').hidden = !w.mdnsUrl;
+      q('passHint').textContent = w.hasPassword
+        ? 'Пароль сохранён. Оставьте поле пустым, чтобы не менять его.'
+        : 'Пароль не задан. Введите его или отметьте «сеть без пароля».';
+      if (T.state.last) live(T.state.last);
+    } catch (e) { }
+  }
+
+  function fillNetworks(list) {
+    const box = q('ssidList');
+    const best = new Map();
+    for (const n of list) {
+      const prev = best.get(n.ssid);
+      if (!prev || n.rssi > prev.rssi) best.set(n.ssid, n);
+    }
+    const items = [...best.values()].sort((a, b) => b.rssi - a.rssi);
+    box.innerHTML = items.map((n) => {
+      const lock = n.secure ? '\u{1F512}' : '';
+      const bars = n.rssi > -60 ? '\u2582\u2584\u2586' : (n.rssi > -75 ? '\u2582\u2584' : '\u2582');
+      return `<option value="${T.esc(n.ssid)}">${lock} ${bars} ${n.rssi} dBm, канал ${n.channel}</option>`;
+    }).join('');
+    wifiChannels = {};
+    for (const n of items) wifiChannels[n.ssid] = n.channel;
+    q('scanState').textContent = items.length
+      ? `Найдено сетей: ${items.length}. Имя можно ввести и вручную.`
+      : 'Сети не найдены (точка доступа может мешать скану). Введите имя сети вручную.';
+  }
+
+  let wifiChannels = {};
+  async function scanWifi() {
+    const box = q('scanState');
+    box.textContent = 'Сканирование…';
+    let lastErr = '';
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        const r = await T.getJSON('/api/wifi/scan');
+        if (!r.scanning) {
+          fillNetworks(r.networks || []);
+          box.textContent = r.error === 'scan failed'
+            ? 'Скан не удался (чип не ответил) — укажите имя сети вручную'
+            : (r.error ? 'Сеть не найдена: ' + r.error + ' (укажите имя вручную)' : 'Найдено: ' + (r.networks || []).length);
+          return;
+        }
+        lastErr = '';
+        box.textContent = 'Сканирование…';
+      } catch (e) {
+        lastErr = e.message;
+        box.textContent = 'Сканирование… (ожидание, сеть временно недоступна)';
+      }
+      await new Promise((res) => setTimeout(res, 1500));
+    }
+    box.textContent = 'Сканирование не завершилось' + (lastErr ? ': ' + lastErr : '') + ' — укажите имя сети вручную';
+  }
+
+  function stopWifiPoll() { if (wifiPollTimer) { clearInterval(wifiPollTimer); wifiPollTimer = null; } }
+  function startWifiPoll() {
+    stopWifiPoll();
+    let waited = 0;
+    const box = q('wifiSaveState');
+    wifiPollTimer = setInterval(async () => {
+      waited += 2000;
+      try {
+        const w = await T.getJSON('/api/wifi');
+        if (w.connected) {
+          stopWifiPoll();
+          // [BUG-061] Адрес берётся из ответа устройства, а не из константы: имя mDNS
+          // задаётся пользователем (поле может быть изменено на этой же
+          // странице), и подсказка с чужим именем отправляет владельца в
+          // никуда — так и случилось на стенде 07.10.2026 с именем «th».
+          const mdnsUrl = w.mdns ? '<b>http://' + T.esc(w.mdns) + '.local</b> или ' : '';
+          box.innerHTML = '<b class="ok">Подключено.</b> IP: ' + w.ip
+            + '. Откройте ' + mdnsUrl + '<b>http://' + w.ip + '</b>.'
+            + (w.apActive ? ' Точка доступа ' + w.apSsid + ' остаётся доступна.' : '');
+          T.toast('Устройство подключилось к сети', 'ok');
+          loadWifiForm();
+          return;
+        }
+        box.textContent = `Подключение к «${w.ssid}»… ${Math.round(waited / 1000)} с (${(w.state || '').toLowerCase()})`;
+        if (w.fails > 0 && w.wlStatus && w.wlStatus !== 'IDLE' && w.wlStatus !== 'скан завершён') {
+          box.textContent += ` — последняя ошибка: ${w.wlStatus} (попыток: ${w.fails})`;
+        }
+      } catch (e) {
+        if (waited > 20000) {
+          stopWifiPoll();
+          // Имя тоже из поля формы, а не константа: к этому моменту устройство
+          // уже ушло в домашнюю сеть, прочитать у него фактическое имя нельзя,
+          // но в поле лежит то, что владелец только что сохранил. Раньше здесь
+          // стояло «thermostat.local» при любом имени и подсказка не работала.
+          const host = q('wifiHost').value.trim() || 'thermostat';
+          box.innerHTML = 'Устройство перестало отвечать по адресу точки доступа. Скорее всего, оно '
+            + 'уже подключилось к роутеру: подключитесь к домашней сети и откройте '
+            + '<b>http://' + T.esc(host) + '.local</b> или найдите IP в списке клиентов роутера.';
+        }
+      }
+    }, 2000);
+  }
+
+  async function saveWifi() {
+    const ssid = q('ssid').value.trim();
+    const pass = q('wifiPass').value;
+    const host = q('wifiHost').value.trim() || 'thermostat';
+    const st = q('wifiSaveState');
+    if (!ssid) {
+      st.textContent = 'Укажите имя сети (SSID). Если сеть открытая, нажмите «Сохранить» с пустым паролем.';
+      return;
+    }
+    const body = { ssid, hostname: host };
+    if (wifiChannels && wifiChannels[ssid]) body.staChannel = wifiChannels[ssid];
+    if (pass) body.password = pass;
+    else if (q('wifiOpen').checked) body.password = '';
+    st.textContent = 'Сохранение…';
+    try {
+      await T.putJSON('/api/settings', body);
+      st.innerHTML = '<b>Сохранено.</b> Подключение к сети… Состояние — в строке статуса выше.';
+      T.toast('Настройки сети сохранены, подключаемся…', 'ok');
+      startWifiPoll();
+    } catch (e) { st.textContent = 'Ошибка сохранения: ' + e.message; }
+  }
+
+  async function changeWifi() {
+    const st = q('changeWifiState');
+    st.hidden = false;
+    st.textContent = 'Поднимаем точку доступа…';
+    try {
+      const r = await T.post('/api/ap/enable');
+      if (!r.apActive) { st.textContent = 'Не удалось поднять точку доступа. Смотрите журнал в Serial.'; return; }
+      st.innerHTML = 'Подключитесь к сети <b>' + r.apSsid + '</b> и откройте <b>' + r.apIp + '</b> '
+        + '(пароль: <b>' + r.apPassword + '</b>). Карточка «Сеть» появится там сама.';
+      T.toast('Точка доступа поднята: ' + r.apSsid, 'ok');
+    } catch (e) { st.textContent = 'Ошибка: ' + e.message; }
+  }
+
+  function togglePassVisibility() {
+    const inp = q('wifiPass'), btn = q('btnShowPass');
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    btn.textContent = show ? 'Скрыть' : 'Показать';
+    btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+    inp.focus();
+    try { const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) { }
+  }
+
+  // ------------------------------------------------------------------- OTA
+  async function openOta() {
+    if (!T.getToken()) {
+      const v = await T.askToken();
+      if (!v) return;
+      T.setToken(v);
+    }
+    try {
+      const r = await fetch('/update', { headers: T.authHeaders(), cache: 'no-store' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      T.openHtmlModal('', await r.text());
+    } catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
+  }
+
+  function live(s) {
+    if (!root) return;
+    renderClock(s);
+    renderSystem(s);
+  }
+
+  function mount(el) {
+    root = el;
+    root.innerHTML = `
+      <section class="card span2">
+        <h2>Время</h2>
+        <div class="value sm" id="clockNow">—</div>
+        <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
+        <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
+        <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
+        <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
+        <div class="banner warn" id="clockWarn" hidden></div>
+      </section>
+
+      <section class="card span2">
+        <h2>Сеть Wi-Fi</h2>
+        <div class="netstatus" id="netStatus" data-state="idle">
+          <span class="dot"></span><span id="netStatusText">состояние неизвестно</span>
+        </div>
+        <div class="kv"><span>IP / mDNS</span><b id="wifiNet">—</b></div>
+        <div class="kv" id="apRow" hidden><span>Резервная точка</span><b id="apInfo">—</b></div>
+
+        <div id="wifiCard" hidden>
+          <div class="banner warn">Настройка сети доступна через точку доступа.
+            Подключитесь к сети устройства и откройте её адрес.</div>
+          <div class="ctrl">
+            <label for="ssid">Сеть (SSID)</label>
+            <div class="ctrl-row">
+              <input type="text" id="ssid" class="netinput" list="ssidList" autocomplete="off"
+                     placeholder="выберите или введите имя сети">
+              <datalist id="ssidList"></datalist>
+              <button id="btnScan" class="btn sm" type="button">Сканировать</button>
+            </div>
+            <div class="row small" id="scanState"></div>
+          </div>
+          <div class="ctrl">
+            <label for="wifiPass">Пароль сети</label>
+            <div class="ctrl-row">
+              <input type="password" id="wifiPass" class="netinput" autocomplete="off"
+                     placeholder="оставьте пустым, чтобы не менять">
+              <button id="btnShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
+            </div>
+            <label class="check"><input type="checkbox" id="wifiOpen"> сеть без пароля (стирает сохранённый)</label>
+            <div class="row small" id="passHint"></div>
+          </div>
+          <div class="ctrl" id="wifiHostRow" hidden>
+            <label for="wifiHost">Имя устройства (mDNS)</label>
+            <input type="text" id="wifiHost" class="netinput" autocomplete="off" placeholder="thermostat">
+          </div>
+          <div class="btnrow"><button id="btnWifiSave" class="btn primary">Сохранить и подключиться</button></div>
+          <div class="row small" id="wifiSaveState">Настройки сети сохраняются в NVS. Устройство продолжит работать автономно, пока подключается.</div>
+        </div>
+
+        <div class="btnrow" style="margin-top:12px"><button id="btnChangeWifi" class="btn">Изменить сеть</button></div>
+        <div class="row small" id="changeWifiState" hidden></div>
+      </section>
+
+      <section class="card span2">
+        <h2>Прошивка</h2>
+        <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
+        <div class="kv"><span>Web UI</span><b id="uiVersion">—</b></div>
+        <div class="kv"><span>Сборка прошивки</span><b id="buildTime">—</b></div>
+        <div class="kv"><span>Uptime</span><b id="uptime">—</b></div>
+        <div class="kv"><span>Свободная память</span><b id="heap">—</b></div>
+        <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
+      </section>
+
+      <section class="card span2">
+        <h2>Диагностика</h2>
+        <div class="kv"><span>Датчики</span><b id="sensorDiag">—</b></div>
+      </section>
+
+      <section class="card span2">
+        <h2>Обновление и сервис</h2>
+        <div class="btnrow">
+          <button id="btnUpdate" class="btn" type="button">Обновить прошивку (OTA)</button>
+          <button id="btnExport" class="btn">Скачать данные (JSON)</button>
+        </div>
+        <div class="row small">Выгрузка содержит настройки, датчики, историю циклов и счётчики
+          износа Flash. При прошивке реле принудительно выключается; после установки устройство
+          перезагрузится и вернётся к работе само.</div>
+      </section>
+
+      <section class="card danger span2">
+        <h2>Опасная зона</h2>
+        <div class="btnrow">
+          <button id="btnReboot" class="btn warn">Перезагрузить ESP</button>
+          <button id="btnFactory" class="btn bad">Заводские настройки</button>
+        </div>
+        <div class="row small">Reboot и factory reset выполняются ядром в следующем проходе цикла, а не обработчиком HTTP.</div>
+      </section>`;
+
+    q('uiVersion').textContent = 'v' + T.UI_VERSION;
+
+    q('btnScan').addEventListener('click', scanWifi);
+    q('btnWifiSave').addEventListener('click', saveWifi);
+    q('btnShowPass').addEventListener('click', togglePassVisibility);
+    q('btnChangeWifi').addEventListener('click', changeWifi);
+    q('btnUpdate').addEventListener('click', openOta);
+    q('btnReboot').addEventListener('click', reboot);
+    q('btnFactory').addEventListener('click', factory);
+    q('btnExport').addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = '/api/export'; a.download = 'thermostat-export.json';
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      T.toast('Выгрузка началась');
+    });
+
+    if (T.state.last) live(T.state.last);
+    loadWifiForm();
+  }
+
+  async function reboot() {
+    if (!confirm('Перезагрузить ESP?')) return;
+    try { await T.post('/api/reboot'); T.toast('Перезагрузка…', 'warn'); }
+    catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
+  }
+  async function factory() {
+    if (!confirm('Сбросить ВСЕ настройки, адреса датчиков и историю циклов?')) return;
+    if (!confirm('Точно? Действие необратимо.')) return;
+    try { await T.post('/api/factory-reset'); T.toast('Сброс выполнен, ожидается перезагрузка…', 'warn'); }
+    catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
+  }
+
+  function unmount() { stopWifiPoll(); root = null; }
+
+  T.register('system', { mount, unmount, live });
+})();
