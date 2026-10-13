@@ -10,7 +10,7 @@
 //  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
 // ===========================================================================
 
-const UI_VERSION = '2.0.12';
+const UI_VERSION = '2.0.13';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -460,25 +460,49 @@ function openHtmlModal(title, html) {
       const fd = new FormData();
       fd.append('firmware', input.files[0]);
       uploading = true;
+      // [BUG-064] Флаг на весь интерфейс, а не в этой замыкании: сторож
+      // молчания WS (см. connectWS) во время отправки обязан молчать сам.
+      state.otaUploading = true;
       if (btn) btn.disabled = true;
       closeBtn.disabled = true;
       status.textContent = isFs
         ? 'Отправка образа файловой системы… не закрывайте страницу'
         : 'Отправка… не закрывайте страницу';
+      // [BUG-064] АВТОПОВТОР ПРИ «УСТРОЙСТВО ЗАНЯТО». Кнопку «Установить»
+      // почти всегда нажимают сразу после загрузки страницы — а как раз
+      // тогда куча в провале (только что разданы index/style/app/pages,
+      // очереди lwIP полны), и Update-обработчик честно отвечает 503
+      // «heap low, retry later», не записав ни байта. Прежний интерфейс
+      // показывал это как ошибку, и пользователь жал кнопку наугад.
+      // Провал живёт ~10 с; три повтора с паузой 2.5/5/7.5 с гарантированно
+      // попадают в восстановленную кучу. Формальные отказы (401, страница
+      // ошибки с кодом 500) НЕ повторяются — там ждать бессмысленно.
+      let tries = 0;
       try {
-        const r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
-        const txt = await r.text();
-        const okMsg = isFs
-          ? (txt.indexOf('Файловая система обновлена') >= 0)
-          : (txt.indexOf('Прошивка установлена') >= 0);
-        status.innerHTML = okMsg
-          ? (isFs ? 'Файловая система принята, устройство перезагружается.'
-                  : 'Прошивка принята, устройство перезагружается.')
-          : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
-        uploading = false; closeBtn.disabled = false; if (btn) btn.disabled = false;
+        for (;;) {
+          const r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
+          const txt = await r.text();
+          if (r.status === 503 && tries < 3) {
+            tries++;
+            status.textContent = 'Устройство занято (оно само восстановится за несколько секунд), повтор '
+              + tries + '/3…';
+            await new Promise(res => setTimeout(res, 2500 * tries));
+            continue;
+          }
+          const okMsg = isFs
+            ? (txt.indexOf('Файловая система обновлена') >= 0)
+            : (txt.indexOf('Прошивка установлена') >= 0);
+          status.innerHTML = okMsg
+            ? (isFs ? 'Файловая система принята, устройство перезагружается.'
+                    : 'Прошивка принята, устройство перезагружается.')
+            : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
+          break;
+        }
       } catch (e) {
         status.textContent = 'Ошибка сети: ' + e.message;
-        uploading = false; closeBtn.disabled = false; if (btn) btn.disabled = false;
+      } finally {
+        uploading = false; state.otaUploading = false;
+        closeBtn.disabled = false; if (btn) btn.disabled = false;
       }
     });
     form.appendChild(status);
@@ -660,6 +684,11 @@ function loadModule(name) {
     // предыдущий файл, наш запрос стоит в очереди lwIP. Отказ здесь означает
     // «не успели ответить», а не «файла нет». Без повтора один сбой очереди
     // убивал раздел экраном «Раздел недоступен», хотя файл на месте.
+    // [BUG-064] Пауза 1.5/3 с, а не 0.5/1 с: замер 14.10 (COM10) — на
+    // проваленной куче каждый повтор это новый поток через единственный
+    // слот, и частые попытки сами держат кучу в провале (три запроса
+    // /pages.js за 3 секунды, каждый срыв на «heap critical»). Разреженные
+    // попытки успевают на восстановленной куче.
     let tries = 0;
     const attempt = () => {
       tries++;
@@ -677,7 +706,7 @@ function loadModule(name) {
             + `Обновите прошивку устройства.`));
           return;
         }
-        setTimeout(attempt, 500 * tries);
+        setTimeout(attempt, 1500 * tries);
       };
       document.head.appendChild(s);
     };
@@ -829,6 +858,12 @@ function scheduleReconnect() {
 setInterval(() => {
   const ws = state.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  // [BUG-064] Во время отправки прошивки устройство намеренно молчит по WS
+  // (порт не шлёт ни кадры, ни keepalive, пока идёт приём OTA — куча нужна
+  // загрузчику). Молчание здесь — норма, а не мёртвый сокет: порвать его
+  // значит гнать переподключения и опрос /api/status ровно в тот момент,
+  // когда устройству нужна каждая пинта кучи.
+  if (state.otaUploading) return;
   if (Date.now() - state.wsLastMsg <= WS_SILENCE_LIMIT_MS) return;
   state.ws = null;
   ws.onmessage = null; ws.onclose = null; ws.onerror = null;

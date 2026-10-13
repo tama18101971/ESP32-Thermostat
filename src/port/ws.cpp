@@ -26,6 +26,7 @@
 #include "log.h"
 #include "net_headers.h"
 #include "sys.h"        // port::heapLow() — [AUD-030] политика «куче плохо»
+#include "http.h"       // port::otaBusy() — [BUG-064] молчание WS во время OTA
 
 #include <string.h>
 #include <stdio.h>
@@ -581,6 +582,16 @@ bool WsServer::broadcastText(const char* text) {
     if (!text || s_count == 0) return false;
     const size_t len = strlen(text);
     if (len == 0 || len >= 65536) return false;
+
+    // [BUG-064] Во время приёма OTA (прошивки или образа FS) WS молчит
+    // совсем — ни полных кадров, ни keepalive [L-02]. Приём ~443 КБ самый
+    // голодный по куче процесс на плате (буферы TCP RX + страницы
+    // Updater'а), и любой pbuf в эти секунды — возврат к доказанному крэшу
+    // blob'а. Клиент, который льёт файл, ждёт ответа /api/update, а не WS;
+    // интерфейс в это время сам подавляет сторож молчания (state.otaUploading
+    // в app.js), так что молчание не выльется в опросы и переподключения.
+    // После успеха устройство и так перезагружается.
+    if (port::otaBusy()) return false;
 
     const uint32_t now = millis();
 
