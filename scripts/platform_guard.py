@@ -25,7 +25,7 @@ platform_guard.py — запрет платформенной связности
 import os
 import re
 
-Import("env")  # noqa: F821  (переменная добавляется SCons)
+Import("env")  # noqa: F821  (переменная добавляется SCons)  # pyright: ignore[reportUndefinedVariable]
 
 # Имена, которые есть только в ядре ESP8266. Появление любого из них вне
 # src/port/ означает, что платформа снова попала в прикладной код.
@@ -200,7 +200,7 @@ def main():
         if len(unique) > 40:
             print("  ... and %d more" % (len(unique) - 40))
         # Сборка падает: нарушение не должно молча доезжать до стенда.
-        env.Exit(1)
+        env.Exit(1)  # pyright: ignore[reportUndefinedVariable]
 
     print("platform_guard: OK (no platform coupling outside src/port/)")
 
