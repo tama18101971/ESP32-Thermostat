@@ -134,4 +134,35 @@ static_assert(TH_STATUS_LED_PIN != TH_RELAY_PIN,
               "Status LED and relay must not share a pin.");
 #endif
 
+// ---------------------------------------------------------------------------
+//  Зеркало реле (второй котёл). Макрос задаётся только там, где зеркало есть
+//  (сейчас — env:esp32-c3); guard обязателен именно в этой форме: неопределённый
+//  макрос в #if читается препроцессором как 0, и голый #if TH_RELAY2_PIN >= 0
+//  «включил» бы пин 0 — страпинг на всех платформах.
+// ---------------------------------------------------------------------------
+#if defined(TH_RELAY2_PIN) && TH_RELAY2_PIN >= 0
+static_assert(port::isStrapPinForBoard(TH_RELAY2_PIN) == false,
+              "TH_RELAY2_PIN is a boot-strap pin of this platform: the mirror "
+              "relay must never sit on a pin that decides boot mode or flash "
+              "voltage. Check the strap-pin list for this platform and pick "
+              "another GPIO.");
+
+static_assert(TH_RELAY2_PIN != TH_RELAY_PIN,
+              "Mirror relay and relay must not share a pin.");
+
+static_assert(TH_RELAY2_PIN != TH_ONEWIRE_PIN,
+              "Mirror relay and 1-Wire must not share a pin.");
+
+static_assert(TH_RELAY2_PIN != TH_RTC_SDA_PIN,
+              "Mirror relay and I2C SDA must not share a pin.");
+
+static_assert(TH_RELAY2_PIN != TH_RTC_SCL_PIN,
+              "Mirror relay and I2C SCL must not share a pin.");
+
+#  if TH_STATUS_LED_USE
+static_assert(TH_RELAY2_PIN != TH_STATUS_LED_PIN,
+              "Mirror relay and status LED must not share a pin.");
+#  endif
+#endif
+
 #endif // TH_PORT_BOARD_H

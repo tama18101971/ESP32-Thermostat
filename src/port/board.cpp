@@ -52,6 +52,11 @@ void boardInit() {
     // в Thermostat::begin(), так что состояния согласованы.
     pinMode(TH_RELAY_PIN, OUTPUT);
     digitalWrite(TH_RELAY_PIN, TH_RELAY_OFF_LEVEL);
+#if defined(TH_RELAY2_PIN) && TH_RELAY2_PIN >= 0
+    // Зеркало реле (второй котёл): гасим тем же «ШАГ 0», что и основной пин.
+    pinMode(TH_RELAY2_PIN, OUTPUT);
+    digitalWrite(TH_RELAY2_PIN, TH_RELAY_OFF_LEVEL);
+#endif
 
 #if TH_STATUS_LED_USE
     pinMode(TH_STATUS_LED_PIN, OUTPUT);
@@ -64,6 +69,10 @@ void boardInit() {
 
 void boardSetRelay(bool on) {
     digitalWrite(TH_RELAY_PIN, on ? TH_RELAY_ON_LEVEL : TH_RELAY_OFF_LEVEL);
+#if defined(TH_RELAY2_PIN) && TH_RELAY2_PIN >= 0
+    // Зеркало реле (второй котёл): тот же уровень, что и основной пин.
+    digitalWrite(TH_RELAY2_PIN, on ? TH_RELAY_ON_LEVEL : TH_RELAY_OFF_LEVEL);
+#endif
 }
 
 void boardSetLed(bool on) {

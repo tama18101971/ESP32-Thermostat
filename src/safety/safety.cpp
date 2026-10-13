@@ -51,8 +51,13 @@ bool begin() {
     s_otaLock     = false;
     s_otaLockUntil = 0;
     s_forcedCount = 0;
+#if defined(TH_RELAY2_PIN) && TH_RELAY2_PIN >= 0
+LOG_I("SAFE", "relay forced OFF at boot (GPIO%d + mirror GPIO%d, %s)",
+        (int)TH_RELAY_PIN, (int)TH_RELAY2_PIN, port::kPlatformName);
+#else
 LOG_I("SAFE", "relay forced OFF at boot (GPIO%d, %s)",
         (int)TH_RELAY_PIN, port::kPlatformName);
+#endif
     return true;
 }
 
