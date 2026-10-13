@@ -100,10 +100,19 @@
       // которую timeStr/dateStr сами сдвигают на offsetMin.
       const toX = (idx) => (useEpoch ? (baseHour + idx) : idx) * 3600;
       pts = [];
-      let prevIdx = null;
+      let prevIdx = null, prevX = null;
       for (const a of valid) {
         const idx = a[0];
-        if (prevIdx !== null && idx - prevIdx > 1) {
+        const x = toX(idx);
+        // Разрыв — по КАЛЕНДАРНОМУ расстоянию, а не по индексу: якорь
+        // пересчитывается при каждой загрузке, и соседние индексы могут
+        // оказаться в 2+ часах друг от друга (час потерян при офлайне,
+        // его индекс занят следующим часом). Индексный пропуск такого
+        // скачка не заметил бы и соединил бы 11:00 → 13:00 как соседние.
+        // Допуск 90 с: внутри сессии соседние ведра стоят ровно 3600 с
+        // друг от друга. Без достоверного времени остаётся проверка по
+        // индексу — календаря взять неоткуда.
+        if (prevIdx !== null && (useEpoch ? x - prevX > 3600 + 90 : idx - prevIdx > 1)) {
           // Сентинел на середине дыры: line() рвёт полилинию на значениях
           // <= -1000, и несмежные часы больше не соединяются.
           pts.push([toX(Math.floor((prevIdx + idx) / 2)), NO_TEMP, NO_TEMP, NO_TEMP, 0, 0]);
@@ -114,8 +123,23 @@
         // прежних полосах это выглядело непрерывным нагревом на 6 суток).
         // Рисуем одну честную линию (слот raw = «температура»), уставка,
         // filtered и реле в этом виде не показываются.
-        pts.push([toX(idx), a[1], NO_TEMP, NO_TEMP, 0, 0]);
+        pts.push([x, a[1], NO_TEMP, NO_TEMP, 0, 0]);
         prevIdx = idx;
+        prevX = x;
+      }
+      // Живая точка «сейчас» — паритет с «24 ч»: без неё график всегда
+      // отстаёт от текущего момента до целого часа и заканчивается
+      // одинокой точкой последнего закрытого ведра. Координаты — в той же
+      // системе локальных epoch-секунд, что у ведёр (baseEpochHour —
+      // локальный час). Метка 2 в слоте mode: line() такие точки пропускает
+      // (линию к ним рисует соединитель ниже), но шкала температур и ось X
+      // (правый край = «сейчас») их учитывают.
+      if (useEpoch && T.state.last) {
+        const xNow = T.state.clock.epoch + (T.state.clock.offsetMin || 0) * 60;
+        const lastX = pts[pts.length - 1][0];
+        if (xNow > lastX) {
+          pts.push([xNow, T.state.last.temperature * 100, NO_TEMP, NO_TEMP, 0, 2]);
+        }
       }
     } else {
       const up = (T.state.last && T.state.last.system) ? T.state.last.system.uptimeSeconds : 0;
@@ -207,6 +231,10 @@
       g.beginPath();
       let started = false;
       for (const p of pts) {
+        // Живую точку «сейчас» (mode 2) линия не трогает: к ней ведёт
+        // отдельный соединитель ниже — сплошной при обычном зазоре и
+        // пунктирный, когда перед «сейчас» в истории дыра.
+        if (p[5] === 2) continue;
         if (p[idx] <= -1000) { started = false; continue; }
         const x = X(p[0]), y = Y(p[idx]);
         if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
@@ -217,12 +245,36 @@
     line(1, C('--raw'), 1.5);
     line(2, C('--filt'), 2.2);
 
-    const lastP = pts[pts.length - 1];
-    // В «6 сут» слот filtered пуст — якорь точек берём по последней
-    // реально нарисованной линии (в «24 ч» это по-прежнему filtered).
-    const lastY = lastP[2] > -1000 ? lastP[2] : lastP[1];
-    g.fillStyle = lastP[4] ? C('--heat') : C('--filt');
-    g.beginPath(); g.arc(X(lastP[0]), Y(lastY), 3.2, 0, Math.PI * 2); g.fill();
+    // Соединитель «последнее ведро → сейчас»: сплошной, если зазор ≤ 1 ч
+    // (нормальный случай — последнее ведро соседнего часа), пунктирный,
+    // если больше (честно показывает «между записями был перерыв»). Цвет и
+    // толщина — как у линии температуры, к которой он примыкает.
+    const liveP = pts[pts.length - 1];
+    if (range === '6d' && liveP[5] === 2) {
+      const prev = pts[pts.length - 2];
+      if (prev && prev[1] > -1000) {
+        g.strokeStyle = C('--raw'); g.lineWidth = 1.5;
+        if (liveP[0] - prev[0] > 3600 + 90) g.setLineDash([4, 4]);
+        g.beginPath();
+        g.moveTo(X(prev[0]), Y(prev[1]));
+        g.lineTo(X(liveP[0]), Y(liveP[1]));
+        g.stroke();
+        g.setLineDash([]);
+      }
+    }
+
+    // Точку последнего ведра рисуем как раньше (в «24 ч» это и есть
+    // последняя точка), живая точка «сейчас» — поверх, цветом --filt.
+    const lastP = liveP[5] === 2 ? pts[pts.length - 2] : liveP;
+    const drawDot = (p) => {
+      // В «6 сут» слот filtered пуст — якорь точек берём по последней
+      // реально нарисованной линии (в «24 ч» это по-прежнему filtered).
+      const yv = p[2] > -1000 ? p[2] : p[1];
+      g.fillStyle = p[4] ? C('--heat') : C('--filt');
+      g.beginPath(); g.arc(X(p[0]), Y(yv), 3.2, 0, Math.PI * 2); g.fill();
+    };
+    drawDot(lastP);
+    if (liveP !== lastP) drawDot(liveP);
   }
 
   async function loadGraph() {
