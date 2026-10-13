@@ -74,6 +74,18 @@ def _project_root():
     return None
 
 
+def _is_nested_project(path):
+    """Каталог — самостоятельный репозиторий/вложенный worktree или чужой проект.
+
+    Внутри корня могут лежать git-worktree (merge-main и т.п.) с полной
+    копией исходников. Это не код этого проекта: PlatformIO его не
+    компилирует, и проверять его бессмысленно — их src/port/ не совпадёт с
+    exempt-префиксом, и guard упадёт на чужом дереве.
+    """
+    return (os.path.exists(os.path.join(path, ".git"))
+            or os.path.isfile(os.path.join(path, "platformio.ini")))
+
+
 def _collect_sources(root):
     """Все .cpp/.h/.hpp проекта, кроме .pio и сторонних библиотек.
 
@@ -86,8 +98,12 @@ def _collect_sources(root):
         full = os.path.join(root, entry)
         if not os.path.isdir(full) or entry in skip_dirs:
             continue
+        if _is_nested_project(full):
+            continue
         for dirpath, dirnames, filenames in os.walk(full):
-            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            dirnames[:] = [d for d in dirnames
+                           if d not in skip_dirs
+                           and not _is_nested_project(os.path.join(dirpath, d))]
             for name in filenames:
                 if name.endswith((".cpp", ".h", ".hpp", ".c")):
                     out.append(os.path.join(dirpath, name))
@@ -154,7 +170,7 @@ def main():
 
             for sym in ESP8266_SYMBOLS:
                 # Граница слова: ESP8266WiFi не должно срабатывать на ESP8266WiFiX.
-                if re.search(r"\b%s\b" % re.escape(sym), code):
+                if re.search(r"\b%s\b" % re.escape(sym), line):
                     file_findings.append(
                         (lineno, "ESP8266-only symbol outside src/port/", sym))
                     break
