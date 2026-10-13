@@ -29,8 +29,12 @@
 // TH_TARGET_NAME в бантнере и по TH_FLASH_LAYOUT_ID в /api/status можно
 // отличить прошивку одной платы от прошивки другой на одном и том же стенде,
 // не вскрывая корпус. Значения по умолчанию — ESP8266/nodemcuv2.
+// Версия прошивки имеет ОДИН источник правды: -D TH_FIRMWARE_VERSION в
+// [common] платформы platformio.ini. Фолбэк намеренно «dev», а не дубль
+// номера: копия номера здесь расходилась со сборкой, и бамп приходилось
+// делать в двух местах (правило группы 2 в README: фолбэк — не источник правды).
 #ifndef TH_FIRMWARE_VERSION
-#define TH_FIRMWARE_VERSION "2.0.7"
+#define TH_FIRMWARE_VERSION "dev"
 #endif
 #ifndef TH_TARGET_NAME
 #define TH_TARGET_NAME "nodemcuv2"
