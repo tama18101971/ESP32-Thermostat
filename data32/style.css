@@ -562,6 +562,16 @@ input[type="range"]::-moz-range-thumb {
   border: 3px solid var(--fg);
 }
 
+/* Выключенные поля климата (расписание ведёт уставку — climate.js гасит
+   ползунок и число). Виджет range перекрашен целиком, и без этих правил
+   disabled-ползунок неотличим от рабочего: «неактивно» выглядело бы как
+   обычное состояние, а гасить его смысл имеет только когда это видно. */
+input:disabled, input[type="range"]:disabled { opacity: .55; cursor: default; }
+input[type="range"]:disabled::-webkit-slider-runnable-track { opacity: .25; }
+input[type="range"]:disabled::-moz-range-track { opacity: .25; }
+input[type="range"]:disabled::-webkit-slider-thumb { border-color: var(--faint); }
+input[type="range"]:disabled::-moz-range-thumb { border-color: var(--faint); }
+
 /* Тумблер. */
 .ctrl.switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ctrl.switch > label { margin: 0; flex: 1; }
@@ -802,6 +812,10 @@ input.token {
 .stepper:hover { background: var(--surface-3); border-color: var(--faint); }
 .stepper:active { transform: scale(.94); }
 .stepper:disabled { opacity: .4; cursor: default; }
+/* Подпись «Уставка ± 0.5°» гаснет вместе с кнопками: плашка под ними
+   объясняет, что уставку ведёт расписание, и подпись не должна приглашать
+   жать выключенное. */
+.dial-ctl.off .step-label { opacity: .45; }
 .stepper svg { width: 24px; height: 24px; }
 .stepper.big { width: 68px; height: 68px; border-width: 2px; }
 .stepper.big svg { width: 28px; height: 28px; }

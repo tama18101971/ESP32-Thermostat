@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.1.1';
+const UI_VERSION = '3.2.0';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -564,6 +564,15 @@ function activeSetpointOf(s) {
   const sc = s.schedule;
   if (sc && typeof sc.activeSetpoint === 'number') return sc.activeSetpoint;
   return null;
+}
+// Расписание ЗАХВАТЫВАЕТ уставку ровно в состоянии active: регулятор получает
+// точку расписания, и ручная уставка не действует вообще. Состояния off
+// (выключено/пусто), no-time и unverified-time отдают ручную уставку
+// (schedule.cpp, ScheduleManager::activeSetpoint()), и гасить там кнопки
+// значило бы врать: ручная уставка в этих состояниях работает.
+// Отсюда и текст сообщений, и disabled у кнопок «±» и ползунка «Климата».
+function scheduleOverrides(s) {
+  return !!(s && s.schedule && s.schedule.state === 'active');
 }
 function nextPointMinute(epoch) {
   if (!epoch) return 0;
@@ -1124,6 +1133,10 @@ function buildDial(svg) {
   };
 }
 
+// Короткая запись уставки для плашек: «21.00°». Одно место, чтобы циферблат,
+// плашка главной и заметка «Климата» не разошлись в формате числа.
+const spTxt = (v) => (typeof v === 'number' ? v.toFixed(2) + '°' : '—');
+
 const dashboard = {
   mount(root) {
     root.innerHTML = `
@@ -1141,19 +1154,20 @@ const dashboard = {
             <div class="dial-target">уставка <b data-role="target">--.--°</b></div>
           </div>
         </div>
-        <div class="dial-ctl">
+        <div class="dial-ctl" data-role="dialCtl">
           <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
           <span class="step-label">Уставка<br>± 0.5°</span>
           <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
+        </div>
+        <div class="row" data-role="schedRow" hidden style="justify-content:center">
+          <span class="pill warn" data-role="schedSp"></span>
+          <a class="pill" href="#/schedule">Расписание →</a>
         </div>
         <div class="hero-relay" data-role="relaybox">
           <span class="relay-state" data-role="relay">Ожидание</span>
           <span class="cycle" data-role="cycle">00:00:00</span>
         </div>
         <div class="hero-meta" data-role="meta"></div>
-        <div class="row" data-role="diffRow" hidden style="justify-content:center">
-          <span class="pill warn" data-role="diff"></span>
-        </div>
         <div class="row" data-role="manualRow" hidden style="justify-content:center">
           <a class="pill lost" href="#/climate">Регулирование выключено — реле удерживается OFF</a>
         </div>
@@ -1199,6 +1213,12 @@ const dashboard = {
   // Оптимистичный шаг уставки: рисуем сразу, на устройство — через 600 мс
   // бездействия; при ошибке — откат к подтверждённому значению и тост.
   stepSp(delta) {
+    // Страховка: disabled-кнопка клик не шлёт, но шаг могли вызвать таймером
+    // или скриптом. Руководствуемся тем же признаком, что и disabled.
+    if (scheduleOverrides(state.last)) {
+      toast('Уставку задаёт расписание — ручная уставка не действует, пока расписание включено', 'warn');
+      return;
+    }
     const s = state.last || {};
     const lim = state.limits || { setpointMin: 10, setpointMax: 30 };
     const base = (this.spEdit !== null) ? this.spEdit
@@ -1235,8 +1255,13 @@ const dashboard = {
     const R = this.dialRefs;
     if (!R) return;
     const t = (s.temperatureValid && typeof s.temperature === 'number') ? s.temperature : null;
+    // Маркер — на ДЕЙСТВУЮЩЕЙ уставке: когда расписание ведёт уставку, ручная
+    // на шкале показывала бы значение, которым прибор не пользуется.
+    const active = activeSetpointOf(s);
     const sp = (editSp !== null && editSp !== undefined) ? editSp
-      : (typeof s.setpoint === 'number' ? s.setpoint : null);
+      : (active === null
+        ? (typeof s.setpoint === 'number' ? s.setpoint : null)
+        : active);
 
     if (t === null) {
       R.active.style.display = 'none';
@@ -1283,12 +1308,23 @@ const dashboard = {
       : (active === null ? s.setpoint : active);
     setText(q('target'), (typeof shownSp === 'number' ? shownSp.toFixed(2) : '--.--') + '°');
 
-    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
-    const diffRow = q('diffRow');
-    if (manual !== null && active !== null && Math.abs(active - manual) > 0.005) {
-      diffRow.hidden = false;
-      setText(q('diff'), `ручная ${manual.toFixed(2)}°, действует ${active.toFixed(2)}° по расписанию`);
-    } else diffRow.hidden = true;
+    // Расписание ведёт уставку — ручная не действует. Кнопки «±» выключаются,
+    // а причина объясняется плашкой прямо под ними: иначе владелец жмёт «+»,
+    // циферблат не меняется, и это выглядит как поломка прибора.
+    const overrides = scheduleOverrides(s);
+    const up = q('spUp'), dn = q('spDown');
+    if (up) up.disabled = overrides;
+    if (dn) dn.disabled = overrides;
+    const ctl = q('dialCtl');
+    if (ctl) ctl.classList.toggle('off', overrides);
+    const schedRow = q('schedRow');
+    if (schedRow) {
+      schedRow.hidden = !overrides;
+      if (overrides) {
+        setText(q('schedSp'),
+          `Включено расписание: действует ${spTxt(active)}, ручная уставка выключена`);
+      }
+    }
 
     const manualRow = q('manualRow');
     if (manualRow) manualRow.hidden = s.autoMode !== false;
@@ -1409,7 +1445,7 @@ function init() {
 const TH = {
   UI_VERSION, state, pages, register, toast, askConfirm, askToken,
   getToken, setToken, authHeaders, getJSON, putJSON, post, openHtmlModal,
-  activeSetpointOf, nextPointMinute, minStr, parseMinStr, offsetStr,
+  activeSetpointOf, nextPointMinute, scheduleOverrides, minStr, parseMinStr, offsetStr,
   fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
   // Оболочка пишет th.theme через evaluateJavascript и зовёт applyTheme(),
   // чтобы вслед за localStorage обновились #themeColor и подпись кнопки —

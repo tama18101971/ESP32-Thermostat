@@ -79,17 +79,26 @@
   function activeNote(s) {
     const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
     const active = T.activeSetpointOf(s);
+    // Расписание ведёт уставку (sc = active) — ручная уставка не действует, и
+    // ползунок с полом выключаются, а причина объясняется под ними. Иначе
+    // ползунок двигается, значение в поле меняется, в ответ — тишина: ручная
+    // уставка применена, но её перебивает расписание.
+    const off = T.scheduleOverrides(s);
     const note = q('setpointActiveNote');
     if (note) {
-      if (manual !== null && active !== null && Math.abs(active - manual) > 0.005) {
+      if (off && manual !== null && active !== null) {
         note.hidden = false;
-        note.innerHTML = `Ползунок задаёт ручную уставку <b>${manual.toFixed(2)} °C</b>.`
-          + ` Сейчас действует <b>${active.toFixed(2)} °C</b> — по расписанию.`
-          + ` <a href="#/schedule">Расписание →</a>`;
+        note.innerHTML = `Расписание ведёт уставку: сейчас действует `
+          + `<b>${active.toFixed(2)} °C</b>, ручная <b>${manual.toFixed(2)} °C</b> `
+          + `не применяется — ползунок и поле отключены до выключения расписания. `
+          + `<a href="#/schedule">Расписание →</a>`;
       } else {
         note.hidden = true;
       }
     }
+    const r = q('setpoint'), n = q('setpointNum');
+    if (r) r.disabled = off;
+    if (n) n.disabled = off;
     const act = q('activeSp');
     if (act) T.setText(act, (active === null ? '—' : active.toFixed(2) + ' °C'));
   }
