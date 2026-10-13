@@ -65,12 +65,36 @@ for (let i = 287; i >= 0; i--) {
 // 144 часовых агрегата из Flash (в порядке старые → новые, как отдаёт
 // реальная прошивка в /api/graph/history):
 // [hourIdx, avg*100, min*100, max*100, relaySec, hasData]
+// Две «правдивые» неисправности живого устройства (замеры на 192.0.2.105)
+// для проверки UI 3.3.0:
+//  - дыра в 20 часов (i 60..79): потерянная страница / офлайн — UI обязан
+//    рвать линию и показывать пустоту, а не соединять несмежные часы;
+//  - ведро hasData=0 с нулями (i=90): час без достоверных замеров отдаётся
+//    нулями (web.cpp) — UI обязан отбросить его, иначе ось уезжает в 0 °C.
 const hours = [];
 for (let i = 0; i < 144; i++) {
+  if (i >= 60 && i < 80) continue;
   const avg = 21.5 + Math.sin(i / 12) * 1.6;
+  if (i === 90) { hours.push([5000 + i, 0, 0, 0, 0, 0]); continue; }
   hours.push([5000 + i, Math.round(avg * 100), Math.round((avg - 0.6) * 100),
               Math.round((avg + 0.7) * 100), (i % 9 < 4) ? 2100 : 0, 1]);
 }
+
+// Блок clock снимка — как в штатном buildStatusJson() прошивки (внутри
+// объекта clock, а не в корне: UI читает привязку графика именно оттуда).
+// Якорь повторяет gagg::anchorBaseEpochHour: локальный час ТЕКУЩЕГО часа
+// минус индекс последнего ведра, чтобы ведро N стояло на своём календарном
+// часу (baseEpochHour + hourIdx = локальный час начала ведра).
+const MOCK_UTC_OFFSET_MIN = 180;
+const nowLocalHour = Math.floor((Math.floor(Date.now() / 1000)
+  + MOCK_UTC_OFFSET_MIN * 60) / 3600);
+STATUS.clock = {
+  valid: true, source: 'sntp',
+  epochUtc: Math.floor(Date.now() / 1000),
+  utcOffsetMin: MOCK_UTC_OFFSET_MIN,
+  graphTimeKnown: true,
+  graphBaseEpochHour: nowLocalHour - (5000 + 143),
+};
 
 // --- расписание [v3] ------------------------------------------------------
 //

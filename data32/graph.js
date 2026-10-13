@@ -19,6 +19,11 @@
 
   const q = (id) => root && root.querySelector('#' + id);
 
+  // Ниже порога обрыва line() (-1000): «значения нет — линию рвать».
+  // Пустой час приезжает нулями с hasData = 0, а маркер NO_DATA (-32768) в
+  // JSON не отдаётся вовсе, так что маркер разрыва держим свой.
+  const NO_TEMP = -2000;
+
   function hoursLabel(t) {
     const nowSec = (T.state.last && T.state.last.system) ? (T.state.last.system.uptimeSeconds || 0) : 0;
     const hoursAgo = Math.round((nowSec - t) / 3600);
@@ -45,7 +50,8 @@
     const fail = (range === '6d') ? hoursError : graphError;
     if (fail) { T.setText(el, 'График не обновлён: не удалось получить данные — ' + fail); return; }
     if (range === '6d') {
-      T.setText(el, `6 сут · агрегаты по часам из Flash · доступно ${(hours || []).length} ч · шаг 1 ч`);
+      T.setText(el, `6 сут · агрегаты по часам из Flash · доступно ${(hours || []).length} ч`
+        + ' · шаг 1 ч · разрыв = нет данных');
     } else if (!graph.length) {
       T.setText(el, '24 ч · шаг 5 мин, из памяти · данных пока нет '
         + '(кольцо живёт только в ОЗУ, после перезагрузки начинается заново)');
@@ -73,16 +79,44 @@
 
     let pts, useEpoch = false;
     if (range === '6d') {
-      const n = hours || [];
-      if (!n.length) {
+      // Час без единого достоверного замера отдаётся нулями с hasData = 0
+      // (web.cpp) — ноль на шкале растянул бы её в пол. Отбрасываем его
+      // наравне с пропущенными часами: и то и другое становится разрывом.
+      const valid = (hours || []).filter((a) => a[5] !== 0);
+      if (!valid.length) {
         g.fillStyle = C('--muted'); g.font = '12px system-ui'; g.textAlign = 'center';
         g.fillText('история ещё не накоплена (нужен 1 час работы)', w / 2, h / 2);
         return;
       }
-      const baseHour = (T.state.last && T.state.last.graphBaseEpochHour) || 0;
-      useEpoch = !!(T.state.clock.valid && T.state.last && T.state.last.graphTimeKnown && baseHour);
-      pts = n.map((a) => [useEpoch ? (baseHour + a[0]) * 3600 : a[0] * 3600,
-                          a[1], a[1], a[1], a[4] > 0 ? 1 : 0, a[5] ? 1 : 0]);
+      // Привязка к календарю живёт в блоке `clock` снимка, а не в его корне:
+      // чтение с верхнего уровня оставляло useEpoch мёртвым ветвью, ось шла
+      // по hourIdx*3600 и СЖИМАЛА дыры — ведра 1 и 21 вставали соседями,
+      // и полоса через дыру растягивалась на десятки часов.
+      const clk = (T.state.last && T.state.last.clock) || {};
+      const baseHour = clk.graphBaseEpochHour || 0;
+      useEpoch = !!(T.state.clock.valid && clk.graphTimeKnown && baseHour);
+      // Геометрия — в локальных epoch-секундах (baseEpochHour + hourIdx —
+      // час начала ведра по календарю); метки оси переводят её в UTC-эпоху,
+      // которую timeStr/dateStr сами сдвигают на offsetMin.
+      const toX = (idx) => (useEpoch ? (baseHour + idx) : idx) * 3600;
+      pts = [];
+      let prevIdx = null;
+      for (const a of valid) {
+        const idx = a[0];
+        if (prevIdx !== null && idx - prevIdx > 1) {
+          // Сентинел на середине дыры: line() рвёт полилинию на значениях
+          // <= -1000, и несмежные часы больше не соединяются.
+          pts.push([toX(Math.floor((prevIdx + idx) / 2)), NO_TEMP, NO_TEMP, NO_TEMP, 0, 0]);
+        }
+        // В агрегате часа есть только средняя сырая температура (и min/max):
+        // уставки там нет, а relaySec — секунды нагрева за час, и превращать
+        // их в «гре́л весь час» нельзя (котёл на .105 греет ~9 мин/час — на
+        // прежних полосах это выглядело непрерывным нагревом на 6 суток).
+        // Рисуем одну честную линию (слот raw = «температура»), уставка,
+        // filtered и реле в этом виде не показываются.
+        pts.push([toX(idx), a[1], NO_TEMP, NO_TEMP, 0, 0]);
+        prevIdx = idx;
+      }
     } else {
       const up = (T.state.last && T.state.last.system) ? T.state.last.system.uptimeSeconds : 0;
       if (T.state.clock.valid && graph.length) {
@@ -110,7 +144,10 @@
     for (const p of pts) {
       if (p[1] > -1000) { tmin = Math.min(tmin, p[1]); tmax = Math.max(tmax, p[1]); }
       if (p[2] > -1000) { tmin = Math.min(tmin, p[2]); tmax = Math.max(tmax, p[2]); }
-      tmin = Math.min(tmin, p[3]); tmax = Math.max(tmax, p[3]);
+      // Уставка в «6 сут» и сентинелы разрывов приходят <= -1000: без этой
+      // проверки ось уезжала бы в -20 °C на первой же дыре. В «24 ч» слот
+      // setp*100 всегда валиден — поведение не меняется.
+      if (p[3] > -1000) { tmin = Math.min(tmin, p[3]); tmax = Math.max(tmax, p[3]); }
     }
     if (!isFinite(tmin) || !isFinite(tmax)) return;
     if (tmax - tmin < 1) { tmax += 0.5; tmin -= 0.5; }
@@ -134,10 +171,21 @@
     }
     g.textAlign = 'center'; g.textBaseline = 'top';
     if (useEpoch) {
-      g.fillText(T.timeStr(t0).slice(0, 5), padL, h - padB + 4);
-      g.fillText(T.timeStr(t1).slice(0, 5), w - padR, h - padB + 4);
-      if (range === '24h' && T.dateStr(t0) !== T.dateStr(t1)) {
-        g.fillText(T.dateStr(Math.round((t0 + t1) / 2)).slice(0, 5), padL + iw / 2, h - padB + 4);
+      if (range === '6d') {
+        // «6 сут»: геометрия в локальных epoch-секундах, меткам нужна
+        // UTC-эпоха (dateStr/timeStr добавят смещение сами). Даты слева и в
+        // середине, время — у правого (текущего) края.
+        const off = T.state.clock.offsetMin * 60;
+        const A = t0 - off, B = t1 - off;
+        g.fillText(T.dateStr(A).slice(0, 5), padL, h - padB + 4);
+        g.fillText(T.dateStr(Math.round((A + B) / 2)).slice(0, 5), padL + iw / 2, h - padB + 4);
+        g.fillText(T.timeStr(B).slice(0, 5), w - padR, h - padB + 4);
+      } else {
+        g.fillText(T.timeStr(t0).slice(0, 5), padL, h - padB + 4);
+        g.fillText(T.timeStr(t1).slice(0, 5), w - padR, h - padB + 4);
+        if (T.dateStr(t0) !== T.dateStr(t1)) {
+          g.fillText(T.dateStr(Math.round((t0 + t1) / 2)).slice(0, 5), padL + iw / 2, h - padB + 4);
+        }
       }
     } else {
       g.fillText(range === '6d' ? `${Math.round(span / 3600)} ч назад` : hoursLabel(t0), padL, h - padB + 4);
@@ -170,8 +218,11 @@
     line(2, C('--filt'), 2.2);
 
     const lastP = pts[pts.length - 1];
+    // В «6 сут» слот filtered пуст — якорь точек берём по последней
+    // реально нарисованной линии (в «24 ч» это по-прежнему filtered).
+    const lastY = lastP[2] > -1000 ? lastP[2] : lastP[1];
     g.fillStyle = lastP[4] ? C('--heat') : C('--filt');
-    g.beginPath(); g.arc(X(lastP[0]), Y(lastP[2]), 3.2, 0, Math.PI * 2); g.fill();
+    g.beginPath(); g.arc(X(lastP[0]), Y(lastY), 3.2, 0, Math.PI * 2); g.fill();
   }
 
   async function loadGraph() {
@@ -201,12 +252,26 @@
     updateHint(); draw();
   }
 
+  // Синхронизация кнопок и легенды с текущим range. range — переменная
+  // модуля и переживает unmount, а разметка mount() всегда стартует с «24 ч»:
+  // без вызова здесь повторный вход со страницы в состоянии «6 сут» показал
+  // бы нажатую «24 ч» и полную легенду под нарисованным агрегатом.
+  function syncRangeUI() {
+    q('range24').classList.toggle('on', range === '24h');
+    q('range24').setAttribute('aria-pressed', range === '24h' ? 'true' : 'false');
+    q('range6d').classList.toggle('on', range === '6d');
+    q('range6d').setAttribute('aria-pressed', range === '6d' ? 'true' : 'false');
+    // Легенда перечисляет только то, что реально рисуется: агрегат часа несёт
+    // одну среднюю сырую температуру — уставки, filtered и реле в «6 сут» нет.
+    for (const id of ['legFilt', 'legSetp', 'legRel']) {
+      const el = q(id);
+      if (el) el.hidden = (range === '6d');
+    }
+  }
+
   function setRange(r) {
     range = r;
-    q('range24').classList.toggle('on', r === '24h');
-    q('range24').setAttribute('aria-pressed', r === '24h' ? 'true' : 'false');
-    q('range6d').classList.toggle('on', r === '6d');
-    q('range6d').setAttribute('aria-pressed', r === '6d' ? 'true' : 'false');
+    syncRangeUI();
     if (r === '6d') loadGraphHistory();
     else { updateHint(); draw(); }
   }
@@ -222,15 +287,16 @@
         </div>
         <canvas id="chart" height="240" role="img" aria-label="График температуры за выбранный период"></canvas>
         <div class="legend">
-          <span><i class="l-raw"></i>температура</span>
-          <span><i class="l-filt"></i>filtered</span>
-          <span><i class="l-setp"></i>уставка</span>
-          <span><i class="l-relay"></i>реле</span>
+          <span id="legRaw"><i class="l-raw"></i>температура</span>
+          <span id="legFilt"><i class="l-filt"></i>filtered</span>
+          <span id="legSetp"><i class="l-setp"></i>уставка</span>
+          <span id="legRel"><i class="l-relay"></i>реле</span>
         </div>
         <div class="row small" id="graphHint">—</div>
       </section>`;
     q('range24').addEventListener('click', () => setRange('24h'));
     q('range6d').addEventListener('click', () => setRange('6d'));
+    syncRangeUI();
     resizeHandler = () => { clearTimeout(root._rt); root._rt = setTimeout(draw, 120); };
     window.addEventListener('resize', resizeHandler);
     updateHint();
