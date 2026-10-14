@@ -1,21 +1,40 @@
-
 'use strict';
 
 // ===========================================================================
-//  Ядро Web UI: утилиты, темы, навигация/роутер, WebSocket, авторизация,
-//  модальные окна, тосты и СТРАНИЦА «Главная».
+//  Thermostat UI 3.x — ядро (для ESP32 / ESP32-C3, каталог data32/).
 //
-//  Страницы-модули (climate/graph/history/schedule/sensors/system) грузятся
-//  ЛЕНИВО при первом открытии: на Dashboard скачивается только этот файл.
-//  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
+//  Слои: утилиты → тосты → авторизация → HTTP → модалки → тема → состояние →
+//  роутер → WebSocket → страница «Главная» (циферблат).
+//
+//  КОНТРАКТ С ПРОШИВКОЙ (менять запрещено, он общий с UI 2.x на ESP8266):
+//    GET  /api/status            — полный снимок (раз в 30 с и по snap-кадру)
+//    GET  /api/settings          — настройки + limits
+//    PUT  /api/settings          — {setpoint, hysteresis, k, autoMode,
+//                                   utcOffsetMin, ssid, password, hostname,
+//                                   staChannel} (все ключи опциональны)
+//    POST /api/update/confirm    — снятие OTA-блокировки реле
+//    GET  /update                — OTA-форма (HTML генерирует прошивка)
+//    POST /api/update[?fs=1]     — загрузка прошивки / образа FS
+//    WS   ws://<host>:81/        — сервер только шлёт: {"snap":1,"refetch":1}
+//                                  после рукопожатия, далее живой кадр 1/с.
+//  Изменяющие запросы требуют заголовок X-Auth-Token (16 hex из Serial-лога).
+//  Живой кадр и снимок — РАЗНЫЕ имена полей: кадр компактный (t, sp, m, …),
+//  слияние делает mergeLive(). Ничего не выдумывать: см. buildWsMessage()
+//  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '2.0.16';
+const UI_VERSION = '3.4.1';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+// Пишет текст, только если он изменился: живой кадр приходит раз в секунду,
+// и без этой защиты DOM дёргался бы даже на неизменных значениях.
+function setText(el, txt) {
+  if (el && el.textContent !== txt) el.textContent = txt;
+}
 
 // ------------------------------------------------------------- форматчики
 function fmtDur(sec) {
@@ -40,13 +59,13 @@ function fmtUptime(sec) {
 }
 function dateStr(epoch) {
   if (!epoch) return '—';
-  const d = new Date((epoch + TH.state.clock.offsetMin * 60) * 1000);
+  const d = new Date((epoch + state.clock.offsetMin * 60) * 1000);
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
 }
 function timeStr(epoch) {
   if (!epoch) return '—';
-  const d = new Date((epoch + TH.state.clock.offsetMin * 60) * 1000);
+  const d = new Date((epoch + state.clock.offsetMin * 60) * 1000);
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
@@ -71,6 +90,8 @@ function offsetStr(min) {
 }
 
 // --------------------------------------------------------------- тосты
+// error не скрывается сам: потерянная ошибка отопления — это отопление,
+// о котором владелец не узнал.
 const TOAST_TTL = { error: 0, warn: 8000, ok: 3500, info: 3500 };
 const MAX_VISIBLE = 3;
 // [BUG-062] Задержка показа error-тоста входа в SAFE MODE. Прошивка коротко
@@ -169,6 +190,8 @@ function dismissSticky(msg) {
 }
 
 // ---------------------------------------------------------- авторизация
+// Токен — общий секрет из NVS, печатается в Serial при старте и при подъёме
+// AP. GET-маршруты открыты, изменяющие требуют X-Auth-Token.
 const TOKEN_KEY = 'th.auth.token';
 function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
 function setToken(v) {
@@ -189,6 +212,8 @@ function askToken() {
     back.className = 'modal-back';
     const box = document.createElement('div');
     box.className = 'modal';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', 'Ключ доступа');
     const h = document.createElement('h3');
     h.textContent = 'Ключ доступа';
     const p = document.createElement('p');
@@ -199,9 +224,10 @@ function askToken() {
     const fields = [makeTokenField(), makeTokenField()];
     const err = document.createElement('div');
     err.className = 'ota-status';
+    err.setAttribute('role', 'alert');
     const row = document.createElement('div');
     row.className = 'row';
-    const ok = document.createElement('button'); ok.className = 'btn'; ok.textContent = 'ОК';
+    const ok = document.createElement('button'); ok.className = 'btn primary'; ok.textContent = 'ОК';
     const cancel = document.createElement('button'); cancel.className = 'btn ghost'; cancel.textContent = 'Отмена';
     row.append(ok, cancel);
     const joined = () => fields[0].input.value + fields[1].input.value;
@@ -261,7 +287,7 @@ function makeTokenField() {
   input.autocomplete = 'off'; input.spellcheck = false;
   input.setAttribute('autocapitalize', 'off');
   input.setAttribute('autocorrect', 'off');
-  input.setAttribute('spellcheck', 'false');
+  input.setAttribute('aria-label', 'Блок токена');
   const sanitize = () => {
     const v = input.value.toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 8);
     if (v !== input.value) input.value = v;
@@ -278,7 +304,8 @@ async function authError(r, url) {
 }
 
 // -------------------------------------------------------------- запросы
-// [L-04] ОДИН ЗАПРОС ЗА РАЗ. Причина — не стиль, а предел платформы.
+// [L-04] ОДИН ЗАПРОС ЗА РАЗ. Причина — не стиль, а предел платформы
+// (ESP8266; на ESP32 data32/app.js очереди нет — там стек параллелен).
 //
 // Замер на стенде 11.10.2026 (ESP8266, 192.0.2.109): один GET /api/status
 // за раз отдавался 10 раз из 10 целиком, куча держалась 6.0–7.5 КБ. Шесть
@@ -294,6 +321,11 @@ async function authError(r, url) {
 // одновременно открыт РОВНО один интерфейсный запрос, и куча остаётся
 // высокой. Цена — запросы идут последовательно, а не толпой; для READ API
 // это правильно: они мелкие, а устройство всё равно отвечает по одному.
+//
+// Исключение — OTA-загрузка (POST /api/update в openHtmlModal): она идёт
+// напрямую, мимо очереди. Помещать тело 2 МБ в _reqChain значило бы держать
+// очередь весь приём; вместо этого сессия OTA (state.otaBusy) глушит опросы,
+// и очередь на время загрузки просто пуста.
 //
 // Ошибка следующего запроса не блокирует очередь: _reqChain гасится
 // через catch, иначе один сорванный fetch остановил бы все остальные.
@@ -373,6 +405,8 @@ function askConfirm(opts) {
     back.className = 'modal-back';
     const box = document.createElement('div');
     box.className = 'modal';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', o.title || 'Подтвердите действие');
     const h = document.createElement('h3');
     h.textContent = o.title || 'Подтвердите действие';
     const p = document.createElement('p');
@@ -381,7 +415,7 @@ function askConfirm(opts) {
     const row = document.createElement('div');
     row.className = 'row';
     const ok = document.createElement('button');
-    ok.className = 'btn'; ok.textContent = o.okText || 'Удалить';
+    ok.className = 'btn primary'; ok.textContent = o.okText || 'Удалить';
     const cancel = document.createElement('button');
     cancel.className = 'btn ghost'; cancel.textContent = 'Отмена';
     row.append(ok, cancel);
@@ -421,6 +455,7 @@ function openHtmlModal(title, html) {
   back.className = 'modal-back';
   const box = document.createElement('div');
   box.className = 'modal';
+  box.setAttribute('role', 'dialog');
   const body = document.createElement('div');
   body.innerHTML = html;
   let uploading = false;
@@ -428,11 +463,11 @@ function openHtmlModal(title, html) {
   // устройство уже закрыло WS-клиентов (otaPrepare), и до закрытия окна
   // интерфейс не должен ни переподключаться, ни опрашивать /api/status —
   // иначе память, отданная загрузчику, уходит обратно в сокеты ровно перед
-  // приёмом 2 МБ образа.
+  // приёмом образа.
   state.otaBusy = true;
   stopPolling();
   const closeBtn = document.createElement('button');
-  closeBtn.className = 'btn'; closeBtn.textContent = 'Закрыть';
+  closeBtn.className = 'btn modal-close'; closeBtn.textContent = 'Закрыть';
   const closeModal = async () => {
     if (uploading) return;
     back.remove();
@@ -478,23 +513,13 @@ function openHtmlModal(title, html) {
       fd.append('firmware', input.files[0]);
       uploading = true;
       // [BUG-064] Сессия OTA (state.otaBusy) выставлена при открытии окна
-      // (openHtmlModal) и держится до его закрытия — здесь только страховка
-      // от опросов на время самой отправки.
+      // (openHtmlModal) — здесь только страховка от опросов на время отправки.
       stopPolling();
       if (btn) btn.disabled = true;
       closeBtn.disabled = true;
       status.textContent = isFs
         ? 'Отправка образа файловой системы… не закрывайте страницу'
         : 'Отправка… не закрывайте страницу';
-      // [BUG-064] АВТОПОВТОР ПРИ «УСТРОЙСТВО ЗАНЯТО». Кнопку «Установить»
-      // почти всегда нажимают сразу после загрузки страницы — а как раз
-      // тогда куча в провале (только что разданы index/style/app/pages,
-      // очереди lwIP полны), и Update-обработчик честно отвечает 503
-      // «heap low, retry later», не записав ни байта. Прежний интерфейс
-      // показывал это как ошибку, и пользователь жал кнопку наугад.
-      // Провал живёт ~10 с; три повтора с паузой 2.5/5/7.5 с гарантированно
-      // попадают в восстановленную кучу. Формальные отказы (401, страница
-      // ошибки с кодом 500) НЕ повторяются — там ждать бессмысленно.
       let tries = 0;
       try {
         for (;;) {
@@ -503,13 +528,10 @@ function openHtmlModal(title, html) {
             r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
             txt = await r.text();
           } catch (e) {
-            // [BUG-064] ОБРЫВ СОЕДИНЕНИЯ — НЕ ПРИГОВОР, а ровно тот случай,
-            // который раньше выглядел как «Ошибка сети: Failed to fetch»:
-            // отказ по куче убивал соединение вместе с не дочитанным телом
-            // (см. rejectUpload в web.cpp), и повтор не начинался вовсе —
-            // цикл жил только для ПРИНЯТОГО 503. Теперь обрыв повторяется
-            // теми же паузами: устройство либо уже восстановилось, либо
-            // перезагружается и вернётся в сеть за эти секунды.
+            // [BUG-064] Обрыв соединения — не приговор: отказ по куче/обрыв
+            // канала раньше выглядел как «Ошибка сети: Failed to fetch» и
+            // убивал попытку навсегда. Теперь обрыв повторяется теми же
+            // паузами, что и «устройство занято».
             if (tries < 3) {
               tries++;
               status.textContent = 'Обрыв связи (устройство восстановится само), повтор '
@@ -534,10 +556,8 @@ function openHtmlModal(title, html) {
             ? (isFs ? 'Файловая система принята, устройство перезагружается.'
                     : 'Прошивка принята, устройство перезагружается.')
             : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
-          // [BUG-064] При успехе сессия кончилась сама: устройство
-          // перезагружается, пора возвращать опросы и переподключение. При
-          // отказе окно остаётся открытым для повтора, и WS-клиенты должны
-          // остаться отданными куче — повтор идёт на восстановленной куче.
+          // [BUG-064] При успехе сессия кончилась сама; при отказе окно
+          // остаётся открытым для повтора, WS-клиенты — отданными куче.
           if (okMsg) endOtaSession();
           break;
         }
@@ -557,7 +577,7 @@ function openHtmlModal(title, html) {
 
 // ------------------------------------------------------------- тема
 const THEME_KEY = 'th.theme';
-const THEME_COLORS = { dark: '#0e1116', light: '#f4f6f9' };
+const THEME_COLORS = { dark: '#10141b', light: '#eef1f5' };
 const THEME_ORDER = ['system', 'light', 'dark'];
 const THEME_LABEL = { system: 'Системная', light: 'Светлая', dark: 'Тёмная' };
 
@@ -595,7 +615,7 @@ function cycleTheme() {
 
 // ------------------------------------------------------------- состояние
 const state = {
-  last: null,              // последний снимок/слитый статус
+  last: null,              // последний снимок, слитый с живыми кадрами
   lastMode: undefined,
   lastReason: undefined,
   clock: { epoch: 0, valid: false, offsetMin: 0, source: 'none' },
@@ -609,9 +629,12 @@ const state = {
   // [BUG-062] Взведённый показ error-тоста входа в SAFE MODE (таймер + текст).
   modeAlertTimer: null, modeAlertMsg: null,
   cyc: { heating: 0, cooling: 0, weights: '—' },
+  limits: null,            // границы уставки из GET /api/settings (fallback 10..30)
 };
 
 const CLOCK_SOURCE_NAME = { rtc: 'RTC DS3231', sntp: 'NTP (сеть)', none: 'нет' };
+// sc живого кадра: 0 off, 1 active, 2 no-time, 3 unverified-time.
+// Обязаны совпадать с scheduleStateName() в прошивке.
 const SCHED_STATE_TEXT = {
   off: 'Расписание выключено — действует ручная уставка.',
   active: 'Расписание действует: уставка меняется по точкам.',
@@ -621,14 +644,26 @@ const SCHED_STATE_TEXT = {
     + 'правдоподобна, но часы стояли. Действует ручная уставка. '
     + 'Поставьте батарейку в DS3231 или дождитесь синхронизации по сети.',
 };
-const SCHED_STATE_SHORT = { off: 'выключено', active: 'ON', 'no-time': 'нет времени', 'unverified-time': 'время не подтверждено' };
+const SCHED_STATE_SHORT = { off: 'выключено', active: 'включено', 'no-time': 'нет времени', 'unverified-time': 'время не подтверждено' };
 
+// activeSetpoint лежит в ДВУХ местах (живой кадр — верхний уровень, снимок —
+// schedule.activeSetpoint). Чтение только одного давало мигание раз в 30 с,
+// поэтому единственная точка чтения — эта функция.
 function activeSetpointOf(s) {
   if (!s) return null;
   if (typeof s.activeSetpoint === 'number') return s.activeSetpoint;
   const sc = s.schedule;
   if (sc && typeof sc.activeSetpoint === 'number') return sc.activeSetpoint;
   return null;
+}
+// Расписание ЗАХВАТЫВАЕТ уставку ровно в состоянии active: регулятор получает
+// точку расписания, и ручная уставка не действует вообще. Состояния off
+// (выключено/пусто), no-time и unverified-time отдают ручную уставку
+// (schedule.cpp, ScheduleManager::activeSetpoint()), и гасить там кнопки
+// значило бы врать: ручная уставка в этих состояниях работает.
+// Отсюда и текст сообщений, и disabled у кнопок «±» и ползунка «Климата».
+function scheduleOverrides(s) {
+  return !!(s && s.schedule && s.schedule.state === 'active');
 }
 function nextPointMinute(epoch) {
   if (!epoch) return 0;
@@ -641,15 +676,36 @@ function nextPointMinute(epoch) {
 const ROUTES = {
   home:     { title: 'Главная',    icon: 'home',     core: true },
   climate:  { title: 'Климат',     icon: 'climate',  module: 'climate' },
+  schedule: { title: 'Расписание', icon: 'schedule', module: 'schedule' },
   graph:    { title: 'График',     icon: 'graph',    module: 'graph' },
-  history:  { title: 'История',    icon: 'history',  module: 'history' },
-  schedule: { title: 'Расписание', icon: 'schedule', module: 'schedule', more: true },
+  history:  { title: 'История',    icon: 'history',  module: 'history',  more: true },
   sensors:  { title: 'Датчики',    icon: 'sensors',  module: 'sensors',  more: true },
   system:   { title: 'Система',    icon: 'system',   module: 'system',   more: true },
 };
-const BOTTOM_ROUTES = ['home', 'climate', 'graph', 'history'];
+const BOTTOM_ROUTES = ['home', 'climate', 'schedule', 'graph'];
 
 function icon(id) { return `<svg aria-hidden="true"><use href="#ic-${id}"></use></svg>`; }
+
+// ------------------------------------------------------------- оболочка
+// Признак того, что WEB UI открыт в Android-оболочке, а не в браузере:
+// объект ThermostatApp внедряет WebView через addJavascriptInterface до
+// загрузки документа. Держится при любой навигации — интерфейс один
+// документ с hash-роутером, объект переживает и смену страницы, и reload.
+// НЕ признак аутентификации: решает только, показывать ли пункт меню.
+function nativeHost() {
+  try {
+    const b = window.ThermostatApp;
+    return !!b && typeof b.openAppSettings === 'function';
+  } catch (e) { return false; }
+}
+
+// Пункт «Настройки приложения» в меню «Ещё». Это действие, а не маршрут,
+// поэтому он НЕ входит в ROUTES: иначе попал бы в верхнюю навигацию и
+// highlightNav() подсвечивал бы его как активную страницу.
+function appSettingsItem() {
+  if (!nativeHost()) return '';
+  return `<a href="#" role="button" data-app-settings="1">${icon('app')}<span>Настройки приложения</span></a>`;
+}
 
 function buildNav() {
   const top = $('navTop');
@@ -669,13 +725,20 @@ function buildNav() {
   if (more) {
     more.innerHTML = Object.entries(ROUTES).filter(([, r]) => r.more)
       .map(([k, r]) => `<a href="#/${k}" data-route="${k}">${icon(r.icon)}<span>${r.title}</span></a>`)
-      .join('');
+      .join('') + appSettingsItem();
   }
   const btnMore = $('btnMore');
   if (btnMore) btnMore.addEventListener('click', () => openMore(true));
   const back = $('moreBack');
   if (back) back.addEventListener('click', (ev) => { if (ev.target === back) openMore(false); });
   if (more) more.addEventListener('click', (ev) => { if (ev.target.closest('a')) openMore(false); });
+  // Пункт настроек оболочки: не маршрут, поэтому href="#" с preventDefault() —
+  // hash не меняется, страница не перерисовывается. Обработчик делегированный.
+  if (more) more.addEventListener('click', (ev) => {
+    if (!ev.target.closest('[data-app-settings]')) return;
+    ev.preventDefault();
+    try { window.ThermostatApp.openAppSettings(); } catch (e) { }
+  });
 }
 function openMore(on) { const b = $('moreBack'); if (b) b.hidden = !on; }
 
@@ -692,19 +755,20 @@ function currentRoute() {
   return ROUTES[h] ? h : 'home';
 }
 
-// [L-03] Загрузка страниц-модулей ОДНИМ файлом.
+// [L-03] Загрузка страниц-модулей ОДНИМ файлом (ESP8266-адаптация; на ESP32
+// data32/app.js грузит модули по одному — там стек параллелен).
 //
-// Раньше каждый раздел тянул свой /<name>.js — шесть отдельных запросов на
-// шесть разделов. Платформа принимает ОДНО соединение за раз, а очередь lwIP
-// вмещает 5 SYN'ов, поэтому в сумме с index.html, style.css и app.js это девять
-// одновременных запросов: хвост в порт не доходил, и раздел оставался нерабочим.
-// Теперь все страницы лежат в одном /pages.js (?v= = UI_VERSION → immutable-кэш,
-// serveFile выдаёт долгий кэш для версионных URL), и раздел грузится за одно
-// соединение.
+// Платформа принимает ОДНО соединение за раз, а очередь lwIP вмещает 5
+// SYN'ов. Шесть отдельных модулей + index.html + style.css + app.js — это
+// девять одновременных запросов: седьмой и следующие в порт не доходят
+// вовсе, и раздел интерфейса остаётся нерабочим. Поэтому все страницы лежат
+// в одном /pages.js (?v= = UI_VERSION → immutable-кэш; serveFile выдаёт
+// долгий кэш для версионных URL), который СОБИРАЕТСЯ ПРИ СБОРКЕ из модулей
+// data32/ скриптом scripts/gzip_data.py — раздел грузится за одно соединение.
 //
-// Незагруженная страница — это по-прежнему возможная ситуация, только причина
-// у неё теперь одна: /pages.js не дошёл. Поэтому повторов здесь нет — файл
-// либо пришёл, либо нет, и «Обновить страницу» перезагрузит его целиком.
+// Незагруженная страница — по-прежнему возможная ситуация, только причина
+// у неё теперь одна: /pages.js не дошёл. «Обновить страницу» перезагрузит
+// его целиком.
 const modulesLoaded = {};
 const modulePromises = {};
 function loadModule(name) {
@@ -742,9 +806,8 @@ function loadModule(name) {
         if (tries >= 3) {
           modulePromises[name] = null;
           reject(new Error(
-            `не удалось загрузить /pages.js — устройства старше этой сборки UI `
-            + `отдают только /app.js и не знают о страницах-модулях. `
-            + `Обновите прошивку устройства.`));
+            `не удалось загрузить /pages.js — вероятно, образ файловой системы `
+            + `устройства старше этого UI. Обновите LittleFS (pio run -t uploadfs).`));
           return;
         }
         setTimeout(attempt, 1500 * tries);
@@ -825,9 +888,6 @@ function applyLink() {
   else setLink('offline');
 }
 // Единый индикатор связи: и верхняя панель, и точка на карточке «Главная».
-// Раньше карточка обновляла свою точку только при приходе данных, поэтому при
-// обрыве (когда данных нет) она оставалась зелёной, пока панель уже показала
-// offline. Теперь источник один — эта функция.
 function setLink(name) {
   const map = {
     ws: { dot: 'dot on', text: 'live' },
@@ -837,11 +897,11 @@ function setLink(name) {
   const m = map[name] || map.offline;
   const d = $('linkDot'), t = $('connText');
   if (d) d.className = m.dot;
-  if (t) t.textContent = m.text;
+  if (t) setText(t, m.text);
   const hd = document.querySelector('[data-role="hdot"]');
   const ht = document.querySelector('[data-role="hconn"]');
   if (hd) hd.className = m.dot;
-  if (ht) ht.textContent = m.text;
+  if (ht) setText(ht, m.text);
 }
 function connectWS() {
   if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
@@ -865,11 +925,6 @@ function connectWS() {
     state.wsLastMsg = Date.now();
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
-    // [L-02] Кадр-признак жизни, который устройство шлёт при придавленной куче
-    // вместо полного кадра. Содержания в нём нет намеренно: mergeLive() с
-    // пустыми полями оборвал бы все показания в undefined. Только отмечаем,
-    // что сокет живой, — этого хватает сторожу молчания ниже.
-    if (d.ka) return;
     if (d.snap) { state.httpAlive = true; refreshStatus(); return; }
     mergeLive(d);
   };
@@ -877,10 +932,10 @@ function connectWS() {
     if (ws !== state.ws) return;
     applyLink();
     state.wsFails = (state.wsFails || 0) + 1;
-    // [BUG-064] Во время приёма OTA устройство ЗАКРЫВАЕТ WS-клиентов сознательно
-    // (kStart отдаёт их куче загрузчику). Это не обрыв: ни опросов /api/status,
-    // ни переподключений — оба гонят соединения ровно в те минуты, когда куча
-    // нужна приёму 2 МБ образа. Возобновление — в finally обработчика OTA.
+    // [BUG-064] Во время сессии OTA устройство ЗАКРЫВАЕТ WS-клиентов
+    // сознательно (kStart отдаёт их куче загрузчику). Это не обрыв: ни
+    // опросов, ни переподключений, пока окно открыто. Возобновление —
+    // endOtaSession().
     if (state.otaBusy) return;
     startPolling();
     scheduleReconnect();
@@ -904,11 +959,7 @@ function scheduleReconnect() {
 setInterval(() => {
   const ws = state.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  // [BUG-064] Во время отправки прошивки устройство намеренно молчит по WS
-  // (порт не шлёт ни кадры, ни keepalive, пока идёт приём OTA — куча нужна
-  // загрузчику). Молчание здесь — норма, а не мёртвый сокет: порвать его
-  // значит гнать переподключения и опрос /api/status ровно в тот момент,
-  // когда устройству нужна каждая пинта кучи.
+  // [BUG-064] Во время сессии OTA молчание WS — норма (см. ws.onclose).
   if (state.otaBusy) return;
   if (Date.now() - state.wsLastMsg <= WS_SILENCE_LIMIT_MS) return;
   state.ws = null;
@@ -921,6 +972,10 @@ setInterval(() => {
   scheduleReconnect();
 }, 2000);
 
+// Слияние живого кадра со снимком. Имена полей кадра — buildWsMessage()
+// в src/web/web.cpp; поля снимка — streamStatusStep(). Оба источника
+// авторитетны в своих полях; блок UI не должен смешивать в одном вердикте
+// живое поле и поле 30-секундного снимка (BUG-043).
 function mergeLive(d) {
   const last = state.last;
   const merged = Object.assign({}, last || {}, {
@@ -1000,8 +1055,7 @@ function onState() {
     state.clock.source = s.clock.source || 'none';
   }
   // Часы обновляются в ЯДРЕ, а не только на странице «Система»: от них зависят
-  // ось времени графика и даты в журнале, а они должны работать независимо от
-  // того, открывал ли пользователь «Систему».
+  // ось времени графика и даты в журнале.
   const cvalid = (s.clockLiveValid !== undefined) ? s.clockLiveValid
     : (s.clock ? s.clock.valid : state.clock.valid);
   const cepoch = (s.clockLiveEpoch !== undefined) ? s.clockLiveEpoch
@@ -1020,7 +1074,7 @@ function onState() {
 function renderGlobals(s) {
   const badge = $('modeBadge');
   if (badge) {
-    badge.textContent = s.mode || 'BOOT';
+    setText(badge, s.mode || 'BOOT');
     badge.className = 'badge ' + (
       s.mode === 'NORMAL' ? 'normal'
         : s.mode === 'SENSOR BACKUP' ? 'backup'
@@ -1035,9 +1089,10 @@ function renderGlobals(s) {
 
   const sy = s.system || {};
   const bi = $('buildInfo');
-  if (bi) bi.textContent = `UI v${UI_VERSION} · прошивка ${sy.firmware || '—'} · собрана ${sy.buildTime || '—'}`;
+  if (bi) setText(bi, `UI v${UI_VERSION} · прошивка ${sy.firmware || '—'} · собрана ${sy.buildTime || '—'}`);
 
   // Смена режима — важное событие, показываем из любого раздела.
+  // lr: 2 = нет измерений и нет истории, 4 = stuck-детектор (см. прошивку).
   const prevMode = state.lastMode;
   if (prevMode !== undefined && prevMode !== s.mode) {
     // [BUG-062] Любая смена режима гасит и взведённый, и уже показанный
@@ -1082,6 +1137,8 @@ function renderGlobals(s) {
   else if (state.sensorsOk === false && anySensor) toast('Датчики снова на связи', 'ok');
   state.sensorsOk = anySensor;
 
+  // relayLatchedNoData в живой кадр не выводится (AUD-02): состояние
+  // восстанавливается из fo + mode, которые в кадре уже есть.
   const latchedNoData = s.relayLatchedNoData !== undefined
     ? !!s.relayLatchedNoData
     : (!!s.relayForcedOff && (s.mode === 'SENSOR BACKUP' || s.mode === 'SAFE MODE'));
@@ -1137,8 +1194,91 @@ async function refreshStatus() {
 }
 
 // ===========================================================================
-//  Страница «Главная» (ядро) — самое важное: температура → уставка → реле.
+//  Страница «Главная» (ядро) — циферблат «Прибор».
+//
+//  Шкала SVG: дуга 270° (зазор внизу), штрихи каждый градус, крупные — каждые
+//  пять. Поверх: активная дуга (минимум → текущая), полоса гистерезиса вокруг
+//  уставки, маркер уставки. Центр — HTML-оверлей: крупная текущая температура
+//  (читается с расстояния), действующая уставка, пламя при нагреве.
+//  Геометрию рисует JS: так разметка index.html не тащит координаты, а пределы
+//  шкалы можно перестроить по limits из /api/settings.
 // ===========================================================================
+const DIAL = { cx: 130, cy: 130, r: 104, a0: 135, sweep: 270, vmin: 10, vmax: 30 };
+
+function dialPolar(r, deg) {
+  const a = deg * Math.PI / 180;
+  return [DIAL.cx + r * Math.cos(a), DIAL.cy + r * Math.sin(a)];
+}
+function dialAngle(v) {
+  const f = (v - DIAL.vmin) / (DIAL.vmax - DIAL.vmin);
+  return DIAL.a0 + Math.min(1, Math.max(0, f)) * DIAL.sweep;
+}
+function dialArc(r, degFrom, degTo) {
+  const [x0, y0] = dialPolar(r, degFrom);
+  const [x1, y1] = dialPolar(r, degTo);
+  const large = (degTo - degFrom) > 180 ? 1 : 0;
+  return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+}
+
+function buildDial(svg) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const mk = (tag, attrs, parent) => {
+    const el = document.createElementNS(NS, tag);
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    (parent || svg).appendChild(el);
+    return el;
+  };
+
+  const defs = mk('defs', {});
+  const grad = mk('linearGradient', {
+    id: 'gradArc', gradientUnits: 'userSpaceOnUse',
+    x1: dialPolar(DIAL.r, DIAL.a0)[0], y1: dialPolar(DIAL.r, DIAL.a0)[1],
+    x2: dialPolar(DIAL.r, DIAL.a0 + DIAL.sweep)[0], y2: dialPolar(DIAL.r, DIAL.a0 + DIAL.sweep)[1],
+  }, defs);
+  mk('stop', { offset: '0%', 'class': 'ga-cold' }, grad);
+  mk('stop', { offset: '55%', 'class': 'ga-mid' }, grad);
+  mk('stop', { offset: '100%', 'class': 'ga-heat' }, grad);
+  // Цвета остановок — из CSS-переменных, иначе тёмная/светлая темы разошлись
+  // бы с палитрой (SVG-атрибуты не читают var(), читают CSS-классы).
+  const st = document.createElement('style');
+  st.textContent = '.ga-cold{stop-color:var(--cold)}.ga-mid{stop-color:var(--setp)}.ga-heat{stop-color:var(--heat)}';
+  svg.appendChild(st);
+
+  // Неподвижная шкала: трек + штрихи.
+  mk('path', { 'class': 'dial-track', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
+  const ticks = mk('g', { 'class': 'dial-ticks' });
+  for (let v = DIAL.vmin; v <= DIAL.vmax; v += 1) {
+    const a = dialAngle(v);
+    const major = (v % 5 === 0);
+    const [x0, y0] = dialPolar(major ? 82 : 88, a);
+    const [x1, y1] = dialPolar(96, a);
+    mk('line', { x1: x0, y1: y0, x2: x1, y2: y1, 'class': major ? 'major' : '' }, ticks);
+  }
+
+  // Подписи 10/20/30 — снаружи шкалы: внутри внизу они налезают на строку
+  // уставки в центре циферблата.
+  const labels = mk('g', { 'class': 'dial-nums' });
+  const stl = document.createElement('style');
+  stl.textContent = '.dial-nums text{fill:var(--faint);font:600 10px var(--font);text-anchor:middle}';
+  svg.appendChild(stl);
+  for (const v of [10, 20, 30]) {
+    const [x, y] = dialPolar(117, dialAngle(v));
+    const t = mk('text', { x: x, y: y + 3.5 }, labels);
+    t.textContent = String(v);
+  }
+
+  return {
+    hyst: mk('path', { 'class': 'dial-hyst', d: '', style: 'display:none' }),
+    active: mk('path', { 'class': 'dial-active', d: '', style: 'display:none' }),
+    sp: mk('g', { 'class': 'dial-sp', style: 'display:none' }),
+    mk,
+  };
+}
+
+// Короткая запись уставки для плашек: «21.00°». Одно место, чтобы циферблат,
+// плашка главной и заметка «Климата» не разошлись в формате числа.
+const spTxt = (v) => (typeof v === 'number' ? v.toFixed(2) + '°' : '—');
+
 const dashboard = {
   mount(root) {
     root.innerHTML = `
@@ -1147,16 +1287,32 @@ const dashboard = {
           <span class="label">Термостат</span>
           <span class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></span>
         </div>
-        <div class="hero-temp">
-          <div class="value"><span data-role="temp">--.--</span><span class="unit">°C</span></div>
-          <div class="hero-target">уставка <b data-role="target">--.-- °C</b></div>
-          <div class="hero-since" data-role="diff" hidden></div>
+        <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
+          <svg class="dial" viewBox="0 0 260 260" data-role="dial" role="img"
+               aria-label="Шкала температуры"></svg>
+          <div class="dial-center">
+            <div class="dial-flame" data-role="flame">${icon('flame')}</div>
+            <div class="dial-temp"><span data-role="temp">--.--</span><span class="unit"> °C</span></div>
+            <div class="dial-target">уставка <b data-role="target">--.--°</b></div>
+          </div>
+        </div>
+        <div class="dial-ctl" data-role="dialCtl">
+          <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
+          <span class="step-label">Уставка<br>± 0.5°</span>
+          <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
+        </div>
+        <div class="row" data-role="schedRow" hidden style="justify-content:center">
+          <span class="pill warn" data-role="schedSp"></span>
+          <a class="pill" href="#/schedule">Расписание →</a>
         </div>
         <div class="hero-relay" data-role="relaybox">
-          <span class="relay-state" data-role="relay">ОЖИДАНИЕ</span>
+          <span class="relay-state" data-role="relay">Ожидание</span>
           <span class="cycle" data-role="cycle">00:00:00</span>
         </div>
-        <div class="hero-since" data-role="filtered"></div>
+        <div class="hero-meta" data-role="meta"></div>
+        <div class="row" data-role="manualRow" hidden style="justify-content:center">
+          <a class="pill lost" href="#/climate">Регулирование выключено — реле удерживается OFF</a>
+        </div>
       </section>
 
       <section class="card span2">
@@ -1170,7 +1326,7 @@ const dashboard = {
       </section>
 
       <section class="card backup span2" data-role="backupWarn" hidden>
-        <h2>⚠ Датчики недоступны</h2>
+        <h2>Датчики недоступны</h2>
         <div class="small" data-role="backupWarnText"></div>
         <div class="row"><a class="btn" href="#/sensors">Подробнее →</a></div>
       </section>
@@ -1180,32 +1336,152 @@ const dashboard = {
           <a href="#/system">Систему</a> и журнал устройства.</div>
       </section>`;
     this.rootEl = root;
+    this.dialRefs = buildDial(this.q('dial'));
+    // Маркер уставки: точка на шкале, движется за значением.
+    this.dialRefs.mk('circle', { r: 7 }, this.dialRefs.sp);
+
+    this.spEdit = null;        // локальное (оптимистичное) значение при шагах
+    this.spTimer = null;
+    this.q('spUp').addEventListener('click', () => this.stepSp(+0.5));
+    this.q('spDown').addEventListener('click', () => this.stepSp(-0.5));
   },
-  unmount() { this.rootEl = null; },
+  unmount() {
+    clearTimeout(this.spTimer);
+    this.rootEl = null;
+    this.dialRefs = null;
+  },
   q(role) { return this.rootEl ? this.rootEl.querySelector(`[data-role="${role}"]`) : null; },
+
+  // Оптимистичный шаг уставки: рисуем сразу, на устройство — через 600 мс
+  // бездействия; при ошибке — откат к подтверждённому значению и тост.
+  stepSp(delta) {
+    // Страховка: disabled-кнопка клик не шлёт, но шаг могли вызвать таймером
+    // или скриптом. Руководствуемся тем же признаком, что и disabled.
+    if (scheduleOverrides(state.last)) {
+      toast('Уставку задаёт расписание — ручная уставка не действует, пока расписание включено', 'warn');
+      return;
+    }
+    const s = state.last || {};
+    const lim = state.limits || { setpointMin: 10, setpointMax: 30 };
+    const base = (this.spEdit !== null) ? this.spEdit
+      : (typeof s.setpoint === 'number' ? s.setpoint : 25);
+    let v = Math.round((base + delta) * 100) / 100;
+    v = Math.min(lim.setpointMax, Math.max(lim.setpointMin, v));
+    this.spEdit = v;
+    this.paintDial(s, v);
+    clearTimeout(this.spTimer);
+    // val захватывается на момент планирования: гонка «тап во время PUT»
+    // больше не читает обнулённый spEdit (раньше это давало {"setpoint":null}
+    // и HTTP 400 no known fields).
+    const val = v;
+    this.spTimer = setTimeout(async () => {
+      if (this.spEdit !== val) return;  // есть более новая правка — отправит её таймер
+      try {
+        await putJSON('/api/settings', { setpoint: val });
+        if (this.spEdit === val) {
+          this.spEdit = null;  // дальше значения подтвердит живой кадр
+          toast('Уставка: ' + (Math.round(val * 10) / 10) + '°', 'ok');
+        }
+      } catch (e) {
+        if (this.spEdit === val) {
+          this.spEdit = null;
+          toast('Уставка не применена: ' + e.message, 'error');
+          if (state.last) this.live(state.last);   // откат на подтверждённое
+        }
+      }
+    }, 600);
+  },
+
+  // Рисует дуги и маркер. editSp — локальное значение во время шагов.
+  paintDial(s, editSp) {
+    const R = this.dialRefs;
+    if (!R) return;
+    const t = (s.temperatureValid && typeof s.temperature === 'number') ? s.temperature : null;
+    // Маркер — на ДЕЙСТВУЮЩЕЙ уставке: когда расписание ведёт уставку, ручная
+    // на шкале показывала бы значение, которым прибор не пользуется.
+    const active = activeSetpointOf(s);
+    const sp = (editSp !== null && editSp !== undefined) ? editSp
+      : (active === null
+        ? (typeof s.setpoint === 'number' ? s.setpoint : null)
+        : active);
+
+    if (t === null) {
+      R.active.style.display = 'none';
+    } else {
+      R.active.style.display = '';
+      R.active.setAttribute('d', dialArc(DIAL.r, DIAL.a0, dialAngle(t)));
+    }
+
+    const hy = (typeof s.hysteresis === 'number') ? s.hysteresis : 0;
+    if (sp === null) {
+      R.sp.style.display = 'none';
+      R.hyst.style.display = 'none';
+    } else {
+      const [x, y] = dialPolar(DIAL.r, dialAngle(sp));
+      R.sp.style.display = '';
+      R.sp.setAttribute('transform', `translate(${x.toFixed(2)} ${y.toFixed(2)})`);
+      if (hy > 0.01) {
+        // «Скобка окна» СНАРУЖИ дуги: при малом гистерезисе (0.5°) дуга на
+        // самой шкале целиком пряталась бы под маркером уставки.
+        R.hyst.style.display = '';
+        R.hyst.setAttribute('d', dialArc(DIAL.r + 9, dialAngle(sp - hy / 2), dialAngle(sp + hy / 2)));
+      } else {
+        R.hyst.style.display = 'none';
+      }
+    }
+
+    const wrap = this.q('dialwrap');
+    if (wrap) wrap.classList.toggle('heating', !!s.relay);
+
+    const svg = this.q('dial');
+    if (svg) {
+      const tTxt = t === null ? 'нет данных' : t.toFixed(2) + ' градусов';
+      const spTxt = sp === null ? '' : `, уставка ${sp.toFixed(2)} градусов`;
+      svg.setAttribute('aria-label', `Температура ${tTxt}${spTxt}`);
+    }
+  },
+
   live(s) {
     if (!this.rootEl) return;
     const q = (r) => this.q(r);
-    q('temp').textContent = s.temperatureValid ? s.temperature.toFixed(2) : '--.--';
+    setText(q('temp'), s.temperatureValid ? s.temperature.toFixed(2) : '--.--');
     const active = activeSetpointOf(s);
-    q('target').textContent = (active === null ? s.setpoint : active).toFixed(2) + ' °C';
+    const shownSp = (this.spEdit !== null) ? this.spEdit
+      : (active === null ? s.setpoint : active);
+    setText(q('target'), (typeof shownSp === 'number' ? shownSp.toFixed(2) : '--.--') + '°');
 
-    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
-    const diff = q('diff');
-    if (manual !== null && active !== null && Math.abs(active - manual) > 0.005) {
-      diff.hidden = false;
-      diff.textContent = `ручная уставка ${manual.toFixed(2)} °C, действует по расписанию`;
-    } else diff.hidden = true;
+    // Расписание ведёт уставку — ручная не действует. Кнопки «±» выключаются,
+    // а причина объясняется плашкой прямо под ними: иначе владелец жмёт «+»,
+    // циферблат не меняется, и это выглядит как поломка прибора.
+    const overrides = scheduleOverrides(s);
+    const up = q('spUp'), dn = q('spDown');
+    if (up) up.disabled = overrides;
+    if (dn) dn.disabled = overrides;
+    const ctl = q('dialCtl');
+    if (ctl) ctl.classList.toggle('off', overrides);
+    const schedRow = q('schedRow');
+    if (schedRow) {
+      schedRow.hidden = !overrides;
+      if (overrides) {
+        setText(q('schedSp'),
+          `Включено расписание: действует ${spTxt(active)}, ручная уставка выключена`);
+      }
+    }
+
+    const manualRow = q('manualRow');
+    if (manualRow) manualRow.hidden = s.autoMode !== false;
+
+    this.paintDial(s, this.spEdit);
 
     const on = !!s.relay;
     const rs = q('relay');
-    rs.textContent = on ? 'НАГРЕВ' : 'ОЖИДАНИЕ';
+    setText(rs, on ? 'Нагрев' : 'Ожидание');
     rs.className = 'relay-state' + (on ? ' on' : '');
-    q('relaybox').classList.toggle('on', on);
-    q('cycle').textContent = s.currentCycle || '00:00:00';
+    setText(q('cycle'), s.currentCycle || '00:00:00');
 
-    q('filtered').textContent = `filtered ${s.temperatureValid ? s.filteredTemperature.toFixed(2) : '--.--'} °C`
-      + ` · гистерезис ${(s.hysteresis || 0).toFixed(2)} · k ${(s.k || 0).toFixed(2)}`;
+    setText(q('meta'),
+      `filtered ${s.temperatureValid ? s.filteredTemperature.toFixed(2) : '--.--'}°`
+      + ` · гистерезис ${(s.hysteresis || 0).toFixed(2)}° · k ${(s.k || 0).toFixed(2)}`);
 
     const sen = s.sensors || {};
     const paintS = (i) => {
@@ -1216,43 +1492,41 @@ const dashboard = {
       const raw = (i === 0) ? sen.raw0 : sen.raw1;
       const el = q('s' + i);
       if (!el) return;
-      const t = valid ? Number(raw).toFixed(2) + ' °C' : '--.-- °C';
-      el.textContent = t + (online ? '  ✓' : '  ✕');
+      const t = valid ? Number(raw).toFixed(2) + '°' : '--.--°';
+      setText(el, t + (online ? '  ✓' : '  ✕'));
       el.className = 'v ' + (valid ? 'ok' : (online ? '' : 'bad'));
     };
     paintS(0); paintS(1);
 
     const sc = s.schedule || {};
-    q('sched').textContent = s.scheduleEnabled === undefined
+    setText(q('sched'), s.scheduleEnabled === undefined
       ? (SCHED_STATE_SHORT[sc.state] || sc.state || '—')
-      : (s.scheduleEnabled ? 'ON' : 'off');
+      : (s.scheduleEnabled ? 'включено' : 'выключено'));
     if (sc.state === 'active' && sc.nextChange) {
-      q('next').textContent = minStr(nextPointMinute(sc.nextChange));
-    } else if (sc.state === 'no-time' || sc.state === 'unverified-time') {
-      q('next').textContent = '—';
+      setText(q('next'), minStr(nextPointMinute(sc.nextChange)));
     } else {
-      q('next').textContent = '—';
+      setText(q('next'), '—');
     }
 
     const wf = s.wifi || {};
-    q('wifi').textContent = wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено';
+    setText(q('wifi'), wf.connected ? `подключено (${wf.rssi} dBm)` : 'не подключено');
 
     const cl = s.clock || {};
     const liveValid = s.clockLiveValid;
     const liveEpoch = s.clockLiveEpoch;
     const valid = (liveValid !== undefined) ? liveValid : cl.valid;
     const epoch = (liveEpoch !== undefined) ? liveEpoch : cl.epochUtc;
-    q('time').textContent = valid && epoch ? timeStr(epoch).slice(0, 8) : 'нет времени';
+    setText(q('time'), valid && epoch ? timeStr(epoch).slice(0, 8) : 'нет времени');
 
     const bw = q('backupWarn');
     const backupOn = s.mode === 'SENSOR BACKUP' || s.mode === 'SAFE MODE';
     bw.hidden = !backupOn;
     if (backupOn) {
       const b = s.backup || {};
-      q('backupWarnText').textContent = b.suspended
+      setText(q('backupWarnText'), b.suspended
         ? 'Регулирование выключено, нагрев приостановлен.'
         : `Фаза ${b.phase || '—'}, прошло ${b.phaseElapsed || '00:00:00'}, `
-          + `осталось ${b.phaseRemaining || '—'}. Подробности — на странице «Датчики».`;
+          + `осталось ${b.phaseRemaining || '—'}. Подробности — на странице «Датчики».`);
     }
 
     const otaNote = q('otaNote');
@@ -1270,7 +1544,10 @@ function init() {
   register('home', dashboard);
 
   const tb = $('themeBtn');
-  if (tb) tb.addEventListener('click', cycleTheme);
+  // В оболочке тема — одна настройка (Настройки приложения). Кнопка в топбаре
+  // писала бы в тот же localStorage['th.theme'] и конфликтовала с ней, поэтому
+  // в режиме приложения её убираем. В браузере всё как было.
+  if (tb) { if (nativeHost()) tb.remove(); else tb.addEventListener('click', cycleTheme); }
   const unlock = $('btnOtaUnlock');
   if (unlock) unlock.addEventListener('click', async () => {
     try { await post('/api/update/confirm'); toast('Блокировка снята, отопление под управлением', 'ok'); }
@@ -1281,6 +1558,8 @@ function init() {
   navigate(currentRoute(), true);
 
   refreshStatus();
+  // Границы уставки для шагеров главной (нужны один раз за сессию).
+  getJSON('/api/settings').then((s) => { state.limits = s.limits || null; }).catch(() => { });
   connectWS();
   setTimeout(() => {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) { startPolling(); applyLink(); scheduleReconnect(); }
@@ -1288,9 +1567,9 @@ function init() {
 
   // Снимок раз в 30 с: поля, которых нет в живом кадре (сеть, часы, диагностика).
   setInterval(() => {
-    // [BUG-064] Во время приёма OTA — тишина: опрос /api/status встанет в
-    // очередь lwIP за телом загрузки и будет держать кучу, а scheduleReconnect
-    // гонял бы WS-рукопожатия посреди приёма. См. ws.onclose.
+    // [BUG-064] Во время сессии OTA — тишина: опрос встанет в очередь за
+    // телом загрузки, а переподключение гоняло бы WS-рукопожатия посреди
+    // приёма. См. ws.onclose.
     if (state.otaBusy) return;
     refreshStatus();
     if (state.ws && state.ws.readyState === WebSocket.OPEN) stopPolling();
@@ -1312,10 +1591,14 @@ function init() {
 const TH = {
   UI_VERSION, state, pages, register, toast, askConfirm, askToken,
   getToken, setToken, authHeaders, getJSON, putJSON, post, openHtmlModal,
-  activeSetpointOf, nextPointMinute, minStr, parseMinStr, offsetStr,
-  fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc,
+  activeSetpointOf, nextPointMinute, scheduleOverrides, minStr, parseMinStr, offsetStr,
+  fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
+  // Оболочка пишет th.theme через evaluateJavascript и зовёт applyTheme(),
+  // чтобы вслед за localStorage обновились #themeColor и подпись кнопки —
+  // без этого status-бар и топбар остались бы от старой темы.
+  applyTheme,
   CLOCK_SOURCE_NAME, SCHED_STATE_TEXT, SCHED_STATE_SHORT,
-  icon, toastLevels: TOAST_TTL,
+  toastLevels: TOAST_TTL,
 };
 window.TH = TH;
 

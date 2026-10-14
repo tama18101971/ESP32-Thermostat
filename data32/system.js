@@ -69,7 +69,11 @@
       : 'NVS недоступна');
     T.setText(q('buildTime'), sy.buildTime || '—');
 
-    const mdns = wf.mdns || '';
+    // [UI 3.3.4] Ссылка .local — ТОЛЬКО при реально включённом mDNS:
+    // mdnsUrl пуст при TH_MDNS_USE=0 (ESP8266), и строка не должна
+    // рекламировать адрес, который не резолвится. Поле имени скрыто
+    // по тому же признаку (wifiHostRow ниже).
+    const mdns = (wf.mdns && wf.mdnsUrl) ? wf.mdns : '';
     T.setText(q('wifiNet'), wf.connected
       ? `${wf.ip || '—'}${mdns ? ` · http://${mdns}.local` : ''}`
       : '—');
