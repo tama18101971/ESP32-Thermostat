@@ -10,7 +10,7 @@
 //  Приёмка данных — REST-first (снимок), WS — поверх для живых значений.
 // ===========================================================================
 
-const UI_VERSION = '2.0.13';
+const UI_VERSION = '2.0.15';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -407,6 +407,15 @@ function askConfirm(opts) {
 // Форма приходит от устройства с data-platform/data-fssize; успех
 // определяется ТЕКСТОМ ответа, а не HTTP-кодом (устройство отвечает 200 и на
 // неудачу). Логика вынесена в ядро: она не зависит от страницы открытия.
+// [BUG-064] Конец сессии OTA: окно закрыто или образ принят. Возвращает
+// интерфейсу право опрашивать и переподключаться — во время сессии они
+// молчат, потому что устройство отдало WS-клиентов куче загрузчика и закрыло
+// их (см. ws.onclose и otaPrepare в web.cpp).
+function endOtaSession() {
+  state.otaBusy = false;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) scheduleReconnect();
+}
+
 function openHtmlModal(title, html) {
   const back = document.createElement('div');
   back.className = 'modal-back';
@@ -415,11 +424,19 @@ function openHtmlModal(title, html) {
   const body = document.createElement('div');
   body.innerHTML = html;
   let uploading = false;
+  // [BUG-064] Сессия OTA начинается с ОТКРЫТИЯ окна, а не с отправки файла:
+  // устройство уже закрыло WS-клиентов (otaPrepare), и до закрытия окна
+  // интерфейс не должен ни переподключаться, ни опрашивать /api/status —
+  // иначе память, отданная загрузчику, уходит обратно в сокеты ровно перед
+  // приёмом 2 МБ образа.
+  state.otaBusy = true;
+  stopPolling();
   const closeBtn = document.createElement('button');
   closeBtn.className = 'btn'; closeBtn.textContent = 'Закрыть';
   const closeModal = async () => {
     if (uploading) return;
     back.remove();
+    endOtaSession();
     try {
       await fetch('/api/update/confirm', { method: 'POST', headers: authHeaders(), cache: 'no-store' });
     } catch (e) { }
@@ -460,9 +477,10 @@ function openHtmlModal(title, html) {
       const fd = new FormData();
       fd.append('firmware', input.files[0]);
       uploading = true;
-      // [BUG-064] Флаг на весь интерфейс, а не в этой замыкании: сторож
-      // молчания WS (см. connectWS) во время отправки обязан молчать сам.
-      state.otaUploading = true;
+      // [BUG-064] Сессия OTA (state.otaBusy) выставлена при открытии окна
+      // (openHtmlModal) и держится до его закрытия — здесь только страховка
+      // от опросов на время самой отправки.
+      stopPolling();
       if (btn) btn.disabled = true;
       closeBtn.disabled = true;
       status.textContent = isFs
@@ -480,8 +498,28 @@ function openHtmlModal(title, html) {
       let tries = 0;
       try {
         for (;;) {
-          const r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
-          const txt = await r.text();
+          let r, txt;
+          try {
+            r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
+            txt = await r.text();
+          } catch (e) {
+            // [BUG-064] ОБРЫВ СОЕДИНЕНИЯ — НЕ ПРИГОВОР, а ровно тот случай,
+            // который раньше выглядел как «Ошибка сети: Failed to fetch»:
+            // отказ по куче убивал соединение вместе с не дочитанным телом
+            // (см. rejectUpload в web.cpp), и повтор не начинался вовсе —
+            // цикл жил только для ПРИНЯТОГО 503. Теперь обрыв повторяется
+            // теми же паузами: устройство либо уже восстановилось, либо
+            // перезагружается и вернётся в сеть за эти секунды.
+            if (tries < 3) {
+              tries++;
+              status.textContent = 'Обрыв связи (устройство восстановится само), повтор '
+                + tries + '/3…';
+              await new Promise(res => setTimeout(res, 2500 * tries));
+              continue;
+            }
+            status.textContent = 'Ошибка сети: ' + e.message;
+            break;
+          }
           if (r.status === 503 && tries < 3) {
             tries++;
             status.textContent = 'Устройство занято (оно само восстановится за несколько секунд), повтор '
@@ -496,12 +534,15 @@ function openHtmlModal(title, html) {
             ? (isFs ? 'Файловая система принята, устройство перезагружается.'
                     : 'Прошивка принята, устройство перезагружается.')
             : 'Ошибка: ' + (txt.replace(/<[^>]*>/g, ' ') || ('HTTP ' + r.status));
+          // [BUG-064] При успехе сессия кончилась сама: устройство
+          // перезагружается, пора возвращать опросы и переподключение. При
+          // отказе окно остаётся открытым для повтора, и WS-клиенты должны
+          // остаться отданными куче — повтор идёт на восстановленной куче.
+          if (okMsg) endOtaSession();
           break;
         }
-      } catch (e) {
-        status.textContent = 'Ошибка сети: ' + e.message;
       } finally {
-        uploading = false; state.otaUploading = false;
+        uploading = false;
         closeBtn.disabled = false; if (btn) btn.disabled = false;
       }
     });
@@ -836,6 +877,11 @@ function connectWS() {
     if (ws !== state.ws) return;
     applyLink();
     state.wsFails = (state.wsFails || 0) + 1;
+    // [BUG-064] Во время приёма OTA устройство ЗАКРЫВАЕТ WS-клиентов сознательно
+    // (kStart отдаёт их куче загрузчику). Это не обрыв: ни опросов /api/status,
+    // ни переподключений — оба гонят соединения ровно в те минуты, когда куча
+    // нужна приёму 2 МБ образа. Возобновление — в finally обработчика OTA.
+    if (state.otaBusy) return;
     startPolling();
     scheduleReconnect();
   };
@@ -863,7 +909,7 @@ setInterval(() => {
   // загрузчику). Молчание здесь — норма, а не мёртвый сокет: порвать его
   // значит гнать переподключения и опрос /api/status ровно в тот момент,
   // когда устройству нужна каждая пинта кучи.
-  if (state.otaUploading) return;
+  if (state.otaBusy) return;
   if (Date.now() - state.wsLastMsg <= WS_SILENCE_LIMIT_MS) return;
   state.ws = null;
   ws.onmessage = null; ws.onclose = null; ws.onerror = null;
@@ -1242,6 +1288,10 @@ function init() {
 
   // Снимок раз в 30 с: поля, которых нет в живом кадре (сеть, часы, диагностика).
   setInterval(() => {
+    // [BUG-064] Во время приёма OTA — тишина: опрос /api/status встанет в
+    // очередь lwIP за телом загрузки и будет держать кучу, а scheduleReconnect
+    // гонял бы WS-рукопожатия посреди приёма. См. ws.onclose.
+    if (state.otaBusy) return;
     refreshStatus();
     if (state.ws && state.ws.readyState === WebSocket.OPEN) stopPolling();
     else scheduleReconnect();

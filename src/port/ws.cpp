@@ -565,6 +565,14 @@ void WsServer::stop() {
     s_count = 0;
 }
 
+void WsServer::closeClients() {
+    // [BUG-064] Только клиенты, прослушивание живо (см. ws.h). drop() сам
+    // ведёт s_count и освобождает буфер рукопожатия.
+    for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+        if (s_clients[i].sock) drop(i);
+    }
+}
+
 void WsServer::poll() {
     acceptNew();
     for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
@@ -819,6 +827,13 @@ void WsServer::stop() {
     // последующие begin() дают «bind error: -8» навсегда. Смена режима Wi-Fi
     // переживает сервер и сама (см. port::serverRestartOnModeChange), а на
     // ESP32 stop() из stopServers() и не вызывается.
+    if (s_ws) s_ws->closeAll();
+}
+
+void WsServer::closeClients() {
+    // [BUG-064] На ESP32 это то же самое, что stop(): тот закрывает только
+    // клиентов. Метод вынесен в общий интерфейс ради ESP8266, где stop() сносит
+    // и прослушивание, а при приёме образа оно обязано остаться.
     if (s_ws) s_ws->closeAll();
 }
 

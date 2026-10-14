@@ -3980,6 +3980,24 @@ static void handleGraphHistory() {
 // без контроля. Поэтому на время OTA реле принудительно OFF, а флаг
 // снимается только явным действием пользователя.
 static void otaPrepare() {
+    // [BUG-064] КЛИЕНТЫ WS ОТДАЮТСЯ КУЧЕ СРАЗУ — при открытии окна, а не в
+    // kStart. Замер 14.10 (COM10): closeClients() прямо в kStart возвращал
+    // куче лишь ~72 Б «в момент вызова» — память pcb/pbuf уходит после
+    // завершения FIN, то есть сотнями миллисекунд позже проверки
+    // port::heapLow(), а тело образа уже льётся. Открытая форма /update —
+    // это и есть сессия OTA (реле уже заблокировано ниже), и пока человек
+    // выбирает файл, FIN успевает доезжать: kStart видит освобождённую кучу.
+    // Вклад WS-слота (pcb + очередь TX + буфер рукопожатия) — тот самый
+    // запас, которого не хватало записи 2 МБ: kStart видел free=1760..2856 B
+    // при поле 3072, и запись, начатая на грани, ловила Exception 29 (blob
+    // 212 Б без сплошного блока — mem:esp8266_slow_client_crash).
+    const uint8_t wsBefore = (uint8_t)g_ws.clientCount();
+    g_ws.closeClients();
+    if (wsBefore) {
+        LOG_W("OTA", "WS clients closed for OTA session (was=%u)",
+              (unsigned)wsBefore);
+    }
+
     // [A-H2] Сверяемся с safety, а не только со своим флагом. Блокировка
     // могла быть уже снята по таймауту, и прежняя проверка `if
     // (g_otaRelayOff) return;` навсегда оставила бы второе открытие
@@ -4012,6 +4030,34 @@ static void otaPrepare() {
 // прекратится тоже, и блокировка снимется по таймауту.
 void otaUploadProgress() {
     safety::otaTouch();
+}
+
+// [BUG-064] ЧИСТЫЙ ОТКАЗ НА ПРИЁМ: ответ клиенту и РАЗРЫВ соединения.
+//
+// Почему нельзя «просто return». Отказанный на kStart клиент ВСЁ РАВНО
+// докачивает тело: ядро читает multipart до конца запроса, и 2 МБ образа FS
+// проходят через разбор на куче, которая уже ниже пола. Именно это и уронило
+// стенд 14.10 (COM10): «rejected, heap low (free=2384 B)» → Exception 29
+// (StoreProhibited) → wdt reset ДО того, как 503 дошёл до браузера, и
+// интерфейс показывал «Ошибка сети: Failed to fetch» при полностью честном
+// отказе. [AUD-030] называл такой отказ «чистым» — чистым он был только для
+// Flash, а для кучи добивка 2 МБ тела была убийственной. Для прошивки
+// (443 КБ) добивка выживала, поэтому дефект выглядел как «только FS».
+//
+// Как обрыв помогает: send() пишет ответ в сокет синхронно, пауза даёт lwIP
+// его передать (та же причина, что и delay(1000) перед stop() в
+// handleUpdatePost: stop() срывает неотданное), затем клиент закрывается.
+// Ядро в _uploadReadByte видит !connected(), выходит из чтения тела с
+// «aborted» и доигрывает запрос штатно — без обрыва петли (см. [BUG-054]).
+//
+// Вызывается ТОЛЬКО из веток kStart ДО otaPrepare(): блокировки реле ещё нет,
+// и хвост «update failed» (её снятие) не нужен.
+static void rejectUpload(port::Response& res, int code, const char* msg) {
+    res.send(code, "text/plain", msg);
+    delay(500);
+    res.clientStop();
+    LOG_W("OTA", "upload refused (HTTP %d) - connection closed, body not read",
+          code);
 }
 
 static void handleUpdatePage() {
@@ -4778,7 +4824,9 @@ bool begin() {
                                          g_server.req().uri().c_str())) {
                         LOG_E("OTA", "unauthorized upload attempt");
                         // Ничего не начинаем: Update.begin() не вызывается,
-                        // значит ни один байт не будет записан.
+                        // значит ни один байт не будет записан. [BUG-064] И тело
+                        // не докачиваем: см. rejectUpload().
+                        rejectUpload(res, 401, "unauthorized");
                         return;
                     }
 
@@ -4817,6 +4865,8 @@ bool begin() {
                               g_otaIsFs ? "filesystem image" : "firmware",
                               (unsigned)total, (unsigned)minSize,
                               (unsigned)startMax);
+                        // [BUG-064] Обрыв вместо добивки тела: см. rejectUpload().
+                        rejectUpload(res, 400, "bad image size");
                         return;
                     }
 
@@ -4829,12 +4879,41 @@ bool begin() {
                     // Клиенту отвечаем 503 (send() из upload-обработчика на
                     // ESP8266 — штатный путь ядра HTTPUpdateServer), повтор
                     // через минуту — нормальный сценарий.
+                    // [BUG-064] ПЕРЕД отказом — отдать куче всё лишнее и
+                    // проверить снова. Замер 14.10 (COM10, браузер с WS и
+                    // опросами): kStart видел free=2384 B при поле 3072, и
+                    // это ПОСЛЕ того, как запрос сам съел ~5 КБ (окно TCP +
+                    // буфер загрузчика). Отказ здесь был бы отказом ЛЮБОЙ
+                    // загрузки образа из интерфейса: повтор шлёт тот же
+                    // запрос и тот же провал кучи. Между тем WS-клиенты и
+                    // аварийный резерв в этот момент — мёртвый груз: петля
+                    // занята приёмом, кадры WS и так молчат [BUG-064], а
+                    // резерв страхует blob'а «между проходами петли», которых
+                    // во время приёма не существует.
+                    if (port::heapLow()) {
+                        const uint32_t freeBefore  = port::sysFreeHeap();
+                        const uint32_t blockBefore = port::sysMaxFreeBlock();
+                        g_ws.closeClients();
+                        port::heapGuardRelease();
+                        // FIN WS-клиента доезжает за миллисекунды, а память
+                        // pcb/pbuf возвращается куче только с ним: без паузы
+                        // повторная проверка видит ровно ту же кучу и отказала
+                        // бы загрузке, которую только что «разгрузили».
+                        delay(300);
+                        LOG_W("OTA",
+                              "heap low at kStart (free=%u B, maxBlock=%u B), shed WS+reserve -> free=%u B",
+                              (unsigned)freeBefore, (unsigned)blockBefore,
+                              (unsigned)port::sysFreeHeap());
+                    }
                     if (port::heapLow()) {
                         LOG_E("OTA",
                               "rejected, heap low (free=%u B, maxBlock=%u B)",
                               (unsigned)port::sysFreeHeap(),
                               (unsigned)port::sysMaxFreeBlock());
-                        res.send(503, "text/plain", "heap low, retry later");
+                        // [BUG-064] Чистый отказ: 503 + обрыв, БЕЗ добивки
+                        // 2 МБ тела — именно она роняла устройство (см.
+                        // rejectUpload).
+                        rejectUpload(res, 503, "heap low, retry later");
                         return;
                     }
 

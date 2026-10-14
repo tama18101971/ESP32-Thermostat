@@ -58,6 +58,21 @@ void heapGuardBegin() {
     }
 }
 
+void heapGuardRelease() {
+    // [BUG-064] Отдача резерва по запросу (приём образа OTA). Отличие от
+    // аварийной отдачи в heapGuardTick(): emergency НЕ защёлкивается — здесь
+    // нет провала, есть сознательный обмен страховки на запас приёму.
+    // Взвод — штатный re-arm: !s_reserveHeld + s_reserveLostMs дают ему
+    // сработать после TH_HEAP_REARM_MS.
+    if (!s_reserveHeld) return;
+    free(s_heapReserve);
+    s_heapReserve   = nullptr;
+    s_reserveHeld   = false;
+    s_reserveLostMs = millis();
+    LOG_W("HEAP", "heap reserve: %u bytes released (free=%u B) - on demand",
+          (unsigned)TH_HEAP_RESERVE_BYTES, (unsigned)ESP.getFreeHeap());
+}
+
 void heapGuardTick() {
     const uint32_t freeNow = ESP.getFreeHeap();
     if (freeNow < TH_HEAP_CRITICAL) {
@@ -125,6 +140,7 @@ bool heapLow() { return false; }
 bool heapCritical() { return false; }
 void heapGuardBegin() {}
 void heapGuardTick() {}
+void heapGuardRelease() {}
 
 #endif
 
