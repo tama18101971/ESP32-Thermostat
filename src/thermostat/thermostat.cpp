@@ -24,6 +24,9 @@
 #include "safety/safety.h"
 #include "../filters/filters.h"
 #include "thermostat/mode_rule.h"
+// [AUD-02 14.10] Правило взвода записи истории циклов — чистое, как и
+// stuck.h: нативный тест проверяет тот же код, что работает в прошивке.
+#include "thermostat/cycle_arm.h"
 #include "clock/clock.h"
 #include "schedule/schedule.h"
 #include "log.h"
@@ -1072,6 +1075,15 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
 
     switch (act) {
         case stk::ACT_NONE:
+            // [AUD-02 14.10] В NORMAL по достоверному измерению запись
+            // циклов обязана быть взведена ВСЕГДА, а не только после смены
+            // режима. Флаг снимается на каждом тике проверки охлаждением,
+            // а enterMode() при ложной тревоге выходит по `mode_ == mode` —
+            // без этой строки флаг оставался снятым навсегда, и история
+            // циклов (ею кормится SENSOR_BACKUP) молча голодала. Вне NORMAL
+            // и без измерений правило флаг не трогает: там им владеет
+            // enterMode(). Подробно — cycle_arm.h.
+            cycleTrackingArmed_ = car::nextArmed(cycleTrackingArmed_, trackable, false);
             break;
 
         case stk::ACT_FORCE_COOLING: {
@@ -1085,8 +1097,9 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
             //
             // cycleTrackingArmed_ снимается ДО setRelay, иначе обрезанный
             // нагрев записался бы в историю как завершённый цикл и оценки
-            // SENSOR_BACKUP сместились бы вниз. Позже, при возврате в
-            // NORMAL, флаг восстанавливается в enterMode().
+            // SENSOR_BACKUP сместились бы вниз. Взвод обратно: на первом
+            // тике ACT_NONE с достоверным измерением в NORMAL (ветка выше,
+            // [AUD-02 14.10]) либо в enterMode() при смене режима.
             //
             // [BUG-039] Лог — только на переходе в фазу. Раньше строка
             // печаталась на каждом тике, то есть 900 одинаковых записей за
@@ -1102,7 +1115,7 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
                       (double)stuckState_.base0, (double)stuckState_.base1,
                       (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
             }
-            cycleTrackingArmed_ = false;
+            cycleTrackingArmed_ = car::nextArmed(cycleTrackingArmed_, trackable, true);
             setRelay(false, nowMs);
             break;
         }

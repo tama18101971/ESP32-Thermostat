@@ -44,6 +44,11 @@
 // ошибки в них выше: ложный трип выключает отопление и обрывает цикл.
 #include "thermostat/mode_debounce.h"
 #include "thermostat/stuck.h"
+// [AUD-02 14.10] Правило взвода записи истории циклов — тоже чистое и тоже
+// из прошивки. Ошибка здесь дорого стоит молча: снятый флаг не роняет
+// ничего, но история циклов, на которой кормится SENSOR_BACKUP, перестаёт
+// пополняться, и резервный режим работает по устаревшим оценкам.
+#include "thermostat/cycle_arm.h"
 // Реестр известных датчиков и освобождение канала при их замене — тоже чистое
 // правило из прошивки (PLAN_SENSOR_HOTSWAP.md). Ошибка в нём означает либо
 // вечную привязку канала к старому датчику, либо освобождение канала от одной
@@ -777,6 +782,34 @@ static void test_ds3231_encode_roundtrip(void) {
     TEST_ASSERT_EQUAL_UINT8(in.hour, out.hour);
     TEST_ASSERT_EQUAL_UINT8(in.minute, out.minute);
     TEST_ASSERT_EQUAL_UINT8(in.second, out.second);
+}
+
+// [AUD-06 14.10] Восьмой байт прежнего чтения — регистр Alarm-1 Seconds
+// (0x07), настройка будильника, а не время. Раньше decode() BCD-валидировал
+// все 8 байт, и не-BCD мусор в будильнике превращал РАБОЧИЙ RTC в kBadData:
+// без сети часы выглядели мёртвыми и расписание уходило в no-time. Контракт:
+// значение восьмого байта decode не видит вовсе.
+static void test_ds3231_decode_ignores_alarm_register(void) {
+    th::ds3231::DateTime in;
+    in.year = 2026; in.month = 10; in.day = 14;
+    in.hour = 9; in.minute = 41; in.second = 7;
+
+    uint8_t regs[8];
+    th::ds3231::encode(in, regs);
+    regs[7] = 0xFAu;   // не-BCD: биты будильника не обязаны быть BCD
+
+    th::ds3231::DateTime out;
+    TEST_ASSERT_TRUE_MESSAGE(
+        th::ds3231::decode(regs, out),
+        "alarm-1 seconds register must not fail an otherwise valid read [AUD-06]");
+    TEST_ASSERT_EQUAL_UINT16(in.year, out.year);
+    TEST_ASSERT_EQUAL_UINT8(in.hour, out.hour);
+    TEST_ASSERT_EQUAL_UINT8(in.second, out.second);
+
+    // Настоящая порча ВРЕМЕННЫХ регистров по-прежнему отбрасывается:
+    // ослабление проверки не должно лечить и это.
+    regs[1] = 0xFAu;
+    TEST_ASSERT_FALSE(th::ds3231::decode(regs, out));
 }
 
 static void test_clock_epoch_roundtrip(void) {
@@ -1617,6 +1650,69 @@ static void test_stuck_rule_holds_relay_during_cooling_check(void) {
     TEST_ASSERT_FALSE(th::stk::holdsRelayOff(s));
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
     TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
+}
+
+// ===========================================================================
+//  [AUD-02 14.10] Взвод записи истории циклов (cycle_arm.h)
+// ===========================================================================
+//
+// Контракт, а не пересчёт реализации: правило отвечает на один вопрос —
+// каким должен быть cycleTrackingArmed_ на ЭТОМ тике. Сценарий дефекта:
+// флаг снимался на каждом тике проверки охлаждением, ложная тревога
+// оставляла режим NORMAL, enterMode() выходил по `mode_ == mode`, и флаг
+// оставался снятым навсегда — история циклов (ею кормится SENSOR_BACKUP)
+// молча голодала.
+
+// Истинная таблица: в NORMAL с достоверным измерением запись ВСЕГДА взведена,
+// проверка охлаждением ВСЕГДА снимает, всё остальное правило не трогает —
+// вне NORMAL флагом владеет enterMode().
+static void test_cycle_arm_truth_table(void) {
+    TEST_ASSERT_TRUE (th::car::nextArmed(true,  true,  false));  // обычный тик: остаётся
+    TEST_ASSERT_TRUE (th::car::nextArmed(false, true,  false));  // ГЛАВНОЕ [AUD-02]: взводится
+    TEST_ASSERT_FALSE(th::car::nextArmed(true,  true,  true));   // охлаждение снимает
+    TEST_ASSERT_FALSE(th::car::nextArmed(false, true,  true));   // и всегда снятое
+    TEST_ASSERT_TRUE (th::car::nextArmed(true,  false, false));  // не NORMAL/нет данных: не трогает
+    TEST_ASSERT_FALSE(th::car::nextArmed(false, false, false));  // то же для снятого
+    TEST_ASSERT_FALSE(th::car::nextArmed(true,  false, true));   // forceCooling главнее trackable
+}
+
+// Сценарий дефекта целиком, ходом правила: наблюдение → проверка
+// охлаждением (флаг снят на каждом тике, оборванный нагрев не пишется) →
+// ложная тревога (ACT_NONE, режим остаётся NORMAL, enterMode() не зовётся) →
+// флаг обязан вернуться сам. Без взвода в ACT_NONE история циклов замирает.
+static void test_cycle_arm_false_alarm_sequence_rearms(void) {
+    bool armed = true;   // enterMode(NORMAL) при входе в режим
+
+    // Тик обычного наблюдения: остаётся взведён.
+    armed = th::car::nextArmed(armed, true, false);
+    TEST_ASSERT_TRUE(armed);
+
+    // Проверка охлаждением: тики ACT_FORCE_COOLING подряд — флаг снят на
+    // каждом, setRelay(false) в этих тиках не пишет оборванный нагрев.
+    for (int i = 0; i < 900; i++) {
+        armed = th::car::nextArmed(armed, true, true);
+        TEST_ASSERT_FALSE(armed);
+    }
+
+    // Ложная тревога: stuck.h вернул ACT_NONE, режим не менялся. Единственное
+    // место, способное вернуть взвод, — правило на этом тике.
+    armed = th::car::nextArmed(armed, true, false);
+    TEST_ASSERT_TRUE_MESSAGE(armed,
+        "false stuck alarm must not leave cycle tracking disarmed [AUD-02]");
+
+    // Последующие циклы снова пишутся в историю.
+    armed = th::car::nextArmed(armed, true, false);
+    TEST_ASSERT_TRUE(armed);
+
+    // Потеря измерения (дебаунс потери): правило флаг не трогает, но по
+    // возвращении достоверного измерения взводит заново — план требует
+    // взвода именно «по достоверному измерению».
+    armed = th::car::nextArmed(armed, false, false);
+    TEST_ASSERT_TRUE(armed);
+    armed = th::car::nextArmed(false, false, false);
+    TEST_ASSERT_FALSE(armed);
+    armed = th::car::nextArmed(armed, true, false);
+    TEST_ASSERT_TRUE(armed);
 }
 
 // ===========================================================================
@@ -2656,6 +2752,8 @@ int main(int, char**) {
     RUN_TEST(test_record_pick_wins_by_sequence_not_order);
     RUN_TEST(test_record_pick_reports_nothing_when_absent);
     RUN_TEST(test_stuck_rule_holds_relay_during_cooling_check);
+    RUN_TEST(test_cycle_arm_truth_table);
+    RUN_TEST(test_cycle_arm_false_alarm_sequence_rearms);
     RUN_TEST(test_sensor_pool_assigns_new_on_first_scan);
     RUN_TEST(test_sensor_pool_present_channel_unchanged);
     RUN_TEST(test_sensor_pool_needs_confirmation);
@@ -2694,6 +2792,7 @@ int main(int, char**) {
     RUN_TEST(test_ds3231_decode_12h);
     RUN_TEST(test_ds3231_decode_rejects_garbage);
     RUN_TEST(test_ds3231_encode_roundtrip);
+    RUN_TEST(test_ds3231_decode_ignores_alarm_register);
     RUN_TEST(test_clock_epoch_roundtrip);
     RUN_TEST(test_clock_format_local);
     RUN_TEST(test_utc_offset_clamp);

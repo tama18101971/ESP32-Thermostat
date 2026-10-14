@@ -98,7 +98,11 @@ static bool i2cWriteRegs(uint8_t reg, const uint8_t* buf, size_t len) {
 }
 
 Clock::RtcRead Clock::rtcRead(ds3231::DateTime& out) {
-    uint8_t regs[8];
+    // [AUD-06 14.10] Семь регистров времени (0x00..0x06), а не восемь: восьмой
+    // байт чтения — Alarm-1 Seconds (0x07), не часть времени, и его не-BCD
+    // значение объявляло рабочий RTC негодным (kBadData → без сети расписание
+    // уходило в no-time). Путь ЗАПИСИ (rtcWrite, две фазы по 8 байт) не тронут.
+    uint8_t regs[7];
     if (!i2cReadRegs(ds3231::REG_SECOND, regs, sizeof(regs))) return RtcRead::kBusError;
     if (!ds3231::decode(regs, out)) {
         // [04.10.2026, стенд] Предупреждение печатается ОДИН раз, а не на

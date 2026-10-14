@@ -379,7 +379,19 @@ enum StatusStep : uint8_t {
     ST_SYS_A,      // system{ firmware..mdns
     ST_SYS_B,      //         uptimeSeconds..cycleSaves
     ST_DIAG,       // diagnostics{ crcErrors..stuckFalseAlarms
+#if TH_HTTP_STREAM_DIAG
+    // [AUD-07 14.10] Член enum ЗДЕСЬ обязан быть под тем же #if, что и case
+    // в streamStatusStep(): при TH_HTTP_STREAM_DIAG=0 case скомпилирован
+    // в ноль, но этот член оставался — и шаг ST_DIAG_TX не писал НИ БАЙТА.
+    // На ESP8266 пустой шаг безобиден (сервис просто продолжит), а провайдер
+    // streamContentProvider() трактует n==0 как КОНЕЦ ДОКУМЕНТА, и /api/status
+    // обрывался ровно после diagnostics без wifi/clock/schedule — валидный
+    // терминатор на неполном JSON. Поймано на стенде 14.10 (COM7) сразу после
+    // включения DIAG=0: раньше этот конфиг на железе не гонялся.
+    // Контракт: КАЖДЫЙ шаг обязан дописать ≥1 байт; пустой шаг на ESP32 —
+    // это завершение потока, а не «переход к следующему».
     ST_DIAG_TX,    //              ,"tx":{...} — только при TH_HTTP_STREAM_DIAG
+#endif
     ST_SYS_END,    // }} — закрывает diagnostics и system
     ST_WIFI_A,     // wifi{ connected, rssi, ip, mac
     ST_WIFI_B,     //       ssid, mdns
@@ -453,7 +465,7 @@ static struct {
     // запоминается сама, а переоткрытие на каждом проходе означало бы
     // читать заголовок заново.
     File           file;
-    char           path[12] = {0};   // только для журнала
+    char           path[32] = {0};   // только для журнала; 32 = как realPath в serveFile
 } g_stream;
 
 // Порции копятся здесь и уходят в сокет целиком. 512 байт помещаются в
@@ -658,6 +670,13 @@ static bool streamRoomFor(size_t n) {
 // Прецедент того же класса: EXP_HEATING в streamExportStep() держит условие
 // «if (index == 0) txAdd(заголовок массива)», а порции у него по 2-11 байт —
 // они помещаются в остаток гарантированно, и повторный вход шага безопасен.
+//
+// [AUD-03 14.10] Этот «прецедент» оказался ложным: порция по 2-11 байт
+// добавлялась на КАЖДОМ проходе без проверки, и при узком окне отправки
+// накопитель набирал байт за байтом до переполнения → streamStop("response
+// buffer overflow"). «Помещается в остаток» верно только для одного прохода.
+// Теперь EXP_HEATING/EXP_COOLING/EXP_WEIGHTS резервируют место перед
+// каждым проходом, как и все остальные шаги.
 
 /**
  * Добавить одну порцию в накопитель.
@@ -919,9 +938,21 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
     // уже на восстановленной куче. Обрыв посреди тела для браузера
     // неотличим от отсутствия файла, а 503 — это ответ: он лечится
     // повтором, а не рвёт раздел навсегда.
+    //
+    // [AUD-04 14.10] ОТКАЗЫВАЕМ ТАКЖЕ ПРИ heapLow(). Пауза потока живёт по
+    // heapLow() (free < TH_HTTP_STREAM_HEAP_FLOOR=3072 ИЛИ maxBlock < 512),
+    // а отказ в старте проверял только heapCritical() (лопнувший ниже 1536).
+    // В окне 1536 ≤ free < 3072 поток СТАРТОВАЛ — шлёт 200 и заголовки, —
+    // тут же вставал на паузу и через TH_HTTP_STREAM_STALL_MS рвался
+    // mid-body: ровно тот «обречённый поток», что описан выше, только с
+    // узкой кучой вместо аварийной. Отказ ДО заголовков лечится повтором
+    // (onerror/следующий такт опроса), обрыв после них — нет. Гистерезис
+    // самой паузы (FLOOR 3072 / RESUME 3584) не тронут. На ESP32 условие
+    // не действует: chunkedStreamAvailable() == true, а heapLow() там —
+    // заглушка false.
     if (!port::chunkedStreamAvailable() &&
-        port::heapCritical()) {
-        LOG_W("HTTP", "%s: heap critical, not starting a doomed stream", g_stream.path);
+        (port::heapLow() || port::heapCritical())) {
+        LOG_W("HTTP", "%s: heap low, not starting a doomed stream", g_stream.path);
         g_server.res().send(503, "application/json",
                             "{\"ok\":false,\"error\":\"device busy, retry\"}");
         return false;
@@ -1332,7 +1363,15 @@ static void streamExportStep() {
         // Массивы циклов разбиты по элементам: пять записей нагрева и пять
         // остывания, каждая — отдельный шаг. На обычном клиенте это один
         // проход петли, на медленном — по одному элементу за проход.
+        //
+        // [AUD-03 14.10] Все три кластера начинаются с резерва места
+        // (инвариант выше): до правки они писали без проверки, и при узком
+        // окне отправки накопитель переполнялся → streamStop("response
+        // buffer overflow"). Резерв на проход: заголовок плюс одна порция
+        // (≤ ~25 байт) либо весь EXP_WEIGHTS (≤ ~120 байт) — укладываются
+        // в STREAM_ITEM_MAX с запасом.
         case EXP_HEATING:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             if (g_stream.index == 0) txAdd("\"cycles\":{\"heating\":[");
             if (g_stream.index < h.heatingCount()) {
                 txAdd("%s%u", g_stream.index ? "," : "",
@@ -1344,6 +1383,7 @@ static void streamExportStep() {
             break;
 
         case EXP_COOLING:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             if (g_stream.index < h.coolingCount()) {
                 txAdd("%s%u", g_stream.index ? "," : "",
                       (unsigned)h.cooling()[g_stream.index]);
@@ -1354,6 +1394,7 @@ static void streamExportStep() {
             break;
 
         case EXP_WEIGHTS:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
                 txAdd("%s%u", i ? "," : "", (unsigned)TH_BACKUP_WEIGHTS[i]);
             }
@@ -1491,6 +1532,17 @@ static size_t streamContentProvider(uint8_t* data, size_t len) {
     if (n == 0) {
         // Источник исчерпан и накопитель пуст: документ окончен. Замыкающий
         // кадр и закрытие соединения делает порт по факту возврата нуля.
+        //
+        // [AUD-07 14.10] n==0 — это ЕДИНСТВЕННЫЙ сигнал завершения у
+        // провайдера, поэтому пустой шаг посреди документа обрывает его на
+        // середине: терминатор уходит на неполном JSON, и клиент не отличит
+        // это от валидного ответа. Так ловился ST_DIAG_TX при выключенной
+        // диагностике (член enum остался, а case — нет). Если в этот момент
+        // источник НЕ исчерпан — это дефект шага, и молчать о нём нельзя.
+        if (!sourceExhausted()) {
+            LOG_E("HTTP", "%s: step %u produced nothing but source not done - document truncated",
+                  g_stream.path, (unsigned)g_stream.step);
+        }
         streamFinishState();
         return 0;
     }
@@ -4509,6 +4561,22 @@ static bool beginFileStream(const char* realPath, size_t size,
     strncpy(g_stream.path, realPath, sizeof(g_stream.path) - 1);
     g_stream.path[sizeof(g_stream.path) - 1] = '\0';
 
+    // [AUD-08 14.10] Файл открывается ДО заголовков, а не после. Заголовки
+    // уходят с Content-Length, и если повторный open после них провалится,
+    // тело не допишется: клиент получит 200 с усечённым файлом, и браузер не
+    // отличит это от битой копии (тот же класс, что отказ404 против обрыва
+    // mid-body при [BUG-064]). Теперь сбой открытия — это ответ ДО заголовков:
+    // 503 лечится повтором, как и отказ по куче в streamRespondHead().
+    g_stream.file = LittleFS.open(realPath, "r");
+    if (!g_stream.file || g_stream.file.size() == 0) {
+        if (g_stream.file) g_stream.file.close();
+        LOG_W("HTTP", "ui stream: %s reopen failed, refusing before headers",
+              realPath);
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"device busy, retry\"}");
+        return false;
+    }
+
     const StreamHeaders hdr = {cachePolicy, gzip ? "gzip" : nullptr, nullptr,
                                !g_server.req().hasArg("v"), (size_t)size};
     // Тип содержимого — ИМЕННО ТОТ, который выбрал вызывающий (/style.css →
@@ -4521,9 +4589,12 @@ static bool beginFileStream(const char* realPath, size_t size,
     if (!streamRespondHead(STREAM_FILE,
                            contentType ? contentType : "application/octet-stream",
                            hdr, "")) {
+        // Заголовки не ушли (например, отказ по куче — там уже отправлен 503):
+        // открытый выше файл надо закрыть, иначе дескриптор течёт на каждую
+        // отведённую попытку.
+        g_stream.file.close();
         return false;
     }
-    g_stream.file   = LittleFS.open(realPath, "r");
     g_stream.remain = (uint32_t)size;
     // ВРЕМЕННО (розыск Exception 29): водяной знак кучи отсчитывается на
     // ОДНУ передачу, иначе в нём смешались бы все предыдущие.
@@ -4827,6 +4898,28 @@ bool begin() {
                         // значит ни один байт не будет записан. [BUG-064] И тело
                         // не докачиваем: см. rejectUpload().
                         rejectUpload(res, 401, "unauthorized");
+                        return;
+                    }
+
+                    // [AUD-11 14.10] ОДНА сессия OTA за раз. Подтверждено на
+                    // стенде (COM7, два одновременных POST /api/update): оба
+                    // дошли до kStart, оба получили «receiving firmware» —
+                    // общих флагов g_otaActive/Update по одному на всех, а на
+                    // ESP32 колбэки двух запросов идут из одной задачи по
+                    // мере прихода данных, то есть вторая сессия ломает первую
+                    // (в прогоне первая упала в «write failed», и её байты
+                    // перестали писаться вовсе).
+                    //
+                    // Условие со связкой со safety::otaLocked(): приём держит
+                    // блокировку живой (otaUploadProgress продлевает срок), а
+                    // если сессия оборвалась без kEnd (закрытая вкладка), то
+                    // по истечении TH_OTA_LOCK_TIMEOUT_MS защёлка сама
+                    // снимается — и повторная загрузка проходит, а не упирается
+                    // в 409 навсегда. Ответ ДО otaPrepare(): для отвергнутого
+                    // клиента реле не блокируется и WS не рвётся.
+                    if (g_otaActive && safety::otaLocked()) {
+                        LOG_W("OTA", "second upload while session active - refused");
+                        rejectUpload(res, 409, "update already in progress");
                         return;
                     }
 
