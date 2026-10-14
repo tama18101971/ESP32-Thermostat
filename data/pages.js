@@ -320,10 +320,64 @@
     }
     g.textAlign = 'center'; g.textBaseline = 'top';
     if (useEpoch) {
-      g.fillText(T.timeStr(t0).slice(0, 5), padL, h - padB + 4);
-      g.fillText(T.timeStr(t1).slice(0, 5), w - padR, h - padB + 4);
-      if (range === '24h' && T.dateStr(t0) !== T.dateStr(t1)) {
-        g.fillText(T.dateStr(Math.round((t0 + t1) / 2)).slice(0, 5), padL + iw / 2, h - padB + 4);
+      // [BUG-065] Ось времени с привязкой к событиям: круглые метки HH:MM и
+      // разделитель суток с подписью даты РОВНО на границе суток. Раньше дата
+      // рисовалась в геометрическом центре окна («14.10» стояла над 08:00):
+      // слева/справа было время, в центре — дата неизвестно чего, и привязать
+      // событие ко времени было нельзя.
+      const off = (T.state.clock.offsetMin || 0) * 60;
+      // «24 ч» держит геометрию в UTC-эпохе, «6 сут» — в локальных
+      // epoch-секундах (baseHour — локальный час ведра). Сетку считаем в
+      // локальных секундах (tl), на экран — через geoOf, а dateStr/timeStr
+      // получают UTC-эпоху и сами прибавляют offsetMin.
+      const toLocal = (x) => (range === '6d' ? x : x + off);
+      const geoOf = (tl) => (range === '6d' ? tl : tl - off);
+      const fmtT = (tl) => T.timeStr(tl - off).slice(0, 5);
+      const fmtD = (tl) => T.dateStr(tl - off).slice(0, 5);
+      const DAY = 86400;
+      const l0 = toLocal(t0), l1 = toLocal(t1);
+      // Шаг метки — первый «круглый», что влезает в ширину графика (~54 px
+      // на «HH:MM»). Все шаги делят сутки, поэтому полночь всегда попадает
+      // в сетку и получает подпись даты.
+      const STEPS = [900, 1800, 3600, 2 * 3600, 3 * 3600, 4 * 3600, 6 * 3600,
+                     8 * 3600, 12 * 3600, 24 * 3600];
+      const maxLabels = Math.max(2, Math.floor(iw / 54));
+      let step = STEPS[STEPS.length - 1];
+      for (const s of STEPS) if (span / s <= maxLabels) { step = s; break; }
+      const marks = [];
+      for (let tl = Math.ceil(l0 / step) * step; tl <= l1; tl += step) {
+        const day = tl % DAY === 0;
+        marks.push({ x: X(geoOf(tl)), text: day ? fmtD(tl) : fmtT(tl),
+                     prio: day ? 3 : 1, line: true, day });
+      }
+      // Края окна — точные границы данных: слева время начала (у «6 сут» —
+      // дата: начало там не круглый час), справа «сейчас».
+      marks.push({ x: padL, text: range === '6d' ? fmtD(l0) : fmtT(l0), prio: 2, line: false, day: false });
+      marks.push({ x: w - padR, text: fmtT(l1), prio: 2, line: false, day: false });
+      // Вертикали: лёгкая сетка на метках, заметный разделитель на границе
+      // суток — это и есть момент смены даты.
+      for (const m of marks) {
+        if (!m.line) continue;
+        g.strokeStyle = m.day ? C('--muted') : C('--line');
+        g.globalAlpha = m.day ? 0.4 : 0.8;
+        g.beginPath(); g.moveTo(m.x, padT); g.lineTo(m.x, padT + ih); g.stroke();
+      }
+      g.globalAlpha = 1;
+      // Подписи — в один ряд; при наложении выигрывает более точная метка
+      // (дата > край окна > время), чтобы полночь у края не теряла дату.
+      const yLab = h - padB + 4;
+      const placed = [];
+      marks.sort((a, b) => b.prio - a.prio);
+      for (const m of marks) {
+        g.font = m.day ? '600 10px system-ui' : '10px system-ui';
+        g.fillStyle = m.day ? C('--fg') : C('--muted');
+        const wLab = g.measureText(m.text).width + 6;
+        const x0 = m.x - wLab / 2, x1 = m.x + wLab / 2;
+        let ok = true;
+        for (const r of placed) if (x0 < r[1] && x1 > r[0]) { ok = false; break; }
+        if (!ok) continue;
+        placed.push([x0, x1]);
+        g.fillText(m.text, m.x, yLab);
       }
     } else {
       g.fillText(range === '6d' ? `${Math.round(span / 3600)} ч назад` : hoursLabel(t0), padL, h - padB + 4);
@@ -405,8 +459,8 @@
         </div>
         <canvas id="chart" height="240"></canvas>
         <div class="legend">
-          <span><i class="l-raw"></i>температура</span>
-          <span><i class="l-filt"></i>filtered</span>
+          <span><i class="l-raw"></i>сырая</span>
+          <span><i class="l-filt"></i>температура</span>
           <span><i class="l-setp"></i>уставка</span>
           <span><i class="l-relay"></i>реле</span>
         </div>
