@@ -134,6 +134,10 @@ struct StatusSnapshot {
     uint32_t    nvsWrites        = 0;
     uint32_t    nvsErases        = 0;
     uint32_t    nvsRotations     = 0;
+    // Время стирания слота NVS, мс (последнее / худшее с загрузки) — замер
+    // риска R2 «эрэйз на ESP32» без порта, шаг 11.
+    uint32_t    nvsEraseMsLast   = 0;
+    uint32_t    nvsEraseMsMax    = 0;
     bool        settingsDirty    = false;
     uint32_t    settingsSaveCount= 0;
     uint32_t    cycleSaveCount   = 0;

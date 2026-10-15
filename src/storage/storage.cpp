@@ -79,7 +79,12 @@ bool Storage::flashWrite(uint32_t off, const void* src, size_t len) {
 
 bool Storage::flashEraseSlot(uint32_t slot) {
     // Стирается блок по индексу от начала области, а не сектор по адресу.
-    return port::flashJournal().eraseBlock(slot);
+    const uint32_t t0 = millis();
+    const bool ok = port::flashJournal().eraseBlock(slot);
+    const uint32_t ms = (uint32_t)(millis() - t0);
+    statEraseMsLast_ = ms;
+    if (statEraseMsMax_ < ms) statEraseMsMax_ = ms;
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +315,8 @@ bool Storage::appendRecord(uint16_t type, const void* data, size_t len) {
 //  Переход на следующий слот
 // ---------------------------------------------------------------------------
 bool Storage::rotate(uint16_t skipType) {
+    const uint32_t rotateStartMs = millis();
+
     // --- 1) выбор жертвы -------------------------------------------------
     // Приоритет: невалидный (пустой) слот, иначе слот с минимальной sequence.
     // Активный слот никогда не трогаем: он единственный гарантированно целый.
@@ -403,6 +410,9 @@ bool Storage::rotate(uint16_t skipType) {
     // указывал бы на слот, который вот-вот станет жертвой следующей
     // ротации. Сброс здесь означал бы лишь лишнее чтение из Flash на
     // каждом чтении после каждой ротации — то есть ухудшение без пользы.
+    LOG_I("NVS", "rotation done victim=%d eraseMs=%u totalMs=%u",
+          (int)victim, (unsigned)statEraseMsLast_,
+          (unsigned)(uint32_t)(millis() - rotateStartMs));
     return true;
 }
 
@@ -612,6 +622,7 @@ bool Storage::write(uint16_t type, const void* data, size_t len) {
 bool Storage::eraseAll() {
     if (!ready_) return false;
 
+    const uint32_t t0 = millis();
     for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
         if (!flashEraseSlot(i)) { lastError_ = ERR_FLASH_ERASE; return false; }
         statErases_++;
@@ -625,6 +636,8 @@ bool Storage::eraseAll() {
 
     // Создаём чистый слот 0, чтобы устройство стартовало из известного состояния.
     if (!rotate(REC_INVALID)) return false;
+    LOG_I("NVS", "eraseAll done slots=%u ms=%u",
+          (unsigned)TH_NVS_SLOT_COUNT, (unsigned)(uint32_t)(millis() - t0));
     return true;
 }
 

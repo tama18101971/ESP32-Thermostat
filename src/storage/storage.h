@@ -399,6 +399,10 @@ public:
     uint32_t writes()     const { return statWrites_; }
     uint32_t erases()     const { return statErases_; }
     uint32_t rotations()  const { return statRotations_; }
+    // Время стирания одного слота, мс: последнее и худшее с момента загрузки.
+    // Замер риска R2 (эрэйз на ESP32 медленнее, чем на ESP8266), шаг 11.
+    uint32_t eraseMsLast() const { return statEraseMsLast_; }
+    uint32_t eraseMsMax()  const { return statEraseMsMax_; }
     uint32_t lastError()  const { return lastError_; }
     bool     ready()      const { return ready_; }
     uint32_t baseAddr()   const { return base_; }
@@ -501,6 +505,8 @@ private:
     uint32_t statWrites_ = 0;
     uint32_t statErases_ = 0;
     uint32_t statRotations_ = 0;
+    uint32_t statEraseMsLast_ = 0;
+    uint32_t statEraseMsMax_ = 0;
     uint32_t lastError_ = 0;
 };
 

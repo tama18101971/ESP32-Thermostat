@@ -767,7 +767,7 @@ size_t Response::clientWritable() const {
 }
 
 void Response::clientStop() {
-    if (s_req) s_req->client()->stop();
+    if (s_req) s_req->client()->close();
 }
 
 // --- Server ---

@@ -662,7 +662,7 @@ static bool streamRoomFor(size_t n) {
 // streamRoomFor(STREAM_ITEM_MAX) (или txEsc, которая проверяет 240).
 //
 // Почему это спасает от дублей. Провал любой середины кластера оставляет в
-// накопителе L > 191 Б (провал проверки 320 означает L > 191, провал txEsc с
+// накопителе L > 127 Б (провал проверки 384 означает L > 127, провал txEsc с
 // её порогом 240 — L > 271), а повторный вход кластера блокируется его же
 // первой проверкой, пока выкладка не пройдёт целиком. Кластер без начальной
 // проверки при повторном входе дописал бы свой заголовок («,»ssid»:»)
@@ -1406,9 +1406,11 @@ static void streamExportStep() {
         case EXP_ESTIMATES:
             if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
+                  "\"nvsEraseMsLast\":%u,\"nvsEraseMsMax\":%u,"
                   "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
                   "\"crcErrors\":%u,\"busErrors\":%u,\"freeHeap\":%u},",
                   (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
+                  (unsigned)s.nvsEraseMsLast, (unsigned)s.nvsEraseMsMax,
                   (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
                   (unsigned)graphHistory().persistCount(), (unsigned)s.crcErrors,
                   (unsigned)s.busErrors, (unsigned)s.freeHeap);
@@ -1889,7 +1891,8 @@ static void streamStatusStep() {
             break;
 
         case ST_SYS_B:
-            // ~250 байт
+            // ~250 байт; худший случай с 10-значными %u и двумя новыми
+            // nvsEraseMs* — 358 байт, см. STREAM_ITEM_MAX в config.h.
             if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd(",\"uptimeSeconds\":%u,\"freeHeap\":%u,\"wsClients\":%u,\"wsSlots\":%u",
                   (unsigned)s.uptimeSeconds, (unsigned)s.freeHeap,
@@ -1899,6 +1902,8 @@ static void streamStatusStep() {
             txAdd(",\"nvsDropped\":%u,\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u",
                   (unsigned)s.nvsDropped, (unsigned)s.nvsWrites,
                   (unsigned)s.nvsErases, (unsigned)s.nvsRotations);
+            txAdd(",\"nvsEraseMsLast\":%u,\"nvsEraseMsMax\":%u",
+                  (unsigned)s.nvsEraseMsLast, (unsigned)s.nvsEraseMsMax);
             txAdd(s.settingsDirty ? ",\"settingsDirty\":true" : ",\"settingsDirty\":false");
             txAdd(",\"settingsSaves\":%u,\"cycleSaves\":%u",
                   (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount);
@@ -3244,7 +3249,7 @@ static void handleWifiScan() {
     g_resultFresh  = false;
     g_scanState    = SCAN_IDLE;
     strncpy(g_stream.path, "wifi-scan", sizeof(g_stream.path) - 1);
-    const StreamHeaders hdr = {nullptr, nullptr, nullptr, true};
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, true, 0};
     if (streamRespondHead(STREAM_SCAN, "application/json; charset=utf-8", hdr, nullptr)) {
         g_stream.total = scanTotal;
     }
@@ -3361,7 +3366,7 @@ static void handlePing() {
 static void handleStatus() {
     api().snapshot(g_stream.snap);
     strncpy(g_stream.path, "status", sizeof(g_stream.path) - 1);
-    const StreamHeaders hdr = {nullptr, nullptr, nullptr, true};
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, true, 0};
     streamRespondHead(STREAM_STATUS, "application/json; charset=utf-8", hdr, nullptr);
 }
 
@@ -3914,7 +3919,7 @@ static void handleGraph() {
     // проходами петли. См. разбор у streamRespondHead(): режим ядра
     // использовать нельзя, он завершает поток сразу после обработчика.
     strncpy(g_stream.path, "graph", sizeof(g_stream.path) - 1);
-    const StreamHeaders hdr = {nullptr, nullptr, nullptr, false};
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, false, 0};
     if (streamRespondHead(STREAM_GRAPH, "application/json; charset=utf-8",
                           hdr, j.c_str())) {
         // Первый проход отдачи делает web::loop() сразу после handleClient()
@@ -4008,7 +4013,7 @@ static void handleGraphHistory() {
     // проход, иначе 144 чтения из Flash подряд держали бы петлю занято
     // дольше порога watchdog'а.
     strncpy(g_stream.path, "graph-hist", sizeof(g_stream.path) - 1);
-    const StreamHeaders hdr = {nullptr, nullptr, nullptr, false};
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, false, 0};
     if (streamRespondHead(STREAM_GRAPH_HISTORY, "application/json; charset=utf-8",
                           hdr, j.c_str())) {
         g_stream.total = n;   // n <= TH_GRAPH_PERSIST_HOURS (144), тип uint16_t с запасом
@@ -4420,7 +4425,7 @@ static void handleExport() {
     // выгрузку на первой версии: клиент получал пустое тело).
     strncpy(g_stream.path, "export", sizeof(g_stream.path) - 1);
     const StreamHeaders hdr = {nullptr, nullptr,
-                               "attachment; filename=thermostat-export.json", false};
+                               "attachment; filename=thermostat-export.json", false, 0};
     streamRespondHead(STREAM_EXPORT, "application/json; charset=utf-8", hdr, "");
     api().snapshot(g_stream.snap);
     g_stream.set = settings().get();

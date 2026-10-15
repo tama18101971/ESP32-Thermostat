@@ -131,6 +131,8 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.nvsWrites      = storage().writes();
     o.nvsErases      = storage().erases();
     o.nvsRotations   = storage().rotations();
+    o.nvsEraseMsLast = storage().eraseMsLast();
+    o.nvsEraseMsMax  = storage().eraseMsMax();
     o.settingsDirty  = settings().dirty();
     o.settingsSaveCount = settings().saveCount();
     o.cycleSaveCount    = h.saveCount();
