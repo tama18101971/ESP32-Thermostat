@@ -22,6 +22,8 @@
 
 #if !defined(TH_PLATFORM_ESP8266)
 #include <ESPAsyncWebServer.h>
+// otaPendingVerify()/otaMarkValid() — статусы образа и подтверждение отката.
+#include <esp_ota_ops.h>
 #endif
 
 namespace port {
@@ -139,7 +141,15 @@ const char* otaErrorString() {
 #endif
 }
 
+// Счётчик принятого образа. Обнуляется началом сессии (otaBegin/otaBeginFs),
+// растёт из otaWrite(). Живёт в шве, а не в web.cpp: «сколько принято» —
+// состояние загрузчика, и читать его полезно и из loop() при отладке по UART
+// [шаг 7 плана порта, п. 4]. Значение — байты, ПЕРЕДАННЫЕ загрузчику, а не
+// полученные по сети: при отказе write() разница видна сразу.
+static size_t s_otaWritten = 0;
+
 bool otaBegin(size_t sizeHint) {
+    s_otaWritten = 0;
 #if defined(TH_PLATFORM_ESP8266)
     // [BUG-053b] Раньше здесь был Update.begin(sizeHint), где sizeHint — это
     // размер ЗАПРОСА (Content-Length), а не файла: ядро на UPLOAD_FILE_START
@@ -165,6 +175,7 @@ bool otaBegin(size_t sizeHint) {
 }
 
 bool otaBeginFs(size_t sizeHint) {
+    s_otaWritten = 0;
 #if defined(TH_PLATFORM_ESP8266)
     // Образ файловой системы на ESP8266 пишется В ЖИВУЮ FS-ОБЛАСТЬ
     // (Updater.cpp: ATOMIC_FS_UPDATE не определён — updateStartAddress =
@@ -211,6 +222,63 @@ void otaFsFinish() {
     // сам разметит пустое место. Ничего дополнительного не требуется.
     // На ESP32 конец записи = содержимое раздела. Отмонтирование делает
     // вызывающий (он же его делал перед begin).
+}
+
+size_t otaWrite(const uint8_t* data, size_t len) {
+    // Снятие константности здесь, в одном месте: Update.write() принимает
+    // uint8_t*, а данные принадлежат приёмнику запроса и не меняются писателем.
+    const size_t wrote = Update.write(const_cast<uint8_t*>(data), len);
+    s_otaWritten += wrote;
+    return wrote;
+}
+
+size_t otaWritten() { return s_otaWritten; }
+
+void otaAbort() {
+    // end() без аргументов: образ неполон, переключения загрузочного раздела
+    // не будет — предыдущая прошивка остаётся рабочей. Ровно то, что web.cpp
+    // делал прямым Update.end() в ветках отказа; теперь у действия есть имя.
+    Update.end();
+}
+
+bool otaHasError() { return Update.hasError(); }
+
+bool otaFinished() { return Update.isFinished(); }
+
+bool otaRawBodyAvailable() {
+#if defined(TH_PLATFORM_ESP8266)
+    // ESP8266WebServer не имеет потокового приёма тела: оно копится целиком
+    // в arg("plain"), и для мегабайтного образа это невозможно физически.
+    return false;
+#else
+    return true;
+#endif
+}
+
+bool otaPendingVerify() {
+#if defined(TH_PLATFORM_ESP8266)
+    return false;
+#else
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if (!running) return false;
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(running, &state) != ESP_OK) return false;
+    return state == ESP_OTA_IMG_PENDING_VERIFY;
+#endif
+}
+
+void otaMarkValid() {
+#if !defined(TH_PLATFORM_ESP8266)
+    if (!otaPendingVerify()) return;
+    // [Шаг 7 плана порта, причина 2] Подтверждение ПОСЛЕ самопроверки.
+    // Ядро Arduino делало бы это само в initArduino() (esp32-hal-misc.c:
+    // verifyOta() по умолчанию true), но тогда образ, падающий в setup(),
+    // уже помечен валидным и не откатится никогда. Переопределение
+    // verifyRollbackLater() (в разделе ESP32 ниже) откладывает подтверждение
+    // до этого вызова — см. otaPendingVerify().
+    esp_ota_mark_app_valid_cancel_rollback();
+    LOG_I("OTA", "image confirmed valid, rollback window closed");
+#endif
 }
 
 void mdnsPoll() {
@@ -286,6 +354,21 @@ WebRequestMethod toVerb(Method m) {
 }
 
 } // namespace
+
+// [Шаг 7 плана порта, причина 2] Отложить подтверждение OTA-образа.
+//
+// Ядро Arduino в initArduino() помечает новый образ валидным СРАЗУ (слабая
+// verifyOta() возвращает true, esp32-hal-misc.c), то есть ДО setup(): прошивка,
+// падающая при инициализации, не откатилась бы никогда, а крутилась бы в
+// бесконечном ребуте. Слабая verifyRollbackLater() здесь возвращает true, и
+// initArduino() оставляет образ в PENDING_VERIFY. Подтверждает его
+// port::otaMarkValid() — после того, как setup() прошёл и петля закрутилась
+// (первый проход loop() в main.cpp). Пока образ не подтверждён, любой
+// перезапуск возвращает загрузчик на предыдущий раздел.
+//
+// extern "C" обязателен: объявление в ядре — C-символ, и без него линковщик
+// не свяжет переопределение со слабой заглушкой.
+extern "C" bool verifyRollbackLater() { return true; }
 
 // Сервер создаётся ПЕРВЫМ же on(), до вызова begin(): поднять его раньше нельзя
 // (begin() дёргает lwIP, которая на ESP32 ещё не инициализирована), а отбросить
@@ -464,6 +547,16 @@ void Response::send(int code, const char* contentType, const String& body) {
         s_req->beginResponse(code, String(contentType), body);
     if (!r) return;
     applyHeaders(r);
+    // [Шаг 7] Ответ обязан уйти НЕМЕДЛЕННО, даже когда тело запроса ещё не
+    // принято (отказ на kStart приёма образа). Обычный send() библиотеки
+    // только ПОМЕЩАЕТ ответ в запрос, а пишет его _send() на КОНЦЕ тела
+    // (WebRequest.cpp:1261-1277): rejectUpload() к этому моменту закрывает
+    // клиента, _send() не выполняется никогда, и клиент видит «пустой ответ»
+    // вместо «bad image size» (стенд 15.10, curl: (52) Empty reply).
+    // pause() перед send() — штатный приём этой библиотеки: send() у
+    // приостановленного запроса пишет ответ сразу и ставит _sent, после чего
+    // поздний второй ответ (хвост handleUpdatePost) уже не подменяет первый.
+    s_req->pause();
     s_req->send(r);
 }
 
@@ -479,6 +572,8 @@ void Response::send(int code, const char* contentType, const char* body) {
         s_req->beginResponse(code, String(contentType), String(body));
     if (!r) return;
     applyHeaders(r);
+    // См. комментарий в перегрузке выше: немедленная запись ответа.
+    s_req->pause();
     s_req->send(r);
 }
 
@@ -628,6 +723,10 @@ struct UploadState {
     size_t      length     = 0;   // сколько байт в текущей порции
     size_t      total      = 0;   // размер всего файла
     size_t      index      = 0;   // смещение текущей порции
+    // Точен ли total как размер файла. Raw body ([шаг 7]) — да: total там
+    // равен Content-Length и файлу; multipart — нет: тело больше файла на
+    // boundary-оверхед [BUG-053b]. Сбрасывается каждым началом сессии.
+    bool        exact      = false;
     String      name;
 };
 thread_local UploadState s_upload;
@@ -645,6 +744,7 @@ String Response::uploadName() const { return s_upload.name; }
 size_t Response::uploadTotalSize() const { return s_upload.total; }
 size_t Response::uploadCurrentSize() const { return s_upload.length; }
 uint8_t* Response::uploadBuffer() const { return s_upload.buffer; }
+bool Response::uploadSizeExact() const { return s_upload.exact; }
 
 String Response::clientIp() const {
     if (!s_req) return String();
@@ -738,6 +838,7 @@ void Server::on(const char* path, Method method, Handler uploadHandler,
                     s_req = r;
                     s_upload.name = filename;
                     s_upload.index = index;
+                    s_upload.exact = false;   // multipart: total — размер запроса
                     if (s_upload.total == 0 && r->hasHeader("Content-Length")) {
                         s_upload.total = (size_t)r->header("Content-Length").toInt();
                     }
@@ -784,8 +885,65 @@ void Server::on(const char* path, Method method, Handler uploadHandler,
                     s_upload.total  = 0;
                     s_req = nullptr;
                 },
-                // Тело целиком не нужно: файл идёт через обработчик загрузки.
-                nullptr);
+                // [Шаг 7 плана порта] Raw body: файл приходит ГОЛЫМ телом
+                // (Content-Type: application/octet-stream, без multipart),
+                // и его размер известен ДО первой записи — параметр total
+                // равен Content-Length и равен файлу. Это позволяет отвергать
+                // негодный размер ещё до otaBegin(): защита [BUG-005]
+                // работает в исходном виде, без +512 поправки на
+                // boundary-оверхед [BUG-053b].
+                //
+                // ВАЖНО: onBody для multipart НЕ вызывается (WebRequest.cpp
+                // ведёт такие тела в _parseMultipartPostByte), то есть два
+                // источника выше и ниже не смешиваются НИКОГДА. И наоборот:
+                // этот обработчик получает и тела настроек (JSON), поэтому
+                // работает только у маршрута загрузки, а не у всех.
+                //
+                // Форма стадий та же (kStart → kWrite… → kEnd), что и у
+                // multipart выше, — web.cpp написан под неё и не меняется.
+                [uploadHandler](AsyncWebServerRequest* r, uint8_t* data,
+                                size_t len, size_t index, size_t total) {
+                    s_req = r;
+                    s_upload.index = index;
+                    s_upload.total = total;    // точный размер файла
+                    s_upload.exact = true;
+                    if (index == 0) {
+                        // Имя файла в raw body нет — приходит заголовком.
+                        s_upload.name = r->hasHeader("X-File-Name")
+                                            ? r->header("X-File-Name")
+                                            : String("raw.bin");
+                        // kStart выдаётся на ЛЮБОМ первом куске, включая
+                        // пустой запрос: иначе документ из одного вызова не
+                        // получит стадии вовсе (см. комментарий в multipart).
+                        s_upload.stage  = UploadStep::kStart;
+                        s_upload.buffer = data;
+                        s_upload.length = len;
+                        if (uploadHandler) uploadHandler();
+                    }
+                    if (len > 0) {
+                        s_upload.stage  = UploadStep::kWrite;
+                        s_upload.buffer = data;
+                        s_upload.length = len;
+                        if (uploadHandler) uploadHandler();
+                    }
+                    if (index + len >= total) {
+                        s_upload.stage  = UploadStep::kEnd;
+                        s_upload.buffer = nullptr;
+                        s_upload.length = 0;
+                        if (uploadHandler) uploadHandler();
+                    }
+                    s_upload.stage  = UploadStep::kNone;
+                    s_upload.buffer = nullptr;
+                    s_upload.length = 0;
+                    // [BUG-060] Сброс размера на каждом завершении вызова —
+                    // та же дисциплина, что и у multipart: если тело оборвалось
+                    // на середине, финального стадийного вызова не будет, и
+                    // живой total пережил бы запрос. Каждый источник ставит
+                    // его заново у себя, поэтому между raw- и multipart-
+                    // сессиями состояние не переносится.
+                    s_upload.total  = 0;
+                    s_req = nullptr;
+                });
 }
 
 void Server::onNotFound(Handler handler) {
@@ -1005,6 +1163,12 @@ uint8_t* Response::uploadBuffer() const {
 String Response::uploadName() const {
     if (!s_server) return String();
     return s_server->raw().upload().filename;
+}
+
+bool Response::uploadSizeExact() const {
+    // На ESP8266 raw body невозможен (см. otaRawBodyAvailable): total всегда
+    // Content-Length запроса с multipart-оверхедом [BUG-053b].
+    return false;
 }
 
 String Response::clientIp() const {

@@ -38,6 +38,7 @@
 #include "auth/auth.h"
 #include "port/board.h"
 #include "port/sys.h"
+#include "port/http.h"   // otaPendingVerify()/otaMarkValid() [шаг 7 плана порта]
 #include "web/web.h"
 
 // ---------------------------------------------------------------------------
@@ -253,6 +254,15 @@ void setup() {
     // --- LEVEL 2: интерфейс (не блокирует, может не подняться) ---
     th::web::begin();
 
+    // [Шаг 7 плана порта] Статус нового OTA-образа. PENDING_VERIFY — норма
+    // после перезагрузки на свежепрошитой прошивке; подтверждение случится на
+    // первом проходе loop(), а ДО него любой перезапуск (включая питание)
+    // откатил бы образ обратно. Строка — единственный след такого отката:
+    // загрузчик меняет раздел молча.
+    if (port::otaPendingVerify()) {
+        LOG_W("OTA", "image pending verify - reboot before confirm rolls back");
+    }
+
     s_heartbeatMs = millis();
 }
 
@@ -315,6 +325,20 @@ void loop() {
     // не должен.
     s_loopStage = "команды сети";
     th::web::serviceCommands();
+
+    // 0.3) [Шаг 7 плана порта] Подтвердить OTA-образ после самопроверки.
+    // Первый дошедший сюда проход доказывает, что setup() завершился и ядро
+    // живо: только теперь образ перестаёт быть PENDING_VERIFY, и только
+    // теперь перезапуск его не откатит. Один раз за загрузку; на ESP8266
+    // вызов пустой (отката там нет).
+    {
+        static bool s_otaConfirmed = false;
+        if (!s_otaConfirmed) {
+            s_otaConfirmed = true;
+            s_loopStage = "подтверждение OTA";
+            port::otaMarkValid();
+        }
+    }
 
     // 1) LEVEL 1 — ЯДРО. Всегда первым, всегда без блокировок.
     s_loopStage = "ядро регулятора";
