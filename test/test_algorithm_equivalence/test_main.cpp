@@ -1031,26 +1031,33 @@ static void test_mode_debounce_saturates(void) {
     TEST_ASSERT_TRUE(th::mdb::step(s, false, T));
 }
 
-// [8.3 п.7] ГЛАВНЫЙ тест: живой канал НЕ должен давать трип, даже если второй
-// стоит. Раньше рост считался по среднему filteredAvg_, и стоящий канал
-// маскировался растущим — либо наоборот, еле ползущий канал в паре со стоящим
-// давал ложный трип при нормальном регулировании.
+// [8.3 п.7] + [AUD-01] ГЛАВНЫЙ тест: живой канал рядом с замершим. Раньше
+// рост считался по среднему filteredAvg_, и стоящий канал маскировался
+// растущим. Теперь движение соседа само доказывает, что котёл греет, поэтому
+// проверка охлаждением не нужна: правило сообщает ACT_IGNORE с маской молчащего
+// канала, а отопление продолжается.
 static void test_stuck_one_moving_channel_blocks_trip(void) {
     th::stk::State s;
     const uint32_t T0 = 100000UL;
 
-    // Канал 0 застыл на 18.00, канал 1 честно ползёт вверх. Это НЕ залипание:
-    // отопление работает, температура в зоне канала 1 растёт.
+    // Канал 0 застыл на 18.00, канал 1 честно ползёт вверх.
     th::stk::step(s, true, true, 0, true, 18.00f, true, 20.00f, T0);
+
+    th::stk::Action a = th::stk::ACT_NONE;
     for (uint32_t t = T0 + 1000; t <= T0 + TH_STUCK_CHECK_MS + 60000; t += 1000) {
         const float t1 = 20.00f + (float)(t - T0) * 0.00005f;
-        const th::stk::Action a =
-            th::stk::step(s, true, true, 0, true, 18.00f, true, t1, t);
-        TEST_ASSERT_TRUE_MESSAGE(a == th::stk::ACT_NONE,
-                                 "a moving channel must keep the heater trusted");
+        a = th::stk::step(s, true, true, 0, true, 18.00f, true, t1, t);
+        if (a != th::stk::ACT_NONE) break;
     }
-    TEST_ASSERT_EQUAL_UINT32(0, s.trips);
-    TEST_ASSERT_EQUAL_UINT8(0xFF, (uint8_t)0xFF);   // no-op, читаемость
+
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_IGNORE, a,
+        "a moving neighbor must ignore the silent channel, not trip the heater");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x01, s.verdictMask,
+        "only the channel that never moved may be ignored");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, s.trips,
+        "a moving channel means the heater is trusted: no stuck confirmation");
+    TEST_ASSERT_FALSE_MESSAGE(th::stk::holdsRelayOff(s),
+        "ignoring a channel must not force the relay off");
 }
 
 // [8.3 п.7] Оба канала стоят на нагреве -> переход в проверку охлаждением,
@@ -1116,19 +1123,148 @@ static void test_stuck_confirms_on_no_fall(void) {
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_IDLE, s.phase);
 }
 
-// [8.3 п.7] Падение на одном канале достаточно: второй может стоять.
-static void test_stuck_single_channel_fall_clears(void) {
+// [8.3 п.7] + [AUD-01] Падение на одном канале доказывает, что пара жива:
+// замёрз только второй, и он ИГНОРИРУЕТСЯ. Раньше это считалось ложной
+// тревогой, и замерший канал оставался в усреднении — ровно дефект AUD-01.
+static void test_stuck_single_channel_fall_ignores_flat(void) {
     th::stk::State s;
     const uint32_t T0 = 500000UL;
     const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
 
     th::stk::step(s, true, true, 0, true, 20.00f, true, 20.10f, T0);
     th::stk::step(s, true, true, 0, true, 20.00f, true, 20.10f, Tcool);
-    // Упал только канал 1. Канал 0 стоит — но одного движения достаточно.
+    // Упал только канал 1; канал 0 не изменился ни на нагрев, ни на охлаждение.
     th::stk::Action a = th::stk::step(s, true, false, 0, true, 20.00f, true, 19.90f,
                                       Tcool + TH_STUCK_VERIFY_MS);
-    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
-    TEST_ASSERT_EQUAL_UINT32(1, s.falseAlarms);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_IGNORE, a,
+        "a falling channel proves the pair is alive: the frozen one is ignored");
+    TEST_ASSERT_EQUAL_UINT8(0x01, s.verdictMask);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, s.falseAlarms,
+        "an ignored channel is not a false alarm");
+}
+
+// [AUD-01] Накопление игнора до полного покрытия. Сначала молчащий канал 1
+// игнорируется (канал 0 двигался). Затем канал 0 тоже замерзает: он остаётся
+// единственным отслеживаемым и молчит -> проверка охлаждением -> ACT_STUCK.
+// Вызывающий взводит бит, и маска становится 0x03 — оба канала выведены.
+static void test_stuck_ignore_mask_accumulates_to_stuck(void) {
+    th::stk::State s;
+    const uint32_t T0 = 100000UL;
+    uint8_t ignored = 0;            // маска игнора, как ignoredChannels_ в прошивке
+
+    // Канал 0 растёт, канал 1 стоит.
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+
+    th::stk::Action a = th::stk::ACT_NONE;
+    uint32_t t = T0 + 1000;
+    float frozenT0 = 20.00f;
+    for (; t <= T0 + TH_STUCK_CHECK_MS + 60000; t += 1000) {
+        const float t0 = 20.00f + (float)(t - T0) * 0.00005f;
+        const bool ok0 = !(ignored & 0x01);
+        const bool ok1 = !(ignored & 0x02);
+        a = th::stk::step(s, true, true, 0, ok0, t0, ok1, 20.00f, t);
+        if (a == th::stk::ACT_IGNORE) {
+            ignored |= s.verdictMask;
+            frozenT0 = t0;
+            t += 1000;              // break пропускает инкремент цикла
+            break;
+        }
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_NONE, a,
+                                        "nothing must happen before the first verdict");
+    }
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x02, ignored,
+        "the silent channel 1 must be ignored first");
+
+    // Канал 0 замерзает на достигнутом значении, канал 1 уже игнорирован.
+    a = th::stk::ACT_NONE;
+    for (; t <= T0 + 2 * TH_STUCK_CHECK_MS + 60000; t += 1000) {
+        const bool ok0 = !(ignored & 0x01);
+        const bool ok1 = !(ignored & 0x02);
+        a = th::stk::step(s, true, true, 0, ok0, frozenT0, ok1, 20.00f, t);
+        if (a != th::stk::ACT_NONE) break;
+    }
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_FORCE_COOLING, a,
+        "with channel 1 ignored, the frozen channel 0 must be verified by cooling");
+    TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_VERIFY_COOL, s.phase);
+
+    // Проверка охлаждением: канал 0 не падает -> подтверждённое залипание.
+    a = th::stk::step(s, true, false, 0, !(ignored & 0x01), frozenT0,
+                      !(ignored & 0x02), 20.00f, t + TH_STUCK_VERIFY_MS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_STUCK, a,
+        "the frozen channel 0 must be confirmed stuck");
+    ignored |= s.verdictMask;
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x03, ignored,
+        "after both verdicts the ignore mask covers both channels");
+}
+
+// [AUD-01] Один канал упал на охлаждении, второй нет: молчащий уходит в игнор,
+// а НЕ засчитывается ложная тревога — иначе он вернулся бы в усреднение и
+// через цикл всё повторилось бы.
+static void test_stuck_verify_fall_splits_channels(void) {
+    th::stk::State s;
+    const uint32_t T0 = 100000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+    th::stk::Action a =
+        th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, Tcool);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
+
+    // Канал 0 упал (жив), канал 1 заморожен.
+    a = th::stk::step(s, true, false, 0, true, 19.80f, true, 20.00f,
+                      Tcool + TH_STUCK_VERIFY_MS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_IGNORE, a,
+        "a channel that fell proves the pair is alive: only the frozen one is ignored");
+    TEST_ASSERT_EQUAL_UINT8(0x02, s.verdictMask);
+    TEST_ASSERT_EQUAL_UINT32(0, s.falseAlarms);
+    TEST_ASSERT_EQUAL_UINT32(0, s.trips);
+}
+
+// [AUD-01] Канал, который в эпизоде ДВИГАЛСЯ, подозреваемым не становится, даже
+// если потом затих: movedX снимает подозрение на весь эпизод. Здесь канал 0
+// двинулся и затих, канал 1 не двигался вовсе — игнорировать можно только 1.
+static void test_stuck_moved_channel_not_verdicted(void) {
+    th::stk::State s;
+    const uint32_t T0 = 100000UL;
+
+    th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
+    th::stk::step(s, true, true, 0, true, 20.06f, true, 20.00f, T0 + 10000);
+    TEST_ASSERT_TRUE_MESSAGE(s.moved0, "the rise must be remembered for the episode");
+    TEST_ASSERT_FALSE(s.moved1);
+
+    const th::stk::Action a =
+        th::stk::step(s, true, true, 0, true, 20.06f, true, 20.00f,
+                      T0 + 10000 + TH_STUCK_CHECK_MS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_IGNORE, a,
+        "a channel that moved this episode is alive, not a suspect");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x02, s.verdictMask,
+        "only the channel that never moved may be ignored");
+}
+
+// [AUD-01] Канал, отвалившийся на ВХОДЕ в проверку охлаждением, не должен
+// судиться: у него нет достоверной базы (baseX = 0), и если он вернётся во
+// время окна, «падение» посчитать нельзя — он выглядел бы замороженным, хотя
+// жив, и попал бы в липкий игнор. Судим только каналы, исправные на входе.
+static void test_stuck_verify_channel_offline_at_entry_not_ignored(void) {
+    th::stk::State s;
+    const uint32_t T0 = 100000UL;
+    const uint32_t Tcool = T0 + TH_STUCK_CHECK_MS;
+
+    // Канал 0 неисправен весь нагрев, канал 1 исправен и стоит.
+    th::stk::step(s, true, true, 0, false, 0.0f, true, 20.00f, T0);
+    th::stk::Action a =
+        th::stk::step(s, true, true, 0, false, 0.0f, true, 20.00f, Tcool);
+    TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_FORCE_COOLING, a);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x02, s.verifyOkMask,
+        "only channel 1 was valid at verify entry");
+
+    // Канал 0 вернулся с настоящим значением, канал 1 заморожен.
+    a = th::stk::step(s, true, false, 0, true, 25.00f, true, 20.00f,
+                      Tcool + TH_STUCK_VERIFY_MS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(th::stk::ACT_STUCK, a,
+        "the frozen channel 1 must still be confirmed stuck");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0x02, s.verdictMask,
+        "the channel that was offline at entry must NOT be put into the ignore mask");
 }
 
 // [8.3 п.7] Наблюдение ведётся ТОЛЬКО в NORMAL. В SENSOR_BACKUP реле
@@ -1150,7 +1286,8 @@ static void test_stuck_not_trackable_resets(void) {
     // Возврат в NORMAL начинает наблюдение заново, а не продолжает старое.
     a = th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0 + 2000);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
-    TEST_ASSERT_EQUAL_UINT32(T0 + 2000, s.sinceMs);
+    TEST_ASSERT_EQUAL_UINT32(T0 + 2000, s.since0Ms);
+    TEST_ASSERT_EQUAL_UINT32(T0 + 2000, s.since1Ms);
 }
 
 // [8.3 п.7] Регулятор сам выключил нагрев — это не залипание.
@@ -1178,7 +1315,8 @@ static void test_stuck_starts_observation_on_long_uptime(void) {
         th::stk::step(s, true, true, 0, true, 20.00f, true, 20.00f, T0);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
-    TEST_ASSERT_EQUAL_UINT32(T0, s.sinceMs);
+    TEST_ASSERT_EQUAL_UINT32(T0, s.since0Ms);
+    TEST_ASSERT_EQUAL_UINT32(T0, s.since1Ms);
 }
 
 // [BUG-038] Пауза после ложной тревоги: пока не вышел час, наблюдение не
@@ -1219,7 +1357,7 @@ static void test_stuck_cooldown_blocks_observation(void) {
                       Tfalse + TH_STUCK_COOLDOWN_MS);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
-    TEST_ASSERT_EQUAL_UINT32(Tfalse + TH_STUCK_COOLDOWN_MS, s.sinceMs);
+    TEST_ASSERT_EQUAL_UINT32(Tfalse + TH_STUCK_COOLDOWN_MS, s.since0Ms);
 }
 
 // [BUG-038] Пауза корректно ведёт себя через переполнение millis() на
@@ -1259,7 +1397,7 @@ static void test_stuck_cooldown_survives_millis_wrap(void) {
                       s.cooldownMs);
     TEST_ASSERT_EQUAL_UINT8(th::stk::ACT_NONE, a);
     TEST_ASSERT_EQUAL_UINT8(th::stk::PHASE_OBSERVE, s.phase);
-    TEST_ASSERT_EQUAL_UINT32(s.cooldownMs, s.sinceMs);
+    TEST_ASSERT_EQUAL_UINT32(s.cooldownMs, s.since0Ms);
 }
 
 // ===========================================================================
@@ -1354,9 +1492,9 @@ static void test_stuck_fast_object_still_detects_at_window(void) {
 }
 
 // Порог меряет ВРЕМЯ ВКЛЮЧЕНИЯ, а не «время без роста». Канал дёргается на
-// 0.06 C каждые 20 минут: sinceMs при этом сдвигается, и только отметка о
-// включении реле продолжает копить время. Если бы порог сравнивался с
-// sinceMs, детектор срабатывал бы ровно там, где порог объявлен, чтобы не
+// 0.06 C каждые 20 минут: since0Ms/since1Ms при этом сдвигаются, и только
+// отметка о включении реле продолжает копить время. Если бы порог сравнивался
+// с sinceXMs, детектор срабатывал бы ровно там, где порог объявлен, чтобы не
 // допустить этого.
 static void test_stuck_long_run_measures_relay_on_time(void) {
     th::stk::State s;
@@ -1365,8 +1503,8 @@ static void test_stuck_long_run_measures_relay_on_time(void) {
 
     th::stk::step(s, true, true, longRun, true, 20.00f, true, 20.00f, T0);
 
-    // Каждые 20 минут — видимое движение обоих каналов. sinceMs обнуляется,
-    // поэтому «время без роста» никогда не достигает 60 мин.
+    // Каждые 20 минут — видимое движение обоих каналов. since0Ms/since1Ms
+    // обнуляются, поэтому «время без роста» никогда не достигает 60 мин.
     uint32_t t = T0 + 1200000UL;
     th::stk::Action a = th::stk::ACT_NONE;
     for (uint32_t stepMs = 1200000UL; stepMs < longRun + 1200000UL; stepMs += 1200000UL) {
@@ -2738,7 +2876,11 @@ int main(int, char**) {
     RUN_TEST(test_stuck_both_flat_enters_verify);
     RUN_TEST(test_stuck_cooling_drop_clears_false_alarm);
     RUN_TEST(test_stuck_confirms_on_no_fall);
-    RUN_TEST(test_stuck_single_channel_fall_clears);
+    RUN_TEST(test_stuck_single_channel_fall_ignores_flat);
+    RUN_TEST(test_stuck_ignore_mask_accumulates_to_stuck);
+    RUN_TEST(test_stuck_verify_fall_splits_channels);
+    RUN_TEST(test_stuck_moved_channel_not_verdicted);
+    RUN_TEST(test_stuck_verify_channel_offline_at_entry_not_ignored);
     RUN_TEST(test_stuck_not_trackable_resets);
     RUN_TEST(test_stuck_heater_stop_cancels);
     RUN_TEST(test_stuck_starts_observation_on_long_uptime);

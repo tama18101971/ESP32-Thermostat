@@ -240,9 +240,18 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // а не переходим в SAFE. Для отопления это безопасное направление в
     // ОБОИХ случаях: заниженный «залипший» датчик исключается (иначе перегрев),
     // Завышенный — тоже (иначе реле не включится никогда).
-    const uint8_t outlier = checkDivergence(nowMs, ok0, t0, ok1, t1);
-    const bool use0 = ok0 && (outlier != 0);
-    const bool use1 = ok1 && (outlier != 1);
+    // [AUD-01] Игнорируемый канал исключается из усреднения: его замороженные
+    // показания не должны попадать ни в регулирование, ни в измерение. При
+    // активном игноре проверка расхождения бессмысленна (один канал выведен,
+    // сравнивать нечего), поэтому она не запускается, а её состояние сбрасывается.
+    uint8_t outlier = 0xFF;
+    if (ignoredChannels_ == 0) {
+        outlier = checkDivergence(nowMs, ok0, t0, ok1, t1);
+    } else {
+        dvg::reset(divergence_);
+    }
+    const bool use0 = channelUsable(0) && (outlier != 0);
+    const bool use1 = channelUsable(1) && (outlier != 1);
 
     float measured = 0.0f;
     // Флаг нужны и для агрегата графика: накапливать нужно только реальные
@@ -319,6 +328,13 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // [BUG-009] Детекция зависшего датчика: реле включено, идёт нагрев,
     // прошло достаточно времени, а температура не выросла. При физически
     // работающем нагревателе так быть не может.
+    //
+    // [AUD-01] Запоминаем режим ДО детектора: если вердикт сменил его на этой
+    // же секунде (оба канала заморожены → BACKUP/SAFE), запускать recovery
+    // нельзя. measuredFresh_ посчитан ДО применения маски игнора, и для
+    // замороженных каналов он уже недостоверен; без этого гейта recovery
+    // запускается один раз, застревает в recovering_/skipFilters и врёт в UI.
+    const uint8_t modeBeforeStuck = mode_;
     checkStuckSensor(nowMs, measuredValid);
 
     // [PLAN_SENSOR_HOTSWAP, S5] Датчик в канале заменили: расхождение и
@@ -427,8 +443,9 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
             }
             return;
         }
-    } else {
-        // Восстановление начинаем только по реальным измерениям.
+    } else if (mode_ == modeBeforeStuck) {
+        // Восстановление начинаем только по реальным измерениям и только
+        // если режим НЕ сменился на этом тике вердиктом залипания [AUD-01].
         if (measuredFresh_) {
             handleRecovery(nowMs);
             return;
@@ -450,11 +467,43 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
 // [PLAN_SENSOR_HOTSWAP, S5] Канал получил другого датчика — сбрасываем всё
 // состояние, в котором лежат показания ПРЕЖНЕГО.
 void Thermostat::onSensorRebound(uint8_t idx) {
+    // [AUD-01] Замена датчика снимает игнор именно этого канала: у нас новое
+    // физическое место, и прежний вывод «канал замёрз» к нему не относится.
+    // Второй канал остаётся игнорированным, если был: его судьба решается
+    // собственной заменой или перезагрузкой.
+    const uint8_t bit = (uint8_t)(1u << idx);
+    if (ignoredChannels_ & bit) {
+        ignoredChannels_ &= (uint8_t)~bit;
+        LOG_I("SENSOR", "channel %u un-ignored: sensor replaced", (unsigned)idx);
+    }
     dvg::reset(divergence_);
     stk::reset(stuckState_);
     LOG_I("SENSOR",
           "channel %u rebound to a new sensor - divergence and stuck check reset",
           (unsigned)idx);
+}
+
+// [AUD-01] Канал участвует в регулировании. Единая точка правила «в сети +
+// валидное измерение + не в липком игноре»: держим её в одном месте, иначе
+// усреднение, детектор залипания и восстановление разойдутся (именно так
+// игнорируемый канал мог бы снова влиять на решение вернуться в NORMAL).
+bool Thermostat::channelUsable(uint8_t idx) const {
+    if (ignoredChannels_ & (uint8_t)(1u << (idx & 1))) return false;
+    return sensors().channelOnline(idx) && sensors().info(idx).lastReadValid;
+}
+
+// [AUD-01] Общий вход в дозированный режим по вердикту детектора залипания.
+// Политика одна на обе ветки (ACT_IGNORE и ACT_STUCK): взвести маску игнора и,
+// если покрыты оба канала, войти в SENSOR_BACKUP (или SAFE без истории).
+void Thermostat::applyStuckVerdict(uint32_t nowMs) {
+    ignoredChannels_ |= stuckState_.verdictMask;
+    if (ignoredChannels_ == 0x03) {
+        enterMode(cycleHistory().hasEnoughForBackup()
+                      ? THERMOSTAT_MODE_SENSOR_BACKUP
+                      : THERMOSTAT_MODE_SAFE,
+                  nowMs, F("both sensors confirmed stuck"),
+                  MODE_REASON_SENSOR_STUCK);
+    }
 }
 
 void Thermostat::handleRegulatorTick(uint32_t nowMs) {
@@ -777,7 +826,15 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
         }
 
         case THERMOSTAT_MODE_SENSOR_BACKUP: {
-            LOG_E("SENSOR", "no temperature readings");
+            // [AUD-01] «Нет измерений» и «оба датчика заморожены» — разные
+            // причины одного режима. Раньше строка всегда говорила «no
+            // temperature readings», и по журналу залипание было неотличимо
+            // от отказа шины — а это ровно то, ради чего различают причины.
+            if (reasonCode == MODE_REASON_SENSOR_STUCK) {
+                LOG_E("SENSOR", "both sensors confirmed stuck");
+            } else {
+                LOG_E("SENSOR", "no temperature readings");
+            }
             LOG_W("SENSOR", "entering SENSOR_BACKUP (%s)", reason ? reason : F(""));
 
             // [C-02] Расписание фаз выбирается ОДИН раз, здесь.
@@ -1051,8 +1108,14 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
 
     // Значения берём у каждого канала ОТДЕЛЬНО: правило в stuck.h
     // сравнивает их попарно со своими отсчётами, а не со средним.
-    const bool  ok0 = sensors().channelOnline(0) && sensors().info(0).lastReadValid;
-    const bool  ok1 = sensors().channelOnline(1) && sensors().info(1).lastReadValid;
+    //
+    // [AUD-01] Игнорируемый канал правилом не отслеживается вовсе: для него
+    // okX = false. Именно это структурно закрывает AUD-01 — пока канал
+    // игнорирован, его замороженные показания не могут ни пройти проверку
+    // роста, ни вернуть режим в NORMAL. Единая точка channelUsable() держит
+    // одно правило для усреднения, детектора и восстановления.
+    const bool  ok0 = channelUsable(0);
+    const bool  ok1 = channelUsable(1);
     const float t0  = ok0 ? sensors().info(0).filtered : 0.0f;
     const float t1  = ok1 ? sensors().info(1).filtered : 0.0f;
 
@@ -1105,9 +1168,9 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
             // печаталась на каждом тике, то есть 900 одинаковых записей за
             // 15 минут: они топили в порту всё остальное (в том числе пары
             // !RELAY ON!/OFF! с той же неисправности) и ничего не добавляли.
-            // Признак перехода — sinceMs, равный текущему времени: фаза
+            // Признак перехода — verifySinceMs, равный текущему времени: фаза
             // выставляет его один раз, при входе (stuck.h).
-            if (stuckState_.sinceMs == nowMs) {
+            if (stuckState_.verifySinceMs == nowMs) {
                 LOG_W("SENSOR",
                       "stuck check: no rise over %u min while relay was ON "
                       "(base ch0 %.3f C, ch1 %.3f C) - forcing %u min of cooling to confirm",
@@ -1120,26 +1183,42 @@ void Thermostat::checkStuckSensor(uint32_t nowMs, bool measuredValid) {
             break;
         }
 
+        case stk::ACT_IGNORE: {
+            // [AUD-01] Каналы из verdictMask доказанно заморожены, а соседний
+            // канал жив: он либо двигался при нагреве, либо отреагировал на
+            // охлаждение. Отопление НЕ гасим — выводим замороженные каналы из
+            // усреднения и детекции, а регулирование продолжаем по живому.
+            //
+            // Авто-снятия игнора нет (решение владельца): он держится до
+            // замены датчика (onSensorRebound) или перезагрузки.
+            const uint8_t mask = stuckState_.verdictMask;
+            for (uint8_t ch = 0; ch < 2; ch++) {
+                if (mask & (uint8_t)(1u << ch)) {
+                    LOG_E("SENSOR",
+                          "channel %u ignored: no rise while heating with a live "
+                          "neighbor - ignored until sensor replaced or reboot",
+                          (unsigned)ch);
+                }
+            }
+            applyStuckVerdict(nowMs);
+            break;
+        }
+
         case stk::ACT_STUCK: {
             // Окно охлаждения вышло, температура не упала ни на порог.
-            // Датчик заморожен: показания не зависят ни от нагрева, ни от
-            // охлаждения.
+            // Отслеживаемые каналы заморожены: показания не зависят ни от
+            // нагрева, ни от охлаждения.
             LOG_E("SENSOR", "STUCK SENSOR: no rise while heating, no fall while cooling");
             LOG_E("SENSOR",
                   "stuck confirmed: no fall over %u min of forced cooling",
                   (unsigned)(TH_STUCK_VERIFY_MS / 60000UL));
 
-            // Через обычный путь режимов: SAFE выключает реле и запрещает его
-            // включение до появления достоверных измерений. Именно датчик и
-            // является недостоверным источником, но безопаснее остановить
-            // отопление, чем рисковать перегревом.
-            //
-            // НЕ вызываем safety::relayOff(): это watchdog-блокировка,
-            // которая снимается живым циклом. Здесь нужен именно аварийный
-            // режим, который держится до появления нормальных измерений.
-            enterMode(THERMOSTAT_MODE_SAFE, nowMs,
-                      F("sensor stuck: no rise while heating, no fall while cooling"),
-                      MODE_REASON_SENSOR_STUCK);
+            // [AUD-01] Решение владельца: залипание — не повод гасить
+            // отопление, пока хоть один датчик жив. applyStuckVerdict() уводит
+            // замороженные каналы в игнор и, если покрыты оба бита, входит в
+            // дозированный режим; иначе режим не меняется и NORMAL продолжается
+            // по живому каналу.
+            applyStuckVerdict(nowMs);
             break;
         }
     }
@@ -1266,9 +1345,14 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
     }
 
     // Достаточно ли последовательных валидных измерений?
+    //
+    // [AUD-01] Считаем только каналы, участвующие в регулировании: серия
+    // игнорируемого (замороженного) канала не должна ни выбираться как best,
+    // ни попадать в среднее — иначе он снова влияет на решение вернуться в
+    // NORMAL, ровно через ту дверь, которую закрывает игнор.
     uint16_t best = 0;
     for (uint8_t i = 0; i < 2; i++) {
-        if (sensors().channelOnline(i) && sensors().successStreak(i) > best) {
+        if (channelUsable(i) && sensors().successStreak(i) > best) {
             best = sensors().successStreak(i);
         }
     }
@@ -1277,8 +1361,8 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
     if (best < SENSOR_RECOVERY_SAMPLES) return;
 
     // Проверка стабильности по отфильтрованному значению.
-    const bool ok0 = sensors().channelOnline(0) && sensors().info(0).lastReadValid;
-    const bool ok1 = sensors().channelOnline(1) && sensors().info(1).lastReadValid;
+    const bool ok0 = channelUsable(0);
+    const bool ok1 = channelUsable(1);
     float f = 0.0f;
     if (!flt::averageSensors(ok0, sensors().info(0).filtered,
                              ok1, sensors().info(1).filtered, &f)) {
