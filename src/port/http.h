@@ -220,7 +220,7 @@ bool otaRawBodyAvailable();
  *  Своё перечисление, а не HTTPMethod библиотеки: в ESPAsyncWebServer это
  *  перечисление WebRequestMethod с другими значениями, и без собственного типа
  *  в web.cpp пришлось бы включать заголовок платформы. */
-enum class Method : uint8_t { kGet, kPut, kPost };
+enum class Method : uint8_t { kGet, kPut, kPost, kHead };
 
 /** Запрос в терминах маршрута. Только чтение, только на время обработчика. */
 class Request {

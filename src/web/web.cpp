@@ -837,6 +837,11 @@ static void streamScanStep();
  *  streamRespondHead() — раньше по файлу — передаёт его в порт. */
 static size_t streamContentProvider(uint8_t* data, size_t len);
 
+/** Провайдер ответа на HEAD: всегда сразу закрывает документ пустым телом.
+ *  Нужен отдельно от streamContentProvider, чтобы у тела не было ни одного
+ *  байта и ни одного шага автомата (на HEAD тело не читается, RFC 9110). */
+static size_t streamHeadOnlyProvider(uint8_t* data, size_t len);
+
 /** Общая часть закрытия потока: сброс автомата и проверка терминатора.
  *  Определена ниже вместе с streamFinish(). */
 static void streamFinishState();
@@ -959,25 +964,35 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
         return false;
     }
 
-    streamBegin(kind);
+    // HEAD: заголовки уходят как у GET, тело — пустое (RFC 9110: ответ на
+    // HEAD — те же заголовки, что и на GET, но без тела). Проверяется ДО
+    // streamBegin(): состояние потока для HEAD не заводится вовсе — тело не
+    // производит ни один шаг, а закрытие документа делают те же механизмы,
+    // что и у обычного ответа. Нужно health-check'ам и прокси, которые
+    // опрашивают существование ресурса без загрузки тела.
+    const bool headOnly = g_server.req().method() == port::Method::kHead;
+    if (!headOnly) streamBegin(kind);
 
     // Начало документа — обычный текст. На ESP32 оно уходит в тот же
     // накопитель, что и остальные порции, и забирает его провайдер. На ESP8266
     // оно пишется в сокет сразу, отдельным вызовом ниже, — иначе было бы
     // записано дважды.
     if (port::chunkedStreamAvailable()) {
-        if (head && *head) txAdd("%s", head);
+        if (head && *head && !headOnly) txAdd("%s", head);
         const char* cache = extra.cacheControl ? extra.cacheControl
                                                : "no-store, no-cache, must-revalidate";
         if (!port::beginChunkedStream(200, contentType, cache,
                                       extra.contentEncoding,
-                                      streamContentProvider)) {
+                                      headOnly ? streamHeadOnlyProvider
+                                               : streamContentProvider)) {
             LOG_W("HTTP", "%s: cannot open chunked response",
                   g_stream.path);
             streamAbort();
             return false;
         }
-        return true;
+        // false для HEAD: ответ уже открыт (пустым документом), а состояние
+        // потока вызывающему настраивать нечего.
+        return !headOnly;
     }
 
     char hdr[400];
@@ -1048,6 +1063,19 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
     if (cl.write(reinterpret_cast<const uint8_t*>(hdr), (size_t)n) != (size_t)n) {
         LOG_W("HTTP", "%s: cannot send response headers", g_stream.path);
         streamAbort();
+        return false;
+    }
+    if (headOnly) {
+        // HEAD: тела нет. Chunked-документ закрываем пустым кадром («0\r\n\r\n»)
+        // — это и есть пустое тело; ответ с Content-Length завершён заголовками,
+        // писать больше нечего. Вид обрамления — тот же, по которому выше
+        // собран заголовок: contentLength == 0 означает chunked.
+        if (extra.contentLength == 0 && !writeChunked("", 0)) {
+            LOG_W("HTTP", "%s: final chunk not sent, aborting connection",
+                  g_stream.path);
+            streamAbort();
+            return false;
+        }
         return false;
     }
     if (head && *head && !writeChunked(head, strlen(head))) {
@@ -1505,6 +1533,14 @@ static bool sourceExhausted() {
 // Никакой блокировки здесь по-прежнему нет: провайдер возвращает столько,
 // сколько уже есть, и 0 означает «документ окончен» — порт закроет поток сам.
 // ---------------------------------------------------------------------------
+// Провайдер ответа на HEAD: возвращает 0 сразу — это «документ окончен»,
+// порт закрывает chunked-ответ пустым телом. Ни тела, ни шагов автомата.
+static size_t streamHeadOnlyProvider(uint8_t* data, size_t len) {
+    (void)data;
+    (void)len;
+    return 0;
+}
+
 static size_t streamContentProvider(uint8_t* data, size_t len) {
     if (g_stream.kind == STREAM_NONE) return 0;
 

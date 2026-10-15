@@ -348,9 +348,16 @@ WebRequestMethod toVerb(Method m) {
     switch (m) {
         case Method::kPut:  return AsyncWebRequestMethod::HTTP_PUT;
         case Method::kPost: return AsyncWebRequestMethod::HTTP_POST;
+        case Method::kHead: return AsyncWebRequestMethod::HTTP_HEAD;
         case Method::kGet:
         default:            return AsyncWebRequestMethod::HTTP_GET;
     }
+}
+
+// Текущий запрос — HEAD? Тело ответа на HEAD не отдаётся (RFC 9110), см.
+// Response::send и sendStaticFile: заголовки уходят как у GET, тело — пустое.
+bool isHeadRequest() {
+    return s_req && s_req->method() == AsyncWebRequestMethod::HTTP_HEAD;
 }
 
 } // namespace
@@ -479,6 +486,7 @@ Method Request::method() const {
     switch (s_req->method()) {
         case AsyncWebRequestMethod::HTTP_PUT:  return Method::kPut;
         case AsyncWebRequestMethod::HTTP_POST: return Method::kPost;
+        case AsyncWebRequestMethod::HTTP_HEAD: return Method::kHead;
         default:        return Method::kGet;
     }
 }
@@ -535,6 +543,44 @@ void Response::applyHeaders(AsyncWebServerResponse* r) {
     for (auto& h : s_headers) { h.name = nullptr; h.value = nullptr; }
 }
 
+// Ответ на HEAD: заголовки как у GET (Content-Length — длина тела GET-ответа),
+// само тело не отдаётся (RFC 9110: ответ на HEAD — те же заголовки, что и на
+// GET, но без тела). Без этого класса пришлось бы выбирать: лить тело впустую
+// (лишний трафик, HEAD /app.js унёс бы весь файл) либо отдавать
+// Content-Length: 0 (врал бы о размере ресурса health-check'ам и прокси).
+//
+// Пишет только заголовки и сразу завершает ответ: _finished() читает _state,
+// база доводит запрос до закрытия соединения как у обычного ответа.
+class HeadOnlyResponse : public AsyncWebServerResponse {
+public:
+    HeadOnlyResponse(int code, const char* contentType, size_t contentLength) {
+        setCode(code);
+        if (contentType && *contentType) setContentType(contentType);
+        setContentLength(contentLength);
+        addHeader("Connection", "close", false);
+    }
+
+    void _respond(AsyncWebServerRequest* request) override {
+        String head;
+        _assembleHead(head, request->version());
+        request->client()->add(head.c_str(), head.length());
+        request->client()->send();
+        _state = RESPONSE_END;
+    }
+
+    bool _sourceValid() const override { return true; }
+};
+
+// Ответ на HEAD текущему запросу: заголовки уходят как у GET, тело — нет.
+// Возвращает ответ, готовый к applyHeaders() + send(); nullptr — если это не
+// HEAD и нужен обычный ответ с телом.
+static AsyncWebServerResponse* headOnlyResponse(int code,
+                                                const char* contentType,
+                                                size_t contentLength) {
+    if (!isHeadRequest()) return nullptr;
+    return new HeadOnlyResponse(code, contentType, contentLength);
+}
+
 void Response::send(int code, const char* contentType, const String& body) {
     if (s_pagePending) {
         s_pageCode = code;
@@ -543,8 +589,10 @@ void Response::send(int code, const char* contentType, const String& body) {
         return;
     }
     if (!s_req) return;
-    AsyncWebServerResponse* r =
-        s_req->beginResponse(code, String(contentType), body);
+    AsyncWebServerResponse* r = headOnlyResponse(code, contentType, body.length());
+    if (!r) {
+        r = s_req->beginResponse(code, String(contentType), body);
+    }
     if (!r) return;
     applyHeaders(r);
     // [Шаг 7] Ответ обязан уйти НЕМЕДЛЕННО, даже когда тело запроса ещё не
@@ -569,7 +617,10 @@ void Response::send(int code, const char* contentType, const char* body) {
     }
     if (!s_req) return;
     AsyncWebServerResponse* r =
-        s_req->beginResponse(code, String(contentType), String(body));
+        headOnlyResponse(code, contentType, body ? strlen(body) : 0);
+    if (!r) {
+        r = s_req->beginResponse(code, String(contentType), String(body));
+    }
     if (!r) return;
     applyHeaders(r);
     // См. комментарий в перегрузке выше: немедленная запись ответа.
@@ -616,7 +667,10 @@ void Response::endChunked() {
     s_pagePending = false;
     if (!s_req) return;
     AsyncWebServerResponse* r =
-        s_req->beginResponse(s_pageCode, s_pageType, s_pageBody);
+        headOnlyResponse(s_pageCode, s_pageType.c_str(), s_pageBody.length());
+    if (!r) {
+        r = s_req->beginResponse(s_pageCode, s_pageType, s_pageBody);
+    }
     if (!r) return;
     applyHeaders(r);
     s_req->send(r);
@@ -790,8 +844,7 @@ void Server::on(const char* path, Method method, Handler handler) {
     // /api/update) — то есть это был не один отказ, а три молчаливых.
     //
     // На ESP8266 такой проблемы нет: ESP8266WebServer сравнивает путь точно.
-    s_async->on(AsyncURIMatcher::exact(path), toVerb(method),
-                [handler](AsyncWebServerRequest* r) {
+    auto wrap = [handler](AsyncWebServerRequest* r) {
         // Имя маршрута печатается на САМОМ входе в прослойку, до установки
         // s_req. Нужно потому, что обработчик не может доказать, что он
         // вызван: из задачи AsyncTCP теряются вторые и третьи строки вывода,
@@ -802,12 +855,25 @@ void Server::on(const char* path, Method method, Handler handler) {
         s_req = r;
         handler();
         s_req = nullptr;
-    },
+    };
+    s_async->on(AsyncURIMatcher::exact(path), toVerb(method),
+                wrap,
                 nullptr,
                 // Тело запроса обязано быть подписано ЗДЕСЬ: иначе библиотека
                 // отдаст его один раз в пустоту и нигде не сохранит, а
                 // arg("plain") останется пустым. См. onRequestBody() выше.
                 onRequestBody);
+    if (method == Method::kGet) {
+        // HEAD обслуживается тем же обработчиком, что и GET: health-check'и и
+        // прокси проверяют существование ресурса, а тело им не нужно. Тело
+        // подавляется ниже — в Response::send, sendStaticFile и
+        // streamRespondHead (web.cpp).
+        s_async->on(AsyncURIMatcher::exact(path),
+                    AsyncWebRequestMethod::HTTP_HEAD,
+                    wrap,
+                    nullptr,
+                    onRequestBody);
+    }
 }
 
 
@@ -1023,10 +1089,21 @@ bool sendStaticFile(const char* path, const char* contentType,
     if (!s_req || !path) return false;
 
 // Заголовки добавляются к ответу, а не к запросу: addHeader() в этой
-    // библиотеке есть только у AsyncWebServerResponse, а отправить ответ можно
-    // один раз. beginResponse() создаёт ответ, send() его отправляет — ровно
-    // тот порядок, который на ESP8266 выполняет ядро само.
-    AsyncWebServerResponse* r = s_req->beginResponse(LittleFS, path, contentType);
+// библиотеке есть только у AsyncWebServerResponse, а отправить ответ можно
+// один раз. beginResponse() создаёт ответ, send() его отправляет — ровно
+// тот порядок, который на ESP8266 выполняет ядро само.
+    AsyncWebServerResponse* r = nullptr;
+    if (isHeadRequest()) {
+        // HEAD: тело файла не льём, но Content-Length — размер файла, как у
+        // GET. Размер берётся открытием файла: вызывающий (serveFile) его
+        // уже открыл, но в порт размер не передаёт.
+        File f = LittleFS.open(path, "r");
+        const size_t sz = f ? f.size() : 0;
+        if (f) f.close();
+        r = new HeadOnlyResponse(200, contentType, sz);
+    } else {
+        r = s_req->beginResponse(LittleFS, path, contentType);
+    }
     if (!r) return false;
     if (contentEncoding) {
         r->addHeader("Content-Encoding", contentEncoding);
@@ -1075,6 +1152,7 @@ Method Request::method() const {
     switch (s_server->raw().method()) {
         case HTTP_PUT:  return Method::kPut;
         case HTTP_POST: return Method::kPost;
+        case HTTP_HEAD: return Method::kHead;
         default:        return Method::kGet;
     }
 }
@@ -1217,6 +1295,13 @@ void Server::on(const char* path, Method method, Handler handler) {
         case Method::kGet:
         default:
             raw().on(path, HTTP_GET, [handler]() { handler(); });
+            if (method == Method::kGet) {
+                // HEAD обслуживается тем же обработчиком, что и GET:
+                // health-check'и и прокси проверяют существование ресурса.
+                // Тело ядро не отдаёт само (sendContent() выходит на HTTP_HEAD),
+                // ручной поток подавляет его в streamRespondHead (web.cpp).
+                raw().on(path, HTTP_HEAD, [handler]() { handler(); });
+            }
             break;
     }
 }
