@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.3.4';
+const UI_VERSION = '3.3.6';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -417,6 +417,17 @@ function openHtmlModal(title, html) {
   box.setAttribute('role', 'dialog');
   const body = document.createElement('div');
   body.innerHTML = html;
+  // innerHTML НЕ выполняет инлайн-скрипты — а форма /update получает
+  // data-platform/data-fssize/data-upload ровно таким скриптом. Без ручного
+  // запуска атрибуты молча пусты: предпроверка размера littlefs ([BUG-059])
+  // не срабатывала вовсе, и выбор raw-транспорта ([шаг 7]) падал бы на
+  // multipart. Скрипты пересоздаём — так их исполняет браузер.
+  body.querySelectorAll('script').forEach((s) => {
+    const n = document.createElement('script');
+    if (s.src) n.src = s.src;
+    else n.textContent = s.textContent;
+    s.replaceWith(n);
+  });
   let uploading = false;
   // [BUG-064] Сессия OTA начинается с ОТКРЫТИЯ окна, а не с отправки файла:
   // устройство уже закрыло WS-клиентов (otaPrepare), и до закрытия окна
@@ -468,8 +479,23 @@ function openHtmlModal(title, html) {
         return;
       }
       const target = isFs ? '/api/update?fs=1' : '/api/update';
-      const fd = new FormData();
-      fd.append('firmware', input.files[0]);
+      // [Шаг 7] Транспорт выбирает прошивка (data-upload формы): raw — файл
+      // голым телом, его размер устройство знает ДО первой записи и отвергает
+      // негодный образ без стирания Flash; multipart — прежний FormData-путь,
+      // оставлен запасным. Имя файла — только для журнала, поэтому режется до
+      // ASCII: заголовок с кириллицей браузер отвергает целиком (ByteString).
+      const rawUpload = form.dataset.upload === 'raw';
+      const uploadHeaders = authHeaders();
+      let uploadBody;
+      if (rawUpload) {
+        uploadHeaders['Content-Type'] = 'application/octet-stream';
+        uploadHeaders['X-File-Name'] = input.files[0].name.replace(/[^\x20-\x7E]/g, '_');
+        uploadBody = input.files[0];
+      } else {
+        const fd = new FormData();
+        fd.append('firmware', input.files[0]);
+        uploadBody = fd;
+      }
       uploading = true;
       // [BUG-064] Сессия OTA (state.otaBusy) выставлена при открытии окна
       // (openHtmlModal) — здесь только страховка от опросов на время отправки.
@@ -484,7 +510,7 @@ function openHtmlModal(title, html) {
         for (;;) {
           let r, txt;
           try {
-            r = await fetch(target, { method: 'POST', headers: authHeaders(), body: fd });
+            r = await fetch(target, { method: 'POST', headers: uploadHeaders, body: uploadBody });
             txt = await r.text();
           } catch (e) {
             // [BUG-064] Обрыв соединения — не приговор: отказ по куче/обрыв

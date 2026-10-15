@@ -72,11 +72,12 @@ static bool           g_fsMounted = false;
 // принудительное отключение реле ДО записи во Flash.
 static bool g_otaActive   = false;   // идёт прошивка
 static bool g_otaRelayOff = false;   // реле принудительно отключено на время OTA
-// Сколько байт прошивки фактически передано загрузчику. Считается здесь, а не
-// берётся из Update.size(): успешный end() сбрасывает состояние загрузчика, и
-// size() после него всегда 0 — на стенде журнал печатал «0 bytes written» при
-// удачной прошивке.
-static uint32_t g_otaWritten = 0;
+// Сколько байт образа принято загрузчику — port::otaWritten() [шаг 7 плана
+// порта, п. 4]. Счётчик живёт в шве и обновляется otaWrite(): «принято»
+// означает «передано загрузчику», а не «получено по сети». Раньше считалось
+// здесь и бралось не из Update.size(): успешный end() сбрасывает состояние
+// загрузчика, и size() после него всегда 0 — на стенде журнал печатал
+// «0 bytes written» при удачной прошивке.
 // [BUG-058] false = прошивка (U_FLASH), true = образ файловой системы (U_FS).
 // Задаётся аргументом ?fs=1 маршрута /api/update на стадии kStart; запрос без
 // аргумента — прошивка. Влияние: вызывается otaBeginFs() вместо otaBegin(),
@@ -4196,11 +4197,16 @@ static void handleUpdatePage() {
     // откажет при образе чужой платформы — вместо «ошибки» после минуты
     // передачи двух мегабайт. Имя платформы берётся из порта
     // (sysPlatformName), guard чист.
-    char js[160];
+    // [Шаг 7] data-upload сообщает UI транспорт: raw (голое тело, точный
+    // размер файла до записи) или multipart (запасной путь, тот же, что был).
+    // Выбор живёт в порту: платформу web.cpp знать не должен.
+    char js[192];
     snprintf(js, sizeof(js),
              "<script>(function(){var f=document.querySelector('form');"
-             "f.dataset.platform='%s';f.dataset.fssize='%u';})();</script>",
-             port::sysPlatformName(), (unsigned)TH_OTA_FS_MAX_SIZE);
+             "f.dataset.platform='%s';f.dataset.fssize='%u';"
+             "f.dataset.upload='%s';})();</script>",
+             port::sysPlatformName(), (unsigned)TH_OTA_FS_MAX_SIZE,
+             port::otaRawBodyAvailable() ? "raw" : "multipart");
     g_server.res().sendContent(js);
     g_server.res().sendContent_P("</div></body></html>");
     g_server.res().endChunked();
@@ -4218,7 +4224,7 @@ static void handleUpdatePost() {
     //
     // Теперь единственный источник истины — Update.getError()/isFinished(),
     // доступные после завершения записи.
-    const bool ok = g_otaActive && !Update.hasError() && Update.isFinished();
+    const bool ok = g_otaActive && !port::otaHasError() && port::otaFinished();
 
     if (ok) {
         LOG_W("OTA", "update finished, restarting");
@@ -4933,12 +4939,18 @@ bool begin() {
                     // устройство — кирпич без возможности восстановления по
                     // сети.
                     //
-                    // [BUG-053b] Здесь проверяется размер ЗАПРОСА
-                    // (Content-Length), а не файла: на ESP8266 точный размер
-                    // файла неизвестен до приёма. Запрос больше файла на
-                    // multipart-оверхед (~0.5 КБ), поэтому границы ниже
-                    // отсекают и слишком мелкие, и слишком крупные файлы с
-                    // запасом; точная сверка размера файла — на стадии kEnd.
+                    // [BUG-053b] На multipart-пути здесь проверяется размер
+                    // ЗАПРОСА (Content-Length), а не файла: точный размер
+                    // файла неизвестен до приёма, и запрос больше файла на
+                    // multipart-оверхед (~0.5 КБ). Границы ниже отсекают и
+                    // слишком мелкие, и слишком крупные файлы с запасом;
+                    // точная сверка размера файла — на стадии kEnd.
+                    //
+                    // [Шаг 7] Raw body (ESP32, uploadSizeExact()) несёт файл
+                    // голым телом: total == Content-Length == размер файла, и
+                    // негодный размер отвергается ЗДЕСЬ, до otaBegin(), то
+                    // есть до всякого стирания — защита [BUG-005] в исходном
+                    // виде. Поправка slop для такого пути равна нулю.
                     const size_t total = res.uploadTotalSize();
                     // [BUG-058] Multipart-оверхед (~220 Б на boundary-хвост)
                     // кроется в Content-Length; для FS-образа, который физически
@@ -4948,7 +4960,8 @@ bool begin() {
                     // запрос 2097372 > 2097152). Граница MAX для kStart =
                     // FS_MAX + 512 (запас на оверхед); точная сверка файла
                     // остаётся на kEnd и остаётся строгой (ровно FS_MAX).
-                    const size_t startMax = g_otaIsFs ? (TH_OTA_FS_MAX_SIZE + 512)
+                    const size_t slop    = res.uploadSizeExact() ? 0u : 512u;
+                    const size_t startMax = g_otaIsFs ? (TH_OTA_FS_MAX_SIZE + slop)
                                                       : TH_OTA_MAX_SIZE;
                     const size_t minSize = g_otaIsFs ? TH_OTA_FS_MIN_SIZE
                                                      : TH_OTA_MIN_SIZE;
@@ -5012,7 +5025,8 @@ bool begin() {
 
                     otaPrepare();
                     g_otaActive = true;
-                    g_otaWritten = 0;
+                    // Счётчик принятого обнуляет otaBegin()/otaBeginFs() ниже
+                    // (port::otaWritten()); держать второй — значит разъехаться.
                     otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
 
                     if (g_otaIsFs) {
@@ -5050,23 +5064,25 @@ bool begin() {
                 // Запись только если begin() прошёл и клиент авторизован.
                 if (!g_otaActive) return;
                 const size_t chunk = res.uploadCurrentSize();
-                const size_t wrote = Update.write(res.uploadBuffer(), chunk);
-                g_otaWritten += wrote;
+                // [шаг 7] Запись через шов: счётчик принятого растёт тем же
+                // вызовом (port::otaWritten()), и «принято» = «передано
+                // загрузчику», а не «получено по сети».
+                const size_t wrote = port::otaWrite(res.uploadBuffer(), chunk);
                 if (wrote != chunk) {
                     LOG_E("OTA", "write failed: %s",
                           port::otaErrorString());
-                    Update.end();
+                    port::otaAbort();
                     g_otaActive = false;
                 }
             } else if (res.uploadStage() == port::UploadStage::kEnd) {
                 if (!g_otaActive) return;
                 // [BUG-053b] Точная сверка размера ФАЙЛА по факту приёма —
                 // замена прежней строгой Update.end(false): точный размер на
-                // ESP8266 известен только сейчас (g_otaWritten — наш счётчик
-                // фактически переданных загрузчику байтов). Обрыв загрузки до
-                // этой стадии к ребуту не приводит (eboot-команда пишется
-                // только при успешном end()), поэтому «обрыв стал успехом»
-                // по-прежнему невозможен.
+                // multipart-пути известен только сейчас (port::otaWritten() —
+                // счётчик фактически переданных загрузчику байтов). Обрыв
+                // загрузки до этой стадии к ребуту не приводит (eboot-команда
+                // пишется только при успешном end()), поэтому «обрыв стал
+                // успехом» по-прежнему невозможен.
                 //
                 // [BUG-058] Для FS-образа сверка СТРОЖЕ: littlefs.bin от PIO
                 // приходит ровно размером области/раздела, и файл меньшего
@@ -5077,13 +5093,14 @@ bool begin() {
                                                      : TH_OTA_MIN_SIZE;
                 const uint32_t expectMax = g_otaIsFs ? TH_OTA_FS_MAX_SIZE
                                                      : TH_OTA_MAX_SIZE;
-                if (g_otaWritten < expectMin || g_otaWritten > expectMax) {
+                const size_t received = port::otaWritten();
+                if (received < expectMin || received > expectMax) {
                     LOG_E("OTA",
                           "received %u bytes, expected %s%u..%u - rejected",
-                          (unsigned)g_otaWritten,
+                          (unsigned)received,
                           g_otaIsFs ? "exactly " : "",
                           (unsigned)expectMin, (unsigned)expectMax);
-                    Update.end();
+                    port::otaAbort();
                     g_otaActive = false;
                     return;
                 }
@@ -5093,7 +5110,7 @@ bool begin() {
                     // стенде это печатало «0 bytes written» при удачной
                     // прошивке — то есть журнал врал о главном событии.
                     LOG_W("OTA", "%u bytes written (%s)",
-                          (unsigned)g_otaWritten,
+                          (unsigned)received,
                           g_otaIsFs ? "filesystem" : "firmware");
                     if (g_otaIsFs) port::otaFsFinish();
                 } else {
