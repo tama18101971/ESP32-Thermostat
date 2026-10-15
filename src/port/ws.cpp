@@ -626,7 +626,37 @@ bool WsServer::broadcastText(const char* text) {
     // Застоявшийся клиент (stallMs != 0) при этом отключается БЫСТРЕЕ обычного:
     // он держит полную очередь TCP TX (~1–2 КБ) именно в те минуты, когда куча
     // нужна blob'у. Здоровых клиентов это не касается — у них stallMs == 0.
-    if (port::heapLow()) {
+    // [AUD-09] Гистерезис режима «придавленная куча». Вход — немедленный
+    // (port::heapLow()); выход — только когда куча ПРОДЕРЖАЛАСЬ выше
+    // RESUME не меньше TH_WS_HEAP_PAUSE_MIN_MS подряд. Без временного пола
+    // режим мигал на границе: кадр/keepalive/молчание чередовались
+    // посекундно (стенд 15.10, .109, steal=4300 — см. config.h). Пару
+    // FLOOR/RESUME сознательно не расширяем: при двух WS-клиентах рабочая
+    // куча 3952 Б, широкий зазор усадил бы панель в keepalive навсегда.
+    //
+    // Состояние статическое в функции: рассылка одна на процесс, а
+    // «мигает» именно решение этой точки, а не состояние клиента.
+    static bool     s_lowMode   = false;
+    static uint32_t s_recoverMs = 0;
+    if (s_lowMode) {
+        if (ESP.getFreeHeap() >= TH_HTTP_STREAM_HEAP_RESUME &&
+            port::sysMaxFreeBlock() >= TH_HEAP_MIN_BLOCK) {
+            if (s_recoverMs == 0) {
+                s_recoverMs = now;
+            } else if ((uint32_t)(now - s_recoverMs) >=
+                       TH_WS_HEAP_PAUSE_MIN_MS) {
+                s_lowMode   = false;
+                s_recoverMs = 0;
+            }
+        } else {
+            s_recoverMs = 0;
+        }
+    } else if (port::heapLow()) {
+        s_lowMode   = true;
+        s_recoverMs = 0;
+    }
+
+    if (s_lowMode) {
         static uint32_t s_skipLogMs = 0;
         if ((uint32_t)(now - s_skipLogMs) >= 5000u) {
             s_skipLogMs = now;
