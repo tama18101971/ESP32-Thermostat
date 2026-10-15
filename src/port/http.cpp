@@ -696,6 +696,11 @@ bool chunkedStreamAvailable() {
 #endif
 }
 
+bool uiSingleBundle() {
+    // ESP32/C3 (data32/): UI грузит шесть модулей отдельными файлами.
+    return false;
+}
+
 namespace {
 
 ContentProvider s_provider = nullptr;
@@ -1280,6 +1285,46 @@ bool Server::pendingClient() {
     return srv.hasClient() || srv.hasMaxPendingClients();
 }
 
+// [2.0.15] ОДИН обработчик маршрута вместо двух (GET + HEAD).
+//
+// У ядра ESP8266WebServer каждый on() — это new FunctionRequestHandler<...>
+// плюс clone() его Uri: ~90 Б кучи на маршрут, и живёт объект до разрушения
+// сервера, то есть навсегда. Регистрация HEAD отдельным on() удваивала эти
+// объекты: 23 GET-маршрута давали +~2 КБ и опускали idle-кучу с ~7,6 до ~5,0 КБ
+// (замер на стенде .109, 15.10.2026). После этого залп соединений браузера при
+// Ctrl+F5 проваливал кучу ниже TH_HTTP_STREAM_HEAP_FLOOR, и КАЖДАЯ отдача
+// отвечала 503 «device busy, retry» или рвалась на середине тела.
+//
+// Здесь GET и HEAD обслуживает ОДИН объект: canHandle() принимает оба глагола.
+// Тело на HEAD отдавать не нужно — ядро само глушит его (sendContent() выходит
+// на HTTP_HEAD), а ручной поток подавляет тело в streamRespondHead() (web.cpp),
+// различая метод через Request::method(). Цена объекта — даже меньше штатного
+// GET-обработчика ядра: одна функция вместо двух std::function и без clone Uri.
+//
+// ПУТЬ обязан быть статической строкой (все вызовы Server::on() передают
+// литералы): объект хранит указатель, а не копию, — копия String снова стоила бы
+// кучи на каждом маршруте, ровно то, что здесь и убирается.
+class GetHeadHandler : public RequestHandler {
+public:
+    GetHeadHandler(const char* path, Server::Handler fn) : path_(path), fn_(fn) {}
+
+    bool canHandle(HTTPMethod method, const String& uri) override {
+        if (method != HTTP_GET && method != HTTP_HEAD) return false;
+        return uri == path_;   // точное совпадение — как у Uri по умолчанию
+    }
+
+    bool handle(ESP8266WebServer& server, HTTPMethod method,
+                const String& uri) override {
+        (void)server; (void)method; (void)uri;
+        if (fn_) fn_();
+        return true;
+    }
+
+private:
+    const char*      path_;
+    Server::Handler  fn_;
+};
+
 void Server::on(const char* path, Method method, Handler handler) {
     s_server = this;
     // Обёртка нужна, потому что обработчик у ESP8266WebServer не имеет
@@ -1294,14 +1339,10 @@ void Server::on(const char* path, Method method, Handler handler) {
             break;
         case Method::kGet:
         default:
-            raw().on(path, HTTP_GET, [handler]() { handler(); });
-            if (method == Method::kGet) {
-                // HEAD обслуживается тем же обработчиком, что и GET:
-                // health-check'и и прокси проверяют существование ресурса.
-                // Тело ядро не отдаёт само (sendContent() выходит на HTTP_HEAD),
-                // ручной поток подавляет его в streamRespondHead (web.cpp).
-                raw().on(path, HTTP_HEAD, [handler]() { handler(); });
-            }
+            // GET и HEAD — одним объектом (см. GetHeadHandler выше). Отдельного
+            // raw().on(path, HTTP_HEAD, ...) здесь быть НЕ должно: он удваивает
+            // обработчики ядра и стоит ~2 КБ кучи на весь набор маршрутов.
+            raw().addHandler(new GetHeadHandler(path, handler));
             break;
     }
 }
@@ -1373,6 +1414,13 @@ void Server::begin(uint16_t port) {
 // платформах; вызывающий код сначала спрашивает chunkedStreamAvailable() и
 // сюда не доходит.
 bool chunkedStreamAvailable() { return false; }
+
+bool uiSingleBundle() {
+    // ESP8266 (data/): шесть страниц-модулей собраны в один /pages.js [L-03],
+    // отдельных файлов в образе нет — держать их маршруты значило бы платить
+    // ядру ~90 Б кучи за каждый мёртвый on().
+    return true;
+}
 
 bool beginChunkedStream(int code, const char* contentType,
                         const char* cacheControl, const char* contentEncoding,

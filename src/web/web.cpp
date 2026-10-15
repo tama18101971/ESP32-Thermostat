@@ -4834,15 +4834,25 @@ bool begin() {
         // соединение, и раздел остаётся нерабочим. Одним файлом файлы
         // запрашиваются одним соединением.
         //
-        // Отдельные маршруты /climate.js… оставлены: они не мешают, а прямой
-        // запрос и отладка без них потеряли бы возможность проверить файл.
-        g_server.on("/pages.js",   port::Method::kGet, []() { serveFile("/pages.js",   "application/javascript; charset=utf-8"); });
-        g_server.on("/climate.js",  port::Method::kGet, []() { serveFile("/climate.js",  "application/javascript; charset=utf-8"); });
-        g_server.on("/graph.js",    port::Method::kGet, []() { serveFile("/graph.js",    "application/javascript; charset=utf-8"); });
-        g_server.on("/history.js",  port::Method::kGet, []() { serveFile("/history.js",  "application/javascript; charset=utf-8"); });
-        g_server.on("/schedule.js", port::Method::kGet, []() { serveFile("/schedule.js", "application/javascript; charset=utf-8"); });
-        g_server.on("/sensors.js",  port::Method::kGet, []() { serveFile("/sensors.js",  "application/javascript; charset=utf-8"); });
-        g_server.on("/system.js",   port::Method::kGet, []() { serveFile("/system.js",   "application/javascript; charset=utf-8"); });
+        // Отдельные модули существуют РОВНО на одной платформе каждая: на
+        // ESP8266 (data/) их нет — UI грузит единый /pages.js; на ESP32/C3
+        // (data32/) нет /pages.js — модули грузятся лениво отдельными <script>.
+        // Держать мёртвый маршрут — не «просто лишний on()»: у ядра
+        // ESP8266WebServer это ~90 Б кучи на маршрут (см. GetHeadHandler в
+        // port/http.cpp), а на ESP8266 куча — самый дефицитный ресурс. Поэтому
+        // набор маршрутов разведён по платформам, а не оставлен «на всякий
+        // случай»: [2.0.15] 6 мёртвых модулей стоили ~0,5 КБ idle-кучи.
+        // Платформу спрашиваем у порта, а не по #if: web.cpp остаётся единым.
+        if (port::uiSingleBundle()) {
+            g_server.on("/pages.js", port::Method::kGet, []() { serveFile("/pages.js", "application/javascript; charset=utf-8"); });
+        } else {
+            g_server.on("/climate.js",  port::Method::kGet, []() { serveFile("/climate.js",  "application/javascript; charset=utf-8"); });
+            g_server.on("/graph.js",    port::Method::kGet, []() { serveFile("/graph.js",    "application/javascript; charset=utf-8"); });
+            g_server.on("/history.js",  port::Method::kGet, []() { serveFile("/history.js",  "application/javascript; charset=utf-8"); });
+            g_server.on("/schedule.js", port::Method::kGet, []() { serveFile("/schedule.js", "application/javascript; charset=utf-8"); });
+            g_server.on("/sensors.js",  port::Method::kGet, []() { serveFile("/sensors.js",  "application/javascript; charset=utf-8"); });
+            g_server.on("/system.js",   port::Method::kGet, []() { serveFile("/system.js",   "application/javascript; charset=utf-8"); });
+        }
     } else {
         // Файловой системы нет — отдаём минимальную страницу, чтобы
         // устройство было видно в сети и не выглядело «мёртвым».
