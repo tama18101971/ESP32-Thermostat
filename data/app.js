@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.4.1';
+const UI_VERSION = '3.4.3';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)

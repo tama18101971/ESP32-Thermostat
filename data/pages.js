@@ -1046,6 +1046,17 @@
     card.hidden = !backupOn;
     if (!backupOn) return;
 
+    // Подпись плашки строится по РЕЖИМУ, а не по одному шаблону: «оба датчика
+    // недоступны» неверно для залипших датчиков (они в сети, но показания
+    // заморожены), а «управление по таймеру» — для SAFE MODE, где реле просто
+    // выключено.
+    const banner = q('backupBanner');
+    if (banner) {
+      T.setText(banner, s.mode === 'SAFE MODE'
+        ? 'Датчиков нет, и надёжной истории циклов тоже. Реле выключено, управление отключено.'
+        : 'Обратной связи нет: достоверных измерений нет — датчики недоступны или залипли. Реле управляется по таймеру фаз.');
+    }
+
     const b = s.backup || {};
     T.setText(q('backupPhase'), b.phase || '—');
     if (b.suspended) {
@@ -1067,15 +1078,24 @@
       // lastTempAgeSeconds из снимка — в секундах. Единицы разные осознанно.
       const age = b.lastTempAgeMinutes !== undefined ? T.fmtDur(b.lastTempAgeMinutes * 60) : T.fmtDur(b.lastTempAgeSeconds);
       T.setText(reasonEl, `Обратной связи нет. Последнее измерение ${b.lastTemperature !== undefined ? b.lastTemperature.toFixed(2) : '—'} °C `
-        + `было ${age} назад; фазы идут по длительностям последних успешных циклов.`);
+        + `было ${age} назад; фазы идут по взвешенной оценке длительностей циклов из истории.`);
     } else {
       T.setText(reasonEl, 'Обратной связи нет: ни одного достоверного измерения с загрузки. '
         + 'Длительности фаз фиксированные.');
     }
 
+    // Счётчики циклов и веса живут в T.state.cyc и заполняются ТОЛЬКО страницей
+    // «История» (data32/history.js по /api/history). На свежей странице датчиков
+    // их ещё нет, и «по 0 циклам, веса —» было бы прямой ложью о том, из чего
+    // взято расписание. Поэтому суффикс со счётчиками добавляется, только когда
+    // они действительно известны; иначе — честная общая формулировка.
+    const cyc = T.state.cyc || {};
+    const byCycles = cyc.heating
+      ? ` — взвешенная оценка по ${cyc.heating} циклам нагрева / ${cyc.cooling} остывания, веса ${cyc.weights}`
+      : ' — взвешенная оценка по истории завершённых циклов';
     T.setText(q('backupCycles'),
-      `Справочно: взвешенная оценка нагрева ${b.estimatedHeating || '—'} · оценка остывания ${b.estimatedCooling || '—'}`
-      + ` · доступных циклов: ${T.state.cyc.heating} нагрев / ${T.state.cyc.cooling} остывание · веса ${T.state.cyc.weights}`);
+      `Расписание фаз: нагрев ${b.estimatedHeating || '—'} · остывание ${b.estimatedCooling || '—'}`
+      + byCycles);
   }
 
   function mount(el) {
@@ -1117,8 +1137,7 @@
 
       <section class="card backup span2" id="backupCard" hidden>
         <h2>Sensor backup</h2>
-        <div class="banner warn" style="margin:0 0 12px">Оба датчика недоступны. Управление ведётся по
-          таймеру: фазы чередуются по длительностям последних успешных циклов.</div>
+        <div class="banner warn" style="margin:0 0 12px" id="backupBanner"></div>
         <div class="grid2">
           <div>
             <div class="label">Текущая фаза</div>

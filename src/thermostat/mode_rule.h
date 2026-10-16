@@ -274,35 +274,40 @@ struct BackupSchedule {
 };
 
 /**
- * Расписание фаз: ровно последний успешный цикл каждого типа, с потолком.
+ * Расписание фаз: ВЗВЕШЕННАЯ ОЦЕНКА длительности по истории, с потолком.
  *
- * Решение владельца (01.10.2026) — брать последний цикл, а не взвешенную
- * оценку: в резерве важно не «среднее по истории», а «как именно этот объект
- * вёл себя в прошлый раз». Потолок [BUG-008] при этом сохраняется, потому
- * что цикл в семь суток (залипшее реле, смена уставки на ходу) иначе держал
- * бы реле включённым неделю.
+ * Решение владельца (16.10.2026) — вернуть управление по взвешенной оценке
+ * (`estimatedHeating()` / `estimatedCooling()`), как было до 01.10.2026:
+ * оценка усредняет до пяти последних циклов с весами 1..5 и отбрасывает
+ * выбросы по медиане [AUD-07], поэтому одна аномальная фаза (открытое окно,
+ * отказ другого котла) не становится расписанием на весь эпизод отказа.
+ * Обратная сторона — оценка сглаживает и реальное изменение теплопотери дома;
+ * решение владельца от 01.10.2026 «брать ровно последний цикл» этим отменено.
+ *
+ * Потолок [BUG-008] сохраняется: цикл в семь суток (залипшее реле, смена
+ * уставки на ходу) иначе держал бы реле включённым неделю.
  *
  * Холодный старт идёт по фиксированному расписанию 30/30 и историю не читает
  * вовсе: она описывает прошлую сессию, а нагрев после перезагрузки должен быть
  * предсказуемым.
  *
- * @param haveSessionReading  были ли в этой сессии достоверные измерения
- * @param lastHeatSeconds     последний завершённый цикл нагрева, сек
- * @param lastCoolSeconds     последний завершённый цикл охлаждения, сек
- * @param capHeat/capCool     потолки фаз [BUG-008]
- * @param coldHeatSeconds     длина нагрева на холодном старте, сек
- * @param coldCoolSeconds     длина охлаждения на холодном старте, сек
+ * @param haveSessionReading   были ли в этой сессии достоверные измерения
+ * @param heatEstimateSeconds  взвешенная оценка нагрева, сек
+ * @param coolEstimateSeconds  взвешенная оценка остывания, сек
+ * @param capHeat/capCool      потолки фаз [BUG-008]
+ * @param coldHeatSeconds      длина нагрева на холодном старте, сек
+ * @param coldCoolSeconds      длина охлаждения на холодном старте, сек
  */
 inline BackupSchedule backupSchedule(bool haveSessionReading,
-                                     uint32_t lastHeatSeconds,
-                                     uint32_t lastCoolSeconds,
+                                     uint32_t heatEstimateSeconds,
+                                     uint32_t coolEstimateSeconds,
                                      uint32_t capHeat, uint32_t capCool,
                                      uint32_t coldHeatSeconds,
                                      uint32_t coldCoolSeconds) {
     BackupSchedule s;
     if (haveSessionReading) {
-        s.heatingSeconds = cappedPhaseSeconds(lastHeatSeconds, capHeat);
-        s.coolingSeconds = cappedPhaseSeconds(lastCoolSeconds, capCool);
+        s.heatingSeconds = cappedPhaseSeconds(heatEstimateSeconds, capHeat);
+        s.coolingSeconds = cappedPhaseSeconds(coolEstimateSeconds, capCool);
     } else {
         s.heatingSeconds = cappedPhaseSeconds(coldHeatSeconds, capHeat);
         s.coolingSeconds = cappedPhaseSeconds(coldCoolSeconds, capCool);

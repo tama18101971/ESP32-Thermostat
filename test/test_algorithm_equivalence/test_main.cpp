@@ -1733,25 +1733,27 @@ static void test_backup_entry_has_no_temperature_input(void) {
         "no temperature, no setpoint, no float arithmetic: nothing to truncate");
 }
 
-// Расписание: ровно последний успешный цикл каждого типа, с потолком.
-static void test_backup_schedule_uses_last_cycles(void) {
+// Расписание: ВЗВЕШЕННАЯ ОЦЕНКА каждого типа, с потолком. Решение владельца
+// 16.10.2026 вернуло управление по оценке (алгоритм до 01.10.2026): одна
+// аномальная фаза не должна становиться расписанием на весь эпизод отказа.
+static void test_backup_schedule_uses_weighted_estimate(void) {
     const th::mrl::BackupSchedule s = th::mrl::backupSchedule(
             true,        // были измерения в этой сессии
-            1800, 5400,  // последний нагрев / последнее охлаждение, сек
+            1800, 5400,  // взвешенная оценка нагрева / остывания, сек
             7200, 14400, // потолки
             1800, 1800); // холодный старт (не применяется)
 
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(
         1800, s.heatingSeconds,
-        "heating phase must equal the last successful heating cycle");
+        "heating phase must equal the weighted heating estimate");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(
         5400, s.coolingSeconds,
-        "cooling phase must equal the last successful cooling cycle");
+        "cooling phase must equal the weighted cooling estimate");
 }
 
-// Потолок [BUG-008] действует и на «ровно последний цикл»: цикл в семь суток
-// (залипшее реле) иначе держал бы реле включённым неделю.
-static void test_backup_schedule_caps_last_cycles(void) {
+// Потолок [BUG-008] действует и на оценку: цикл в семь суток (залипшее реле)
+// иначе держал бы реле включённым неделю.
+static void test_backup_schedule_caps_estimate(void) {
     const th::mrl::BackupSchedule s = th::mrl::backupSchedule(
             true, 604800, 604800, 7200, 14400, 1800, 1800);
 
@@ -1769,7 +1771,7 @@ static void test_backup_schedule_cold_start_ignores_history(void) {
 
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(
         1800, s.heatingSeconds,
-        "cold start must use the fixed 30 min heating, not the last cycle");
+        "cold start must use the fixed 30 min heating, not the history estimate");
     TEST_ASSERT_EQUAL_UINT32(1800, s.coolingSeconds);
 }
 
@@ -3021,8 +3023,8 @@ int main(int, char**) {
     RUN_TEST(test_backup_entry_phase_inverted);
     RUN_TEST(test_backup_entry_cold_start_heats);
     RUN_TEST(test_backup_entry_has_no_temperature_input);
-    RUN_TEST(test_backup_schedule_uses_last_cycles);
-    RUN_TEST(test_backup_schedule_caps_last_cycles);
+    RUN_TEST(test_backup_schedule_uses_weighted_estimate);
+    RUN_TEST(test_backup_schedule_caps_estimate);
     RUN_TEST(test_backup_schedule_cold_start_ignores_history);
     RUN_TEST(test_manual_mode_blocks_relay_in_any_mode);
     RUN_TEST(test_capped_phase_seconds);

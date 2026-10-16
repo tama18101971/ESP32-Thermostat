@@ -271,6 +271,17 @@ check('cycle timestamps are added BESIDE durations, not instead of them',
 check('SENSOR_BACKUP still estimates from durations only',
   /return cyc::cycleEstimate\(arr, count\);/.test(read('src/history/history.cpp')) &&
   /uint32_t estimatedHeating\(\) const;/.test(read('src/history/history.h')));
+// Решение владельца 16.10.2026: автомат резерва снова берёт ВЗВЕШЕННУЮ ОЦЕНКУ,
+// а не «ровно последний цикл» (как было с 01.10.2026). Проверяется точка
+// вызова: именно она, а не чистая backupSchedule(), решает, какие числа
+// попадут в расписание фаз.
+check('SENSOR_BACKUP schedule uses the weighted estimate, not the last cycle',
+  /mrl::backupSchedule\(\s*lastTempValid_,\s*estimatedHeating\(\), estimatedCooling\(\)/
+    .test(read('src/thermostat/thermostat.cpp')));
+// Карточка резерва не имеет права называть управляющую оценку «справочной»:
+// с этой версии она и есть расписание фаз.
+check('SENSOR_BACKUP card shows the estimate as the schedule',
+  !/Справочно: взвешенная оценка/.test(pages) && /Расписание фаз: нагрев/.test(pages));
 check('thermostat core still reads one setpoint value',
   /regulator_\.setpoint   = schedule\(\)\.activeSetpoint\(s\.setpoint\);/.test(read('src/thermostat/thermostat.cpp')));
 check('schedule never touches the relay pin',

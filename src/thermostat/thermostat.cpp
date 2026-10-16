@@ -849,13 +849,20 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // резерве не обновляются никогда, и потому замыкались в лавину
             // «нагрев отменён навсегда». Разбор — в mode_rule.h.
             //
-            // Единственное, что здесь ещё нужно, — потолок [BUG-008] внутри
-            // backupSchedule(): последний успешный цикл может быть длиннее
-            // двух часов, и тогда автоматика держала бы реле включённым дальше
-            // любой разумной границы.
+            // Длительности берутся из ВЗВЕШЕННОЙ ОЦЕНКИ истории (решение
+            // владельца 16.10.2026 — возврат к алгоритму до 01.10.2026):
+            // усреднение до пяти последних циклов с весами 1..5 и отброс
+            // выбросов по медиане [AUD-07]. Одна аномальная фаза (открытое
+            // окно, отказ другого котла) не становится расписанием на весь
+            // эпизод отказа — этим оценка и отличается от «ровно последнего
+            // цикла», на который режим опирался с 01.10.2026.
+            //
+            // Потолок [BUG-008] остаётся внутри backupSchedule(): оценка тоже
+            // может быть длиннее двух часов, и тогда автоматика держала бы
+            // реле включённым дальше любой разумной границы.
             const mrl::BackupSchedule sched = mrl::backupSchedule(
                     lastTempValid_,
-                    cycleHistory().lastHeating(), cycleHistory().lastCooling(),
+                    estimatedHeating(), estimatedCooling(),
                     TH_BACKUP_MAX_HEAT_SECONDS, TH_BACKUP_MAX_COOL_SECONDS,
                     TH_BACKUP_COLD_HEAT_SECONDS, TH_BACKUP_COLD_COOL_SECONDS);
 
@@ -871,15 +878,15 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
                       (unsigned)(TH_BACKUP_COLD_COOL_SECONDS / 60UL));
             } else {
                 LOG_I("SENSOR",
-                      "last successful cycle - heating %u min %u s%s,"
+                      "weighted estimate over history - heating %u min %u s%s,"
                       " cooling %u min %u s%s",
                       (unsigned)(sched.heatingSeconds / 60),
                       (unsigned)(sched.heatingSeconds % 60),
-                      mrl::phaseCapped(cycleHistory().lastHeating(),
+                      mrl::phaseCapped(estimatedHeating(),
                                        TH_BACKUP_MAX_HEAT_SECONDS) ? " (CAPPED)" : "",
                       (unsigned)(sched.coolingSeconds / 60),
                       (unsigned)(sched.coolingSeconds % 60),
-                      mrl::phaseCapped(cycleHistory().lastCooling(),
+                      mrl::phaseCapped(estimatedCooling(),
                                        TH_BACKUP_MAX_COOL_SECONDS) ? " (CAPPED)" : "");
             }
 
