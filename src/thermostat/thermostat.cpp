@@ -381,7 +381,12 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         // линия уставки расходилась бы с тем, по чему на самом деле
         // работал регулятор, и переход по расписанию на графике выглядел бы
         // как скачок температуры.
-        graphHistory().sample(nowMs / 1000UL,
+        //
+        // Время точки берётся от НАКОПИТЕЛЬНОГО uptimeSeconds_, а НЕ от
+        // nowMs / 1000: millis() переполняется на 49.7 сутках, и сырые секунды
+        // обнулили бы ось X. График хранит номер 5-минутного слота
+        // (GraphPoint::ts), поэтому его предел — 227 суток.
+        graphHistory().sample(uptimeSeconds_,
                               meassured_, filtForGraph,
                               schedule().activeSetpoint(settings().setpoint()),
                               relay_, mode_);
