@@ -250,6 +250,12 @@ static void emit(Level lvl, const char* mod, const char* fmt, va_list ap) {
 }
 
 void begin() {
+#if TH_SERIAL_RX_BUF > 0
+    // Ставится ДО begin(): при отсутствии _uart сеттер только запоминает
+    // размер, и uart_init аллоцирует сразу TH_SERIAL_RX_BUF байт вместо
+    // дефолтных 256 — см. обоснование у TH_SERIAL_RX_BUF в config.h.
+    Serial.setRxBufferSize(TH_SERIAL_RX_BUF);
+#endif
     Serial.begin(TH_SERIAL_BAUD);
     Serial.setTimeout(50);
     // Ограниченное ожидание готовности порта (не более 100 мс).

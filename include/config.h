@@ -1468,6 +1468,17 @@ static const uint8_t TH_BACKUP_WEIGHTS[CYCLE_HISTORY_SIZE] = { 1, 2, 3, 4, 5 };
 //  Диагностика
 // ===========================================================================
 #define TH_SERIAL_BAUD            115200
+// Входной буфер UART, байт. 0 = не трогать дефолт ядра (256 на ESP8266).
+//
+// Зачем вообще. На ESP8266 Serial.begin() аллоцирует RX-буфер ИЗ КУЧИ
+// (HardwareSerial::_rx_size = 256 -> uart_init -> malloc), а журнал проекта —
+// только TX: Serial.read()/available() не вызываются нигде, и приём данных в
+// устройство идёт не через UART. 64 возвращают куче ~192 Б. На ESP32 значение
+// 0 и вызов не компилируется: там Serial может быть HWCDC (USB CDC на C3), и
+// менять его без стенда незачем.
+#ifndef TH_SERIAL_RX_BUF
+#define TH_SERIAL_RX_BUF          0
+#endif
 // Периодический «keep-alive» в Serial, мс. 0 = выключить.
 #define TH_SERIAL_HEARTBEAT_MS    60000UL
 
