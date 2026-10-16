@@ -564,17 +564,23 @@
     q('range6d').classList.toggle('on', range === '6d');
     q('range6d').setAttribute('aria-pressed', range === '6d' ? 'true' : 'false');
     // Легенда перечисляет только то, что реально рисуется: агрегат часа несёт
-    // одну среднюю сырую температуру — уставки, filtered и реле в «6 сут» нет.
-    for (const id of ['legFilt', 'legSetp', 'legRel']) {
+    // одну среднюю температуру — уставки и реле в «6 сут» нет.
+    for (const id of ['legSetp', 'legRel']) {
       const el = q(id);
       if (el) el.hidden = (range === '6d');
     }
-    // [BUG-065] «температура» подписывает ту линию, которую видно: в «24 ч»
-    // поверх сырой рисуется filtered (толще и поверх), в «6 сут» вообще одна
-    // часовая средняя в слоте raw. Сырьё в «24 ч» — «сырая», чтобы серая
-    // линия не осталась безымянной.
-    const rawT = q('legRawT');
-    if (rawT) T.setText(rawT, range === '6d' ? 'температура' : 'сырая');
+    // [BUG-065] Плашка «температура» подписывает ту линию, которую видно, и
+    // цветом совпадает с ней: в «24 ч» это filtered (--filt, толще и поверх),
+    // в «6 сут» — часовая средняя, нарисованная в слоте raw (--raw).
+    //
+    // Отдельной строки легенды для «сырой» нет: при активных фильтрах
+    // workingValue() отдаёт filtered (temperature.h), поэтому в слоты raw и
+    // filt кольца попадает ОДНО значение — серая линия лежит ровно под синей и
+    // отдельно не видна никогда. Отрисовка raw оставлена: это единственная
+    // видимая линия на коротком окне skipFilters после старта, когда filtered
+    // ещё не заполнен (-127) и его линия рвётся.
+    const sw = q('legFiltSw');
+    if (sw) sw.className = (range === '6d') ? 'l-raw' : 'l-filt';
   }
 
   function setRange(r) {
@@ -595,8 +601,7 @@
         </div>
         <canvas id="chart" height="240" role="img" aria-label="График температуры за выбранный период"></canvas>
         <div class="legend">
-          <span id="legRaw"><i class="l-raw"></i><span id="legRawT">сырая</span></span>
-          <span id="legFilt"><i class="l-filt"></i>температура</span>
+          <span id="legFilt"><i id="legFiltSw" class="l-filt"></i>температура</span>
           <span id="legSetp"><i class="l-setp"></i>уставка</span>
           <span id="legRel"><i class="l-relay"></i>реле</span>
         </div>

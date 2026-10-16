@@ -46,6 +46,7 @@ const html = read('data/index.html');
 const css = read('data/style.css');
 const js = read('data/app.js');
 const pages = read('data/pages.js');
+const js32 = read('data32/app.js');
 const modules32 = {};
 for (const m of MODULES) modules32[m] = read(`data32/${m}.js`);
 const cssCode = css.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -164,8 +165,12 @@ if (mv) {
   const v = mv[1];
   check('index.html ?v= matches UI_VERSION',
     html.includes(`/style.css?v=${v}`) && html.includes(`/app.js?v=${v}`));
-  // 3.4.x — линия ESP8266-адаптации UI 3.x (data32 держит свою нумерацию).
+  // 3.4.x — линия UI 3.x; обе линии (data/ и data32/) носят ОДИН номер
+  // (решение владельца 16.10.2026): правка модуля меняет обе, и расхождение
+  // «3.4.7 против 3.3.12» читалось как разные выпуски.
   check('ESP8266 UI line is 3.4.x', v.startsWith('3.4'));
+  const mv32 = /const UI_VERSION\s*=\s*'([0-9A-Za-z.\-]+)'/.exec(js32);
+  check('data32/app.js carries the same UI_VERSION', !!mv32 && mv32[1] === v);
 }
 check('dashboard is in the core (no extra request)', /register\('home', dashboard\)/.test(js));
 check('core does not fetch graph/history/schedule api',
