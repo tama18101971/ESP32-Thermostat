@@ -618,6 +618,107 @@ static void test_graph_sort_by_hour_idx(void) {
     TEST_ASSERT_EQUAL(0, idx3[0]);
 }
 
+// [BUG-066] Выбор слота для следующей страницы кольца.
+//
+// Регрессия: в GraphHistory::loadPersisted() стояло «(oldest + 1) % COUNT».
+// В полном кольце это затирало ВТОРУЮ по старшинству страницу, а самая
+// старая не заменялась никогда — на живом устройстве вид «6 сут» показывал
+// одну древнюю страницу и провал в несколько суток, причём данные пропадали
+// БЕЗ перезагрузки. В неполном кольце «oldest + 1» могло попасть в занятый
+// слот и уничтожить уже собранные часы, хотя рядом были свободные.
+static void test_graph_next_write_page(void) {
+    TEST_ASSERT_EQUAL(8, TH_GRAPH_PAGE_COUNT);
+
+    // Полное кольцо в порядке «свежая -> старая»: писать нужно в самую старую.
+    const uint8_t full[8] = { 7, 6, 5, 4, 3, 2, 1, 0 };
+    TEST_ASSERT_EQUAL(0, th::gagg::nextWritePage(full, 8, 8));
+
+    // Полное кольцо с произвольным порядком: самая старая — order[count-1].
+    const uint8_t full2[8] = { 3, 5, 1, 7, 0, 6, 2, 4 };
+    TEST_ASSERT_EQUAL(4, th::gagg::nextWritePage(full2, 8, 8));
+
+    // Неполное кольцо: обязан быть выбран СВОБОДНЫЙ слот, а не занятый.
+    const uint8_t part3[3] = { 2, 0, 1 };
+    TEST_ASSERT_EQUAL(3, th::gagg::nextWritePage(part3, 3, 8));
+
+    // Свободный слот с меньшим номером важнее (0 не занят).
+    const uint8_t part2[2] = { 5, 3 };
+    TEST_ASSERT_EQUAL(0, th::gagg::nextWritePage(part2, 2, 8));
+
+    // Одна страница и пустое кольцо — тоже свободный слот 0.
+    const uint8_t one[1] = { 4 };
+    TEST_ASSERT_EQUAL(0, th::gagg::nextWritePage(one, 1, 8));
+    TEST_ASSERT_EQUAL(0, th::gagg::nextWritePage(one, 0, 8));
+}
+
+// [BUG-066] Кольцо страниц обязано скользить, а не «залипать» на древней
+// странице. Имитируем худший случай: перезагрузка перед КАЖДОЙ записью
+// страницы, — и проверяем два инварианта: (1) ни одна страница не теряется,
+// пока есть свободный слот; (2) заполненное кольцо содержит ровно последние
+// TH_GRAPH_PAGE_COUNT страниц БЕЗ дыр по hourIdx.
+static void test_graph_page_ring_survives_reboots(void) {
+    const uint8_t  N  = (uint8_t)TH_GRAPH_PAGE_COUNT;
+    const uint16_t PH = (uint16_t)TH_GRAPH_PAGE_HOURS;
+    const uint16_t EMPTY = 0xFFFF;
+
+    uint16_t base[TH_GRAPH_PAGE_COUNT];
+    for (uint8_t i = 0; i < N; i++) base[i] = EMPTY;
+
+    uint16_t nextBase = 0;
+    const uint16_t steps = (uint16_t)(N * 4);   // заведомо больше оборота
+
+    for (uint16_t step = 0; step < steps; step++) {
+        // --- как loadPersisted(): порядок по убыванию base, выбор слота ---
+        uint8_t order[TH_GRAPH_PAGE_COUNT];
+        uint8_t count = 0;
+        for (uint8_t i = 0; i < N; i++) {
+            if (base[i] != EMPTY) order[count++] = i;
+        }
+        for (uint8_t i = 1; i < count; i++) {          // сортировка вставками
+            const uint8_t vi = order[i];
+            uint8_t j = i;
+            while (j > 0 && base[order[j - 1]] < base[vi]) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = vi;
+        }
+
+        uint8_t wp;
+        if (count == 0) { wp = 0; nextBase = 0; }
+        else {
+            wp       = th::gagg::nextWritePage(order, count, N);
+            nextBase = (uint16_t)(base[order[0]] + PH);
+        }
+
+        // --- как flushPage(): страница ушла в слот, hourIdx продолжается ---
+        base[wp] = nextBase;
+        nextBase = (uint16_t)(nextBase + PH);
+
+        // --- инвариант 1: пока есть свободный слот, ни одна страница не потеряна ---
+        uint8_t validCount = 0;
+        for (uint8_t i = 0; i < N; i++) if (base[i] != EMPTY) validCount++;
+        TEST_ASSERT_EQUAL_UINT16((step + 1 < N) ? (uint16_t)(step + 1) : N,
+                                 validCount);
+    }
+
+    // --- инвариант 2: заполненное кольцо — сплошные последние N страниц ---
+    uint16_t vals[TH_GRAPH_PAGE_COUNT];
+    uint8_t  n = 0;
+    for (uint8_t i = 0; i < N; i++) if (base[i] != EMPTY) vals[n++] = base[i];
+    TEST_ASSERT_EQUAL_UINT16(N, n);
+    for (uint8_t i = 1; i < n; i++) {                 // сортировка по возрастанию
+        const uint16_t v = vals[i];
+        uint8_t j = i;
+        while (j > 0 && vals[j - 1] > v) { vals[j] = vals[j - 1]; j--; }
+        vals[j] = v;
+    }
+    TEST_ASSERT_EQUAL_UINT16((uint16_t)(steps - N) * PH, vals[0]);
+    for (uint8_t i = 1; i < n; i++) {
+        TEST_ASSERT_EQUAL_UINT16(PH, (uint16_t)(vals[i] - vals[i - 1]));
+    }
+}
+
 // [A-L9] Границы настроек и бесконечность.
 //
 // Раньше и NaN, и ±INF отбрасывались на ЗАВОДСКОЕ значение, то есть клиент,
@@ -2866,6 +2967,8 @@ int main(int, char**) {
     RUN_TEST(test_graph_hour_idx_across_pages);
     RUN_TEST(test_graph_hour_due);
     RUN_TEST(test_graph_sort_by_hour_idx);
+    RUN_TEST(test_graph_next_write_page);
+    RUN_TEST(test_graph_page_ring_survives_reboots);
     RUN_TEST(test_settings_clamp_infinity);
     RUN_TEST(test_sensor_divergence);
     RUN_TEST(test_divergence_picks_stuck_channel);

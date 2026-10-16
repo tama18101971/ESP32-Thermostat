@@ -730,11 +730,19 @@ void GraphHistory::loadPersisted() {
     }
 
     // Самая свежая страница — pageOrder_[0], самая старая —
-    // pageOrder_[pageOrderCount_ - 1]. Следующая запись идёт поверх
-    // самой старой, hourIdx продолжается с конца самой свежей.
-    const uint8_t oldest = pageOrder_[pageOrderCount_ - 1];
+    // pageOrder_[pageOrderCount_ - 1]. Следующая запись идёт в свободный
+    // слот, пока кольцо не полное, и поверх самой старой — когда полное
+    // (правило в gagg::nextWritePage, [BUG-066]); hourIdx продолжается с
+    // конца самой свежей.
+    //
+    // [BUG-066] Раньше здесь стояло «(oldest + 1) % COUNT», и это затирало
+    // НЕ самую старую страницу: в полном кольце — вторую по старшинству, в
+    // неполном — возможно занятую. Самая старая страница не заменялась
+    // никогда, после неё оставалась дыра, а свежие часы терялись без
+    // перезагрузки — «график 6 сут» показывал всё меньше данных.
     const uint8_t newest = pageOrder_[0];
-    writePage_   = (uint8_t)((oldest + 1) % TH_GRAPH_PAGE_COUNT);
+    writePage_   = gagg::nextWritePage(pageOrder_, pageOrderCount_,
+                                       (uint8_t)TH_GRAPH_PAGE_COUNT);
     // [AUD-05] + pages_[newest].count, а НЕ + TH_GRAPH_PAGE_HOURS: страница
     // могла быть дописана неполной (flushPending() перед перезагрузкой), и
     // прибавка полной страницы вставляла бы в историю дыру в 18 часов.
