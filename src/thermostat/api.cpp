@@ -139,7 +139,8 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.settingsSaveCount = settings().saveCount();
     o.cycleSaveCount    = h.saveCount();
     o.crcErrors         = sensors().crcErrors();
-    o.busErrors         = sensors().busErrors();
+    o.lossEvents        = sensors().lossEvents();
+    o.readGlitches      = sensors().readGlitches();
     o.powerOnResets     = sensors().powerOnResets();   // [8.3 п.4]
 
     // [8.3 п.7] Диагностика stuck-детектора. falseAlarms отдельно от trips:

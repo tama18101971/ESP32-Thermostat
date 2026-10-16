@@ -293,6 +293,13 @@ check('SENSOR_BACKUP card shows the capped schedule, not the raw estimate',
 check('graph stream applies the slot base (uptimeSec)',
   /graphHistory\(\)\.uptimeSec\(p\)/.test(read('src/web/web.cpp'))
   && !/\(uint32_t\)p\.ts \* TH_GRAPH_SLOT_SEC/.test(read('src/web/web.cpp')));
+// «Обрыв» в диагностике — СОБЫТИЯ потери канала (lossEvents), а не каждое
+// неудачное чтение: дебаунс потери превращал один обрыв шины в «обрыв: 3» на
+// канал. Глитчи без потери идут отдельным счётчиком readGlitches.
+check('sensor diagnostics count loss events, not read attempts',
+  /ds\.lossEvents/.test(modules32.system) && !/ds\.busErrors/.test(modules32.system)
+  && /lossEvents\(\)/.test(read('src/temperature/temperature.h'))
+  && /readGlitches\(\)/.test(read('src/temperature/temperature.h')));
 check('thermostat core still reads one setpoint value',
   /regulator_\.setpoint   = schedule\(\)\.activeSetpoint\(s\.setpoint\);/.test(read('src/thermostat/thermostat.cpp')));
 check('schedule never touches the relay pin',

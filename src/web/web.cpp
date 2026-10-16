@@ -375,7 +375,7 @@ enum StatusStep : uint8_t {
     ST_STUCK,      // stuckTrips..powerOnResets
     ST_SENS_A,     // sensors{ rom0..failures0
     ST_SENS_B,     //           rom1..failures1
-    ST_SENS_C,     //           slot0..busErrors }
+    ST_SENS_C,     //           slot0..lossEvents }
     ST_BACKUP_A,   // backup{ available..suspended
     ST_BACKUP_B,   //         coldStart..lastTempAgeSeconds }
     ST_SYS_A,      // system{ firmware..mdns
@@ -1479,12 +1479,12 @@ static void streamExportStep() {
             txAdd("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
                   "\"nvsEraseMsLast\":%u,\"nvsEraseMsMax\":%u,"
                   "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
-                  "\"crcErrors\":%u,\"busErrors\":%u,\"freeHeap\":%u},",
+                  "\"crcErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"freeHeap\":%u},",
                   (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
                   (unsigned)s.nvsEraseMsLast, (unsigned)s.nvsEraseMsMax,
                   (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
                   (unsigned)graphHistory().persistCount(), (unsigned)s.crcErrors,
-                  (unsigned)s.busErrors, (unsigned)s.freeHeap);
+                  (unsigned)s.lossEvents, (unsigned)s.readGlitches, (unsigned)s.freeHeap);
             break;
 
         // [5.3] Расхождение датчиков ([A-H1]) и признак OTA-блокировки
@@ -1928,8 +1928,8 @@ static void streamStatusStep() {
             txAdd(",\"recoverySamples\":%u", (unsigned)s.recoverySamples);
             txAdd(s.recovering ? ",\"recovering\":true" : ",\"recovering\":false");
             txAdd(s.skipFilters ? ",\"skipFilters\":true" : ",\"skipFilters\":false");
-            txAdd(",\"crcErrors\":%u,\"busErrors\":%u}",
-                  (unsigned)s.crcErrors, (unsigned)s.busErrors);
+            txAdd(",\"crcErrors\":%u,\"lossEvents\":%u}",
+                  (unsigned)s.crcErrors, (unsigned)s.lossEvents);
             break;
 
         case ST_BACKUP_A:
@@ -2001,9 +2001,10 @@ static void streamStatusStep() {
         case ST_DIAG:
             // ~135 байт; блок закроет ST_SYS_END
             if (!streamRoomFor(STREAM_ITEM_MAX)) return;
-            txAdd(",\"diagnostics\":{\"crcErrors\":%u,\"busErrors\":%u,\"powerOnResets\":%u,"
+            txAdd(",\"diagnostics\":{\"crcErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"powerOnResets\":%u,"
                   "\"stuckTrips\":%u,\"stuckFalseAlarms\":%u",
-                  (unsigned)s.crcErrors, (unsigned)s.busErrors, (unsigned)s.powerOnResets,
+                  (unsigned)s.crcErrors, (unsigned)s.lossEvents, (unsigned)s.readGlitches,
+                  (unsigned)s.powerOnResets,
                   (unsigned)s.stuckTrips, (unsigned)s.stuckFalseAlarms);
             break;
 
@@ -3697,8 +3698,11 @@ static void handleSensors() {
     j.kvB("recovering", thermostat().recoveryInProgress());
     j.kvB("skipFilters", sensors().skipFilters());
     j.kvU("crcErrors", sensors().crcErrors());
-    // [A-L12] Обрыв шины отделён от повреждения данных.
-    j.kvU("busErrors", sensors().busErrors());
+    // [A-L12] Обрыв шины отделён от повреждения данных. Это СОБЫТИЯ потери
+    // канала (online -> lost), а не каждое неудачное чтение; одиночные
+    // неудачные чтения без потери — в readGlitches.
+    j.kvU("lossEvents", sensors().lossEvents());
+    j.kvU("readGlitches", sensors().readGlitches());
     // [8.3 п.4] Перезапуски датчика (85 °C вне стартового окна).
     j.kvU("powerOnResets", sensors().powerOnResets());
     // [PLAN_SENSOR_HOTSWAP] Сколько адресов помнит реестр и сколько раз канал

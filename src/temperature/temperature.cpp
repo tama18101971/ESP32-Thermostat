@@ -195,6 +195,7 @@ void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t n
         c.info.state      = SENSOR_UNUSED;
         c.info.lastReadValid = false;
         c.info.failCount  = 0;
+        c.lossCounted_    = false;
         c.hasValue_       = false;
         c.presentOnBus_   = false;
         c.successStreak_  = 0;
@@ -221,6 +222,7 @@ void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t n
     chain_[idx & 1].reset();
     c.needsSeed_ = true;
     c.info.failCount     = 0;
+    c.lossCounted_       = false;
     c.info.lastReadValid = false;
     c.info.online        = true;   // оптимизм до первого чтения
     c.info.state         = SENSOR_ONLINE;
@@ -341,7 +343,7 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
                   (unsigned)idx, (double)rawC);
         } else {
             // Вне окна старта 85 °C — это НЕ измерение, а перезапуск датчика
-            // (просадка питания). Ни crcErrors_, ни busErrors_ здесь: по
+            // (просадка питания). Ни crcErrors_, ни lossEvents_ здесь: по
             // OPEN_ISSUES §8.4 это третья, отдельная неисправность. Канал
             // уводится в отказ, чтобы датчик, вечно залипший на 85, был
             // объявлен потерянным, а не молчал в графике.
@@ -360,7 +362,11 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
         // ответа, и при ошибке CRC, и при «нет данных»: по одному числу
         // нельзя было понять, что именно сломалось. Проверка диапазона ниже
         // тоже попадала в тот же счётчик, хотя это вовсе не «повреждение».
-        busErrors_++;
+        //
+        // [A-L12, уточнение] Сам счётчик здесь больше НЕ растёт: событие
+        // потери засчитывает handleFailure() — один раз на переход
+        // online -> lost. Иначе дебаунс потери превращал один обрыв шины в
+        // «обрыв: TH_SENSOR_FAIL_THRESHOLD» на канал.
         handleFailure(idx, nowMs);
         return;
     }
@@ -374,6 +380,12 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     }
 
     // --- успешное чтение ---
+    // [A-L12] Канал пережил неудачные чтения, не дойдя до порога потери, —
+    // это глитчи, и они копятся отдельно от событий потери. Если канал уже
+    // объявлялся потерянным (lossCounted_), его неудачи засчитаны событием и
+    // повторно в глитчи не идут.
+    if (!c.lossCounted_ && c.info.failCount > 0) readGlitches_ += c.info.failCount;
+    c.lossCounted_       = false;
     c.info.raw           = rawC;
     c.info.lastReadValid = true;
     c.info.failCount     = 0;
@@ -422,6 +434,14 @@ void TemperatureSensors::handleFailure(uint8_t idx, uint32_t nowMs) {
     }
 
     if (c.info.failCount >= TH_SENSOR_FAIL_THRESHOLD) {
+        // [A-L12] Потеря канала — СОБЫТИЕ: засчитывается ОДИН раз на переход
+        // online -> lost, а не на каждое неудачное чтение. Дебаунс потери
+        // (TH_SENSOR_FAIL_THRESHOLD) иначе превращал один физический обрыв
+        // шины в «обрыв: 3» на канал и число замирало на этом значении.
+        if (c.info.online && !c.lossCounted_) {
+            c.lossCounted_ = true;
+            lossEvents_++;
+        }
         c.info.online = false;
         c.info.state  = SENSOR_LOST;
     }

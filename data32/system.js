@@ -106,7 +106,10 @@
     const ds = (s.system && s.system.diagnostics) || s.diagnostics || {};
     const hasSen = typeof sen.online0 === 'boolean';
     const healthy = hasSen ? [0, 1].filter((i) => sen['online' + i] && sen['valid' + i]).length : null;
-    const crc = ds.crcErrors ?? 0, bus = ds.busErrors ?? 0, resets = ds.powerOnResets ?? 0, stuck = ds.stuckTrips ?? 0;
+    // lossEvents — СОБЫТИЯ потери канала (online -> lost), по одному на канал;
+    // readGlitches — одиночные неудачные чтения, которые канал пережил.
+    const crc = ds.crcErrors ?? 0, bus = ds.lossEvents ?? 0, resets = ds.powerOnResets ?? 0, stuck = ds.stuckTrips ?? 0;
+    const glitch = ds.readGlitches ?? 0;
     const faults = crc + bus + resets + stuck;
     let diagText;
     if (!hasSen) diagText = 'нет данных';
@@ -115,6 +118,7 @@
       if (faults > 0) {
         diagText += ` · CRC: ${crc} · обрыв: ${bus} · перезапуск: ${resets} · залипаний: ${stuck} (с перезагрузки)`;
       }
+      if (glitch > 0) diagText += ` · сбоев чтения: ${glitch}`;
       if ((ds.stuckFalseAlarms ?? 0) > 0) diagText += ` · ложных тревог: ${ds.stuckFalseAlarms}`;
     }
     const diagEl = q('sensorDiag');
