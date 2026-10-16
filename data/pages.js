@@ -1464,6 +1464,86 @@
     try { const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) { }
   }
 
+  // -------------------------------------------------------------------- MQTT
+  // Карточка «MQTT / Home Assistant». Пароль брокера НИКОГДА не показывается:
+  // устройство отдаёт только признак hasPassword, поле всегда пустое и означает
+  // «не менять». Статус опрашивается отдельно (/api/mqtt) — в /api/status полей
+  // MQTT нет намеренно, чтобы не раздувать самый большой документ.
+  let mqttInfo = null;
+  let mqttPollTimer = null;
+
+  function renderMqttStatus(m) {
+    const el = q('mqttStatus'), txt = q('mqttStatusText');
+    if (!el) return;
+    const host = m.host ? `${m.host}:${m.port}` : '—';
+    if (!m.enabled) {
+      el.dataset.state = 'idle';
+      T.setText(txt, 'MQTT выключен');
+    } else if (m.connected) {
+      el.dataset.state = 'ok';
+      T.setText(txt, `подключено к ${host}`);
+    } else {
+      el.dataset.state = 'warn';
+      T.setText(txt, `не подключено (${m.state || 'idle'}) — ${host}`);
+    }
+  }
+
+  async function loadMqttForm() {
+    try {
+      const m = await T.getJSON('/api/mqtt');
+      mqttInfo = m;
+      q('mqttEnabled').checked = !!m.enabled;
+      q('mqttHost').value = m.host || '';
+      q('mqttPort').value = m.port || 1883;
+      q('mqttUser').value = m.user || '';
+      q('mqttPrefix').value = m.prefix || 'homeassistant';
+      q('mqttPass').value = '';
+      T.setText(q('mqttPassHint'), m.hasPassword
+        ? 'Пароль сохранён. Оставьте поле пустым, чтобы не менять его.'
+        : 'Пароль не задан.');
+      renderMqttStatus(m);
+    } catch (e) { }
+  }
+
+  function stopMqttPoll() { if (mqttPollTimer) { clearInterval(mqttPollTimer); mqttPollTimer = null; } }
+  function startMqttPoll() {
+    stopMqttPoll();
+    mqttPollTimer = setInterval(async () => {
+      try { renderMqttStatus(await T.getJSON('/api/mqtt')); } catch (e) { }
+    }, 10000);
+  }
+
+  function toggleMqttPass() {
+    const inp = q('mqttPass'), btn = q('btnMqttShowPass');
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    T.setText(btn, show ? 'Скрыть' : 'Показать');
+    btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+    inp.focus();
+    try { const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) { }
+  }
+
+  async function saveMqtt() {
+    const st = q('mqttSaveState');
+    const body = {
+      host: q('mqttHost').value.trim(),
+      port: parseInt(q('mqttPort').value, 10) || 1883,
+      user: q('mqttUser').value.trim(),
+      prefix: q('mqttPrefix').value.trim() || 'homeassistant',
+      enabled: q('mqttEnabled').checked,
+    };
+    const pass = q('mqttPass').value;
+    if (pass) body.password = pass;   // пустое поле = пароль не меняем
+    T.setText(st, 'Сохранение…');
+    try {
+      await T.putJSON('/api/mqtt', body);
+      st.innerHTML = '<b>Сохранено.</b> Реквизиты применяются сразу; запись в Flash — через 5 с.';
+      T.toast('Настройки MQTT сохранены', 'ok');
+      q('mqttPass').value = '';
+      setTimeout(loadMqttForm, 1500);
+    } catch (e) { T.setText(st, 'Ошибка сохранения: ' + e.message); }
+  }
+
   // ------------------------------------------------------------------- OTA
   async function openOta() {
     if (!T.getToken()) {
@@ -1541,6 +1621,44 @@
       </section>
 
       <section class="card span2">
+        <h2>MQTT / Home Assistant</h2>
+        <div class="netstatus" id="mqttStatus" data-state="idle">
+          <span class="dot"></span><span id="mqttStatusText">выключено</span>
+        </div>
+        <div class="ctrl">
+          <label class="check"><input type="checkbox" id="mqttEnabled"> включить MQTT</label>
+        </div>
+        <div class="ctrl">
+          <label for="mqttHost">Брокер (адрес)</label>
+          <div class="ctrl-row">
+            <input type="text" id="mqttHost" class="netinput" autocomplete="off" placeholder="192.168.1.10">
+            <input type="number" id="mqttPort" class="netinput" min="1" max="65535" placeholder="1883">
+          </div>
+        </div>
+        <div class="ctrl">
+          <label for="mqttUser">Пользователь</label>
+          <input type="text" id="mqttUser" class="netinput" autocomplete="off"
+                 placeholder="оставьте пустым, если не нужно">
+        </div>
+        <div class="ctrl">
+          <label for="mqttPass">Пароль брокера</label>
+          <div class="ctrl-row">
+            <input type="password" id="mqttPass" class="netinput" autocomplete="off"
+                   placeholder="оставьте пустым, чтобы не менять">
+            <button id="btnMqttShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
+          </div>
+          <div class="row small" id="mqttPassHint"></div>
+        </div>
+        <div class="ctrl">
+          <label for="mqttPrefix">Префикс discovery</label>
+          <input type="text" id="mqttPrefix" class="netinput" autocomplete="off" placeholder="homeassistant">
+        </div>
+        <div class="btnrow"><button id="btnMqttSave" class="btn primary">Сохранить</button></div>
+        <div class="row small" id="mqttSaveState">MQTT выключен по умолчанию. Пароль
+          не отдаётся браузеру: поле всегда пустое. Только локальный брокер, без TLS.</div>
+      </section>
+
+      <section class="card span2">
         <h2>Прошивка</h2>
         <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
         <div class="kv"><span>Web UI</span><b id="uiVersion">—</b></div>
@@ -1581,6 +1699,8 @@
     q('btnWifiSave').addEventListener('click', saveWifi);
     q('btnShowPass').addEventListener('click', togglePassVisibility);
     q('btnChangeWifi').addEventListener('click', changeWifi);
+    q('btnMqttSave').addEventListener('click', saveMqtt);
+    q('btnMqttShowPass').addEventListener('click', toggleMqttPass);
     q('btnUpdate').addEventListener('click', openOta);
     q('btnReboot').addEventListener('click', reboot);
     q('btnFactory').addEventListener('click', factory);
@@ -1593,6 +1713,8 @@
 
     if (T.state.last) live(T.state.last);
     loadWifiForm();
+    loadMqttForm();
+    startMqttPoll();
   }
 
   async function reboot() {
@@ -1622,7 +1744,7 @@
     catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
   }
 
-  function unmount() { stopWifiPoll(); root = null; }
+  function unmount() { stopWifiPoll(); stopMqttPoll(); root = null; }
 
   T.register('system', { mount, unmount, live });
 })();

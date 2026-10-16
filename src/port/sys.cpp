@@ -15,6 +15,7 @@
 #  include <ESP8266WiFi.h>
 #else
 #  include <esp_system.h>
+#  include <mutex>
 #endif
 
 namespace port {
@@ -32,6 +33,11 @@ bool sysRestartSafeFromHandler() {
 }
 
 const char* sysPlatformName() { return "esp8266"; }
+
+// Взаимное исключение — пустышка: на ESP8266 писатель и читатель очереди команд
+// один и тот же поток (loop()). См. sys.h.
+void lockAcquire() {}
+void lockRelease() {}
 
 // [AUD-030] Аварийный резерв кучи. Состояние живёт здесь, в порте, потому что
 // сам механизм платформенный: getMaxFreeBlockSize() существует только у
@@ -133,6 +139,13 @@ bool sysRestartSafeFromHandler() {
 }
 
 const char* sysPlatformName() { return "esp32"; }
+
+// Взаимное исключение: настоящий мьютекс. loop() (задача Arduino) и MQTT-колбэк
+// (тоже loop) с одной стороны, задача AsyncTCP (HTTP-обработчики) — с другой.
+// См. sys.h.
+namespace { std::mutex s_queueLock; }
+void lockAcquire() { s_queueLock.lock(); }
+void lockRelease() { s_queueLock.unlock(); }
 
 // [AUD-030] На ESP32 механизм не нужен (см. sys.h): кучи ~150 КБ, порог
 // недостижим, закрытый blob'а крэш не воспроизводится. Пустые заглушки.

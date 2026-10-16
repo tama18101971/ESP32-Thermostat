@@ -124,7 +124,17 @@ enum RecordType : uint16_t {
     // По той же причине тип кэшируется явно (см. Storage::cacheIndex()).
     REC_SCHEDULE    = 15,  // суточное расписание: точки и признак «включено»
 
-    REC_TYPE_MAX     = 15
+    // Настройки MQTT / Home Assistant. Тип добавлен ПОСЛЕ расписания и страниц
+    // графика, а не перед ними: вставка сдвинула бы нумерацию REC_GRAPH_P0..P7
+    // (у них та же длина, и проверка по длине их бы не отбросила) — история за
+    // неделю тихо сдвинулась бы на час. По той же причине тип кэшируется явно
+    // (см. Storage::cacheIndex()): rotate() переносит НЕкэшируемые типы, читая
+    // их как GraphPage, и MqttSettingsPayload (176 Б) не совпал бы по длине с
+    // GraphPage (184 Б) — то есть настройки MQTT терялись бы при первом обороте
+    // кольца слотов. Прошивка без MQTT-записи = MQTT выключен, миграция не нужна.
+    REC_MQTT        = 16,  // реквизиты брокера и prefix discovery
+
+    REC_TYPE_MAX     = 16
 };
 
 // Максимальный размер полезной нагрузки одной записи.
@@ -263,6 +273,31 @@ struct SchedulePayload {      // 40 байт: 4 + 8*4 + 4
     uint32_t structureVersion;
 };
 
+// Настройки MQTT / Home Assistant (тип REC_MQTT). 176 байт.
+//
+// ОЗУ-копия живёт в SettingsStore (как net_), а эта запись — её отложенное
+// сохранение тем же debounce-механизмом. Размер выведен из STORAGE_MAX_PAYLOAD
+// (192 Б): 64 + 28 + 52 + 24 + 2 (port) + 1 (flags) + 1 (reserved) + 4 (version)
+// = 176. static_assert ниже обязателен: отбраковка записи идёт по ДЛИНЕ, и при
+// нехватке места настройки MQTT отбрасывались бы тихо.
+//
+// Пустой host означает «MQTT выключен» — это и есть состояние по умолчанию,
+// поэтому отдельного «включено без брокера» не бывает: флаг enabled без host
+// не имеет смысла, и нормализация (SettingsStore) при пустом host сбрасывает
+// enabled. Пароль хранится как есть (LAN-брокер, TLS нет) и НИКОГДА не
+// отдаётся через API — только признак наличия (hasPassword).
+#define MQTT_FLAG_ENABLED   0x1u   // бит 0: MQTT разрешён (host не пуст)
+struct MqttSettingsPayload {    // 176 байт
+    char     host[TH_MQTT_HOST_LEN];        // брокер: имя или IP
+    char     user[TH_MQTT_USER_LEN];
+    char     password[TH_MQTT_PASS_LEN];
+    char     prefix[TH_MQTT_PREFIX_LEN];    // discovery prefix, "homeassistant"
+    uint16_t port;                          // 1883 по умолчанию
+    uint8_t  flags;                         // см. MQTT_FLAG_* выше
+    uint8_t  reserved;
+    uint32_t structureVersion;
+};
+
 struct NetworkPayload {     // 144 байта
     char     ssid[33];
     char     password[65];
@@ -349,6 +384,7 @@ static inline uint16_t graphPageType(uint8_t page) {
 // без них нельзя, потому что отбраковка идёт по длине, а не по версии.
 #define CYCLE_HISTORY_VERSION   3u
 #define SCHEDULE_VERSION        1u
+#define MQTT_SETTINGS_VERSION   1u
 
 static_assert(sizeof(ScheduleEntryRecord) == 4,
               "ScheduleEntryRecord must stay 4 bytes (Flash layout)");
@@ -356,6 +392,12 @@ static_assert(sizeof(SchedulePayload) == 40,
               "SchedulePayload must stay 40 bytes (Flash layout)");
 static_assert(sizeof(SchedulePayload) <= STORAGE_MAX_PAYLOAD,
               "SchedulePayload must fit into STORAGE_MAX_PAYLOAD");
+// Настройки MQTT. Размер обязан быть ровно 176: отбраковка записи идёт по
+// ДЛИНЕ, и при расхождении настройки MQTT молча терялись бы при чтении.
+static_assert(sizeof(MqttSettingsPayload) == 176,
+              "MqttSettingsPayload must stay 176 bytes (Flash layout)");
+static_assert(sizeof(MqttSettingsPayload) <= STORAGE_MAX_PAYLOAD,
+              "MqttSettingsPayload must fit into STORAGE_MAX_PAYLOAD");
 // [v3] История циклов выросла с 48 до 88 байт. Проверка обязательна: при
 // нехватке места в записи отбраковка по длине отбросила бы историю целиком,
 // то есть SENSOR_BACKUP остался бы без данных тихо.
@@ -431,6 +473,7 @@ private:
     static uint8_t cacheIndex(uint16_t type) {
         if (type < REC_GRAPH_P0) return (uint8_t)type;      // 0..6: базовые
         if (type == REC_SCHEDULE) return REC_GRAPH_P0;       // 15 -> ячейка 7
+        if (type == REC_MQTT)     return REC_GRAPH_P0 + 1;   // 16 -> ячейка 8
         return 0xFF;                                         // страницы графика
     }
     static bool cacheable(uint16_t type) { return cacheIndex(type) != 0xFF; }
@@ -498,9 +541,11 @@ private:
     uint32_t nextSeq_ = 1;
     int16_t  active_ = -1;
     SlotInfo slots_[TH_NVS_SLOT_COUNT];
-    // Ячейка 0..6 — базовые типы, ячейка 7 — расписание (REC_SCHEDULE).
-    // Страницы графика не хранятся: читаются из Flash напрямую.
-    Cache    cache_[REC_GRAPH_P0 + 1];
+    // Ячейка 0..6 — базовые типы, ячейка 7 — расписание (REC_SCHEDULE),
+    // ячейка 8 — MQTT (REC_MQTT). Страницы графика не хранятся: читаются из
+    // Flash напрямую. REC_MQTT кэшируется по той же причине, что и расписание:
+    // rotate() не умеет переносить некешируемый тип, кроме страниц графика.
+    Cache    cache_[REC_GRAPH_P0 + 2];
 
     uint32_t statWrites_ = 0;
     uint32_t statErases_ = 0;

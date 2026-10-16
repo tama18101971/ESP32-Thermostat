@@ -122,6 +122,35 @@ bool heapCritical();
  *  На ESP32 — пустой вызов (там нет ни резерва, ни порога). */
 void heapGuardRelease();
 
+/** Взаимное исключение между loop() и задачей AsyncTCP.
+ *
+ *  ЗАЧЕМ ОНО В ПОРТЕ. Очередь команд (src/web/command_queue) с интеграции MQTT
+ *  имеет ДВУХ писателей: задачу AsyncTCP (HTTP-обработчики на ESP32) и сам
+ *  loop() (MQTT-колбэк из mqtt().tick()). Их надо развести.
+ *
+ *  ПОЧЕМУ НЕ std::mutex НА МЕСТЕ. На ESP8266 тулчейн собран БЕЗ поддержки
+ *  потоков (_GLIBCXX_HAS_GTHREADS не определён: gthr-single), и std::mutex там
+ *  не существует вовсе — <mutex> компилируется, но тип не объявлен. На ESP32
+ *  std::mutex есть и работает (FreeRTOS/pthread). Различие платформенное,
+ *  поэтому оно обязано жить в src/port/ (scripts/platform_guard.py), а не
+ *  разветвляться #ifdef в web-слое.
+ *
+ *  СЕМАНТИКА: ESP8266 — пустышка (писатель и читатель один поток, синхронизация
+ *  не нужна, поведение как до MQTT). ESP32 — настоящий мьютекс. Критические
+ *  секции обязаны быть короткими (копия структуры команды), иначе задача
+ *  AsyncTCP ждёт петлю. */
+void lockAcquire();
+void lockRelease();
+
+/** RAII-обёртка над lockAcquire()/lockRelease(). */
+class LockGuard {
+public:
+    LockGuard()  { lockAcquire(); }
+    ~LockGuard() { lockRelease(); }
+    LockGuard(const LockGuard&) = delete;
+    LockGuard& operator=(const LockGuard&) = delete;
+};
+
 } // namespace port
 
 #endif // TH_PORT_SYS_H

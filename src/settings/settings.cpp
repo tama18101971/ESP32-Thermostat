@@ -134,6 +134,25 @@ void SettingsStore::begin() {
     }
     addrs_.structureVersion = SENSOR_ADDRS_VERSION;
 
+    // Настройки MQTT (тип REC_MQTT). Прошивка без этой записи = MQTT выключен,
+    // миграция не нужна. Отсутствие записи — норма, а не потеря настроек,
+    // поэтому в журнал ничего не пишем (в отличие от сети/реестра датчиков).
+    mqtt_ = MqttSettings();
+    MqttSettingsPayload mp;
+    memset(&mp, 0, sizeof(mp));
+    if (storage().read(REC_MQTT, &mp, sizeof(mp)) &&
+        mp.structureVersion == MQTT_SETTINGS_VERSION) {
+        memcpy(mqtt_.host,   mp.host,   sizeof(mqtt_.host));
+        memcpy(mqtt_.user,   mp.user,   sizeof(mqtt_.user));
+        memcpy(mqtt_.password, mp.password, sizeof(mqtt_.password));
+        memcpy(mqtt_.prefix, mp.prefix, sizeof(mqtt_.prefix));
+        mqtt_.port    = mp.port;
+        mqtt_.enabled = (mp.flags & MQTT_FLAG_ENABLED) != 0;
+        normalizeMqtt(mqtt_);
+    } else {
+        mqtt_ = MqttSettings();
+    }
+
     lastSaveMs_ = millis();
     // Если настроек не было — записать заводские один раз.
     if (!loaded_) persist();
@@ -192,6 +211,8 @@ void SettingsStore::setUtcOffsetMin(int32_t minutes) {
 void SettingsStore::tick(uint32_t nowMs) {
     // [PLAN_SENSOR_HOTSWAP, R5] Реестр и настройки отложены независимо.
     tickAddrs(nowMs);
+    // MQTT: своя отложенная запись, независимая от настроек и реестра.
+    tickMqtt(nowMs);
     if (!dirty_) return;
     if ((uint32_t)(nowMs - dirtySinceMs_) < saveRetryMs_) return;
     persist();
@@ -261,6 +282,20 @@ void SettingsStore::factoryReset() {
     net_.staChannel = 1;
     net_.structureVersion = 1;          // [BUG-018]
     storage().write(REC_NETWORK, &net_, sizeof(net_));
+
+    // MQTT к заводским: выключен. Отдельная запись, как у сети; dirty-флаги
+    // снимаются, чтобы отложенный tick не переписал только что сохранённое.
+    mqtt_ = MqttSettings();
+    mqttDirty_ = false;
+    {
+        MqttSettingsPayload mp;
+        memset(&mp, 0, sizeof(mp));
+        memcpy(mp.prefix, mqtt_.prefix, sizeof(mp.prefix));
+        mp.port = mqtt_.port;
+        mp.flags = 0;
+        mp.structureVersion = MQTT_SETTINGS_VERSION;
+        storage().write(REC_MQTT, &mp, sizeof(mp));
+    }
 
     LOG_W("CFG", "factory reset applied");
 }
@@ -347,6 +382,79 @@ void SettingsStore::tickAddrs(uint32_t nowMs) {
         addrsRetryMs_ = nowMs + SETTINGS_SAVE_RETRY_MS;
         LOG_W("CFG",
               "sensor registry: NVS write failed (code %u), retry in %u s",
+              (unsigned)storage().lastError(),
+              (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  MQTT / Home Assistant
+// ---------------------------------------------------------------------------
+void SettingsStore::normalizeMqtt(MqttSettings& m) {
+    // Длины: строки приходят из ограниченных буферов, но нормализация здесь —
+    // единственное место, где правило «строка помещается» применяется до
+    // записи в Flash, поэтому завершающий '\0' выставляется явно.
+    m.host[sizeof(m.host) - 1]         = '\0';
+    m.user[sizeof(m.user) - 1]         = '\0';
+    m.password[sizeof(m.password) - 1] = '\0';
+    m.prefix[sizeof(m.prefix) - 1]     = '\0';
+
+    if (m.prefix[0] == '\0') {
+        strncpy(m.prefix, TH_MQTT_DEFAULT_PREFIX, sizeof(m.prefix) - 1);
+        m.prefix[sizeof(m.prefix) - 1] = '\0';
+    }
+    // Порт: 0 — «не задан» (берём умолчание). Диапазон 1..65535, значение —
+    // uint16, поэтому верхняя граница уже гарантирована типом.
+    if (m.port == 0) m.port = TH_MQTT_DEFAULT_PORT;
+
+    // enabled без хоста смысла не имеет: подключаться некуда. Это и есть
+    // состояние «MQTT выключен» по умолчанию — попыток соединения нет.
+    if (m.host[0] == '\0') m.enabled = false;
+}
+
+void SettingsStore::setMqtt(const MqttSettings& in) {
+    MqttSettings next = in;
+    normalizeMqtt(next);
+
+    if (memcmp(&next, &mqtt_, sizeof(next)) == 0) return;
+    mqtt_ = next;
+
+    if (!mqttDirty_) mqttDirtySinceMs_ = millis();
+    mqttDirty_ = true;
+    mqttRetryMs_ = MQTT_SAVE_DELAY;
+}
+
+void SettingsStore::tickMqtt(uint32_t nowMs) {
+    if (!mqttDirty_) return;
+    if ((int32_t)(nowMs - mqttDirtySinceMs_) < (int32_t)MQTT_SAVE_DELAY) return;
+    if ((int32_t)(nowMs - mqttRetryMs_) < 0) return;
+
+    MqttSettingsPayload mp;
+    memset(&mp, 0, sizeof(mp));
+    memcpy(mp.host, mqtt_.host, sizeof(mp.host));
+    memcpy(mp.user, mqtt_.user, sizeof(mp.user));
+    memcpy(mp.password, mqtt_.password, sizeof(mp.password));
+    memcpy(mp.prefix, mqtt_.prefix, sizeof(mp.prefix));
+    mp.port = mqtt_.port;
+    mp.flags = mqtt_.enabled ? MQTT_FLAG_ENABLED : 0u;
+    mp.structureVersion = MQTT_SETTINGS_VERSION;
+
+    if (storage().write(REC_MQTT, &mp, sizeof(mp))) {
+        // Флаг снимается ТОЛЬКО после УСПЕШНОЙ записи — как в persist().
+        // Снять его до записи значило бы: при отказе настройки остались бы
+        // лишь в ОЗУ и молча пропали после перезагрузки, а строка «retry»
+        // обещала бы повтор, которого не будет (top-guard `!mqttDirty_`).
+        mqttDirty_   = false;
+        mqttRetryMs_ = MQTT_SAVE_DELAY;
+        LOG_I("MQTT", "settings saved: host=%s port=%u enabled=%d pass=%s",
+              mqtt_.host, (unsigned)mqtt_.port, (int)mqtt_.enabled,
+              mqtt_.password[0] ? "set" : "none");
+    } else {
+        // Отказ не превращается в тысячи попыток — тот же приём, что в persist():
+        // ждём SETTINGS_SAVE_RETRY_MS и повторяем, флаг dirty остаётся поднятым.
+        mqttRetryMs_ = nowMs + SETTINGS_SAVE_RETRY_MS;
+        LOG_W("MQTT",
+              "settings: NVS write failed (code %u), retry in %u s",
               (unsigned)storage().lastError(),
               (unsigned)(SETTINGS_SAVE_RETRY_MS / 1000));
     }

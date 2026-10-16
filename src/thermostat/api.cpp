@@ -302,96 +302,12 @@ void ThermostatApi::service() {
 // ---------------------------------------------------------------------------
 //  Минимальный разбор JSON без внешних библиотек
 // ---------------------------------------------------------------------------
-namespace {
-
-struct JsonCursor {
-    const char* p;
-    const char* end;
-};
-
-// Ищет "key" : на верхнем уровне корневого объекта и возвращает указатель на
-// значение после двоеточия.
-//
-// [L-04] Раньше это был поиск подстроки по всему телу, без учёта вложенности
-// и кавычек, и первым совпадением мог оказаться ключ ВНУТРИ вложенного
-// объекта:
-//
-//     {"profile":{"setpoint":99},"setpoint":25.5}   ->  возвращало 99
-//
-// Для parseSettingsJson это не теория: разбор принимает частичное тело и берёт
-// первое найденное поле, то есть такой запрос не отвергался, а МЕНЯЛ уставку на
-// значение из вложенного объекта. Тот же приём срабатывает на строке, внутри
-// которой есть двоеточие и кавычки, — старая проверка отсекала только случай,
-// когда сразу после ключа шла запятая вместо двоеточия.
-//
-// Поэтому здесь полный проход с учётом глубины и состояния строки. Ключ ищется
-// только на глубине 1, то есть непосредственно в корневом объекте. Настоящий
-// интерфейс шлёт плоский объект (data/app.js, doSave и форма Wi-Fi), поэтому
-// такой разбор его не ломает.
-const char* findKey(const char* body, size_t len, const char* key) {
-    const size_t klen = strlen(key);
-
-    int  depth    = 0;
-    bool inString = false;
-    bool escaped  = false;
-
-    for (size_t i = 0; i < len; i++) {
-        const char c = body[i];
-
-        if (inString) {
-            if (escaped)    { escaped = false; continue; }
-            if (c == '\\')  { escaped = true;  continue; }
-            if (c == '"')   { inString = false; continue; }
-            continue;
-        }
-
-        if (c == '"') {
-            inString = true;      // по умолчанию это значение, а не ключ
-            if (depth != 1) continue;
-            if (i + klen + 1 >= len) break;
-            if (body[i + 1] != key[0]) continue;
-            if (memcmp(body + i + 1, key, klen) != 0) continue;
-            if (body[i + 1 + klen] != '"') continue;
-
-            size_t j = i + 2 + klen;
-            while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
-            if (j < len && body[j] == ':') {
-                j++;
-                while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
-                return (j < len) ? body + j : nullptr;
-            }
-            continue;   // совпадение оказалось значением строки, не ключом
-        }
-
-        if (c == '{' || c == '[') {
-            depth++;
-        } else if (c == '}' || c == ']') {
-            if (depth > 0) depth--;
-        }
-    }
-    return nullptr;
-}
-
-// Разбор числа живёт в schedule/schedule_logic.h (sched::parseNumber).
-// Своей копии здесь больше нет намеренно: разбор чисел и массивов уже
-// приносил по одному тихому дефекту, и две реализации на трёх вызовах
-// разошлись бы снова.
-
-bool parseString(const char* v, size_t len, char* out, size_t outLen) {
-    if (!v || outLen == 0) return false;
-    if (*v != '"') return false;
-    v++; len--;
-    size_t n = 0;
-    while (n < len && v[n] != '"') {
-        if (v[n] == '\\' && n + 1 < len) n++;   // простой учёт escape
-        if (n + 1 < outLen) out[n] = v[n];
-        n++;
-    }
-    out[(n < outLen) ? n : (outLen - 1)] = '\0';
-    return true;
-}
-
-} // namespace
+// Правила разбора (поиск ключа на глубине 1, разбор строки, проверка длины
+// строкового литерала) вынесены в чистый заголовок src/web/json_scan.h: они
+// проверяются нативным тестом, и MQTT-разбор пользуется тем же кодом, а не
+// второй копией. Здесь — короткие имена для читаемости.
+using web::jscan::findKey;
+using web::jscan::parseString;
 
 bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
                                       ParsedSettings& out, char* err, size_t errLen) {
@@ -570,6 +486,26 @@ bool ThermostatApi::parseScheduleJson(const char* body, size_t len,
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Разбор настроек MQTT (PUT /api/mqtt)
+// ---------------------------------------------------------------------------
+//
+// Тело — плоский объект, ключи на глубине 1 (как у настроек):
+//   {"host":"192.168.1.10","port":1883,"user":"ha","password":"secret",
+//    "prefix":"homeassistant","enabled":true}
+//
+// Правила: строки, не помещающиеся в приёмник, ОТВЕРГАЮТСЯ; порт вне 1..65535
+// отвергается; unknown-ключи игнорируются; тело без единого известного ключа
+// отвергается как «no known fields». Нормализация (пустой host → enabled=false,
+// порт 0 → умолчание, пустой prefix → умолчание) — в SettingsStore::normalizeMqtt,
+// чтобы проверка и применение смотрели на одно правило.
+bool ThermostatApi::parseMqttJson(const char* body, size_t len,
+                                  ParsedMqtt& out, char* err, size_t errLen) {
+    // Правила разбора живут в чистом заголовке mqtt/mqtt_cmd.h (нативно
+    // тестируются). Здесь только делегирование — второй копии разбора нет.
+    return mqttcmd::parseBrokerJson(body, len, out, err, errLen);
 }
 
 } // namespace th

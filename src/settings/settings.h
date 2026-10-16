@@ -34,6 +34,19 @@ struct Settings {
     int16_t  utcOffsetMin = TH_DEFAULT_UTC_OFFSET_MIN;
 };
 
+// Настройки MQTT / Home Assistant. ОЗУ-копия записи REC_MQTT: живёт рядом с
+// net_/addrs_ и сохраняется в Flash отложенно (MQTT_SAVE_DELAY). enabled без
+// host смысла не имеет и нормализуется в false — так «MQTT выключен» остаётся
+// единственным состоянием по умолчанию.
+struct MqttSettings {
+    char     host[TH_MQTT_HOST_LEN] = {0};
+    char     user[TH_MQTT_USER_LEN] = {0};
+    char     password[TH_MQTT_PASS_LEN] = {0};
+    char     prefix[TH_MQTT_PREFIX_LEN] = TH_MQTT_DEFAULT_PREFIX;
+    uint16_t port    = TH_MQTT_DEFAULT_PORT;
+    bool     enabled = false;
+};
+
 class SettingsStore {
 public:
     /** Загружает настройки из NVS. При отсутствии/повреждении — значения
@@ -102,6 +115,23 @@ public:
     // образцу markDirty()/tick() для настроек.
     void markSensorAddrsDirty(uint32_t nowMs);
     void tickAddrs(uint32_t nowMs);
+    void tickMqtt(uint32_t nowMs);
+
+    // --- MQTT / Home Assistant (тип REC_MQTT) ---
+    // Реквизиты брокера в ОЗУ. Пароль НИКОГДА не отдаётся наружу целиком:
+    // наружу идёт только mqttHasPassword().
+    const MqttSettings& mqtt() const { return mqtt_; }
+    /** MQTT реально работает: включён И задан хост. */
+    bool mqttEnabled() const { return mqtt_.enabled && mqtt_.host[0] != '\0'; }
+    /** Сохранён ли пароль брокера (для UI, чтобы не требовать ввод повторно). */
+    bool mqttHasPassword() const { return mqtt_.password[0] != '\0'; }
+    /** Установить реквизиты (уже слитые с текущими обработчиком — частичный
+     *  PUT сохраняет неприсланные поля, включая пароль). Запись в Flash —
+     *  отложенная (MQTT_SAVE_DELAY). */
+    void setMqtt(const MqttSettings& in);
+    /** Нормализация: длины, порт, prefix, enabled при пустом host. Чистая,
+     *  нативно тестируется вместе с парсером. */
+    static void normalizeMqtt(MqttSettings& m);
 
     /** Валидация/нормализация значений. Защищает от NaN, inf и выхода
      *  за границы, заданные оригиналом. */
@@ -131,6 +161,7 @@ private:
 
     NetworkPayload     net_{};
     SensorAddrsPayload addrs_{};
+    MqttSettings       mqtt_{};
 
     // [PLAN_SENSOR_HOTSWAP, R5] Отложенная запись реестра: свои флаги и свои
     // таймеры, чтобы износ Flash от ресканов не смешивался с износом от
@@ -138,6 +169,12 @@ private:
     bool     addrsDirty_       = false;
     uint32_t addrsDirtySinceMs_ = 0;
     uint32_t addrsRetryMs_     = SENSOR_ADDRS_SAVE_DELAY;
+
+    // Отложенная запись настроек MQTT: свой флаг и свои таймеры по той же
+    // причине, что у реестра датчиков.
+    bool     mqttDirty_       = false;
+    uint32_t mqttDirtySinceMs_ = 0;
+    uint32_t mqttRetryMs_     = MQTT_SAVE_DELAY;
 };
 
 SettingsStore& settings();

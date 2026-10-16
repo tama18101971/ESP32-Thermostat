@@ -28,6 +28,7 @@
 #include "port/fs.h"
 
 #include "auth/auth.h"
+#include "mqtt/mqtt.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -4146,7 +4147,123 @@ static void handleWifi() {
     sendJson(j.c_str());
 }
 
-// --- GET /api/graph/history — часовые агрегаты, переживающие перезагрузку
+// --- GET /api/mqtt — открытый маршрут, секретов не отдаёт --------------------
+//
+// Пароль брокера НИКОГДА не покидает устройство: наружу идёт только признак
+// hasPassword. Маршрут открыт по общему правилу (GET ничего не меняет) — по
+// нему владелец видит состояние подключения, не зная токена.
+static void handleGetMqtt() {
+    logRequest(g_server.req().uri().c_str());
+    const MqttSettings& m = settings().mqtt();
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{");
+    j.kvS("host", m.host);
+    j.kv("port", (int)m.port);
+    j.kvS("user", m.user);
+    j.kvS("prefix", m.prefix);
+    j.kvB("enabled", m.enabled);
+    j.kvB("hasPassword", settings().mqttHasPassword());
+    j.kvS("deviceId", th::mqtt::mqtt().deviceId());
+    j.kvS("state", th::mqtt::mqtt().stateName());
+    j.kvB("connected", th::mqtt::mqtt().connected());
+    j.kvU("published", th::mqtt::mqtt().publishedCount());
+    j.kvU("reconnects", th::mqtt::mqtt().reconnectCount());
+    j.kvU("dropped", th::mqtt::mqtt().droppedMessages());
+    j.add("}");
+    if (j.overflow()) {
+        LOG_E("API", "mqtt: JSON overflow (%u of %u bytes)",
+              (unsigned)j.size(), (unsigned)j.capacity());
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"buffer\"}");
+        return;
+    }
+    sendJson(j.c_str());
+}
+
+// --- PUT /api/mqtt — за токеном, как PUT /api/settings ------------------------
+static void handlePutMqtt() {
+    if (!requireAuth()) return;
+    logRequest(g_server.req().uri().c_str());
+    if (!g_server.req().hasArg("plain")) {
+        g_server.res().send(400, "application/json",
+                      "{\"ok\":false,\"error\":\"empty body\"}");
+        return;
+    }
+    const String& body = g_server.req().arg("plain");
+    if (body.length() > TH_HTTP_MAX_BODY) {
+        g_server.res().send(413, "application/json",
+                            "{\"ok\":false,\"error\":\"body too large\"}");
+        return;
+    }
+
+    ParsedMqtt p;
+    char err[64] = {0};
+    if (!ThermostatApi::parseMqttJson(body.c_str(), body.length(), p, err, sizeof(err))) {
+        Json j;
+        j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+        j.add("{\"ok\":false,\"error\":"); j.str(err[0] ? err : "parse error"); j.add("}");
+        g_server.res().send(400, "application/json", j.c_str());
+        return;
+    }
+
+    // Частичный PUT: базой служат ТЕКУЩИЕ значения, присланные поля перекрывают
+    // их. Так «прислали только enabled» не стирает host, а отсутствие ключа
+    // password не стирает пароль (UI его не показывает).
+    MqttSettings cfg = settings().mqtt();
+    if (p.hasHost) {
+        strncpy(cfg.host, p.host, sizeof(cfg.host) - 1);
+        cfg.host[sizeof(cfg.host) - 1] = '\0';
+    }
+    if (p.hasUser) {
+        strncpy(cfg.user, p.user, sizeof(cfg.user) - 1);
+        cfg.user[sizeof(cfg.user) - 1] = '\0';
+    }
+    if (p.hasPassword) {
+        strncpy(cfg.password, p.password, sizeof(cfg.password) - 1);
+        cfg.password[sizeof(cfg.password) - 1] = '\0';
+    }
+    if (p.hasPrefix) {
+        strncpy(cfg.prefix, p.prefix, sizeof(cfg.prefix) - 1);
+        cfg.prefix[sizeof(cfg.prefix) - 1] = '\0';
+    }
+    if (p.hasPort)    cfg.port    = p.port;
+    if (p.hasEnabled) cfg.enabled = p.enabled;
+
+    // Нормализация — ЗДЕСЬ, как и для настроек: полезная нагрузка обязана
+    // совпадать с тем, что реально применится.
+    SettingsStore::normalizeMqtt(cfg);
+
+    Payload pay{};
+    memcpy(pay.mqtt.host, cfg.host, sizeof(pay.mqtt.host));
+    memcpy(pay.mqtt.user, cfg.user, sizeof(pay.mqtt.user));
+    memcpy(pay.mqtt.password, cfg.password, sizeof(pay.mqtt.password));
+    memcpy(pay.mqtt.prefix, cfg.prefix, sizeof(pay.mqtt.prefix));
+    pay.mqtt.port        = cfg.port;
+    pay.mqtt.enabled     = cfg.enabled;
+
+    if (!postCommandWithPayload(Command{Cmd::kApplyMqtt, 0}, pay)) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
+        return;
+    }
+
+    // Ответ ДО применения и с значениями ИЗ ПОЛУЗНОЙ НАГРУЗКИ — ровно теми, что
+    // применит loop(). Пароль не эхоится ни в каком виде, только hasPassword.
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"ok\":true,\"accepted\":true,\"mqtt\":{");
+    j.kvS("host", pay.mqtt.host);
+    j.kv("port", (int)pay.mqtt.port);
+    j.kvS("user", pay.mqtt.user);
+    j.kvS("prefix", pay.mqtt.prefix);
+    j.kvB("enabled", pay.mqtt.enabled);
+    j.kvB("hasPassword", settings().mqttHasPassword());
+    j.add("},\"note\":\"saved to flash after 5 s of idle\"}");
+    sendJson(j.c_str());
+}
+
 //
 // Отдельный маршрут, а не продолжение /api/graph: там лежат 5-минутные
 // точки за 24 часа (из ОЗУ), здесь — агрегаты по часам из Flash с
@@ -5036,6 +5153,10 @@ bool begin() {
     g_server.on("/api/wifi", port::Method::kGet,  handleWifi);
     g_server.on("/api/wifi/scan", port::Method::kGet, handleWifiScan);
     g_server.on("/api/wifi/scan", port::Method::kPost, handleWifiScan);
+    // MQTT / Home Assistant. GET открыт (секретов не отдаёт), PUT за токеном.
+    g_server.on("/api/mqtt", port::Method::kGet,  handleGetMqtt);
+    g_server.on("/api/mqtt", port::Method::kPut,  handlePutMqtt);
+    g_server.on("/api/mqtt", port::Method::kPost, handlePutMqtt);
     g_server.on("/api/reboot", port::Method::kPost, handleReboot);
     g_server.on("/api/ap/enable", port::Method::kPost, handleApEnable);
     g_server.on("/api/factory-reset", port::Method::kPost, handleFactoryReset);
@@ -5507,6 +5628,25 @@ void serviceCommands() {
                                p.network.host[0] ? p.network.host : nullptr,
                                p.network.staChannel);
                 break;
+
+            // Реквизиты брокера MQTT. Данные пришли УЖЕ слитыми с текущими и
+            // нормализованными обработчиком (частичный PUT), поэтому здесь —
+            // прямая запись в SettingsStore + отложенная запись в Flash. Затем
+            // менеджер MQTT переконфигурируется: единственный путь смены
+            // реквизитов — эта команда, и «когда переподключаться» имеет один
+            // источник истины.
+            case Cmd::kApplyMqtt: {
+                MqttSettings m;
+                memcpy(m.host,     p.mqtt.host,     sizeof(m.host));
+                memcpy(m.user,     p.mqtt.user,     sizeof(m.user));
+                memcpy(m.password, p.mqtt.password, sizeof(m.password));
+                memcpy(m.prefix,   p.mqtt.prefix,   sizeof(m.prefix));
+                m.port    = p.mqtt.port;
+                m.enabled = p.mqtt.enabled;
+                settings().setMqtt(m);
+                mqtt::mqtt().reconfigure();
+                break;
+            }
 
             case Cmd::kNone:
             default:

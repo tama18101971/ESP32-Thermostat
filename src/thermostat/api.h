@@ -18,6 +18,10 @@
 #include "config.h"
 #include "thermostat/thermostat.h"
 #include "schedule/schedule_logic.h"
+// Разбор настроек MQTT (реквизиты брокера) — чистый заголовок: правила
+// проверяются нативным тестом, а ThermostatApi только делегирует. Структура
+// ParsedMqtt живёт там же.
+#include "mqtt/mqtt_cmd.h"
 
 namespace th {
 
@@ -268,6 +272,16 @@ struct ParsedSettings {
 };
 
 // ---------------------------------------------------------------------------
+//  Разобранные настройки MQTT из PUT /api/mqtt
+// ---------------------------------------------------------------------------
+//
+// Сама структура и разбор живут в чистом заголовке src/mqtt/mqtt_cmd.h
+// (mqttcmd::ParsedMqtt / mqttcmd::parseBrokerJson): правила разбора — это
+// правило проекта, и оно проверяется нативным тестом, а ThermostatApi только
+// делегирует. Здесь оставлено короткое имя для читаемости вызывающего кода.
+using ParsedMqtt = mqttcmd::ParsedMqtt;
+
+// ---------------------------------------------------------------------------
 //  ThermostatApi
 // ---------------------------------------------------------------------------
 class ThermostatApi {
@@ -305,6 +319,8 @@ public:
                                   ParsedSettings& out, char* err, size_t errLen);
     static bool parseScheduleJson(const char* body, size_t len,
                                   ParsedSchedule& out, char* err, size_t errLen);
+    static bool parseMqttJson(const char* body, size_t len,
+                              ParsedMqtt& out, char* err, size_t errLen);
 
     // --- сеть (заполняется модулем web) ---
     void setNetworkInfo(bool connected, int8_t rssi, const char* ip, const char* mac);

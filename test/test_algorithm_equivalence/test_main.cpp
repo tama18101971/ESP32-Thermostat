@@ -79,6 +79,15 @@
 // включение нагрева.
 #include "thermostat/lookahead.h"
 
+// MQTT / Home Assistant. Три чистых правила: кольцо команд (один слот payload),
+// конструктор discovery-конфигов и парсер входящих команд. Все три влияют на
+// то, что увидит HA и что применится к отоплению, поэтому проверяются здесь
+// (на стенде это видно только «в HA не появилось»).
+#include "web/command_ring.h"
+#include "web/json_scan.h"
+#include "mqtt/ha_discovery.h"
+#include "mqtt/mqtt_cmd.h"
+
 #include <string.h>
 
 // Управляемое время для millis() в заглушке Arduino.h
@@ -2939,6 +2948,254 @@ static void test_min_interval_zero_disables(void) {
     TEST_ASSERT_TRUE(th::la::regSwitchAllowed(true, 1000, 999999, 0));
 }
 
+// ---------------------------------------------------------------------------
+//  MQTT / Home Assistant
+// ---------------------------------------------------------------------------
+// Кольцо: 8 слотов, один оставляется свободным — 7 команд влезают, восьмая нет.
+static void test_command_ring_overflow_returns_false(void) {
+    th::web::CommandRing<8> ring;
+    th::web::Command c{th::web::Cmd::kReboot, 0};
+    for (int i = 0; i < 7; i++) TEST_ASSERT_TRUE(ring.post(c));
+    TEST_ASSERT_FALSE(ring.post(c));          // переполнение -> явный отказ
+    TEST_ASSERT_EQUAL_UINT8(7, ring.pending());
+
+    th::web::Command out; th::web::Payload p;
+    TEST_ASSERT_TRUE(ring.pop(out, p));
+    TEST_ASSERT_TRUE(ring.post(c));           // место освободилось
+}
+
+// Слот payload ОДИН: второй писатель с данными получает false, а не затирает.
+static void test_command_ring_payload_slot_single(void) {
+    th::web::CommandRing<8> ring;
+    th::web::Payload p1{}; p1.settings.present = th::web::kHasSetpoint; p1.settings.setpoint = 21.0f;
+    th::web::Payload p2{}; p2.settings.present = th::web::kHasSetpoint; p2.settings.setpoint = 22.0f;
+
+    TEST_ASSERT_TRUE(ring.post(th::web::Command{th::web::Cmd::kApplySettings, 0}, p1));
+    TEST_ASSERT_FALSE(ring.post(th::web::Command{th::web::Cmd::kApplySettings, 0}, p2)); // слот занят
+
+    th::web::Command out; th::web::Payload got;
+    TEST_ASSERT_TRUE(ring.pop(out, got));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)th::web::Cmd::kApplySettings, (uint8_t)out.kind);
+    TEST_ASSERT_EQUAL_FLOAT(21.0f, got.settings.setpoint);   // первая запись цела
+
+    TEST_ASSERT_TRUE(ring.post(th::web::Command{th::web::Cmd::kApplySettings, 0}, p2));
+}
+
+// Тело отдаётся ТОЛЬКО своей команде: команда без данных не забирает чужое.
+static void test_command_ring_payload_matches_command(void) {
+    th::web::CommandRing<8> ring;
+    th::web::Payload p{}; p.settings.present = th::web::kHasAutoMode; p.settings.autoMode = true;
+
+    TEST_ASSERT_TRUE(ring.post(th::web::Command{th::web::Cmd::kReboot, 0}));            // без данных
+    TEST_ASSERT_TRUE(ring.post(th::web::Command{th::web::Cmd::kApplySettings, 0}, p));  // с данными
+
+    th::web::Command out; th::web::Payload got;
+    TEST_ASSERT_TRUE(ring.pop(out, got));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)th::web::Cmd::kReboot, (uint8_t)out.kind);
+    TEST_ASSERT_EQUAL_UINT8(0, got.settings.present);   // перезагрузке тело не досталось
+
+    TEST_ASSERT_TRUE(ring.pop(out, got));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)th::web::Cmd::kApplySettings, (uint8_t)out.kind);
+    TEST_ASSERT_EQUAL_UINT8(th::web::kHasAutoMode, got.settings.present);
+    TEST_ASSERT_TRUE(got.settings.autoMode);
+}
+
+// --- discovery --------------------------------------------------------------
+
+static th::ha::DeviceInfo devInfo() {
+    th::ha::DeviceInfo d = {"th_aabbccdd", "Thermostat",
+                            "ESP8266 Wi-Fi Thermostat (nodemcuv2)", "2.1.0", "Thermostat"};
+    return d;
+}
+
+static void test_ha_discovery_required_fields(void) {
+    char buf[512];
+    uint8_t n = 0;
+    const th::ha::EntitySpec* t = th::ha::entities(n);
+    TEST_ASSERT_TRUE(n >= 10);
+
+    for (uint8_t i = 0; i < n; i++) {
+        const size_t len = th::ha::buildConfig(buf, sizeof(buf),
+                                               devInfo(), "th/th_aabbccdd",
+                                               "th/th_aabbccdd/availability", t[i]);
+        TEST_ASSERT_TRUE(len > 0);
+        TEST_ASSERT_NOT_NULL(strstr(buf, "\"uniq_id\":\"th_aabbccdd_"));
+        TEST_ASSERT_NOT_NULL(strstr(buf, "\"dev\":{\"ids\":[\"th_aabbccdd\"]"));
+        TEST_ASSERT_NOT_NULL(strstr(buf, "\"avty_t\":"));
+        TEST_ASSERT_NOT_NULL(strstr(buf, "\"stat_t\":"));
+        if (t[i].hasCommand) TEST_ASSERT_NOT_NULL(strstr(buf, "\"cmd_t\":"));
+    }
+}
+
+static void test_ha_discovery_unique_ids_and_device(void) {
+    char buf[512];
+    uint8_t n = 0;
+    const th::ha::EntitySpec* t = th::ha::entities(n);
+    TEST_ASSERT_TRUE(n <= 32);
+
+    char ids[32][48];
+    for (uint8_t i = 0; i < n; i++) {
+        TEST_ASSERT_TRUE(th::ha::buildConfig(buf, sizeof(buf),
+                                             devInfo(), "th/th_aabbccdd",
+                                             "th/th_aabbccdd/availability", t[i]) > 0);
+        const char* k = strstr(buf, "\"uniq_id\":\"");
+        TEST_ASSERT_NOT_NULL(k);
+        k += strlen("\"uniq_id\":\"");
+        const char* e = strchr(k, '"');
+        TEST_ASSERT_NOT_NULL(e);
+        const size_t l = (size_t)(e - k);
+        TEST_ASSERT_TRUE(l < sizeof(ids[0]));
+        memcpy(ids[i], k, l); ids[i][l] = '\0';
+    }
+    for (uint8_t i = 0; i < n; i++) {
+        for (uint8_t j = (uint8_t)(i + 1); j < n; j++) {
+            TEST_ASSERT_TRUE(strcmp(ids[i], ids[j]) != 0);
+        }
+    }
+}
+
+static void test_ha_discovery_overflow_refused(void) {
+    char small[24];
+    uint8_t n = 0;
+    const th::ha::EntitySpec* t = th::ha::entities(n);
+    // Обрезанный config HA отбросил бы молча — сборщик обязан вернуть 0.
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)th::ha::buildConfig(
+        small, sizeof(small), devInfo(), "th/th_aabbccdd",
+        "th/th_aabbccdd/availability", t[0]));
+}
+
+static void test_ha_discovery_idempotent(void) {
+    char a[512], b[512];
+    uint8_t n = 0;
+    const th::ha::EntitySpec* t = th::ha::entities(n);
+    for (uint8_t i = 0; i < n; i++) {
+        const size_t la = th::ha::buildConfig(a, sizeof(a), devInfo(),
+                                              "th/th_aabbccdd", "th/th_aabbccdd/availability", t[i]);
+        const size_t lb = th::ha::buildConfig(b, sizeof(b), devInfo(),
+                                              "th/th_aabbccdd", "th/th_aabbccdd/availability", t[i]);
+        TEST_ASSERT_EQUAL_UINT32((uint32_t)la, (uint32_t)lb);
+        TEST_ASSERT_EQUAL_INT(0, memcmp(a, b, la));
+    }
+}
+
+// Регрессия: event-сущность ОБЯЗАНА подписываться на <root>/event — тот самый
+// топик, куда шлёт flushEvents(). Раньше здесь стоял stat_t <root>/event/state,
+// и сущность не срабатывала никогда.
+static void test_ha_discovery_event_topic(void) {
+    uint8_t n = 0;
+    const th::ha::EntitySpec* t = th::ha::entities(n);
+    const th::ha::EntitySpec* ev = nullptr;
+    for (uint8_t i = 0; i < n; i++) if (t[i].isEvent) ev = &t[i];
+    TEST_ASSERT_NOT_NULL(ev);
+
+    char buf[512];
+    TEST_ASSERT_TRUE(th::ha::buildConfig(buf, sizeof(buf), devInfo(),
+                                         "th/th_aabbccdd", "th/th_aabbccdd/availability", *ev) > 0);
+    TEST_ASSERT_NOT_NULL(strstr(buf, "\"stat_t\":\"th/th_aabbccdd/event\""));
+    TEST_ASSERT_NULL(strstr(buf, "\"stat_t\":\"th/th_aabbccdd/event/state\""));
+
+    // И тот же топик даёт buildEventTopic — публикация и discovery сходятся.
+    char topic[64];
+    TEST_ASSERT_TRUE(th::ha::buildEventTopic(topic, sizeof(topic), "th/th_aabbccdd") > 0);
+    TEST_ASSERT_EQUAL_STRING("th/th_aabbccdd/event", topic);
+}
+
+// Список event_types в discovery обязан совпадать со словарём ha::eventTable —
+// иначе HA молча отбрасывает событие, которого нет в списке.
+static void test_ha_discovery_event_types_from_table(void) {
+    uint8_t en = 0;
+    const th::ha::EventSpec* et = th::ha::eventTable(en);
+    TEST_ASSERT_TRUE(en >= 5);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)th::ha::Ev::kCount, en);
+
+    uint8_t n = 0;
+    const th::ha::EntitySpec* t = th::ha::entities(n);
+    char buf[512];
+    for (uint8_t i = 0; i < n; i++) {
+        if (!t[i].isEvent) continue;
+        TEST_ASSERT_TRUE(th::ha::buildConfig(buf, sizeof(buf), devInfo(),
+                                             "th/th_aabbccdd", "th/th_aabbccdd/availability", t[i]) > 0);
+        for (uint8_t k = 0; k < en; k++) {
+            char needle[48];
+            snprintf(needle, sizeof(needle), "\"%s\"", et[k].type);
+            TEST_ASSERT_NOT_NULL(strstr(buf, needle));
+        }
+    }
+}
+
+// --- парсер входящих команд -------------------------------------------------
+
+static void test_mqtt_parse_setpoint(void) {
+    float v = 0.0f;
+    char err[48];
+
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSetpointPayload("{\"value\":22.5}", 14, v, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_FLOAT(22.5f, v);
+
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSetpointPayload("22.5", 4, v, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_FLOAT(22.5f, v);
+
+    // Вне диапазона — зажим границей (как HTTP), а не отказ.
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSetpointPayload("35", 2, v, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MAX, v);
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSetpointPayload("-5", 2, v, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_FLOAT(TH_SETPOINT_MIN, v);
+
+    // NaN и мусор — отказ: подставлять границу вместо «не числа» нельзя.
+    TEST_ASSERT_FALSE(th::mqttcmd::parseSetpointPayload("nan", 3, v, err, sizeof(err)));
+    TEST_ASSERT_FALSE(th::mqttcmd::parseSetpointPayload("abc", 3, v, err, sizeof(err)));
+    TEST_ASSERT_FALSE(th::mqttcmd::parseSetpointPayload("", 0, v, err, sizeof(err)));
+
+    char big[80]; memset(big, '2', sizeof(big));
+    TEST_ASSERT_FALSE(th::mqttcmd::parseSetpointPayload(big, (int)sizeof(big), v, err, sizeof(err)));
+}
+
+static void test_mqtt_parse_switch(void) {
+    bool on = false;
+    char err[48];
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSwitchPayload("ON", 2, on, err, sizeof(err)));
+    TEST_ASSERT_TRUE(on);
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSwitchPayload("OFF", 3, on, err, sizeof(err)));
+    TEST_ASSERT_FALSE(on);
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSwitchPayload("1", 1, on, err, sizeof(err)));
+    TEST_ASSERT_TRUE(on);
+    TEST_ASSERT_TRUE(th::mqttcmd::parseSwitchPayload("0", 1, on, err, sizeof(err)));
+    TEST_ASSERT_FALSE(on);
+    TEST_ASSERT_FALSE(th::mqttcmd::parseSwitchPayload("YES", 3, on, err, sizeof(err)));
+    TEST_ASSERT_FALSE(th::mqttcmd::parseSwitchPayload("", 0, on, err, sizeof(err)));
+}
+
+static void test_mqtt_parse_broker(void) {
+    th::mqttcmd::ParsedMqtt p;
+    char err[64];
+
+    const char* ok = "{\"host\":\"192.168.1.10\",\"port\":1883,\"user\":\"ha\","
+                     "\"prefix\":\"homeassistant\",\"enabled\":true}";
+    TEST_ASSERT_TRUE(th::mqttcmd::parseBrokerJson(ok, strlen(ok), p, err, sizeof(err)));
+    TEST_ASSERT_TRUE(p.hasHost);
+    TEST_ASSERT_EQUAL_STRING("192.168.1.10", p.host);
+    TEST_ASSERT_TRUE(p.hasPort);
+    TEST_ASSERT_EQUAL_UINT16(1883, p.port);
+    TEST_ASSERT_TRUE(p.hasEnabled);
+    TEST_ASSERT_TRUE(p.enabled);
+
+    th::mqttcmd::ParsedMqtt q;
+    const char* badPort = "{\"port\":0}";
+    TEST_ASSERT_FALSE(th::mqttcmd::parseBrokerJson(badPort, strlen(badPort), q, err, sizeof(err)));
+
+    // Слишком длинный host отвергается (а не обрезается молча).
+    th::mqttcmd::ParsedMqtt r;
+    char longHost[200];
+    int n = snprintf(longHost, sizeof(longHost), "{\"host\":\"");
+    for (int i = 0; i < (int)TH_MQTT_HOST_LEN + 5; i++) longHost[n++] = 'a';
+    longHost[n++] = '"'; longHost[n++] = '}'; longHost[n] = '\0';
+    TEST_ASSERT_FALSE(th::mqttcmd::parseBrokerJson(longHost, (size_t)n, r, err, sizeof(err)));
+
+    th::mqttcmd::ParsedMqtt s;
+    const char* none = "{\"nope\":1}";
+    TEST_ASSERT_FALSE(th::mqttcmd::parseBrokerJson(none, strlen(none), s, err, sizeof(err)));
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -3079,5 +3336,18 @@ int main(int, char**) {
     RUN_TEST(test_min_interval_blocks_recent);
     RUN_TEST(test_min_interval_millis_wrap);
     RUN_TEST(test_min_interval_zero_disables);
+    // MQTT / Home Assistant: кольцо команд, discovery, парсер команд.
+    RUN_TEST(test_command_ring_overflow_returns_false);
+    RUN_TEST(test_command_ring_payload_slot_single);
+    RUN_TEST(test_command_ring_payload_matches_command);
+    RUN_TEST(test_ha_discovery_required_fields);
+    RUN_TEST(test_ha_discovery_unique_ids_and_device);
+    RUN_TEST(test_ha_discovery_overflow_refused);
+    RUN_TEST(test_ha_discovery_idempotent);
+    RUN_TEST(test_ha_discovery_event_topic);
+    RUN_TEST(test_ha_discovery_event_types_from_table);
+    RUN_TEST(test_mqtt_parse_setpoint);
+    RUN_TEST(test_mqtt_parse_switch);
+    RUN_TEST(test_mqtt_parse_broker);
     return UNITY_END();
 }

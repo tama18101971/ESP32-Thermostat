@@ -165,10 +165,9 @@ if (mv) {
   const v = mv[1];
   check('index.html ?v= matches UI_VERSION',
     html.includes(`/style.css?v=${v}`) && html.includes(`/app.js?v=${v}`));
-  // 3.4.x — линия UI 3.x; обе линии (data/ и data32/) носят ОДИН номер
-  // (решение владельца 16.10.2026): правка модуля меняет обе, и расхождение
-  // «3.4.7 против 3.3.12» читалось как разные выпуски.
-  check('ESP8266 UI line is 3.4.x', v.startsWith('3.4'));
+  // data/ — линия UI 3.x (одна с data32/, см. ниже); номер растёт при правке
+  // модулей, поэтому проверяется СЕРИЯ (3.), а не конкретная минорная версия.
+  check('ESP8266 UI line is 3.x', v.startsWith('3.'));
   const mv32 = /const UI_VERSION\s*=\s*'([0-9A-Za-z.\-]+)'/.exec(js32);
   check('data32/app.js carries the same UI_VERSION', !!mv32 && mv32[1] === v);
 }
@@ -317,10 +316,25 @@ check('empty schedule is a legal clear, not a 400',
   /p\.hasPoints && p\.count > 0/.test(putSched) && /no valid points/.test(putSched));
 check('apply does not touch points when the request had none',
   /ps\.hasPoints\s*=\s*p\.schedule\.hasPoints/.test(web) &&
-  /bool\s+hasPoints/.test(read('src/web/command_queue.h')));
+  /bool\s+hasPoints/.test(read('src/web/command_ring.h')));
 check('mock mirrors the empty-schedule rule',
   /hasPoints && minutes\.length > 0 && !uniq\.length/.test(read('tools/mock_server.js')) &&
   /if \(hasPoints\) SCHED\.points = uniq/.test(read('tools/mock_server.js')));
+
+// --- 17. MQTT / Home Assistant -------------------------------------------------------
+// GET /api/mqtt открыт, но пароль брокера НИКОГДА не отдаётся: только
+// hasPassword. Это инвариант интерфейса и устройства (mem:conventions).
+const getMqtt = (web.match(/static void handleGetMqtt\(\)[\s\S]{0,2500}?\n\}/) || [''])[0];
+check('MQTT GET exists and never returns the password',
+  getMqtt.length > 0 &&
+  /kvB\("hasPassword"/.test(getMqtt) &&
+  !/"password"/.test(getMqtt));
+check('MQTT PUT is behind auth and goes through the command queue',
+  /static void handlePutMqtt\(\)[\s\S]{0,400}?requireAuth\(\)/.test(web) &&
+  /kApplyMqtt/.test(web));
+check('MQTT card hides the password (placeholder, no value)',
+  /id="mqttPass"[\s\S]{0,200}?placeholder/.test(read('data32/system.js')) &&
+  !/mqttPass"[\s\S]{0,60}?value=/.test(read('data32/system.js')));
 
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nAll UI checks passed');
 process.exit(failed ? 1 : 0);
