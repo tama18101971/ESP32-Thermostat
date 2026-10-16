@@ -100,6 +100,11 @@ struct StatusSnapshot {
     // --- резервный режим ---
     uint32_t    estimatedHeatingSeconds = 0;
     uint32_t    estimatedCoolingSeconds  = 0;
+    // [C-02] Расписание, которым реально идёт автомат: оценка с потолком
+    // [BUG-008]. Отдельно от estimated* — при срабатывании потолка числа
+    // расходятся, и интерфейс обязан показывать именно эти.
+    uint32_t    scheduleHeatingSeconds = 0;
+    uint32_t    scheduleCoolingSeconds = 0;
     bool        backupHeatingPhase = false;
     uint32_t    phaseDurationSeconds = 0;
     uint32_t    phaseElapsedSeconds  = 0;

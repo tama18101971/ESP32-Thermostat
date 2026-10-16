@@ -1084,18 +1084,35 @@
         + 'Длительности фаз фиксированные.');
     }
 
+    // «Расписание фаз» — это то, чем РЕАЛЬНО управляется реле: длительности с
+    // потолком [BUG-008] (scheduleHeatingSeconds/scheduleCoolingSeconds с
+    // устройства). Сырая оценка показывается рядом, только когда потолок её
+    // срезал, — иначе строка «Расписание фаз» противоречила бы полю «из …» выше.
+    //
     // Счётчики циклов и веса живут в T.state.cyc и заполняются ТОЛЬКО страницей
     // «История» (data32/history.js по /api/history). На свежей странице датчиков
     // их ещё нет, и «по 0 циклам, веса —» было бы прямой ложью о том, из чего
     // взято расписание. Поэтому суффикс со счётчиками добавляется, только когда
     // они действительно известны; иначе — честная общая формулировка.
+    if (s.mode === 'SAFE MODE') {
+      // В SAFE MODE фазы не используются вовсе: истории циклов нет, реле
+      // выключено. Строка о расписании была бы утверждением о несуществующем.
+      T.setText(q('backupCycles'), '');
+      return;
+    }
     const cyc = T.state.cyc || {};
     const byCycles = cyc.heating
       ? ` — взвешенная оценка по ${cyc.heating} циклам нагрева / ${cyc.cooling} остывания, веса ${cyc.weights}`
       : ' — взвешенная оценка по истории завершённых циклов';
+    const schedH = b.scheduleHeatingSeconds !== undefined
+      ? T.fmtDur(b.scheduleHeatingSeconds) : (b.estimatedHeating || '—');
+    const schedC = b.scheduleCoolingSeconds !== undefined
+      ? T.fmtDur(b.scheduleCoolingSeconds) : (b.estimatedCooling || '—');
+    const cappedNote = (b.estimatedHeating && b.estimatedHeating !== schedH)
+      ? ` (оценка истории ${b.estimatedHeating} / ${b.estimatedCooling} ограничена потолком)`
+      : '';
     T.setText(q('backupCycles'),
-      `Расписание фаз: нагрев ${b.estimatedHeating || '—'} · остывание ${b.estimatedCooling || '—'}`
-      + byCycles);
+      `Расписание фаз: нагрев ${schedH} · остывание ${schedC}${cappedNote}${byCycles}`);
   }
 
   function mount(el) {

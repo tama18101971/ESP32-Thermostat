@@ -1308,7 +1308,7 @@ static void streamGraphStep() {
             continue;
         }
         txAdd(g_stream.first ? "[%u,%d,%d,%d,%u,%u]" : ",[%u,%d,%d,%d,%u,%u]",
-              (unsigned)((uint32_t)p.ts * TH_GRAPH_SLOT_SEC),
+              (unsigned)graphHistory().uptimeSec(p),
               (int)p.raw, (int)p.filt, (int)p.setp,
               (unsigned)p.relay, (unsigned)p.mode);
         g_stream.first = false;
@@ -1948,7 +1948,9 @@ static void streamStatusStep() {
             break;
 
         case ST_BACKUP_B:
-            // ~280 байт худшего случая — самая большая порция документа
+            // ~300 байт худшего случая — самая большая порция документа.
+            // schedule* — то, чем реально идёт автомат (оценка с потолком
+            // [BUG-008]); при срабатывании потолка они отличаются от estimated*.
             fmtDuration(eh, sizeof(eh), s.estimatedHeatingSeconds);
             fmtDuration(ec, sizeof(ec), s.estimatedCoolingSeconds);
             if (!streamRoomFor(STREAM_ITEM_MAX)) return;
@@ -1957,6 +1959,8 @@ static void streamStatusStep() {
             txAdd(",\"estimatedCooling\":");  txAddEsc(ec);
             txAdd(",\"estimatedHeatingSeconds\":%u,\"estimatedCoolingSeconds\":%u",
                   (unsigned)s.estimatedHeatingSeconds, (unsigned)s.estimatedCoolingSeconds);
+            txAdd(",\"scheduleHeatingSeconds\":%u,\"scheduleCoolingSeconds\":%u",
+                  (unsigned)s.scheduleHeatingSeconds, (unsigned)s.scheduleCoolingSeconds);
             txAdd(s.lastTempValid ? ",\"lastTempValid\":true" : ",\"lastTempValid\":false");
             txAdd(",\"lastTemperature\":"); txAddF(s.lastTemperature, 2);
             txAdd(",\"lastTempAgeSeconds\":%u}", (unsigned)s.lastTempAgeSeconds);

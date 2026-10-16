@@ -282,6 +282,17 @@ check('SENSOR_BACKUP schedule uses the weighted estimate, not the last cycle',
 // с этой версии она и есть расписание фаз.
 check('SENSOR_BACKUP card shows the estimate as the schedule',
   !/Справочно: взвешенная оценка/.test(pages) && /Расписание фаз: нагрев/.test(pages));
+// «Расписание фаз» обязано показывать длительности С ПОТОЛКОМ [BUG-008]
+// (scheduleHeatingSeconds/scheduleCoolingSeconds с устройства), а не сырую
+// оценку: при срабатывании потолка сырая оценка противоречила бы полю «из …».
+check('SENSOR_BACKUP card shows the capped schedule, not the raw estimate',
+  /b\.scheduleHeatingSeconds/.test(pages) && /b\.scheduleCoolingSeconds/.test(pages));
+// Поток графика обязан применять базу слотов: без неё после переполнения
+// uint16-слота (~227 суток) отданное время «переезжает» на 227 суток назад,
+// хотя uptimeSec()/slotBase_ для этого и заведены.
+check('graph stream applies the slot base (uptimeSec)',
+  /graphHistory\(\)\.uptimeSec\(p\)/.test(read('src/web/web.cpp'))
+  && !/\(uint32_t\)p\.ts \* TH_GRAPH_SLOT_SEC/.test(read('src/web/web.cpp')));
 check('thermostat core still reads one setpoint value',
   /regulator_\.setpoint   = schedule\(\)\.activeSetpoint\(s\.setpoint\);/.test(read('src/thermostat/thermostat.cpp')));
 check('schedule never touches the relay pin',

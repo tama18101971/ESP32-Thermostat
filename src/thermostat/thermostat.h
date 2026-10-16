@@ -238,6 +238,12 @@ public:
     // это показывать, иначе «фаза 30 мин» читается как «длительность взята из
     // истории», а это разные утверждения об одном числе.
     bool     backupColdStart()  const { return backupColdStart_; }
+    // [C-02] Длительности фаз, которыми РЕАЛЬНО управляется реле в резерве:
+    // уже с потолком [BUG-008]. Интерфейс обязан показывать именно их, а не
+    // сырую оценку: при оценке выше потолка числа расходятся, и карточка
+    // противоречила бы фактической длительности фазы.
+    uint32_t backupHeatSeconds() const { return backupHeatSeconds_; }
+    uint32_t backupCoolSeconds() const { return backupCoolSeconds_; }
     uint32_t estimatedHeating() const;
     uint32_t estimatedCooling()  const;
     // --- восстановление ---
