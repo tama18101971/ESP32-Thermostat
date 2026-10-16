@@ -355,6 +355,7 @@ enum StreamKind : uint8_t {
     STREAM_EXPORT,         // /api/export
     STREAM_STATUS,         // /api/status [P0-1] — снимок тоже пошагово
     STREAM_SCAN,           // /api/wifi/scan [P2-2] — по одной сети за шаг
+    STREAM_HISTORY,        // /api/history — циклы и оценки пошагово
     STREAM_FILE,           // файл LittleFS (app.js, стили, иконки)
 };
 
@@ -414,6 +415,22 @@ enum ScanStep : uint8_t {
     SH_END,        // ]} — закрывает корень; дальше поток закрывается
 };
 
+// Шаги /api/history. Тот же приём, что у /api/status и /api/export: документ
+// истории циклов был ПОСЛЕДНЕЙ фиксированной записью, ради которой общий
+// буфер JSON держался 2048 Б (до 10 циклов с датами — ~1.7 КБ worst case).
+// После перевода в поток буфер ужат до 1024 Б.
+//
+// Формат строки цикла и порядок полей НЕ меняются ни на байт: ответ читает
+// data32/history.js (GET /api/history). Каждый кластер ≤ STREAM_ITEM_MAX
+// (самая длинная запись цикла — ~150 Б), поэтому резерва места на шаг хватает.
+enum HistoryStep : uint8_t {
+    HS_HEAD = 0,   // {"heating":[
+    HS_HEATING,    // один цикл нагрева за проход, затем ],"cooling":[
+    HS_COOLING,    // один цикл остывания за проход, затем ],"counts":...
+    HS_TAIL_A,     // lastHeating..estimatedCoolingSeconds
+    HS_TAIL_B,     // backupAvailable..utcOffsetMin и закрывающая }
+};
+
 static struct {
     StreamKind kind    = STREAM_NONE;
     uint16_t   index   = 0;    // позиция в массиве (график) / элемент (экспорт)
@@ -435,6 +452,22 @@ static struct {
     // Бюджет текущего прохода.
     uint32_t   startMs = 0;
     uint32_t   sent    = 0;
+
+    // /api/history: счётчики циклов и оценки, ЗАМОРОЖЕННЫЕ на старте потока.
+    //
+    // Зачем. Шаги отдают массивы по одному элементу за проход, а "counts" и
+    // оценки пишутся в хвосте документа. При живом чтении цикл, завершившийся
+    // между проходами, сделал бы "counts" несовпадающим с длиной уже отданных
+    // массивов, — документ, который прежний единовременный сборщик произвести
+    // не мог по построению. Ставятся в handleHistory() ДО streamRespondHead():
+    // на ESP32 провайдер дёргается из задачи AsyncTCP и первый шаг может
+    // выполниться сразу после begin.
+    uint8_t  histHeat     = 0;   // heatingCount() на старте
+    uint8_t  histCool     = 0;   // coolingCount() на старте
+    uint32_t histLastHeat = 0;   // lastHeatingSeconds() на старте
+    uint32_t histLastCool = 0;   // lastCoolingSeconds() на старте
+    uint32_t histEstHeat  = 0;   // estimatedHeating() на старте
+    uint32_t histEstCool  = 0;   // estimatedCooling() на старте
 
     // Источник исчерпан, осталось дослать накопленное и закрыть поток.
     bool       closing   = false;
@@ -831,6 +864,10 @@ static void streamStatusStep();
 // Шаг результата Wi-Fi-скана: определён рядом с handleWifiScan() вместе с
 // данными скана, которые он читает; нужен здесь по той же причине.
 static void streamScanStep();
+
+// Шаг /api/history: определён рядом с handleHistory() вместе с форматом
+// строки цикла; нужен здесь по той же причине.
+static void streamHistoryStep();
 
 /** Провайдер для платформ, где потоком управляет сетевой стек.
  *  Определён ниже, вместе с телом, и объявлен здесь, потому что
@@ -1501,6 +1538,7 @@ static bool sourceExhausted() {
         case STREAM_EXPORT:        return g_stream.step > (uint8_t)EXP_DIVERGED;
         case STREAM_STATUS:        return g_stream.step > (uint8_t)ST_END;
         case STREAM_SCAN:          return g_stream.step > (uint8_t)SH_END;
+        case STREAM_HISTORY:       return g_stream.step > (uint8_t)HS_TAIL_B;
         case STREAM_FILE:          return g_stream.remain == 0;
         default:                   return true;
     }
@@ -1558,6 +1596,7 @@ static size_t streamContentProvider(uint8_t* data, size_t len) {
             case STREAM_EXPORT:        streamExportStep();       break;
             case STREAM_STATUS:        streamStatusStep();       break;
             case STREAM_SCAN:          streamScanStep();         break;
+            case STREAM_HISTORY:       streamHistoryStep();      break;
             case STREAM_FILE:          streamFileStep();         break;
             default: return 0;
         }
@@ -1617,10 +1656,13 @@ static void streamService() {
     // 512-байтную порцию за ~100 мс, за 1.5 с поток успевал отдать ~8 КБ —
     // ровно типичный ответ /api/status целиком. Промежуточные потоки
     // (STREAM_EXPORT, STREAM_SCAN) НЕ уступают: их тоже не повторит сам клиент.
+    // STREAM_HISTORY уступает наравне с графиками: вкладка «История»
+    // переспросит данные, а ждущий её же модуль интерфейса — нет.
     if ((uint32_t)(millis() - g_stream.bornMs) >= TH_HTTP_STREAM_YIELD_MS &&
         (g_stream.kind == STREAM_STATUS ||
          g_stream.kind == STREAM_GRAPH ||
-         g_stream.kind == STREAM_GRAPH_HISTORY) &&
+         g_stream.kind == STREAM_GRAPH_HISTORY ||
+         g_stream.kind == STREAM_HISTORY) &&
         g_server.pendingClient()) {
         streamStop(F("yielding to a waiting client"));
         return;
@@ -1642,6 +1684,7 @@ static void streamService() {
         case STREAM_EXPORT:        streamExportStep();       break;
         case STREAM_STATUS:        streamStatusStep();       break;
         case STREAM_SCAN:          streamScanStep();         break;
+        case STREAM_HISTORY:       streamHistoryStep();      break;
         case STREAM_FILE:          streamFileStep();         break;
         default:                   streamAbort();            return;
     }
@@ -3147,22 +3190,23 @@ static void wifiScanTick(uint32_t nowMs) {
 // ===========================================================================
 //  REST API
 // ===========================================================================
-// Общий буфер сборки JSON. Держится статическим: 2 КБ на стеке в самом
-// глубоком месте вызова (loop -> handleClient -> обработчик) съели бы весь
-// документированный бюджет стека ~1.5 КБ.
+// Общий буфер сборки JSON. Держится статическим: 1 КБ на стеке в самом
+// глубоком месте вызова (loop -> handleClient -> обработчик) съел бы две
+// трети документированного бюджета стека ~1.5 КБ.
 //
-// РАЗМЕР. После [P0-1] (снимок в поток) и [P2-2] (скан в поток) в буфере
-// остался самый большой фиксированный документ — история циклов: до 10
-// записей по ~130 Б в пределе плюс фиксированная часть, около 1.7 КБ
-// worst case; при типичном (5 циклов) — ~1.2 КБ. Буфер 2048 даёт запас
-// ~20 % к предельному документу. История сжатия: 2048 → 2560 [AUD-02/09c]
-// → 3072 [clock] → 3584 [D-03] → 2560 [P0-1] → 2048 [P2-2]: из общего
-// резерва возвращено 1536 Б — примерно половина доказанного порога
-// «работает/Exception 29» (steal-эксперимент: 3264 Б перехвата кучи).
+// РАЗМЕР. После [P0-1] (снимок в поток), [P2-2] (скан в поток) и перевода
+// истории циклов в поток (streamHistoryStep) в буфере остались только
+// компактные документы: /api/wifi (до ~600 Б с экранированными SSID, именем
+// хоста и apSsid), /api/sensors (~550 Б), /api/settings и /api/schedule
+// (до ~500 Б), ответы PUT. Буфер 1024 даёт к ним ~70 % запаса.
+// История сжатия: 2048 → 2560 [AUD-02/09c] → 3072 [clock] → 3584 [D-03]
+// → 2560 [P0-1] → 2048 [P2-2] → 1024 [history-stream]: из общего резерва
+// возвращено 2560 Б — это ~78 % доказанного порога «работает/Exception 29»
+// (steal-эксперимент: 3264 Б перехвата кучи).
 //
 // Проверка переполнения в обработчиках остаётся единственной защитой от
 // молчаливого обрезания: не помещается — 503 с журналом, а не обрезанный JSON.
-static char g_jsonBuf[2048];
+static char g_jsonBuf[1024];
 
 static void sendJson(const char* json) {
     g_server.res().setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -3269,8 +3313,9 @@ static void handleWifiScan() {
     // после перевода /api/status на поток задавал размер буфера: до 20 сетей
     // с SSID до 32 байтов — около 2.25 КБ в пределе. Теперь отдача
     // пошаговая: по одной сети за проход петли (STREAM_SCAN, SH_NET), в
-    // накопитель g_txBuf порциями с проверками места, и буфер ужат до
-    // следующего по величине документа (история циклов, ~1.7 КБ worst case).
+    // накопитель g_txBuf порциями с проверками места. Размер g_jsonBuf после
+    // этого задавала история циклов (переведена в поток следом), а теперь —
+    // компактные документы настроек/датчиков/расписания (~600 Б в пределе).
     //
     // Флаги кэша снимаются ДО начала потока: сеть i читается из результатов
     // драйвера на каждом шаге, и если поток прервётся — следующий запрос
@@ -3392,8 +3437,8 @@ static void handlePing() {
 // документ дописывают шаги streamStatusStep() между проходами петли — тем же
 // механизмом, что /api/export и графики. Петля остаётся живой, пока медленный
 // клиент забирает документ, и постоянные 3.5 КБ буфера снимка больше не нужны
-// (g_jsonBuf ужат до самого большого оставшегося документа — результата
-// Wi-Fi-скана).
+// (g_jsonBuf после перевода в поток и истории циклов держится ради компактных
+// документов настроек/датчиков/расписания).
 //
 // Ответ «buffer» (503) из прежней версии больше не встречается: переполнение
 // невозможно физически — порции не больше накопителя, а неспособность записи
@@ -3660,10 +3705,21 @@ static void handleSensors() {
     j.kvU("stuckFalseAlarms", thermostat().stuckFalseAlarms());
     j.kvB("stuckVerifying", thermostat().stuckVerifying());
     j.add("}");
+    // Переполнение проверяется по общему правилу проекта: молча обрезанный
+    // JSON выглядит снаружи как «поля просто нет», а не как ошибка. Этот
+    // документ — один из двух самых больших, оставшихся на g_jsonBuf (1024 Б):
+    // экранирование строк даёт до ×6 на управляющий байт.
+    if (j.overflow()) {
+        LOG_E("API", "sensors: JSON overflow (%u of %u bytes)",
+              (unsigned)j.size(), (unsigned)j.capacity());
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"buffer\"}");
+        return;
+    }
     sendJson(j.c_str());
 }
 
-// [v3] Одна строка истории цикла.
+// [v3] Одна строка истории цикла — в накопитель потока.
 //
 // Кроме длительности (она и раньше была, и остаётся основной величиной для
 // SENSOR_BACKUP) отдаются начало и конец в Unix-времени и их местная запись.
@@ -3674,10 +3730,14 @@ static void handleSensors() {
 // календарь: тот же utcOffsetMin, что и у часов, и тот же формат, что у поля
 // clock.local. Расхождение форматов в одном ответе читалось бы как разные
 // данные, а это одни и те же.
-static void addCycleEntry(Json& j, uint32_t seconds,
-                          uint32_t startEpoch, uint32_t endEpoch) {
+//
+// Вызывается ПОСЛЕ streamRoomFor(STREAM_ITEM_MAX): вся запись ≤ ~150 Б и в
+// зарезервированный кластер влезает целиком. Разбиение на несколько txAdd()
+// намеренно: тот же формат, что был у addCycleEntry(Json&), только в поток.
+static void txCycleEntry(uint32_t seconds, uint32_t startEpoch, uint32_t endEpoch,
+                         bool first) {
     char startLocal[20], endLocal[20];
-    int32_t offsetMin = settings().utcOffsetMin();
+    const int32_t offsetMin = settings().utcOffsetMin();
     if (startEpoch) {
         ds3231::formatLocal((int64_t)startEpoch, offsetMin, startLocal, sizeof(startLocal));
     } else {
@@ -3688,77 +3748,128 @@ static void addCycleEntry(Json& j, uint32_t seconds,
     } else {
         endLocal[0] = '\0';
     }
-    j.add("{\"seconds\":%u,\"duration\":\"%u min\"", (unsigned)seconds, (unsigned)(seconds / 60));
+    txAdd("%s{\"seconds\":%u,\"duration\":\"%u min\"",
+          first ? "" : ",", (unsigned)seconds, (unsigned)(seconds / 60));
     if (endEpoch) {
-        j.add(",\"endEpoch\":%lu", (unsigned long)endEpoch);
-        j.add(",\"endLocal\":\"%s\"", endLocal);
+        txAdd(",\"endEpoch\":%lu", (unsigned long)endEpoch);
+        txAdd(",\"endLocal\":\"%s\"", endLocal);
     }
     if (startEpoch) {
-        j.add(",\"startEpoch\":%lu", (unsigned long)startEpoch);
-        j.add(",\"startLocal\":\"%s\"", startLocal);
+        txAdd(",\"startEpoch\":%lu", (unsigned long)startEpoch);
+        txAdd(",\"startLocal\":\"%s\"", startLocal);
     }
-    j.add("}");
+    txAdd("}");
+}
+
+// Шаг /api/history. Порядок полей и формат строк — один в один с прежним
+// единовременным сборщиком (его читает data32/history.js). Каждый кластер
+// начинается резервом места (инвариант потока), а массивы циклов отдаются по
+// одному элементу за проход: на быстром клиенте это один проход петли, на
+// медленном — по элементу за проход.
+static void streamHistoryStep() {
+    const CycleHistory& h = cycleHistory();
+
+    switch (g_stream.step) {
+        case HS_HEAD:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd("{\"heating\":[");
+            break;
+
+        case HS_HEATING:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            if (g_stream.index < g_stream.histHeat) {
+                txCycleEntry(h.heating()[g_stream.index], h.heatingStart(g_stream.index),
+                             h.heatingEnd()[g_stream.index], g_stream.index == 0);
+                g_stream.index++;
+                return;
+            }
+            txAdd("],\"cooling\":[");
+            break;
+
+        case HS_COOLING:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            if (g_stream.index < g_stream.histCool) {
+                txCycleEntry(h.cooling()[g_stream.index], h.coolingStart(g_stream.index),
+                             h.coolingEnd()[g_stream.index], g_stream.index == 0);
+                g_stream.index++;
+                return;
+            }
+            // Счётчики — из замороженных значений, а не из живого CycleHistory:
+            // только так "counts" гарантированно совпадает с длиной массивов,
+            // уже отданных выше (см. поля hist* у g_stream).
+            txAdd("],\"counts\":{\"heating\":%u,\"cooling\":%u},",
+                  (unsigned)g_stream.histHeat, (unsigned)g_stream.histCool);
+            break;
+
+        case HS_TAIL_A: {
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            char lh[20], lc[20], eh[20], ec[20];
+            fmtDuration(lh, sizeof(lh), g_stream.histLastHeat);
+            fmtDuration(lc, sizeof(lc), g_stream.histLastCool);
+            fmtDuration(eh, sizeof(eh), g_stream.histEstHeat);
+            fmtDuration(ec, sizeof(ec), g_stream.histEstCool);
+            txAdd("\"lastHeating\":\"%s\",\"lastCooling\":\"%s\","
+                  "\"estimatedHeating\":\"%s\",\"estimatedCooling\":\"%s\","
+                  "\"estimatedHeatingSeconds\":%u,\"estimatedCoolingSeconds\":%u,",
+                  lh, lc, eh, ec,
+                  (unsigned)g_stream.histEstHeat, (unsigned)g_stream.histEstCool);
+            break;
+        }
+
+        case HS_TAIL_B:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd("\"backupAvailable\":%s,\"minCyclesForBackup\":%u,\"weights\":[",
+                  h.hasEnoughForBackup() ? "true" : "false",
+                  (unsigned)TH_MIN_CYCLES_FOR_BACKUP);
+            for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
+                txAdd("%s%u", i ? "," : "", (unsigned)TH_BACKUP_WEIGHTS[i]);
+            }
+            txAdd("],\"currentCycleSeconds\":%u,\"interruptedCycleSeconds\":%u,"
+                  "\"rejected\":%u,\"timeKnown\":%s,\"utcOffsetMin\":%d}",
+                  (unsigned)thermostat().currentCycleSeconds(),
+                  (unsigned)thermostat().interruptedSeconds(),
+                  (unsigned)h.rejected(),
+                  clock().timeValid() ? "true" : "false",
+                  (int)settings().utcOffsetMin());
+            break;
+
+        default:
+            break;
+    }
+    g_stream.step++;
+    g_stream.index = 0;
 }
 
 // --- GET /api/history ---
+//
+// Документ отдаётся ПОТОКОМ, как /api/status и /api/export. Он был последней
+// фиксированной записью, ради которой общий буфер JSON держался 2048 Б: до
+// 10 циклов с датами — ~1.7 КБ worst case. Теперь буфер ужат до 1024 Б, а
+// строки циклов дописываются шагами streamHistoryStep() между проходами
+// петли. Формат ответа НЕ изменился — его читает data32/history.js.
 static void handleHistory() {
     logRequest(g_server.req().uri().c_str());
-    const CycleHistory& h = cycleHistory();
-    char lh[20], lc[20], eh[20], ec[20];
-    fmtDuration(lh, sizeof(lh), thermostat().lastHeatingSeconds());
-    fmtDuration(lc, sizeof(lc), thermostat().lastCoolingSeconds());
-    fmtDuration(eh, sizeof(eh), h.estimatedHeating());
-    fmtDuration(ec, sizeof(ec), h.estimatedCooling());
 
-    Json j;
-    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"heating\":[");
-    for (uint8_t i = 0; i < h.heatingCount(); i++) {
-        if (i) j.ch(',');
-        addCycleEntry(j, h.heating()[i], h.heatingStart(i), h.heatingEnd()[i]);
+    // Заморозка счётчиков и оценок ДО старта потока — см. поля hist* у
+    // g_stream: иначе цикл, завершившийся между проходами петли, развёл бы
+    // "counts" с длиной уже отданных массивов.
+    const CycleHistory& h = cycleHistory();
+    g_stream.histHeat     = h.heatingCount();
+    g_stream.histCool     = h.coolingCount();
+    g_stream.histLastHeat = thermostat().lastHeatingSeconds();
+    g_stream.histLastCool = thermostat().lastCoolingSeconds();
+    g_stream.histEstHeat  = h.estimatedHeating();
+    g_stream.histEstCool  = h.estimatedCooling();
+
+    strncpy(g_stream.path, "history", sizeof(g_stream.path) - 1);
+    // legacyNoCache=true: прежний sendJson() отдавал и Cache-Control, и
+    // Pragma: no-cache для клиентов HTTP/1.0 — набор заголовков сохраняется.
+    const StreamHeaders hdr = {nullptr, nullptr, nullptr, true, 0};
+    if (streamRespondHead(STREAM_HISTORY, "application/json; charset=utf-8", hdr, nullptr)) {
+        // Только ради журнала обрыва (streamService): сколько элементов всего.
+        g_stream.total = (uint16_t)(g_stream.histHeat + g_stream.histCool);
     }
-    j.add("],\"cooling\":[");
-    for (uint8_t i = 0; i < h.coolingCount(); i++) {
-        if (i) j.ch(',');
-        addCycleEntry(j, h.cooling()[i], h.coolingStart(i), h.coolingEnd()[i]);
-    }
-    j.add("],\"counts\":{\"heating\":%u,\"cooling\":%u},",
-          (unsigned)h.heatingCount(), (unsigned)h.coolingCount());
-    j.add("\"lastHeating\":");   j.str(lh);
-    j.add(",\"lastCooling\":"); j.str(lc);
-    j.add(",\"estimatedHeating\":"); j.str(eh);
-    j.add(",\"estimatedCooling\":"); j.str(ec);
-    j.add(",\"estimatedHeatingSeconds\":%u", (unsigned)h.estimatedHeating());
-    j.add(",\"estimatedCoolingSeconds\":%u",  (unsigned)h.estimatedCooling());
-    j.add(",\"backupAvailable\":"); j.raw(h.hasEnoughForBackup() ? "true" : "false");
-    j.add(",\"minCyclesForBackup\":%u", (unsigned)TH_MIN_CYCLES_FOR_BACKUP);
-    j.add(",\"weights\":[");
-    for (uint8_t i = 0; i < CYCLE_HISTORY_SIZE; i++) {
-        if (i) j.ch(',');
-        j.add("%u", (unsigned)TH_BACKUP_WEIGHTS[i]);
-    }
-    j.add("],\"currentCycleSeconds\":%u", (unsigned)thermostat().currentCycleSeconds());
-    j.add(",\"interruptedCycleSeconds\":%u", (unsigned)thermostat().interruptedSeconds());
-    j.add(",\"rejected\":%u", (unsigned)h.rejected());
-    // [v3] Время известно — интерфейс обязан знать, прежде чем рисовать
-    // даты в таблице. Без этого признака «нет даты» и «дата 1970 года» были
-    // бы снаружи одинаковы.
-    j.add(",\"timeKnown\":");
-    j.raw(clock().timeValid() ? "true" : "false");
-    j.add(",\"utcOffsetMin\":");
-    j.add("%d", (int)settings().utcOffsetMin());
-    j.add("}");
-    // [v3] Ответ вырос примерно на 700 байт из-за дат в каждом цикле, и
-    // проверка переполнения здесь обязательна по общему правилу проекта:
-    // молча обрезанный JSON выглядит снаружи как «поля просто нет».
-    if (j.overflow()) {
-        LOG_E("API", "history: JSON overflow (%u of %u bytes)",
-              (unsigned)j.size(), (unsigned)j.capacity());
-        g_server.res().send(503, "application/json",
-                      "{\"ok\":false,\"error\":\"buffer\"}");
-        return;
-    }
-    sendJson(j.c_str());
+    // Отдачу продолжает web::loop() — см. handleGraph().
 }
 
 // ---------------------------------------------------------------------------
@@ -4007,6 +4118,17 @@ static void handleWifi() {
     j.kv("staChannel", (int)g_staChannel);
     j.kv("apChannel", (int)g_apChannel);
     j.add("}");
+    // Самый большой из оставшихся документов g_jsonBuf (1024 Б): при
+    // экранировании SSID/имени хоста управляющими байтами (до ×6 на байт,
+    // mdnsUrl включает хост ещё раз на ESP32) предельный размер приближается
+    // к буферу. Проверка обязана быть, а не подразумеваться.
+    if (j.overflow()) {
+        LOG_E("API", "wifi: JSON overflow (%u of %u bytes)",
+              (unsigned)j.size(), (unsigned)j.capacity());
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"buffer\"}");
+        return;
+    }
     sendJson(j.c_str());
 }
 
