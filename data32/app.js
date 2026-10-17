@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.5.6';
+const UI_VERSION = '3.6.4';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -922,7 +922,10 @@ function mergeLive(d) {
   const merged = Object.assign({}, last || {}, {
     mode: d.m,
     temperature: d.t,
-    temperatureValid: d.s0 || d.s1,
+    // D2: t — активный источник. При BLE достоверность определяется его
+    // свежестью (sl), а не DS18B20 (s0/s1): иначе живой BLE при мёртвом
+    // DS18B20 показывался бы как «--.--».
+    temperatureValid: d.sa ? !!d.sl : (d.s0 || d.s1),
     filteredTemperature: d.tf,
     setpoint: d.sp,
     hysteresis: d.hy,
@@ -967,6 +970,10 @@ function mergeLive(d) {
   merged.divergenceSeconds = d.dv !== undefined ? d.dv : 0;
   merged.outlierChannel = d.do !== undefined ? d.do : -1;
   merged.lastReason = d.lr !== undefined ? d.lr : merged.lastReason;
+  if (d.sa !== undefined) merged.sourceActiveBle = !!d.sa;
+  if (d.sb !== undefined) merged.sourcePreferredBle = !!d.sb;
+  if (d.sr !== undefined) merged.sourceReason = d.sr;
+  if (d.sl !== undefined) merged.sourcePreferredLive = !!d.sl;
   merged.stuckVerifying = d.sv !== undefined ? !!d.sv : !!merged.stuckVerifying;
   if (d.cv !== undefined) merged.clockLiveValid = !!d.cv;
   if (d.ce !== undefined) merged.clockLiveEpoch = d.ce;

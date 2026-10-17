@@ -48,13 +48,22 @@
 # 2026-10-03. The SUBTYPE stays spiffs: that is what identifies a LittleFS
 # image to the PlatformIO image builder, and it is not the lookup key.
 #
-# Sum: 0x9000 + 0x5000 + 0x2000 + 0x120000 + 0x120000 + 0x1A0000 + 0x10000
+# Sum: 0x9000 + 0x5000 + 0x2000 + 0x180000 + 0x180000 + 0xE0000 + 0x10000
 #    = 0x400000 exactly. Verified programmatically: no gaps, no overlaps.
+#
+# 17.10.2026: app partitions grown 0x120000 -> 0x180000 for the BLE build.
+# NimBLE adds ~256 KB to the image (1 303 485 B total); the old 1.125 MB app
+# slot could not hold it. littlefs shrunk 0x1A0000 -> 0xE0000 (896 KB), which
+# is still >3x the UI payload. thnvs stays at 0x3F0000 on purpose: the project
+# journal (settings, schedule, graph history) keeps its address and survives
+# the repartition. The littlefs partition moved, so a one-time USB flash of
+# the partition table + firmware + filesystem is required; OTA from an old
+# 1.125 MB layout cannot work because the new image is larger than app1.
 
 # Name,   Type, SubType, Offset,   Size,     Flags
 nvs,      data, nvs,     0x9000,   0x5000,
 otadata,  data, ota,     0xE000,   0x2000,
-app0,     app,  ota_0,   0x10000,  0x120000,
-app1,     app,  ota_1,   0x130000, 0x120000,
-littlefs, data, spiffs,  0x250000, 0x1A0000,
+app0,     app,  ota_0,   0x10000,  0x180000,
+app1,     app,  ota_1,   0x190000, 0x180000,
+littlefs, data, spiffs,  0x310000, 0xE0000,
 thnvs,    data, nvs,     0x3F0000, 0x10000,

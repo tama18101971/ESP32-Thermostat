@@ -353,7 +353,14 @@ void MqttManager::publishAllStates() {
         }
     };
 
+#if TH_BLE_USE
+    // D2: при активном BLE «температура регулятора» — значение активного
+    // источника (s.temperature). Иначе прежнее поведение: filteredTemperature.
+    pubTemp("temp", s.temperatureValid,
+            s.sourceActive == 2 ? s.temperature : s.filteredTemperature);
+#else
     pubTemp("temp", s.temperatureValid, s.filteredTemperature);
+#endif
     pubTemp("sensor0", s.sensor0Valid, s.sensor0Temperature);
     pubTemp("sensor1", s.sensor1Valid, s.sensor1Temperature);
 

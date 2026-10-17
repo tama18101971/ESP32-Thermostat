@@ -54,6 +54,10 @@
 #include "mode_debounce.h"
 #include "stuck.h"
 #include "lookahead.h"
+#if TH_BLE_USE
+#include "temperature/temp_source.h"
+#include "temperature/source_transfer.h"
+#endif
 
 namespace th {
 
@@ -290,6 +294,20 @@ public:
     // [BUG-016] Достоверна ли текущая meassured_.
     bool     measuredFresh()   const { return measuredFresh_; }
 
+    /** Момент, до которого реле принудительно OFF после загрузки. Нужен
+     *  BLE-службе: стек инициализируется из loop() после bootReadyMs_ + 1 с. */
+    uint32_t bootReadyMs()     const { return bootReadyMs_; }
+
+#if TH_BLE_USE
+    // --- активный источник температуры (план §6) ---
+    bool     sourceBleActive()    const { return srcSel_.active == src::Kind::kBle; }
+    uint8_t  sourceActiveKind()   const { return (uint8_t)srcSel_.active; }
+    uint8_t  sourceReasonCode()   const { return (uint8_t)srcSel_.reason; }
+    bool     sourcePreferredBle() const { return srcSel_.blePreferred; }
+    bool     sourcePreferredLive()const { return blePreferredLive_; }
+    bool     sourceRestoring()    const { return srcSel_.restoring; }
+#endif
+
     // [AUD-02] Стоит ли watchdog-защёлка, и есть ли при этом достоверное
     // измерение. Их комбинация «защёлка есть, данных нет» — это ровно то
     // состояние, из-за которого отопление гасло навсегда: снять защёлку
@@ -466,6 +484,17 @@ private:
     // Правило и состояние эпизода живут в divergence.h, где их
     // проверяет нативный тест. Здесь — только хранение состояния.
     dvg::State divergence_;
+
+#if TH_BLE_USE
+    // --- выбор источника DS18B20 / BLE (план §6) ---
+    src::State srcSel_;
+    xfer::State xferState_;
+    bool       bleNewTick_ = false;        // новое измерение BLE на этом тике
+    bool       blePreferredLive_ = false;  // предпочтительный BLE жив
+    uint8_t    blePrefVersion_ = 0;        // версия выбора в ble-службе
+    uint8_t    bleMac_[6] = {0};           // MAC прошлого тика
+    bool       bleMacValid_ = false;
+#endif
 };
 Thermostat& thermostat();
 

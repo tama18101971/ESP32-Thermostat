@@ -41,6 +41,8 @@ bool        wifiConnected();
 int8_t      wifiRssi();
 const char* wifiIp();
 const char* wifiHostname();
+/** Идёт ли скан сетей: BLE-скан на это время приостанавливается. */
+bool        wifiScanInProgress();
 bool        fsMounted();          // доступна ли файловая система LittleFS
 uint16_t    wsClients();
 

@@ -85,9 +85,24 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.divergenceSeconds  = t.divergenceSeconds();
     o.outlierChannel     = t.outlierChannel();
 
+#if TH_BLE_USE
+    // D2: temperature — значение АКТИВНОГО источника (DS18B20 или BLE).
+    // temperatureValid обязан описывать именно его, иначе при живом BLE и
+    // мёртвом DS18B20 интерфейс показал бы число с пометкой «недостоверно».
+    o.temperatureValid    = t.measuredFresh();
+#else
     o.temperatureValid    = (i0.online && i0.lastReadValid) || (i1.online && i1.lastReadValid);
+#endif
     o.temperature         = t.measured();
     o.filteredTemperature = t.filtered();
+
+#if TH_BLE_USE
+    o.sourceActive        = t.sourceActiveKind();
+    o.sourceReason        = t.sourceReasonCode();
+    o.sourcePreferredBle  = t.sourcePreferredBle();
+    o.sourcePreferredLive = t.sourcePreferredLive();
+    o.sourceRestoring     = t.sourceRestoring();
+#endif
 
     // --- циклы ---
     const CycleHistory& h = cycleHistory();

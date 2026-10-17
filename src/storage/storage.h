@@ -134,7 +134,13 @@ enum RecordType : uint16_t {
     // кольца слотов. Прошивка без MQTT-записи = MQTT выключен, миграция не нужна.
     REC_MQTT        = 16,  // реквизиты брокера и prefix discovery
 
-    REC_TYPE_MAX     = 16
+    // Имена BLE-датчиков (план 10). Append-only номер после REC_MQTT: вставка
+    // перед страницами графика сдвинула бы их нумерацию. Кэшируется явно по
+    // той же причине, что расписание и MQTT: иначе rotate() прочитал бы запись
+    // как GraphPage (184 Б) и потерял её при первом обороте кольца слотов.
+    REC_BLE_NAMES   = 17,
+
+    REC_TYPE_MAX     = 17
 };
 
 // Максимальный размер полезной нагрузки одной записи.
@@ -298,6 +304,21 @@ struct MqttSettingsPayload {    // 176 байт
     uint32_t structureVersion;
 };
 
+// Имена BLE-датчиков (тип REC_BLE_NAMES). 191 байт:
+//   4 (version) + 1 (count) + 6 * (6 mac + 1 len + 24 name) = 191 <= 192.
+// Отдельная запись, а не SettingsPayload: тот фиксирован по размеру, и смена
+// размера заставила бы read() отвергнуть запись и сбросить настройки.
+struct BleNameRecord {          // 31 байт
+    uint8_t mac[6];
+    uint8_t len;                // 1..TH_BLE_MAX_NAME_BYTES
+    char    name[TH_BLE_MAX_NAME_BYTES];
+};
+struct BleNamesPayload {        // 191 байт
+    uint32_t      structureVersion;
+    uint8_t       count;
+    BleNameRecord entries[TH_BLE_MAX_NAMES];
+};
+
 struct NetworkPayload {     // 144 байта
     char     ssid[33];
     char     password[65];
@@ -385,6 +406,7 @@ static inline uint16_t graphPageType(uint8_t page) {
 #define CYCLE_HISTORY_VERSION   3u
 #define SCHEDULE_VERSION        1u
 #define MQTT_SETTINGS_VERSION   1u
+#define BLE_NAMES_VERSION       1u
 
 static_assert(sizeof(ScheduleEntryRecord) == 4,
               "ScheduleEntryRecord must stay 4 bytes (Flash layout)");
@@ -398,6 +420,13 @@ static_assert(sizeof(MqttSettingsPayload) == 176,
               "MqttSettingsPayload must stay 176 bytes (Flash layout)");
 static_assert(sizeof(MqttSettingsPayload) <= STORAGE_MAX_PAYLOAD,
               "MqttSettingsPayload must fit into STORAGE_MAX_PAYLOAD");
+// Имена BLE. Размер обязан быть 191 и <= 192: отбраковка идёт по длине.
+static_assert(sizeof(BleNameRecord) == 31,
+              "BleNameRecord must stay 31 bytes (Flash layout)");
+static_assert(sizeof(BleNamesPayload) == 191,
+              "BleNamesPayload must stay 191 bytes (Flash layout)");
+static_assert(sizeof(BleNamesPayload) <= STORAGE_MAX_PAYLOAD,
+              "BleNamesPayload must fit into STORAGE_MAX_PAYLOAD");
 // [v3] История циклов выросла с 48 до 88 байт. Проверка обязательна: при
 // нехватке места в записи отбраковка по длине отбросила бы историю целиком,
 // то есть SENSOR_BACKUP остался бы без данных тихо.
@@ -474,6 +503,9 @@ private:
         if (type < REC_GRAPH_P0) return (uint8_t)type;      // 0..6: базовые
         if (type == REC_SCHEDULE) return REC_GRAPH_P0;       // 15 -> ячейка 7
         if (type == REC_MQTT)     return REC_GRAPH_P0 + 1;   // 16 -> ячейка 8
+#if TH_BLE_USE
+        if (type == REC_BLE_NAMES) return REC_GRAPH_P0 + 2;  // 17 -> ячейка 9
+#endif
         return 0xFF;                                         // страницы графика
     }
     static bool cacheable(uint16_t type) { return cacheIndex(type) != 0xFF; }
@@ -545,7 +577,7 @@ private:
     // ячейка 8 — MQTT (REC_MQTT). Страницы графика не хранятся: читаются из
     // Flash напрямую. REC_MQTT кэшируется по той же причине, что и расписание:
     // rotate() не умеет переносить некешируемый тип, кроме страниц графика.
-    Cache    cache_[REC_GRAPH_P0 + 2];
+    Cache    cache_[REC_GRAPH_P0 + 2 + (TH_BLE_USE ? 1 : 0)];
 
     uint32_t statWrites_ = 0;
     uint32_t statErases_ = 0;

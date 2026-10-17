@@ -13,6 +13,7 @@
  * Реле НИКОГДА не переключается чаще одного раза в 10 секунд.
  */
 #include "thermostat.h"
+#include <string.h>
 #include "temperature/temperature.h"
 #include "settings/settings.h"
 #include "history/history.h"
@@ -31,6 +32,9 @@
 #include "schedule/schedule.h"
 #include "log.h"
 #include "port/board.h"
+#if TH_BLE_USE
+#include "ble/ble_service.h"
+#endif
 
 namespace th {
 
@@ -245,7 +249,15 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // активном игноре проверка расхождения бессмысленна (один канал выведен,
     // сравнивать нечего), поэтому она не запускается, а её состояние сбрасывается.
     uint8_t outlier = 0xFF;
-    if (ignoredChannels_ == 0) {
+#if TH_BLE_USE
+    // D1: пока регулятор ведёт по BLE, проверки DS18B20 приостановлены, их
+    // наблюдения сброшены. Маска игнорирования каналов (AUD-01) сохраняется:
+    // она переживает и это, и возврат на DS18B20.
+    const bool ds18Track = (srcSel_.active != src::Kind::kBle);
+#else
+    const bool ds18Track = true;
+#endif
+    if (ignoredChannels_ == 0 && ds18Track) {
         outlier = checkDivergence(nowMs, ok0, t0, ok1, t1);
     } else {
         dvg::reset(divergence_);
@@ -257,6 +269,85 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // Флаг нужны и для агрегата графика: накапливать нужно только реальные
     // измерения, а не последнее удержанное значение при отвале датчика.
     const bool measuredValid = flt::averageSensors(use0, t0, use1, t1, &measured);
+#if TH_BLE_USE
+    // Выбор активного источника и переход входа регулятора (план §6).
+    // DS18B20-значение считается ровно как раньше; меняется только то, что
+    // попадает в meassured_.
+    const bool bleLive = ble::service().preferredLive(nowMs);
+    bleNewTick_ = ble::service().takeNewSample();
+    blePreferredLive_ = bleLive;
+
+    // Выбор пользователя живёт в BLE-службе (она знает MAC и свежесть), а
+    // селектор — здесь. Версия выбора — единственная точка синхронизации:
+    // немедленный переход возможен только если датчик был жив В МОМЕНТ
+    // выбора, иначе обязано пройти восстановление (60 с / 3 измерения).
+    const uint8_t pv = ble::service().preferenceVersion();
+    if (pv != blePrefVersion_) {
+        blePrefVersion_ = pv;
+        src::setPreferred(srcSel_, ble::service().preferredBle(), bleLive);
+    }
+
+    src::Input sin;
+    sin.ds18Valid    = measuredValid;
+    sin.bleLive      = bleLive;
+    sin.bleNewSample = bleNewTick_;
+    sin.nowMs        = nowMs;
+    const src::Output sout = src::step(srcSel_, sin);
+
+    bool  activeValid = false;
+    float activeTarget = 0.0f;
+    if (sout.active == src::Kind::kBle) {
+        activeValid  = bleLive;
+        activeTarget = ble::service().preferredFiltered();
+    } else if (sout.active == src::Kind::kDs18b20) {
+        activeValid  = measuredValid;
+        activeTarget = measured;
+    }
+
+    // Смена МАС внутри BLE — это смена физического датчика, хотя Kind тот же.
+    // Без этого вход прыгнул бы на новое значение мгновенно (xfer видит
+    // sourceChanged=false), и регулятор мог бы переключить реле. Заставляем
+    // xfer идти от текущего выхода; восстановление после потери начинаем
+    // заново, иначе счётчик сэмплов остался бы от прежнего датчика.
+    if (srcSel_.blePreferred) {
+        const uint8_t* pm = ble::service().preferredMac();
+        if (pm) {
+            if (bleMacValid_ && memcmp(bleMac_, pm, 6) != 0) {
+                if (srcSel_.active == src::Kind::kBle) xferState_.active = true;
+                if (srcSel_.restoring) {
+                    srcSel_.restoring = false;
+                    srcSel_.restoreSamples = 0;
+                }
+            }
+            memcpy(bleMac_, pm, 6);
+            bleMacValid_ = true;
+        }
+    } else {
+        bleMacValid_ = false;
+    }
+
+    const xfer::Output xout = xfer::step(xferState_, sout.active, activeValid,
+                                         activeTarget, (uint32_t)TH_TICK_SENSOR_MS);
+    if (sout.switched) {
+        // Смена источника: память производной lookahead относится к прежнему
+        // источнику. Иначе линейный переход дал бы ложный rate × горизонт.
+        la::reset(laState_, xout.value, nowMs);
+    }
+
+    meassured_ = xout.value;
+    measuredFresh_ = xout.valid;
+    if (measuredFresh_) {
+        lastTempC_     = xout.value;
+        lastTempValid_ = true;
+        lastTempMs_    = nowMs;
+    }
+
+    ble::service().setActiveView(sout.active == src::Kind::kBle,
+                                 sout.restoring,
+                                 (sout.active == src::Kind::kBle)
+                                     ? ble::service().preferredMac()
+                                     : nullptr);
+#else
     if (measuredValid) {
         meassured_ = measured;
         // [BUG-016] Помечаем значение как достоверное ТОЛЬКО на этом тике.
@@ -279,6 +370,7 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     } else {
         measuredFresh_ = false;
     }
+#endif
 
     // Отфильтрованное значение для отображения — по тем же правилам.
     float fAvg = 0.0f;
@@ -335,7 +427,14 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // замороженных каналов он уже недостоверен; без этого гейта recovery
     // запускается один раз, застревает в recovering_/skipFilters и врёт в UI.
     const uint8_t modeBeforeStuck = mode_;
+#if TH_BLE_USE
+    // D1: вердикты залипания относятся к DS18B20 и не применяются, пока
+    // регулятор ведёт по BLE. Передаём trackable=false — правило само сбросит
+    // фазы и таймеры, а маска игнорирования каналов останется.
+    checkStuckSensor(nowMs, measuredValid && ds18Track);
+#else
     checkStuckSensor(nowMs, measuredValid);
+#endif
 
     // [PLAN_SENSOR_HOTSWAP, S5] Датчик в канале заменили: расхождение и
     // детектор залипания хранят показания ПРЕЖНЕГО датчика, и без сброса они
@@ -404,7 +503,15 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
             return;   // реле остаётся выключенным
         }
         uint8_t online = sensors().onlineCount();
-        if (online >= 1) {
+#if TH_BLE_USE
+        // Предпочтительный BLE может быть жив уже к моменту выхода из BOOT
+        // (сценарий выбора до первого тика). После перезагрузки предпочтение
+        // всегда DS18B20, поэтому обычно эта ветка не срабатывает.
+        const bool bleBoot = srcSel_.blePreferred && ble::service().preferredLive(nowMs);
+#else
+        const bool bleBoot = false;
+#endif
+        if (online >= 1 || bleBoot) {
             enterMode(THERMOSTAT_MODE_NORMAL, nowMs, F("valid temperature available"),
                       MODE_REASON_BOOT);
         } else if (cycleHistory().hasEnoughForBackup()) {
@@ -581,6 +688,15 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
     // «Заглядывание вперёд»: input — это meassured_, сдвинутый на
     // rate_EMA × (k × TH_K_HORIZON_S) вперёд по времени (с ограничением
     // TH_K_MAX_OFFSET_C). При k = 0 сдвига нет — чистый гистерезис оригинала.
+#if TH_BLE_USE
+    if (xferState_.active) {
+        // Пока вход движется к новому источнику с ограниченной скоростью,
+        // производная lookahead постоянна и, умноженная на горизонт, упирается
+        // в TH_K_MAX_OFFSET_C. Это сместило бы регулятор относительно
+        // фактического значения — на время перехода предсказание выключено.
+        la::reset(laState_, meassured_, nowMs);
+    }
+#endif
     regulator_.input = la::predict(meassured_, s.k, laState_, nowMs,
                                    TH_K_HORIZON_S, TH_K_RATE_TAU_S,
                                    TH_K_MAX_OFFSET_C);
@@ -1320,6 +1436,46 @@ uint8_t Thermostat::checkDivergence(uint32_t nowMs, bool ok0, float t0,
 //  Восстановление после возврата датчиков [SPEC §6]
 // ===========================================================================
 void Thermostat::handleRecovery(uint32_t nowMs) {
+#if TH_BLE_USE
+    // При активном BLE «выборка» — это новое измерение датчика, а не тик
+    // петли: при периоде 10–60 с пять тиков прошли бы за пять секунд и
+    // вернули бы NORMAL по одному и тому же повтору.
+    if (srcSel_.active == src::Kind::kBle) {
+        if (!recovering_) {
+            recovering_       = true;
+            recoverySamples_  = 0;
+            recoveryHasFirst_ = false;
+            if (relay_) {
+                LOG_W("SENSOR", "BLE recovery started: relay forced OFF until readings are stable");
+                setRelay(false, nowMs);
+            }
+            LOG_W("SENSOR", "BLE source detected again, waiting for stable readings");
+            return;
+        }
+
+        if (!bleNewTick_) return;
+        if (recoverySamples_ < 0xFF) recoverySamples_++;
+
+        const float f = ble::service().preferredFiltered();
+        if (!recoveryHasFirst_) {
+            recoveryFirst_    = f;
+            recoveryHasFirst_ = true;
+            return;
+        }
+        if (fabsf(f - recoveryFirst_) > SENSOR_RECOVERY_STABLE_DT) {
+            recoveryFirst_ = f;
+            return;
+        }
+        if (recoverySamples_ < SENSOR_RECOVERY_SAMPLES) return;
+
+        LOG_I("SENSOR", "BLE stable at %.2f C after %u samples, returning to NORMAL",
+              (double)f, (unsigned)recoverySamples_);
+        enterMode(THERMOSTAT_MODE_NORMAL, nowMs, F("sensors stable"),
+                  MODE_REASON_RECOVERY_DONE);
+        return;
+    }
+#endif
+
     if (!recovering_) {
         recovering_       = true;
         recoverySamples_  = 0;

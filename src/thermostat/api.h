@@ -54,6 +54,17 @@ struct StatusSnapshot {
     float       hysteresis       = 0.0f;
     float       k                = 0.0f;
 
+#if TH_BLE_USE
+    // --- источник температуры (план §6, D2) ---
+    // 0 none, 1 ds18b20, 2 ble. temperature остаётся значением активного
+    // источника; filteredTemperature описывает DS18B20 и смысла не меняет.
+    uint8_t     sourceActive     = 0;
+    uint8_t     sourceReason     = 0;
+    bool        sourcePreferredBle = false;
+    bool        sourcePreferredLive = false;
+    bool        sourceRestoring  = false;
+#endif
+
     // --- датчики ---
     bool        sensor0Online = false;
     bool        sensor1Online = false;

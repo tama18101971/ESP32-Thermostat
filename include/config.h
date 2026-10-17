@@ -1567,6 +1567,83 @@ static const uint8_t TH_BACKUP_WEIGHTS[CYCLE_HISTORY_SIZE] = { 1, 2, 3, 4, 5 };
 #define TH_MQTT_SETPOINT_STEP_C       0.5f
 
 // ===========================================================================
+//  BLE-датчик температуры LYWSD03MMC (ATC / Custom)
+// ===========================================================================
+// Рычаг сборки, как TH_MQTT_USE: 0 собирает прошивку БЕЗ BLE вовсе (ESP8266 —
+// см. platformio.ini). При 0 поведение DS18B20 идентично прежнему.
+#ifndef TH_BLE_USE
+#define TH_BLE_USE                    1
+#endif
+
+// Сессия пассивного скана: 10 с каждые 15 с (~66 % времени). При интервале
+// рекламы 2.5 с за сессию приходит ~4 рекламы. 5 с не хватало: датчик
+// 02:00:00:00:00:01 на стенде 17.10.2026 слышен на -95 dBm, и в короткое
+// окно его пакеты терялись.
+#define TH_BLE_SCAN_SESSION_MS        10000UL
+#define TH_BLE_SCAN_PERIOD_MS         15000UL
+// Окно/интервал пассивного скана, мс: 80/100 — больше шансов поймать слабый
+// пакет, нагрузка на Wi-Fi всё ещё умеренная.
+#define TH_BLE_SCAN_WINDOW_MS         80
+#define TH_BLE_SCAN_INTERVAL_MS       100
+// Сессия не завершилась за SESSION + WATCHDOG -> stop() и BACKOFF.
+#define TH_BLE_SCAN_WATCHDOG_MS       3000UL
+// Повтор после ошибки старта сессии.
+#define TH_BLE_START_BACKOFF_MS       30000UL
+
+// Очередь реклам из GAP-задачи в loop(): длина и разбор за один проход.
+#define TH_BLE_QUEUE_LEN              16
+#define TH_BLE_DRAIN_PER_PASS         8
+
+// Реестр и имена. 6 устройств и 6 имён по 24 байта: запись имён 191 Б
+// (<= STORAGE_MAX_PAYLOAD 192).
+#define TH_BLE_MAX_DEVICES            6
+#define TH_BLE_MAX_NAMES              6
+#define TH_BLE_MAX_NAME_BYTES         24
+
+// Период измерения до первого наблюдения (60 с — консервативно: у atc1441
+// по умолчанию 60 с, у pvvx 10 с). Свежесть = три периода, но не меньше 90 с
+// и не больше 300 с: период 10 с -> 90 с, 60 с -> 180 с.
+#define TH_BLE_PERIOD_DEFAULT_MS      60000UL
+#define TH_BLE_STALE_PERIODS          3UL
+#define TH_BLE_STALE_MIN_MS           90000UL
+#define TH_BLE_STALE_MAX_MS           300000UL
+
+// Возврат на BLE после потери: три новых измерения и не меньше 60 с.
+#define TH_BLE_RESTORE_SAMPLES        3
+#define TH_BLE_RESTORE_MIN_MS         60000UL
+
+// Правдоподобность пакета. Вне диапазона пакет не меняет состояние.
+#define TH_BLE_TEMP_MIN_C             (-40.0f)
+#define TH_BLE_TEMP_MAX_C             85.0f
+
+// Пауза сканирования по куче. Порог ОТДЕЛЬНЫЙ от TH_HEAP_LOW_WARN: на ESP32
+// этот порог используется только BLE-службой (port::heapLow() там всегда
+// false), а NimBLE с Wi-Fi coexistence занимает ~60 КБ, поэтому общий порог
+// 100/115 КБ не дал бы скану работать вовсе. Замер .106: idle 83 КБ, сессия
+// скана 68 КБ; худший нормальный случай (4 WS + потоки + сканы Wi-Fi) —
+// 54 384 Б. При 55 КБ BLE на эти секунды штатно приостанавливается и
+// возобновляется при 65 КБ; до аварийного пола HTTP-потоков (3 КБ) далеко.
+#ifndef TH_BLE_HEAP_PAUSE
+#define TH_BLE_HEAP_PAUSE             55000UL
+#endif
+#define TH_BLE_HEAP_RESUME_MARGIN     10000UL
+
+// Сохранение имён: через 3 с тишины, повтор при ошибке через 60 с.
+#define TH_BLE_NAMES_SAVE_DELAY_MS    3000UL
+#define TH_BLE_NAMES_SAVE_RETRY_MS    60000UL
+
+// Переход между источниками: скорость входа регулятора и порог завершения.
+// 0.02 °C/с = 2 °C за ~100 с: скачок 1.5 °C не переключит реле мгновенно.
+#define TH_SOURCE_SLEW_C_PER_S        0.02f
+#define TH_SOURCE_SETTLE_C            0.02f
+
+// Размер общего буфера JSON. 1024 достаточно компактным документам; /api/ble
+// с шестью именами по 24 Б требует 1536 (замер на Этапе 3, см. план 9.4).
+#ifndef TH_JSON_BUF_SIZE
+#define TH_JSON_BUF_SIZE              1024
+#endif
+
+// ===========================================================================
 //  Диагностика
 // ===========================================================================
 #define TH_SERIAL_BAUD            115200

@@ -38,7 +38,9 @@ enum class Cmd : uint8_t {
     kApplySettings,     ///< применить нормализованные настройки из payload
     kApplySchedule,     ///< применить нормализованное расписание из payload
     kApplyNetwork,      ///< применить реквизиты сети из payload
-    kApplyMqtt          ///< применить реквизиты брокера MQTT из payload
+    kApplyMqtt,         ///< применить реквизиты брокера MQTT из payload
+    kBleSelect,         ///< выбрать источник температуры (DS18B20 / BLE MAC)
+    kBleRename          ///< переименовать BLE-датчик
 };
 
 /** Нормализованные настройки — ровно то, что уже проверено обработчиком.
@@ -107,11 +109,30 @@ struct MqttCfgPayload {
     bool     enabled;
 };
 
+#if TH_BLE_USE
+/** Выбор источника температуры: kind 0 = DS18B20, 1 = BLE-датчик с MAC. */
+struct BleSelectPayload {
+    uint8_t kind;       // 0 = ds18b20, 1 = ble
+    uint8_t mac[6];
+};
+
+/** Переименование BLE-датчика: MAC + нормализованное имя. */
+struct BleRenamePayload {
+    uint8_t mac[6];
+    uint8_t len;
+    char    name[TH_BLE_MAX_NAME_BYTES];
+};
+#endif
+
 struct Payload {
     SettingsPayload settings;
     SchedulePayload schedule;
     NetworkPayload  network;
     MqttCfgPayload  mqtt;
+#if TH_BLE_USE
+    BleSelectPayload bleSelect;
+    BleRenamePayload bleRename;
+#endif
 };
 
 struct Command {
@@ -122,7 +143,8 @@ struct Command {
 /** Несёт ли команда полезную нагрузку. */
 inline bool commandCarriesPayload(Cmd k) {
     return k == Cmd::kApplySettings || k == Cmd::kApplySchedule ||
-           k == Cmd::kApplyNetwork  || k == Cmd::kApplyMqtt;
+           k == Cmd::kApplyNetwork  || k == Cmd::kApplyMqtt ||
+           k == Cmd::kBleSelect     || k == Cmd::kBleRename;
 }
 
 /** Кольцо команд с ОДНИМ слотом payload.

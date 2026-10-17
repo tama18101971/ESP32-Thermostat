@@ -41,6 +41,9 @@
 #include "port/http.h"   // otaPendingVerify()/otaMarkValid() [шаг 7 плана порта]
 #include "web/web.h"
 #include "mqtt/mqtt.h"
+#if TH_BLE_USE
+#include "ble/ble_service.h"
+#endif
 
 // ---------------------------------------------------------------------------
 //  Диагностика
@@ -230,8 +233,19 @@ void setup() {
     // у расписания, и до его begin() отвечать некому.
     th::schedule().begin();
 
+    // [BLE] Имена датчиков читаются после хранилища и до ядра: снимок статуса
+    // должен быть готов к первому же HTTP-запросу. Сам BLE-стек инициализируется
+    // позже, из loop(), чтобы не отнимать кучу у первого преобразования DS18B20.
+#if TH_BLE_USE
+    th::ble::service().begin(millis());
+    th::ble::service().loadNames();
+#endif
+
     const uint32_t now = millis();
     th::thermostat().begin(now);
+#if TH_BLE_USE
+    th::ble::service().setInitAt(th::thermostat().bootReadyMs() + 1000UL);
+#endif
     th::api().begin();
 
     LOG_I("CFG", "setpoint=%.2f", (double)th::settings().setpoint());
@@ -348,6 +362,12 @@ void loop() {
 
     // 1) LEVEL 1 — ЯДРО. Всегда первым, всегда без блокировок.
     s_loopStage = "ядро регулятора";
+#if TH_BLE_USE
+    // Разбор очереди BLE-реклам ДО ядра: новое измерение предпочтительного
+    // датчика должно быть видно селектору на этом же тике. Не больше
+    // TH_BLE_DRAIN_PER_PASS элементов — петля не блокируется.
+    th::ble::service().pump(now);
+#endif
     th::thermostat().update(now);
 
     // 2) Часы: сверка RTC (раз в минуту) и запуск синхронизации SNTP.
@@ -370,6 +390,13 @@ void loop() {
     // Закрытие часа и запись страницы агрегатов графика: 1 запись в Flash
     // на 18 часов, износ пренебрежимо мал [SPEC §13, §17].
     th::graphHistory().tick(now);
+
+#if TH_BLE_USE
+    // Автомат BLE-сессий и отложенная запись имён. Стоит рядом с тиками
+    // настроек/истории: старт сессии не должен попадать в поток отдачи HTTP.
+    s_loopStage = "BLE";
+    th::ble::service().tick(now);
+#endif
 
     // 4) Отложенные опасные операции (reboot / factory reset).
     s_loopStage = "отложенные операции";

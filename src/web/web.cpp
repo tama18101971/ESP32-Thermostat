@@ -29,6 +29,11 @@
 
 #include "auth/auth.h"
 #include "mqtt/mqtt.h"
+#include "web/json_scan.h"
+#if TH_BLE_USE
+#include "ble/ble_service.h"
+#include "ble/ble_names.h"
+#endif
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -403,6 +408,9 @@ enum StatusStep : uint8_t {
     ST_CLK_B,      //        rtcPresent..rtcWrites
     ST_CLK_C,      //        sntpAttempts..graphBaseEpochHour }
     ST_SCHED,      // schedule{...}
+#if TH_BLE_USE
+    ST_SOURCE,     // source{...} — активный/предпочтительный источник
+#endif
     ST_END,        // } — закрывает корень; дальше поток закрывается
 };
 
@@ -2134,13 +2142,35 @@ static void streamStatusStep() {
             txAdd(s.scheduleDirty ? ",\"dirty\":true}" : ",\"dirty\":false}");
             break;
 
+#if TH_BLE_USE
+        case ST_SOURCE: {
+            // ~150 байт: строки источника и MAC.
+            char mac[18] = {0};
+            uint8_t pm[6];
+            ble::service().preferredMacCopy(pm);
+            if (s.sourcePreferredBle) ble::formatMac(mac, sizeof(mac), pm);
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"source\":{\"active\":");
+            if (!txEsc(src::kindName((src::Kind)s.sourceActive))) return;
+            txAdd(",\"reason\":");
+            if (!txEsc(src::reasonName((src::Reason)s.sourceReason))) return;
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAdd(",\"preferred\":");
+            if (!txEsc(s.sourcePreferredBle ? "ble" : "ds18b20")) return;
+            txAdd(",\"mac\":");
+            if (!txEsc(mac)) return;
+            txAdd(s.sourcePreferredLive ? ",\"preferredLive\":true" : ",\"preferredLive\":false");
+            txAdd(",\"devices\":%u}", (unsigned)ble::service().deviceCount());
+            break;
+        }
+#endif
+
         case ST_END:
             // закрывает корень; ровно один раз — [BUG-048]
             if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd("}");
             g_stream.tailWritten = true;
             break;
-
         default:
             break;
     }
@@ -3078,6 +3108,16 @@ static bool buildWsMessage(char* buf, size_t cap) {
     // web-UI с задержкой до 30 с; кнопка «Сохранить» из-за того же выглядела
     // «странно» — откатывала галочку до следующего снимка (найдено 17.10.2026).
     j.add(",\"se\":%u",   s.scheduleEnabled ? 1u : 0u);
+#if TH_BLE_USE
+    // Источник температуры (план 9.3). Поле называется sb, а не sp из плана:
+    // sp в кадре уже занято уставкой, и переиспользовать его значило бы
+    // сломать существующий UI. sa — активен BLE, sr — код причины 0..5,
+    // sl — предпочтительный BLE жив.
+    j.add(",\"sa\":%u", s.sourceActive == 2 ? 1u : 0u);
+    j.add(",\"sb\":%u", s.sourcePreferredBle ? 1u : 0u);
+    j.add(",\"sr\":%u", (unsigned)s.sourceReason);
+    j.add(",\"sl\":%u", s.sourcePreferredLive ? 1u : 0u);
+#endif
     j.add("}");
 
     // [A-L17] Переполнение g_wsBuf раньше не обнаруживалось: обрезанный
@@ -3225,7 +3265,7 @@ static void wifiScanTick(uint32_t nowMs) {
 //
 // Проверка переполнения в обработчиках остаётся единственной защитой от
 // молчаливого обрезания: не помещается — 503 с журналом, а не обрезанный JSON.
-static char g_jsonBuf[1024];
+static char g_jsonBuf[TH_JSON_BUF_SIZE];
 
 static void sendJson(const char* json) {
     g_server.res().setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -3448,6 +3488,206 @@ static void handlePing() {
               : WiFi.localIP().toString().c_str());
     sendJson(j.c_str());
 }
+
+// --- GET /api/ble: список BLE-датчиков и выбранный источник ---
+//
+// GET открыт, как /api/settings: он ничего не меняет. Список берётся из
+// снимка службы, а не из реестра: HTTP-поток на ESP32 не имеет права читать
+// реестр, который пишет loop().
+static void handleBle() {
+    logRequest(g_server.req().uri().c_str());
+#if TH_BLE_USE
+    ble::Snapshot snap;
+    ble::service().snapshot(snap);
+
+    const bool prefBle = thermostat().sourcePreferredBle();
+    char prefMac[18] = {0};
+    char actMac[18] = {0};
+    uint8_t pm[6];
+    ble::service().preferredMacCopy(pm);
+    if (prefBle) ble::formatMac(prefMac, sizeof(prefMac), pm);
+    if (thermostat().sourceBleActive() && prefBle) {
+        ble::formatMac(actMac, sizeof(actMac), pm);
+    }
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"supported\":true,\"preferred\":{\"kind\":");
+    j.str(prefBle ? "ble" : "ds18b20");
+    j.add(",\"mac\":"); j.str(prefMac);
+    j.add("},\"active\":{\"kind\":");
+    j.str(src::kindName((src::Kind)thermostat().sourceActiveKind()));
+    j.add(",\"mac\":"); j.str(actMac);
+    j.add(",\"reason\":");
+    j.str(src::reasonName((src::Reason)thermostat().sourceReasonCode()));
+    j.add("},\"bleAvailable\":");
+    j.raw(ble::service().available() ? "true" : "false");
+    j.add(",\"dropped\":%u,\"devices\":[", (unsigned)ble::service().dropped());
+
+    for (uint8_t i = 0; i < snap.count; i++) {
+        const ble::DeviceView& d = snap.devices[i];
+        if (i) j.ch(',');
+        char mac[18];
+        ble::formatMac(mac, sizeof(mac), d.mac);
+        j.add("{\"mac\":"); j.str(mac);
+        j.add(",\"fmt\":"); j.str(d.format == 2 ? "atc" : "custom");
+        j.add(",\"name\":"); j.str(d.name);
+        j.add(",\"named\":"); j.raw(d.named ? "true" : "false");
+        j.add(",\"hasValue\":"); j.raw(d.hasValue ? "true" : "false");
+        j.add(",\"t\":%d,\"h\":%u,\"mv\":%u,\"b\":%d",
+              (int)d.tempCenti, (unsigned)d.humidityCenti, (unsigned)d.voltageMv,
+              (d.battery <= 100) ? (int)d.battery : -1);
+        const char* st = "new";
+        if (d.state == ble::DeviceState::kLive)      st = "live";
+        else if (d.state == ble::DeviceState::kStale) st = "stale";
+        else if (d.state == ble::DeviceState::kRestoring) st = "restoring";
+        j.add(",\"state\":"); j.str(st);
+        j.add(",\"ageS\":%u", (unsigned)d.ageS);
+        j.add(",\"pref\":"); j.raw(d.pref ? "true" : "false");
+        j.add(",\"act\":");  j.raw(d.act ? "true" : "false");
+        j.add("}");
+    }
+    j.add("]}");
+
+    if (j.overflow()) {
+        LOG_E("BLE", "/api/ble overflow (%u B)", (unsigned)TH_JSON_BUF_SIZE);
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"response too large\"}");
+        return;
+    }
+    sendJson(j.c_str());
+#else
+    sendJson("{\"supported\":false}");
+#endif
+}
+
+#if TH_BLE_USE
+// --- PUT /api/ble/source: выбрать DS18B20 или BLE-датчик ---
+static void handlePutBleSource() {
+    logRequest(g_server.req().uri().c_str());
+    if (!requireAuth()) return;
+    if (!g_server.req().hasArg("plain")) {
+        g_server.res().send(400, "application/json",
+                            "{\"ok\":false,\"error\":\"empty body\"}");
+        return;
+    }
+    const String& body = g_server.req().arg("plain");
+    if (body.length() > TH_HTTP_MAX_BODY) {
+        g_server.res().send(413, "application/json",
+                            "{\"ok\":false,\"error\":\"body too large\"}");
+        return;
+    }
+
+    const char* v = jscan::findKey(body.c_str(), body.length(), "source");
+    char kind[16] = {0};
+    if (!v || !jscan::parseString(v, body.length() - (size_t)(v - body.c_str()),
+                                  kind, sizeof(kind))) {
+        g_server.res().send(400, "application/json",
+                            "{\"ok\":false,\"error\":\"bad source\"}");
+        return;
+    }
+
+    Payload pay{};
+    if (strcmp(kind, "ds18b20") == 0) {
+        pay.bleSelect.kind = 0;
+    } else if (strcmp(kind, "ble") == 0) {
+        const char* mv = jscan::findKey(body.c_str(), body.length(), "mac");
+        char macStr[18] = {0};
+        if (!mv || !jscan::parseString(mv, body.length() - (size_t)(mv - body.c_str()),
+                                       macStr, sizeof(macStr)) ||
+            !ble::parseMac(macStr, pay.bleSelect.mac)) {
+            g_server.res().send(400, "application/json",
+                                "{\"ok\":false,\"error\":\"bad mac\"}");
+            return;
+        }
+        if (!ble::service().hasMac(pay.bleSelect.mac)) {
+            g_server.res().send(404, "application/json",
+                                "{\"ok\":false,\"error\":\"unknown mac\"}");
+            return;
+        }
+        pay.bleSelect.kind = 1;
+    } else {
+        g_server.res().send(400, "application/json",
+                            "{\"ok\":false,\"error\":\"bad source\"}");
+        return;
+    }
+
+    if (!postCommandWithPayload(Command{Cmd::kBleSelect, 0}, pay)) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
+        return;
+    }
+    sendJson("{\"ok\":true,\"accepted\":true}");
+}
+
+// --- PUT /api/ble/name: переименовать BLE-датчик ---
+static void handlePutBleName() {
+    logRequest(g_server.req().uri().c_str());
+    if (!requireAuth()) return;
+    if (!g_server.req().hasArg("plain")) {
+        g_server.res().send(400, "application/json",
+                            "{\"ok\":false,\"error\":\"empty body\"}");
+        return;
+    }
+    const String& body = g_server.req().arg("plain");
+    if (body.length() > TH_HTTP_MAX_BODY) {
+        g_server.res().send(413, "application/json",
+                            "{\"ok\":false,\"error\":\"body too large\"}");
+        return;
+    }
+
+    const char* mv = jscan::findKey(body.c_str(), body.length(), "mac");
+    char macStr[18] = {0};
+    Payload pay{};
+    if (!mv || !jscan::parseString(mv, body.length() - (size_t)(mv - body.c_str()),
+                                   macStr, sizeof(macStr)) ||
+        !ble::parseMac(macStr, pay.bleRename.mac)) {
+        g_server.res().send(400, "application/json",
+                            "{\"ok\":false,\"error\":\"bad mac\"}");
+        return;
+    }
+
+    const char* nv = jscan::findKey(body.c_str(), body.length(), "name");
+    char rawName[TH_BLE_MAX_NAME_BYTES + 1] = {0};
+    if (!nv || !jscan::parseString(nv, body.length() - (size_t)(nv - body.c_str()),
+                                   rawName, sizeof(rawName))) {
+        g_server.res().send(400, "application/json",
+                            "{\"ok\":false,\"error\":\"bad name\"}");
+        return;
+    }
+    char norm[TH_BLE_MAX_NAME_BYTES + 1] = {0};
+    const uint8_t len = ble::normalizeName(rawName, strlen(rawName),
+                                           norm, sizeof(norm));
+    if (len == 0) {
+        g_server.res().send(400, "application/json",
+                            "{\"ok\":false,\"error\":\"bad name\"}");
+        return;
+    }
+    // Payload хранит ровно TH_BLE_MAX_NAME_BYTES без NUL: длина лежит рядом.
+    // normalizeName требует буфер с запасом под '\0', поэтому нормализуем в
+    // локальный массив, а не прямо в поле payload.
+    memcpy(pay.bleRename.name, norm, len);
+    pay.bleRename.len = len;
+
+    if (!ble::service().hasMac(pay.bleRename.mac)) {
+        g_server.res().send(404, "application/json",
+                            "{\"ok\":false,\"error\":\"unknown mac\"}");
+        return;
+    }
+    if (!ble::service().canName(pay.bleRename.mac)) {
+        g_server.res().send(409, "application/json",
+                            "{\"ok\":false,\"error\":\"names full\"}");
+        return;
+    }
+
+    if (!postCommandWithPayload(Command{Cmd::kBleRename, 0}, pay)) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"queue busy\"}");
+        return;
+    }
+    sendJson("{\"ok\":true,\"accepted\":true}");
+}
+#endif // TH_BLE_USE
 
 // --- GET /api/status ---
 //
@@ -5167,6 +5407,15 @@ bool begin() {
     g_server.on("/api/mqtt", port::Method::kGet,  handleGetMqtt);
     g_server.on("/api/mqtt", port::Method::kPut,  handlePutMqtt);
     g_server.on("/api/mqtt", port::Method::kPost, handlePutMqtt);
+#if TH_BLE_USE
+    g_server.on("/api/ble", port::Method::kGet,  handleBle);
+    g_server.on("/api/ble/source", port::Method::kPut,  handlePutBleSource);
+    g_server.on("/api/ble/source", port::Method::kPost, handlePutBleSource);
+    g_server.on("/api/ble/name", port::Method::kPut,  handlePutBleName);
+    g_server.on("/api/ble/name", port::Method::kPost, handlePutBleName);
+#else
+    g_server.on("/api/ble", port::Method::kGet, handleBle);
+#endif
     g_server.on("/api/reboot", port::Method::kPost, handleReboot);
     g_server.on("/api/ap/enable", port::Method::kPost, handleApEnable);
     g_server.on("/api/factory-reset", port::Method::kPost, handleFactoryReset);
@@ -5509,7 +5758,18 @@ bool begin() {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     WiFi.hostname(g_host);
+#if TH_BLE_USE
+    // BLE и Wi-Fi делят одно радио. Software coexistence ESP-IDF требует
+    // включённого modem sleep: с WIFI_PS_NONE esp_bt_controller_enable()
+    // вызывает coex_core_enable() и уходит в abort (проверено на .106,
+    // 17.10.2026: abort на 4-й секунде сразу после NimBLE init). Цена —
+    // DTIM-задержка отклика Wi-Fi, для термостата незаметная. На ESP8266 BLE
+    // нет, там остаётся прежний «не спим».
+    WiFi.setSleep(true);
+    LOG_I("WIFI", "modem sleep ON: required by BLE coexistence");
+#else
     WiFi.setSleep(false);          // не спим: термостат должен отвечать в сети
+#endif
     g_wifiAttemptMs = 0;           // первая попытка — сразу, но НЕ блокируя
 
     if (g_ssid[0] == '\0') {
@@ -5658,6 +5918,46 @@ void serviceCommands() {
                 break;
             }
 
+#if TH_BLE_USE
+            // Второй рубеж проверки: обработчик уже проверил MAC и имя теми же
+            // чистыми функциями, но применение не должно доверять очереди.
+            case Cmd::kBleSelect:
+                if (p.bleSelect.kind == 0) {
+                    ble::service().selectDs18b20();
+                } else if (p.bleSelect.kind == 1) {
+                    if (!ble::service().selectBle(p.bleSelect.mac)) {
+                        char mac[18];
+                        ble::formatMac(mac, sizeof(mac), p.bleSelect.mac);
+                        LOG_W("BLE", "select %s rejected at apply: unknown mac", mac);
+                    }
+                } else {
+                    LOG_W("BLE", "select rejected at apply: kind %u",
+                          (unsigned)p.bleSelect.kind);
+                }
+                break;
+
+            case Cmd::kBleRename: {
+                char name[TH_BLE_MAX_NAME_BYTES + 1] = {0};
+                const uint8_t len = ble::normalizeName(p.bleRename.name,
+                                                       p.bleRename.len,
+                                                       name, sizeof(name));
+                if (len == 0) {
+                    LOG_W("BLE", "rename rejected at apply: bad name");
+                    break;
+                }
+                const ble::RenameResult rr =
+                    ble::service().rename(p.bleRename.mac, name, len);
+                if (rr != ble::RenameResult::kOk) {
+                    char mac[18];
+                    ble::formatMac(mac, sizeof(mac), p.bleRename.mac);
+                    LOG_W("BLE", "rename %s rejected at apply: %s", mac,
+                          rr == ble::RenameResult::kFull ? "names full"
+                                                                  : "unknown mac");
+                }
+                break;
+            }
+#endif
+
             case Cmd::kNone:
             default:
                 break;
@@ -5762,6 +6062,9 @@ bool        wifiConnected()   { return api().networkConnected(); }
 int8_t      wifiRssi()        { return api().networkRssi(); }
 const char* wifiIp()          { return api().networkIp(); }
 const char* wifiHostname()    { return g_host; }
+bool        wifiScanInProgress() {
+    return g_scanRequested || g_scanState == SCAN_RUNNING;
+}
 bool        fsMounted()       { return g_fsMounted; }
 uint16_t    wsClients()       { return g_ws.clientCount(); }
 
