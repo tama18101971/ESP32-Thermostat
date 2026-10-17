@@ -865,14 +865,19 @@
     else T.setText(next, 'Следующая смена: расписание выключено.');
   }
 
-  async function load() {
+  async function load(keepCheckbox) {
     try {
       const r = await T.getJSON('/api/schedule');
       if (!sched.dirty) {
         sched.points = (r.points || []).map((p) => ({ minute: p.minute, setpoint: p.setpoint }));
         sched.enabled = !!r.enabled;
         const en = q('schedEnabled');
-        if (en && document.activeElement !== en) en.checked = !!r.enabled;
+        // keepCheckbox — сразу после «Сохранить»: ответ PUT уходит ДО применения
+        // команды, поэтому повторное чтение может вернуть СТАРОЕ enabled и
+        // откатить только что поставленную галочку (владелец описал это как
+        // «кнопка Сохранить работает странно»). Не трогаем её: живой кадр WS
+        // (поле se) подтвердит истинное состояние за ~1 с.
+        if (en && !keepCheckbox && document.activeElement !== en) en.checked = !!r.enabled;
       }
       sched.loaded = true;
       renderEditor();
@@ -893,7 +898,7 @@
         enabled: q('schedEnabled').checked, minutes, setpoints,
       });
       sched.dirty = false;
-      await load();
+      await load(true);   // точки перечитываем, галочку НЕ трогаем (см. load)
       T.setText(q('schedSaveState'),
         `Принято: точек ${res.count}. Устройство запишет во Flash через 5 с без изменений.`);
       T.toast('Расписание сохранено', 'ok');

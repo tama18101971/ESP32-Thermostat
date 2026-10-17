@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.5.2';
+const UI_VERSION = '3.5.4';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -971,14 +971,22 @@ function mergeLive(d) {
   if (d.cv !== undefined) merged.clockLiveValid = !!d.cv;
   if (d.ce !== undefined) merged.clockLiveEpoch = d.ce;
   if (d.as !== undefined) {
+    const prevSched = (last && last.schedule) || {};
     merged.activeSetpoint = d.as;
-    merged.schedule = Object.assign({}, (last && last.schedule) || {}, {
+    merged.schedule = Object.assign({}, prevSched, {
       activeSetpoint: d.as,
       state: d.sc === 0 ? 'off' : (d.sc === 2 ? 'no-time' : (d.sc === 3 ? 'unverified-time' : 'active')),
+      // Флаг «включено» — ЖИВОЙ (d.se из кадра WS): без него он ждал
+      // 30-секундного снимка, и галочка в «Расписании» отставала/откатывалась.
+      enabled: d.se !== undefined ? !!d.se : prevSched.enabled,
     });
   }
   if (d.nc !== undefined) {
-    merged.schedule = Object.assign({}, (last && last.schedule) || {}, { nextChange: d.nc });
+    // База — merged.schedule (его уже собрал блок d.as выше), а НЕ last.schedule:
+    // иначе пересборка из СТАРОГО состояния затирала бы только что проставленные
+    // enabled/state/activeSetpoint, и галочка «Расписание включено» не обновлялась.
+    merged.schedule = Object.assign({}, merged.schedule || (last && last.schedule) || {},
+                                    { nextChange: d.nc });
   }
   if (merged.schedule && merged.schedule.activeSetpoint === undefined) {
     merged.schedule.activeSetpoint = merged.activeSetpoint;
