@@ -321,6 +321,13 @@ bool MqttManager::publishAvailability(const char* payload) {
     return pubGuarded(avail_, payload, true);
 }
 
+void MqttManager::publishSetpointGate(bool scheduleEnabled) {
+    char t[TH_MQTT_TOPIC_LEN];
+    if (ha::buildGateTopic(t, sizeof(t), root_, "setpoint") == 0) return;
+    // Расписание включено → ручная уставка не действует → сущность недоступна.
+    pubGuarded(t, scheduleEnabled ? "offline" : "online", true);
+}
+
 void MqttManager::publishAllStates() {
     if (port::heapLow()) return;
     StatusSnapshot s;
@@ -360,6 +367,8 @@ void MqttManager::publishAllStates() {
 
     stateTopic("auto_mode");     pubGuarded(topic, onOff(s.autoMode), false);
     stateTopic("schedule_enabled"); pubGuarded(topic, onOff(s.scheduleEnabled), false);
+    // Ворота ручной уставки — часть полного залпа (retained).
+    publishSetpointGate(s.scheduleEnabled);
     stateTopic("relay");         pubGuarded(topic, onOff(s.relay), false);
     stateTopic("mode");          pubGuarded(topic, s.modeName, false);
     stateTopic("schedule_state");
@@ -465,7 +474,12 @@ void MqttManager::publishDiff(uint32_t nowMs) {
     if (!prev_.valid || changed(s.activeSetpoint, prev_.activeSetpoint)) pubF("active_setpoint", s.activeSetpoint);
 
     if (!prev_.valid || s.autoMode != prev_.autoMode)               pubB("auto_mode", s.autoMode);
-    if (!prev_.valid || s.scheduleEnabled != prev_.scheduleEnabled) pubB("schedule_enabled", s.scheduleEnabled);
+    if (!prev_.valid || s.scheduleEnabled != prev_.scheduleEnabled) {
+        pubB("schedule_enabled", s.scheduleEnabled);
+        // Ворота уставки ходят ВМЕСТЕ с расписанием: включили расписание —
+        // number.setpoint в HA гаснет, выключили — оживает.
+        publishSetpointGate(s.scheduleEnabled);
+    }
     if (!prev_.valid || s.relay != prev_.relay)                     pubB("relay", s.relay);
     if (!prev_.valid || s.sensor0Online != prev_.s0Online)          pubB("sensor0_ok", s.sensor0Online);
     if (!prev_.valid || s.sensor1Online != prev_.s1Online)          pubB("sensor1_ok", s.sensor1Online);

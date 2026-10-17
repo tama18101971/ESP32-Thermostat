@@ -81,6 +81,10 @@ private:
     void publishAllStates();
     void publishDiff(uint32_t nowMs);
     bool publishAvailability(const char* payload);
+    /// Ворота ручной уставки: <root>/setpoint/available, online/offline. Пока
+    /// расписание включено — number.setpoint в HA недоступен (задание всё равно
+    /// не влияло бы на реле). Retained, чтобы HA видел состояние сразу.
+    void publishSetpointGate(bool scheduleEnabled);
     /** Опубликовать (или поставить в кольцо) событие из единого словаря
      *  ha::eventTable. uptimeSeconds передаётся вызывающим, чтобы не снимать
      *  второй StatusSnapshot внутри (вызывающий его уже имеет). */

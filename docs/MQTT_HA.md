@@ -75,6 +75,12 @@
 
 Топики команд (`/set`) устройство **никогда не публикует** — только слушает.
 
+У `number.setpoint` есть ВТОРАЯ тема доступности `th/<id>/setpoint/available`
+(`online`/`offline`), помимо темы устройства: пока расписание включено, ручная
+уставка на реле не влияет, поэтому сущность переводится в `unavailable` (в
+discovery — `availability` из двух тем, `availability_mode: all`). Остальные
+сущности используют только тему доступности устройства.
+
 Состояния **не retained**: устройство публикует их при подключении, при изменении
 (diff, 1 Гц) и ПОЛНЫМ залпом раз в 60 с (`TH_MQTT_TELEMETRY_MS`). Полный
 периодический залп обязателен: начальный залп уходит раньше, чем HA успевает
@@ -93,7 +99,7 @@ setpoint, clock_valid) оставались в HA как `unknown` (дефект
 | `sensor` | Temperature | `temp/state` | device_class temperature, °C |
 | `sensor` | Sensor 0 / 1 | `sensor0/state`, `sensor1/state` | °C |
 | `sensor` | Active setpoint | `active_setpoint/state` | °C |
-| `number` | Setpoint | `setpoint/state` + `/set` | min 10, max 30, step 0.5 |
+| `number` | Setpoint | `setpoint/state` + `/set` | min 10, max 30, step 0.5; недоступен при включённом расписании |
 | `switch` | Regulation | `auto_mode/state` + `/set` | регулирование вкл/выкл |
 | `switch` | Schedule | `schedule_enabled/state` + `/set` | расписание вкл/выкл |
 | `binary_sensor` | Relay | `relay/state` | power |

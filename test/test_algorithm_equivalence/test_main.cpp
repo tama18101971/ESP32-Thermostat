@@ -3009,7 +3009,7 @@ static th::ha::DeviceInfo devInfo() {
 }
 
 static void test_ha_discovery_required_fields(void) {
-    char buf[512];
+    char buf[640];
     uint8_t n = 0;
     const th::ha::EntitySpec* t = th::ha::entities(n);
     TEST_ASSERT_TRUE(n >= 10);
@@ -3021,14 +3021,41 @@ static void test_ha_discovery_required_fields(void) {
         TEST_ASSERT_TRUE(len > 0);
         TEST_ASSERT_NOT_NULL(strstr(buf, "\"uniq_id\":\"th_aabbccdd_"));
         TEST_ASSERT_NOT_NULL(strstr(buf, "\"dev\":{\"ids\":[\"th_aabbccdd\"]"));
-        TEST_ASSERT_NOT_NULL(strstr(buf, "\"avty_t\":"));
         TEST_ASSERT_NOT_NULL(strstr(buf, "\"stat_t\":"));
         if (t[i].hasCommand) TEST_ASSERT_NOT_NULL(strstr(buf, "\"cmd_t\":"));
+        if (t[i].gateManual) {
+            // Две темы доступности: устройство (LWT) И ворота ручной уставки,
+            // режим all. Иначе number.setpoint выглядел бы рабочим при
+            // включённом расписании, хотя задание ни на что не влияет.
+            TEST_ASSERT_NOT_NULL(strstr(buf,
+                "\"availability\":[{\"topic\":\"th/th_aabbccdd/availability\"},"
+                "{\"topic\":\"th/th_aabbccdd/setpoint/available\"}]"));
+            TEST_ASSERT_NOT_NULL(strstr(buf, "\"availability_mode\":\"all\""));
+            TEST_ASSERT_NULL(strstr(buf, "\"avty_t\":"));
+        } else {
+            TEST_ASSERT_NOT_NULL(strstr(buf, "\"avty_t\":"));
+        }
     }
 }
 
+// Ворота ручной уставки: ровно одна сущность (setpoint) привязана к теме
+// <root>/setpoint/available, и её топик совпадает с тем, что публикует прошивка.
+static void test_ha_discovery_setpoint_gate(void) {
+    uint8_t n = 0;
+    const th::ha::EntitySpec* t = th::ha::entities(n);
+    int gated = 0;
+    for (uint8_t i = 0; i < n; i++) {
+        if (t[i].gateManual) { gated++; TEST_ASSERT_EQUAL_STRING("setpoint", t[i].key); }
+    }
+    TEST_ASSERT_EQUAL_INT(1, gated);
+
+    char topic[64];
+    TEST_ASSERT_TRUE(th::ha::buildGateTopic(topic, sizeof(topic), "th/th_aabbccdd", "setpoint") > 0);
+    TEST_ASSERT_EQUAL_STRING("th/th_aabbccdd/setpoint/available", topic);
+}
+
 static void test_ha_discovery_unique_ids_and_device(void) {
-    char buf[512];
+    char buf[640];
     uint8_t n = 0;
     const th::ha::EntitySpec* t = th::ha::entities(n);
     TEST_ASSERT_TRUE(n <= 32);
@@ -3065,7 +3092,7 @@ static void test_ha_discovery_overflow_refused(void) {
 }
 
 static void test_ha_discovery_idempotent(void) {
-    char a[512], b[512];
+    char a[640], b[640];
     uint8_t n = 0;
     const th::ha::EntitySpec* t = th::ha::entities(n);
     for (uint8_t i = 0; i < n; i++) {
@@ -3088,7 +3115,7 @@ static void test_ha_discovery_event_topic(void) {
     for (uint8_t i = 0; i < n; i++) if (t[i].isEvent) ev = &t[i];
     TEST_ASSERT_NOT_NULL(ev);
 
-    char buf[512];
+    char buf[640];
     TEST_ASSERT_TRUE(th::ha::buildConfig(buf, sizeof(buf), devInfo(),
                                          "th/th_aabbccdd", "th/th_aabbccdd/availability", *ev) > 0);
     TEST_ASSERT_NOT_NULL(strstr(buf, "\"stat_t\":\"th/th_aabbccdd/event\""));
@@ -3341,6 +3368,7 @@ int main(int, char**) {
     RUN_TEST(test_command_ring_payload_slot_single);
     RUN_TEST(test_command_ring_payload_matches_command);
     RUN_TEST(test_ha_discovery_required_fields);
+    RUN_TEST(test_ha_discovery_setpoint_gate);
     RUN_TEST(test_ha_discovery_unique_ids_and_device);
     RUN_TEST(test_ha_discovery_overflow_refused);
     RUN_TEST(test_ha_discovery_idempotent);

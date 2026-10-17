@@ -47,6 +47,14 @@
     const sc = s.schedule || {};
     if (q('schedState')) T.setText(q('schedState'), T.SCHED_STATE_TEXT[sc.state] || T.SCHED_STATE_TEXT.off);
 
+    // Чекбокс «Расписание включено» следует за ЖИВЫМ состоянием: его могли
+    // переключить извне (HA через MQTT, другая вкладка). Без этого страница
+    // противоречила себе — текст «Расписание выключено», а галочка стоит, и
+    // лечила это только перезагрузка. Пока есть несохранённые правки или поле в
+    // фокусе — не трогаем (иначе затрём ввод пользователя).
+    const en = q('schedEnabled');
+    if (en && !sched.dirty && document.activeElement !== en) en.checked = !!sc.enabled;
+
     const next = q('schedNext');
     if (!next) return;
     if (sc.state === 'active' && sc.nextChange) {

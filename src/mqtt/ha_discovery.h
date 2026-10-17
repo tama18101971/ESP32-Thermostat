@@ -51,6 +51,7 @@ struct EntitySpec {
     bool hasCommand;           // есть /set (number, switch)
     bool isNumber;             // min/max/step для number
     bool isEvent;              // event-сущность (payload с value_json.type)
+    bool gateManual;           // доп. availability: сущность недоступна, пока расписание включено
 };
 
 // ---------------------------------------------------------------------------
@@ -114,7 +115,7 @@ inline const EntitySpec* entities(uint8_t& count) {
         {"sensor1",         "sensor",        "Sensor 1",           "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false},
         {"active_setpoint", "sensor",        "Active setpoint",    "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false},
         // --- управление ---
-        {"setpoint",        "number",        "Setpoint",           "\xC2\xB0""C", "temperature",     nullptr,       nullptr, false, true,  true,  false},
+        {"setpoint",        "number",        "Setpoint",           "\xC2\xB0""C", "temperature",     nullptr,       nullptr, false, true,  true,  false, true},
         {"auto_mode",       "switch",        "Regulation",         nullptr,       nullptr,           nullptr,       nullptr, false, true,  false, false},
         {"schedule_enabled","switch",        "Schedule",           nullptr,       nullptr,           nullptr,       nullptr, false, true,  false, false},
         // --- состояния ---
@@ -184,6 +185,15 @@ inline size_t buildCommandTopic(char* buf, size_t cap, const char* root, const E
     return buildCommandTopicKey(buf, cap, root, e.key);
 }
 
+/** Топик-«ворота» сущности: <root>/<key>/available, payload online/offline.
+ *  Для number.setpoint: пока расписание включено, ручная уставка ни на что не
+ *  влияет, поэтому HA переводит сущность в unavailable — иначе поле выглядело бы
+ *  рабочим, а задание молча не действовало. Retained: HA видит состояние сразу. */
+inline size_t buildGateTopic(char* buf, size_t cap, const char* root, const char* key) {
+    int n = snprintf(buf, cap, "%s/%s/available", root, key);
+    return (n < 0 || (size_t)n >= cap) ? 0 : (size_t)n;
+}
+
 /** Топик событий: <root>/event. Отличается от <root>/<key>/state намеренно —
  *  событие одно на устройство, а не сущность состояния, и HA-сущность event
  *  подписывается ровно сюда. */
@@ -243,7 +253,19 @@ inline size_t buildConfig(char* buf, size_t cap,
         }
     }
 
-    if (availabilityTopic && availabilityTopic[0]) {
+    if (e.gateManual && availabilityTopic && availabilityTopic[0]) {
+        // ДВЕ темы доступности: устройство (LWT) И «ворота» ручной уставки. Режим
+        // all — сущность доступна, только если обе online. Длинные имена ключей
+        // внутри списка: сокращения HA применяет к верхнему уровню, а не к
+        // элементам availability[].
+        char gateTopic[128];
+        if (buildGateTopic(gateTopic, sizeof(gateTopic), root, e.key) == 0) return 0;
+        detail::app(b, ",\"availability\":[{\"topic\":\"%s\"},{\"topic\":\"%s\"}],"
+                       "\"availability_mode\":\"all\","
+                       "\"payload_available\":\"online\","
+                       "\"payload_not_available\":\"offline\"",
+                    availabilityTopic, gateTopic);
+    } else if (availabilityTopic && availabilityTopic[0]) {
         detail::app(b, ",\"avty_t\":\"%s\"", availabilityTopic);
         detail::app(b, ",\"pl_avail\":\"online\",\"pl_not_avail\":\"offline\"");
     }
