@@ -50,7 +50,7 @@ struct EntitySpec {
     bool diagnostic;           // entity_category: diagnostic
     bool hasCommand;           // есть /set (number, switch)
     bool isNumber;             // min/max/step для number
-    bool isEvent;              // event-сущность (payload с value_json.type)
+    bool isEvent;              // event-сущность (val_tpl гонит type→event_type)
     bool gateManual;           // доп. availability: сущность недоступна, пока расписание включено
 };
 
@@ -77,7 +77,7 @@ enum class Ev : uint8_t {
 };
 
 struct EventSpec {
-    const char* type;   // значение value_json.type
+    const char* type;   // тип события; в payload — поле type, HA его event_type
     const char* sev;    // "info" | "warn" | "alarm"
 };
 
@@ -226,7 +226,10 @@ inline size_t buildConfig(char* buf, size_t cap,
     detail::app(b, ",\"uniq_id\":\"%s_%s\"", dev.id, e.key);
 
     if (e.isEvent) {
-        // event: HA читает тип события из value_json.type нашего payload.
+        // event: HA платформа event требует JSON с полем event_type; наш
+        // payload несёт type/sev/..., поэтому val_tpl перегоняет его в
+        // {"event_type": ..., "sev": ...}. Голая строка (раньше так было)
+        // HA молча отбрасывает — событие не срабатывало никогда.
         // stat_t — ОТДЕЛЬНЫЙ топик <root>/event (buildEventTopic), а не
         // <root>/event/state: устройство публикует события именно туда, и
         // раньше здесь стоял buildStateTopic — сущность подписывалась на топик,
@@ -234,7 +237,9 @@ inline size_t buildConfig(char* buf, size_t cap,
         char evTopic[128];
         if (buildEventTopic(evTopic, sizeof(evTopic), root) == 0) return 0;
         detail::app(b, ",\"stat_t\":\"%s\"", evTopic);
-        detail::app(b, ",\"val_tpl\":\"{{ value_json.type }}\"");
+        detail::app(b, ",\"val_tpl\":"
+                       "\"{{ {'event_type': value_json.type, "
+                       "'sev': value_json.sev} | tojson }}\"");
         // Список типов — из единого словаря (ha::eventTable), а не литералом:
         // иначе он разъедется с тем, что реально шлёт emitEvent().
         uint8_t en = 0;

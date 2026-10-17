@@ -3137,7 +3137,8 @@ static void test_ha_discovery_event_types_from_table(void) {
 
     uint8_t n = 0;
     const th::ha::EntitySpec* t = th::ha::entities(n);
-    char buf[512];
+    // 640 — как cfg[] в mqtt.cpp: event-конфиг с val_tpl-tojson не влезает в 512.
+    char buf[640];
     for (uint8_t i = 0; i < n; i++) {
         if (!t[i].isEvent) continue;
         TEST_ASSERT_TRUE(th::ha::buildConfig(buf, sizeof(buf), devInfo(),
