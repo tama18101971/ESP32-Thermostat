@@ -1486,9 +1486,11 @@ static const uint8_t TH_BACKUP_WEIGHTS[CYCLE_HISTORY_SIZE] = { 1, 2, 3, 4, 5 };
 // Библиотека — 256dpi/MQTT@2.5.3 (ядро lwmqtt, MQTT 3.1.1), задаётся в
 // platformio.ini. Разбор и обоснование — docs/MQTT_HA.md.
 //
-// TH_MQTT_USE = 0 собирает прошивку БЕЗ MQTT вовсе (main.cpp не зовёт begin/tick,
-// src/mqtt не линкуется). Это аварийный рычаг на случай, если замер кучи на
-// ESP8266 покажет деградацию: решение владельца, а не автоматика. По умолчанию 1.
+// TH_MQTT_USE = 0 собирает прошивку БЕЗ MQTT вовсе: src/mqtt — пустышка
+// (main.cpp зовёт no-op begin/tick), библиотека не линкуется. По умолчанию 1.
+// Так собран env:esp8266 — аппаратная проверка 17.10.2026 показала просадку кучи
+// ESP8266 ниже порога и порчу потока /api/status под нагрузкой. Решение владельца:
+// MQTT только на ESP32/ESP32-C3 (разбор — OPEN_ISSUES.md §25).
 #ifndef TH_MQTT_USE
 #define TH_MQTT_USE                   1
 #endif

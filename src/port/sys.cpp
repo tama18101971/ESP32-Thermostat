@@ -34,6 +34,22 @@ bool sysRestartSafeFromHandler() {
 
 const char* sysPlatformName() { return "esp8266"; }
 
+const char* sysResetReason() {
+    // Коды rst cause — из SDK (user_interface.h). Токены те же, что на ESP32:
+    // событие boot публикует их в одном словаре независимо от платформы.
+    const rst_info* ri = ESP.getResetInfoPtr();
+    switch (ri ? (int)ri->reason : -1) {
+        case REASON_DEFAULT_RST:      return "power_on";
+        case REASON_EXT_SYS_RST:      return "external";
+        case REASON_SOFT_RESTART:     return "software_restart";
+        case REASON_WDT_RST:          return "hardware_watchdog";
+        case REASON_SOFT_WDT_RST:     return "software_watchdog";
+        case REASON_EXCEPTION_RST:    return "exception";
+        case REASON_DEEP_SLEEP_AWAKE: return "deep_sleep";
+        default:                      return "unknown";
+    }
+}
+
 // Взаимное исключение — пустышка: на ESP8266 писатель и читатель очереди команд
 // один и тот же поток (loop()). См. sys.h.
 void lockAcquire() {}
@@ -139,6 +155,23 @@ bool sysRestartSafeFromHandler() {
 }
 
 const char* sysPlatformName() { return "esp32"; }
+
+const char* sysResetReason() {
+    // Токены те же, что на ESP8266 (см. sys.h): словарь события boot един.
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:   return "power_on";
+        case ESP_RST_EXT:       return "external";
+        case ESP_RST_SW:        return "software_restart";
+        case ESP_RST_PANIC:     return "exception";
+        case ESP_RST_INT_WDT:   return "interrupt_watchdog";
+        case ESP_RST_TASK_WDT:  return "task_watchdog";
+        case ESP_RST_WDT:       return "other_watchdog";
+        case ESP_RST_DEEPSLEEP: return "deep_sleep";
+        case ESP_RST_BROWNOUT:  return "brownout";
+        case ESP_RST_SDIO:      return "sdio";
+        default:                return "unknown";
+    }
+}
 
 // Взаимное исключение: настоящий мьютекс. loop() (задача Arduino) и MQTT-колбэк
 // (тоже loop) с одной стороны, задача AsyncTCP (HTTP-обработчики) — с другой.

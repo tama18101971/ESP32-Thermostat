@@ -4165,6 +4165,9 @@ static void handleGetMqtt() {
     j.kvS("prefix", m.prefix);
     j.kvB("enabled", m.enabled);
     j.kvB("hasPassword", settings().mqttHasPassword());
+    // supported=false — MQTT выключен сборкой (TH_MQTT_USE=0, сейчас env:esp8266).
+    // UI по этому флагу убирает карточку MQTT целиком: настраивать нечего.
+    j.kvB("supported", TH_MQTT_USE != 0);
     j.kvS("deviceId", th::mqtt::mqtt().deviceId());
     j.kvS("state", th::mqtt::mqtt().stateName());
     j.kvB("connected", th::mqtt::mqtt().connected());

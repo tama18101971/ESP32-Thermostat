@@ -1492,6 +1492,14 @@
     try {
       const m = await T.getJSON('/api/mqtt');
       mqttInfo = m;
+      // Устройство без MQTT в сборке (ESP8266, TH_MQTT_USE=0): карточку убираем
+      // целиком — настраивать нечего, а «выключено» вводило бы в заблуждение.
+      if (m.supported === false) {
+        const card = q('mqttCard');
+        if (card) card.remove();
+        stopMqttPoll();
+        return;
+      }
       q('mqttEnabled').checked = !!m.enabled;
       q('mqttHost').value = m.host || '';
       q('mqttPort').value = m.port || 1883;
@@ -1620,7 +1628,7 @@
         <div class="row small" id="changeWifiState" hidden></div>
       </section>
 
-      <section class="card span2">
+      <section class="card span2" id="mqttCard">
         <h2>MQTT / Home Assistant</h2>
         <div class="netstatus" id="mqttStatus" data-state="idle">
           <span class="dot"></span><span id="mqttStatusText">выключено</span>

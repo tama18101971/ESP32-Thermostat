@@ -63,6 +63,20 @@ bool sysRestartSafeFromHandler();
  *  Платформенное, поэтому здесь: guard запрещает #if вне src/port. */
 const char* sysPlatformName();
 
+/** Причина последней перезагрузки — короткий стабильный токен [MQTT].
+ *
+ *  ЗАЧЕМ В ПОРТЕ. ESP8266 отдаёт числовой код rst cause (user_interface.h),
+ *  ESP32 — enum esp_reset_reason(). Различие платформенное, поэтому живёт здесь
+ *  (см. правило в target.h), а не в src/mqtt.
+ *
+ *  Возвращается строковый ЛИТЕРАЛ (указатель статичен, копий в ОЗУ нет, звать
+ *  free не нужно) — словарь токенов един для обеих платформ, его публикует
+ *  событие boot в HA: "power_on" | "external" | "software_restart" |
+ *  "hardware_watchdog" | "software_watchdog" | "interrupt_watchdog" |
+ *  "task_watchdog" | "other_watchdog" | "exception" | "brownout" | "sdio" |
+ *  "deep_sleep" | "unknown". Набор может расширяться; HA сопоставляет сам. */
+const char* sysResetReason();
+
 /** [AUD-030] ЕДИНАЯ ПОЛИТИКА «КУЧЕ ПЛОХО» ДЛЯ ВСЕХ ПИСАТЕЛЕЙ.
  *
  *  true, когда писать в очередь отправки сейчас нельзя: либо свободная куча

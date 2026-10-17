@@ -80,11 +80,11 @@ private:
     void publishDiscovery();
     void publishAllStates();
     void publishDiff(uint32_t nowMs);
-    void publishAvailability(const char* payload);
+    bool publishAvailability(const char* payload);
     /** Опубликовать (или поставить в кольцо) событие из единого словаря
      *  ha::eventTable. uptimeSeconds передаётся вызывающим, чтобы не снимать
      *  второй StatusSnapshot внутри (вызывающий его уже имеет). */
-    void emitEvent(ha::Ev type, uint32_t uptimeSeconds);
+    void emitEvent(ha::Ev type, uint32_t uptimeSeconds, const char* reason = nullptr);
     void flushEvents();
     void buildTopics();
 
@@ -94,6 +94,10 @@ private:
     /// Событие boot шлётся ОДИН раз за загрузку — на первом успешном connect
     /// (раньше устройство опубликовать ничего не может).
     bool     bootEventSent_   = false;
+    /// Availability "online" ПОДТВЕРЖДЕНА публикацией. Пока false — повторяем в
+    /// publishDiff: на ESP8266 залп discovery просаживает кучу, и первая
+    /// попытка молча теряется, оставляя устройство «offline» в HA.
+    bool     availSent_       = false;
     uint32_t nextAttemptMs_   = 0;
     uint32_t backoffMs_       = 0;
     uint32_t lastTelemetryMs_ = 0;
@@ -111,6 +115,7 @@ private:
     struct Event {
         const char* type;    // строковый литерал (flash), не копируется
         const char* sev;
+        const char* reason;  // причина перезагрузки — только у boot, иначе nullptr
         uint32_t    uptime;
         uint32_t    seq;
     };
@@ -124,6 +129,9 @@ private:
     struct Prev {
         bool     valid = false;
         float    temp = 0, s0 = 0, s1 = 0, setpoint = 0, activeSetpoint = 0;
+        // Валидность показаний: невалидное публикуется ПУСТЫМ payload (HA → unknown),
+        // а не «0.00», иначе датчик без показаний выглядит как реальный 0 °C.
+        bool     tempValid = false, s0Valid = false, s1Valid = false;
         uint8_t  mode = 0xFF;
         bool     relay = false, autoMode = false, scheduleEnabled = false;
         uint8_t  scheduleState = 0xFF;

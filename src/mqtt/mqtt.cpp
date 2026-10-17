@@ -162,12 +162,14 @@ void MqttManager::closeClient() {
     if (s_client && s_client->connected()) s_client->disconnect();
     clientReady_   = false;
     discoveryDone_ = false;
+    availSent_     = false;
 }
 
 void MqttManager::reconfigure() {
     if (s_client && s_client->connected()) s_client->disconnect();
     clientReady_   = false;
     discoveryDone_ = false;
+    availSent_     = false;
     prev_.valid    = false;      // следующая публикация — полная
     backoffMs_     = TH_MQTT_BACKOFF_MIN_MS;
     nextAttemptMs_ = 0;
@@ -233,8 +235,12 @@ void MqttManager::onConnected(uint32_t nowMs) {
     subGraceUntilMs_ = nowMs + TH_MQTT_SUB_GRACE_MS;
 
     discoveryDone_ = false;
-    publishDiscovery();       // если heapLow — повторится в publishDiff
-    publishAvailability("online");
+    // Availability — ПЕРВОЙ, до тяжёлого залпа discovery. На ESP8266 залп
+    // просаживает кучу ниже порога, и публикация «online» ПОСЛЕ него молча
+    // терялась — устройство оставалось «offline» в HA, будучи онлайн (найдено
+    // на стенде .109). Провал повторится в publishDiff по флагу availSent_.
+    availSent_ = publishAvailability("online");
+    publishDiscovery();       // если публикация не прошла — повторится в publishDiff
     publishAllStates();
 
     // Одноразовое событие boot: раньше устройства опубликовать нельзя, поэтому
@@ -244,7 +250,7 @@ void MqttManager::onConnected(uint32_t nowMs) {
     api().snapshot(s);
     if (!bootEventSent_) {
         bootEventSent_ = true;
-        emitEvent(ha::Ev::kBoot, s.uptimeSeconds);
+        emitEvent(ha::Ev::kBoot, s.uptimeSeconds, port::sysResetReason());
     }
     emitEvent(ha::Ev::kMqttRestored, s.uptimeSeconds);
     flushEvents();
@@ -269,17 +275,25 @@ void MqttManager::publishDiscovery() {
     if (port::heapLow()) return;
 
     const MqttSettings& m = settings().mqtt();
-    ha::DeviceInfo dev = { deviceId_, "Thermostat", TH_DEVICE_MODEL,
+    // Имя устройства УНИКАЛЬНО: суффикс — chip-id без префикса "th_". Иначе два
+    // термостата приходят в HA как два «Thermostat», а их сущности получают
+    // суффиксы _2/_3 (найдено на стенде с двумя платами). deviceId_ = "th_xxxx".
+    char devName[24];
+    snprintf(devName, sizeof(devName), "Thermostat %s", deviceId_ + 3);
+    ha::DeviceInfo dev = { deviceId_, devName, TH_DEVICE_MODEL,
                            TH_FIRMWARE_VERSION, "Thermostat" };
 
     uint8_t n = 0;
     const ha::EntitySpec* table = ha::entities(n);
 
     char topic[TH_MQTT_TOPIC_LEN];
-    // cfg — static: publishDiscovery() выполняется ТОЛЬКО в потоке loop(), а
-    // 512 Б на стеке в цепочке loop→tick→publishDiscovery (плюс ~256 Б буферов
-    // самого buildConfig) — заметная доля 4 КБ cont-стека ESP8266.
-    static char cfg[512];
+    // cfg — static (НЕ на стеке: цепочка loop→tick→publishDiscovery на ESP32
+    // имеет запас, но общий буфер тут и исторически). Размер с запасом: самый
+    // длинный конфиг — `event` (~503 Б на ESP32 и ~513 Б на ESP32-C3 из-за более
+    // длинной строки модели). При 512 конфиг `event` на C3 НЕ ВЛЕЗАЛ, buildConfig
+    // возвращал 0, и сущность молча пропадала (найдено на стенде .168).
+    static char cfg[640];
+    bool complete = true;
     for (uint8_t i = 0; i < n; i++) {
         const ha::EntitySpec& e = table[i];
         if (ha::buildConfigTopic(topic, sizeof(topic), m.prefix, dev, e) == 0) continue;
@@ -289,14 +303,22 @@ void MqttManager::publishDiscovery() {
             continue;
         }
         // Retained + идемпотентно: повторная публикация не создаёт дублей в HA.
-        pubGuarded(topic, cfg, true);
+        // Публикация может НЕ пройти (куча/обрыв) — тогда залп НЕ считается
+        // завершённым: publishDiff() повторит его на следующем проходе. Без
+        // этого discovery оставался частичным до полного реконнекта (на стенде
+        // .109 при первом подключении уцелел лишь один конфиг из 19).
+        if (!pubGuarded(topic, cfg, true)) { complete = false; break; }
+    }
+    if (!complete) {
+        LOG_W("MQTT", "discovery incomplete, will retry");
+        return;
     }
     discoveryDone_ = true;
     LOG_I("MQTT", "discovery published (%u entities)", (unsigned)n);
 }
 
-void MqttManager::publishAvailability(const char* payload) {
-    pubGuarded(avail_, payload, true);
+bool MqttManager::publishAvailability(const char* payload) {
+    return pubGuarded(avail_, payload, true);
 }
 
 void MqttManager::publishAllStates() {
@@ -310,18 +332,23 @@ void MqttManager::publishAllStates() {
     auto stateTopic = [&](const char* key) {
         ha::buildStateTopicKey(topic, sizeof(topic), root_, key);
     };
+    // Показание с датчика: невалидное — литералом "None" (HA → unknown), иначе
+    // «0.00» на устройстве без датчиков читается как реальный 0 °C (стенд .168).
+    // Именно "None", а не пусто: по докам sensor.mqtt пустое значение при
+    // числовом device_class ИГНОРИРУЕТСЯ, а "None" переводит датчик в unknown.
+    auto pubTemp = [&](const char* key, bool ok, float v) {
+        stateTopic(key);
+        if (ok) {
+            snprintf(val, sizeof(val), "%.2f", (double)v);
+            pubGuarded(topic, val, false);
+        } else {
+            pubGuarded(topic, "None", false);
+        }
+    };
 
-    stateTopic("temp");
-    snprintf(val, sizeof(val), "%.2f", (double)s.filteredTemperature);
-    pubGuarded(topic, val, false);
-
-    stateTopic("sensor0");
-    snprintf(val, sizeof(val), "%.2f", (double)s.sensor0Temperature);
-    pubGuarded(topic, val, false);
-
-    stateTopic("sensor1");
-    snprintf(val, sizeof(val), "%.2f", (double)s.sensor1Temperature);
-    pubGuarded(topic, val, false);
+    pubTemp("temp", s.temperatureValid, s.filteredTemperature);
+    pubTemp("sensor0", s.sensor0Valid, s.sensor0Temperature);
+    pubTemp("sensor1", s.sensor1Valid, s.sensor1Temperature);
 
     stateTopic("setpoint");
     snprintf(val, sizeof(val), "%.2f", (double)settings().setpoint());
@@ -373,6 +400,10 @@ void MqttManager::publishDiff(uint32_t nowMs) {
     // Discovery мог не опубликоваться при низкой куче на onConnected — повторяем.
     if (!discoveryDone_) publishDiscovery();
 
+    // Availability могла не уйти вместе с залпом (куча/обрыв) — повторяем, пока
+    // не подтверждена: HA по ней считает устройство online/offline.
+    if (!availSent_) availSent_ = publishAvailability("online");
+
     char topic[TH_MQTT_TOPIC_LEN];
     char val[64];
     auto stateTopic = [&](const char* key) {
@@ -414,9 +445,22 @@ void MqttManager::publishDiff(uint32_t nowMs) {
     const float eps = 0.005f;
     auto changed = [&](float a, float b) { float d = a - b; if (d < 0) d = -d; return d > eps; };
 
-    if (!prev_.valid || changed(s.filteredTemperature, prev_.temp))   pubF("temp", s.filteredTemperature);
-    if (!prev_.valid || changed(s.sensor0Temperature, prev_.s0))      pubF("sensor0", s.sensor0Temperature);
-    if (!prev_.valid || changed(s.sensor1Temperature, prev_.s1))      pubF("sensor1", s.sensor1Temperature);
+    // Показания датчиков: публикуем при смене ЗНАЧЕНИЯ или ВАЛИДНОСТИ; невалидное
+    // — литералом "None" (HA → unknown), а не «0.00» (устройство без датчиков, .168).
+    auto diffTemp = [&](const char* key, bool ok, float v, bool wasOk, float prevV) {
+        if (!prev_.valid || ok != wasOk || (ok && changed(v, prevV))) {
+            stateTopic(key);
+            if (ok) {
+                snprintf(val, sizeof(val), "%.2f", (double)v);
+                pubGuarded(topic, val, false);
+            } else {
+                pubGuarded(topic, "None", false);
+            }
+        }
+    };
+    diffTemp("temp", s.temperatureValid, s.filteredTemperature, prev_.tempValid, prev_.temp);
+    diffTemp("sensor0", s.sensor0Valid, s.sensor0Temperature, prev_.s0Valid, prev_.s0);
+    diffTemp("sensor1", s.sensor1Valid, s.sensor1Temperature, prev_.s1Valid, prev_.s1);
     if (!prev_.valid || changed(settings().setpoint(), prev_.setpoint)) pubF("setpoint", settings().setpoint());
     if (!prev_.valid || changed(s.activeSetpoint, prev_.activeSetpoint)) pubF("active_setpoint", s.activeSetpoint);
 
@@ -439,18 +483,16 @@ void MqttManager::publishDiff(uint32_t nowMs) {
         pubGuarded(topic, scheduleStateName((ScheduleState)s.scheduleState), false);
     }
 
-    // --- периодика: медленные диагностические значения раз в TH_MQTT_TELEMETRY_MS ---
+    // --- периодика: раз в TH_MQTT_TELEMETRY_MS повторяем ВСЕ состояния ---
+    // Зачем ВСЕ, а не только медленные диагностические значения: начальный залп
+    // уходит сразу после discovery, а HA подписывается на state-топики ЧУТЬ
+    // позже — первая публикация до него не доходит. Дальше diff шлёт лишь
+    // изменившееся, и неизменные сущности (relay, mode, setpoint, clock_valid)
+    // висели в HA как «unknown» бесконечно. Полный периодический залп закрывает
+    // это окно за один интервал.
     if (!prev_.valid || (uint32_t)(nowMs - lastTelemetryMs_) >= TH_MQTT_TELEMETRY_MS) {
         lastTelemetryMs_ = nowMs;
-        stateTopic("uptime");
-        snprintf(val, sizeof(val), "%u", (unsigned)s.uptimeSeconds);
-        pubGuarded(topic, val, false);
-        stateTopic("free_heap");
-        snprintf(val, sizeof(val), "%u", (unsigned)s.freeHeap);
-        pubGuarded(topic, val, false);
-        stateTopic("rssi");
-        snprintf(val, sizeof(val), "%d", (int)api().networkRssi());
-        pubGuarded(topic, val, false);
+        publishAllStates();
     }
 
     // --- запомнить состояние ---
@@ -458,6 +500,9 @@ void MqttManager::publishDiff(uint32_t nowMs) {
     prev_.temp           = s.filteredTemperature;
     prev_.s0             = s.sensor0Temperature;
     prev_.s1             = s.sensor1Temperature;
+    prev_.tempValid      = s.temperatureValid;
+    prev_.s0Valid        = s.sensor0Valid;
+    prev_.s1Valid        = s.sensor1Valid;
     prev_.setpoint       = settings().setpoint();
     prev_.activeSetpoint = s.activeSetpoint;
     prev_.mode           = s.mode;
@@ -477,12 +522,13 @@ void MqttManager::publishDiff(uint32_t nowMs) {
 // ---------------------------------------------------------------------------
 //  События
 // ---------------------------------------------------------------------------
-void MqttManager::emitEvent(ha::Ev type, uint32_t uptimeSeconds) {
+void MqttManager::emitEvent(ha::Ev type, uint32_t uptimeSeconds, const char* reason) {
     const ha::EventSpec& spec = ha::eventSpec(type);
 
     Event ev;
     ev.type   = spec.type;         // литералы из словаря: живут в flash, копий нет
     ev.sev    = spec.sev;
+    ev.reason = reason;            // nullptr у всех событий, кроме boot
     ev.uptime = uptimeSeconds;
     ev.seq    = s_pubCount;
 
@@ -503,11 +549,21 @@ void MqttManager::flushEvents() {
     if (ha::buildEventTopic(topic, sizeof(topic), root_) == 0) return;
     while (evTail_ != evHead_) {
         const Event& e = events_[evTail_];
-        char json[128];
-        snprintf(json, sizeof(json),
-                 "{\"type\":\"%s\",\"sev\":\"%s\",\"up\":%u,\"t\":%u,\"seq\":%u}",
-                 e.type, e.sev, (unsigned)e.uptime,
-                 (unsigned)clock().epochUtc(), (unsigned)e.seq);
+        char json[160];
+        int n = snprintf(json, sizeof(json),
+                         "{\"type\":\"%s\",\"sev\":\"%s\",\"up\":%u,\"t\":%u,\"seq\":%u",
+                         e.type, e.sev, (unsigned)e.uptime,
+                         (unsigned)clock().epochUtc(), (unsigned)e.seq);
+        // reason есть только у boot; у прочих событий схема остаётся прежней.
+        // Хвост дописывается во ТОТ ЖЕ буфер: на ESP8266 строковые литералы
+        // лежат в DRAM, и вторая полная строка формата стоила бы ~56 Б.
+        if (e.reason && n > 0 && (size_t)n < sizeof(json)) {
+            n += snprintf(json + n, sizeof(json) - (size_t)n,
+                          ",\"reason\":\"%s\"", e.reason);
+        }
+        if (n > 0 && (size_t)n < sizeof(json)) {
+            snprintf(json + n, sizeof(json) - (size_t)n, "}");
+        }
         if (!pubRaw(topic, json, false)) return;   // повторим позже
         evTail_ = (uint8_t)((evTail_ + 1) % TH_MQTT_EVENT_RING);
     }

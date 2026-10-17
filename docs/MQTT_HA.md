@@ -1,7 +1,11 @@
 # MQTT / Home Assistant
 
 Интеграция термостата с Home Assistant через MQTT с автообнаружением
-(MQTT Discovery). Работает на всех трёх платформах (ESP8266, ESP32, ESP32-C3).
+(MQTT Discovery). Работает на **ESP32 и ESP32-C3**. На ESP8266 MQTT **выключен
+сборкой** (`-D TH_MQTT_USE=0`, env:esp8266): аппаратная проверка 17.10.2026
+показала, что с MQTT свободная куча ESP8266 проседает ниже рабочего порога
+(1840..2376 Б при пороге 3072) и под нагрузкой портится поток `/api/status`.
+Решение владельца — MQTT только на ESP32/C3; разбор — `OPEN_ISSUES.md` §25.
 
 ## 1. Главный инвариант
 
@@ -17,7 +21,7 @@
 ## 2. Библиотека и совместимость
 
 Используется `256dpi/MQTT@2.5.3` (ядро lwmqtt, MQTT 3.1.1), версия закреплена в
-`platformio.ini` для всех трёх env. Библиотека:
+`platformio.ini` для ESP32 и ESP32-C3. Библиотека:
 
 * публикует payload **произвольной длины** (с 2.5.2) — write-буфер держит только
   заголовок и топик, поэтому discovery-залп не требует временного буфера;
@@ -41,7 +45,9 @@
 * Discovery-топик: `<prefix>/<component>/<device_id>_<entity>/config`,
   `<prefix>` по умолчанию `homeassistant`.
 * `unique_id = <device_id>_<entity>`. Одна `device`-секция на все сущности, так
-  что в HA это **одно устройство**.
+  что в HA это **одно устройство**. Имя устройства — `Thermostat <chip-id>`
+  (например, `Thermostat 10cab100`): у нескольких плат имена уникальны, иначе HA
+  добавил бы суффиксы `_2` к сущностям и показал два одинаковых устройства.
 
 ## 4. Топики
 
@@ -68,6 +74,17 @@
 | `th/<id>/event` | device→ | нет | `{"type","sev","up","t","seq"}` |
 
 Топики команд (`/set`) устройство **никогда не публикует** — только слушает.
+
+Состояния **не retained**: устройство публикует их при подключении, при изменении
+(diff, 1 Гц) и ПОЛНЫМ залпом раз в 60 с (`TH_MQTT_TELEMETRY_MS`). Полный
+периодический залп обязателен: начальный залп уходит раньше, чем HA успевает
+подписаться на state-топики, поэтому без него неизменные сущности (relay, mode,
+setpoint, clock_valid) оставались в HA как `unknown` (дефект [MQ-2] §25).
+
+Невалидные показания (`temperature`/`sensor0`/`sensor1` при отсутствии данных —
+`temperatureValid`/`sensor0Valid`/`sensor1Valid` = false) публикуются литералом
+`None` → HA показывает `unknown`. Пустой payload HA при числовом `device_class`
+игнорирует, поэтому `0.00` оставался бы как «настоящий» 0 °C (дефект [MQ-5] §25).
 
 ## 5. Сущности Home Assistant
 
@@ -125,6 +142,11 @@ HA может сама блокировать `number`.
 `wifi_restored`, `mqtt_restored`.
 
 Payload: `{"type":"...","sev":"info|warn|alarm","up":<секунды>,"t":<epoch>,"seq":<n>}`.
+Событие `boot` дополнительно несёт поле `"reason"` — причину последней
+перезагрузки (`port::sysResetReason()`), один из токенов: `power_on`,
+`external`, `software_restart`, `hardware_watchdog`, `software_watchdog`,
+`interrupt_watchdog`, `task_watchdog`, `other_watchdog`, `exception`,
+`brownout`, `sdio`, `deep_sleep`, `unknown`. Токены едины для ESP8266 и ESP32.
 
 Тип и важность берутся из единого словаря `ha::eventTable` (`src/mqtt/ha_discovery.h`)
 — из него же строится список `event_types` в discovery-конфиге, поэтому список и
