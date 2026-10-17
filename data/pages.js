@@ -1484,6 +1484,9 @@
   // MQTT нет намеренно, чтобы не раздувать самый большой документ.
   let mqttInfo = null;
   let mqttPollTimer = null;
+  // Свёрнутая карточка оставляет на виду только статус, «включить MQTT» и
+  // «Сохранить»; выбор состояния зоны настроек живёт в localStorage.
+  const MQTT_DETAILS_KEY = 'th.mqttDetails';
 
   function renderMqttStatus(m) {
     const el = q('mqttStatus'), txt = q('mqttStatusText');
@@ -1544,6 +1547,19 @@
     try { const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) { }
   }
 
+  function applyMqttDetails(open) {
+    const btn = q('btnMqttDetails'), box = q('mqttDetails');
+    if (!btn || !box) return;
+    box.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function toggleMqttDetails() {
+    const open = q('btnMqttDetails').getAttribute('aria-expanded') !== 'true';
+    applyMqttDetails(open);
+    try { open ? localStorage.setItem(MQTT_DETAILS_KEY, '1') : localStorage.removeItem(MQTT_DETAILS_KEY); } catch (e) { }
+  }
+
   async function saveMqtt() {
     const st = q('mqttSaveState');
     const body = {
@@ -1589,13 +1605,13 @@
     root = el;
     root.innerHTML = `
       <section class="card span2">
-        <h2>Время</h2>
-        <div class="value sm" id="clockNow">—</div>
-        <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
-        <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
-        <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
-        <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
-        <div class="banner warn" id="clockWarn" hidden></div>
+        <h2>Прошивка</h2>
+        <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
+        <div class="kv"><span>Web UI</span><b id="uiVersion">—</b></div>
+        <div class="kv"><span>Сборка прошивки</span><b id="buildTime">—</b></div>
+        <div class="kv"><span>Uptime</span><b id="uptime">—</b></div>
+        <div class="kv"><span>Свободная память</span><b id="heap">—</b></div>
+        <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
       </section>
 
       <section class="card span2">
@@ -1649,30 +1665,37 @@
         <div class="ctrl">
           <label class="check"><input type="checkbox" id="mqttEnabled"> включить MQTT</label>
         </div>
-        <div class="ctrl">
-          <label for="mqttHost">Брокер (адрес)</label>
-          <div class="ctrl-row">
-            <input type="text" id="mqttHost" class="netinput" autocomplete="off" placeholder="192.168.1.10">
-            <input type="number" id="mqttPort" class="netinput" min="1" max="65535" placeholder="1883">
+        <div class="btnrow">
+          <button id="btnMqttDetails" class="btn sm" type="button"
+                  aria-expanded="false" aria-controls="mqttDetails"
+                  title="Показать или скрыть настройки брокера">Настройки брокера<span class="chev" aria-hidden="true">▸</span></button>
+        </div>
+        <div id="mqttDetails" hidden>
+          <div class="ctrl">
+            <label for="mqttHost">Брокер (адрес)</label>
+            <div class="ctrl-row">
+              <input type="text" id="mqttHost" class="netinput" autocomplete="off" placeholder="192.168.1.10">
+              <input type="number" id="mqttPort" class="netinput" min="1" max="65535" placeholder="1883">
+            </div>
           </div>
-        </div>
-        <div class="ctrl">
-          <label for="mqttUser">Пользователь</label>
-          <input type="text" id="mqttUser" class="netinput" autocomplete="off"
-                 placeholder="оставьте пустым, если не нужно">
-        </div>
-        <div class="ctrl">
-          <label for="mqttPass">Пароль брокера</label>
-          <div class="ctrl-row">
-            <input type="password" id="mqttPass" class="netinput" autocomplete="off"
-                   placeholder="оставьте пустым, чтобы не менять">
-            <button id="btnMqttShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
+          <div class="ctrl">
+            <label for="mqttUser">Пользователь</label>
+            <input type="text" id="mqttUser" class="netinput" autocomplete="off"
+                   placeholder="оставьте пустым, если не нужно">
           </div>
-          <div class="row small" id="mqttPassHint"></div>
-        </div>
-        <div class="ctrl">
-          <label for="mqttPrefix">Префикс discovery</label>
-          <input type="text" id="mqttPrefix" class="netinput" autocomplete="off" placeholder="homeassistant">
+          <div class="ctrl">
+            <label for="mqttPass">Пароль брокера</label>
+            <div class="ctrl-row">
+              <input type="password" id="mqttPass" class="netinput" autocomplete="off"
+                     placeholder="оставьте пустым, чтобы не менять">
+              <button id="btnMqttShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
+            </div>
+            <div class="row small" id="mqttPassHint"></div>
+          </div>
+          <div class="ctrl">
+            <label for="mqttPrefix">Префикс discovery</label>
+            <input type="text" id="mqttPrefix" class="netinput" autocomplete="off" placeholder="homeassistant">
+          </div>
         </div>
         <div class="btnrow"><button id="btnMqttSave" class="btn primary">Сохранить</button></div>
         <div class="row small" id="mqttSaveState">MQTT выключен по умолчанию. Пароль
@@ -1680,13 +1703,13 @@
       </section>
 
       <section class="card span2">
-        <h2>Прошивка</h2>
-        <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
-        <div class="kv"><span>Web UI</span><b id="uiVersion">—</b></div>
-        <div class="kv"><span>Сборка прошивки</span><b id="buildTime">—</b></div>
-        <div class="kv"><span>Uptime</span><b id="uptime">—</b></div>
-        <div class="kv"><span>Свободная память</span><b id="heap">—</b></div>
-        <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
+        <h2>Время</h2>
+        <div class="value sm" id="clockNow">—</div>
+        <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
+        <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
+        <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
+        <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
+        <div class="banner warn" id="clockWarn" hidden></div>
       </section>
 
       <section class="card span2">
@@ -1722,6 +1745,10 @@
     q('btnChangeWifi').addEventListener('click', changeWifi);
     q('btnMqttSave').addEventListener('click', saveMqtt);
     q('btnMqttShowPass').addEventListener('click', toggleMqttPass);
+    q('btnMqttDetails').addEventListener('click', toggleMqttDetails);
+    let mqttDetailsOpen = false;
+    try { mqttDetailsOpen = localStorage.getItem(MQTT_DETAILS_KEY) === '1'; } catch (e) { }
+    applyMqttDetails(mqttDetailsOpen);
     q('btnUpdate').addEventListener('click', openOta);
     q('btnReboot').addEventListener('click', reboot);
     q('btnFactory').addEventListener('click', factory);

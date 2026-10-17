@@ -468,6 +468,9 @@ main:focus { outline: none; }
 .btn.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
 .btn.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
 .btn.sm { min-height: 36px; padding: 6px 13px; font-size: 13px; border-radius: 10px; }
+/* Сворачиваемая зона настроек (карточка MQTT): шеврон » поворачивается в » вниз. */
+.chev { display: inline-block; margin-left: 6px; transition: transform .15s ease; }
+[aria-expanded="true"] > .chev { transform: rotate(90deg); }
 .btnrow { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
 
