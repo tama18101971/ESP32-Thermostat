@@ -128,9 +128,18 @@ public:
     uint32_t lastRescanMs() const { return lastRescanMs_; }
     // [A-L12] Два счётчика вместо одного: повреждение данных (CRC, значение
     // вне диапазона) и обрыв/отсутствие ответа — разные неисправности.
-    uint32_t crcErrors()  const { return crcErrors_; }
-    uint32_t lossEvents()   const { return lossEvents_; }
+    uint32_t crcErrors()  const { return crcErrors_[0] + crcErrors_[1]; }
+    uint32_t lossEvents()   const { return lossEvents_[0] + lossEvents_[1]; }
     uint32_t readGlitches() const { return readGlitches_; }
+    // [UI 3.7.2] Те же счётчики, но по каналу: карточка датчика показывает
+    // ошибки конкретного датчика, а не общий итог двух. crcErrors упавший
+    // канал инкрементирует до handleFailure, поэтому там CRC — по каналу.
+    uint32_t crcErrors(uint8_t idx) const {
+        return (idx & 1) ? crcErrors_[1] : crcErrors_[0];
+    }
+    uint32_t lossEvents(uint8_t idx) const {
+        return (idx & 1) ? lossEvents_[1] : lossEvents_[0];
+    }
     // [8.3 п.4] Перезапуски датчика (85 °C вне стартового окна) — третья
     // неисправность, ранее не учитывалась ни в одном счётчике и была
     // невидима в диагностике.
@@ -220,14 +229,14 @@ private:
     bool      skipFilters_ = true;      // [ORIGINAL] boolean skip_filters = true;
     uint32_t  rescanDueMs_ = 0;
     uint32_t  lastRescanMs_ = 0;
-    uint32_t  crcErrors_   = 0;
+    uint32_t  crcErrors_[2] = {0, 0};
     // [A-L12] ОБРЫВ — это СОБЫТИЕ потери канала, а не каждое неудачное чтение.
     // Дебаунс потери (TH_SENSOR_FAIL_THRESHOLD неудачных чтений) давал на один
     // физический обрыв шины «обрыв: 3» на канал (то есть 6 при двух датчиках),
     // и число замирало — счётчик читался как «сколько раз рвалось», хотя был
     // «сколько чтений не удалось до объявления потери». Теперь потеря
     // засчитывается ОДИН раз на переход online -> lost, по каналу.
-    uint32_t  lossEvents_   = 0;
+    uint32_t  lossEvents_[2] = {0, 0};
     // Одиночные неудачные чтения, которые канал пережил (восстановился, не
     // дойдя до порога потери). Отдельно от lossEvents_: смешивать глитч и
     // подтверждённый обрыв значило бы вернуть ту же неоднозначность.

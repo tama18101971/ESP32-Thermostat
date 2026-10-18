@@ -26,7 +26,8 @@ const STATUS = {
     rom1: '28-FF0000000002', online1: true, valid1: true, raw1: 23.49,
     filtered1: 23.49, failures1: 0,
     onlineCount: 2, recoverySamples: 0, recovering: false, skipFilters: false,
-    crcErrors: 0,
+    crcErrors: 0, lossEvents: 0, crc0: 0, loss0: 0, crc1: 0, loss1: 0,
+    slot0: 0, slot1: 1, absentScans0: 0, absentScans1: 0,
   },
   backup: {
     available: true, phase: 'HEATING', phaseDuration: '00:37:28',
@@ -388,7 +389,7 @@ function wsLive() {
     lhv: st.lastHeatingSeconds, lcv: st.lastCoolingSeconds,
     s0t: st.sensors.raw0, s1t: st.sensors.raw1,
     s0o: st.sensors.online0, s1o: st.sensors.online1,
-    s0f: 0, s1f: 0, sl0: 0, sl1: 1,
+    s0f: 0, s1f: 0, sl0: 0, sl1: 1, crc0: 0, loss0: 0, crc1: 0, loss1: 0,
     fo: false, ol: false, dv: 0, do: -1, lr: st.lastReason || 0, sv: st.stuckVerifying ? 1 : 0,
     bc: 0, bv: 1, bl: 0, hf: st.system.freeHeap,
     cv: 1, ce: Math.floor(Date.now() / 1000),

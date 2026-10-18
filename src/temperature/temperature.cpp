@@ -374,7 +374,7 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     // Дополнительная защита: значение вне физического диапазона DS18B20
     // считается повреждённым (CRC прошёл, но данные бессмысленны).
     if (rawC < TH_DS18B20_MIN_VALID || rawC > TH_DS18B20_MAX_VALID || rawC != rawC) {
-        crcErrors_++;
+        crcErrors_[idx & 1]++;
         handleFailure(idx, nowMs);
         return;
     }
@@ -440,7 +440,7 @@ void TemperatureSensors::handleFailure(uint8_t idx, uint32_t nowMs) {
         // шины в «обрыв: 3» на канал и число замирало на этом значении.
         if (c.info.online && !c.lossCounted_) {
             c.lossCounted_ = true;
-            lossEvents_++;
+            lossEvents_[idx & 1]++;
         }
         c.info.online = false;
         c.info.state  = SENSOR_LOST;

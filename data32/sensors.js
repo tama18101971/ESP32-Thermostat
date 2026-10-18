@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Страница «Датчики» (UI 3.x): оба DS18B20 подробно, карточки BLE и блок
 // SENSOR BACKUP. Вердикт карточки DS строится на самых свежих полях: занятость
 // канала (slot) приходит живым кадром (sl0/sl1), а ром-адрес — из 30-секундного
@@ -10,7 +10,7 @@
   let timer = null;
   const q = (id) => root && root.querySelector('#' + id);
 
-  function paintSensor(idx, online, valid, raw, rom, fails, slot, absent) {
+  function paintSensor(idx, online, valid, raw, rom, fails, slot, absent, counts) {
     const box = q(`sensor${idx}Box`);
     if (!box) return;
     const freeChannel = slot === -1;
@@ -20,9 +20,6 @@
     box.classList.toggle('lost', !romOk || (!online && romOk));
     T.setText(q(`sensor${idx}Temp`), (valid ? Number(raw).toFixed(2) : '--.--') + ' °C');
     T.setText(q(`sensor${idx}Rom`), romOk ? T.esc(rom) : '—');
-
-    const romX = q(`sensor${idx}RomX`);
-    if (romX) romX.textContent = romOk ? T.esc(rom) : '—';
 
     const p = q(`sensor${idx}State`);
     if (!romKnown) { T.setText(p, 'нет связи'); p.className = 'pill'; }
@@ -37,13 +34,30 @@
     if (slotEl) T.setText(slotEl, (slot === undefined) ? '—' : (freeChannel ? 'свободен' : String(slot + 1)));
     const failEl = q(`sensor${idx}Fails`);
     if (failEl) T.setText(failEl, (fails === undefined) ? '—' : String(fails));
+
+    // «Подробно» карточки: те же поля снимка, что раньше показывала общая
+    // таблица. CRC и обрывы — по каналу (crc0/loss0, crc1/loss1).
+    const cnt = counts || {};
+    const setD = (id, v) => { const el = q(`sensor${idx}${id}`); if (el) T.setText(el, v); };
+    setD('RomD', romOk ? rom : '—');
+    setD('SlotD', (slot === undefined) ? '—'
+      : (freeChannel ? 'свободен — ждёт датчика' : String(slot + 1)));
+    setD('AbsentD', absent !== undefined ? String(absent) : '—');
+    setD('CrcD', cnt.crc !== undefined ? String(cnt.crc) : '—');
+    setD('LossD', cnt.loss !== undefined ? String(cnt.loss) : '—');
+    setD('FailsD', (fails === undefined) ? '—' : String(fails));
   }
 
   function live(s) {
     if (!root) return;
     const sen = s.sensors || {};
-    paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0, sen.slot0, sen.absentScans0);
-    paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1, sen.slot1, sen.absentScans1);
+    // Счётчики по каналу приходят живым кадром (crc0/loss0/crc1/loss1) и
+    // попадают в снимок через mergeLive; живые поля берутся из снимка, как
+    // и остальные данные карточки (BUG-043: не смешивать источники).
+    paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0, sen.slot0, sen.absentScans0,
+      { crc: sen.crc0, loss: sen.loss0 });
+    paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1, sen.slot1, sen.absentScans1,
+      { crc: sen.crc1, loss: sen.loss1 });
 
     const avg = q('sensorsAvg');
     const bleActive = !!s.sourceActiveBle;
@@ -339,6 +353,9 @@
 
     const waiting = pref && (!live || x.state === 'restoring'
       || (d.active && d.active.kind === 'ds18b20'));
+    // «Нет связи» безопасно выбрать нельзя: регулятору нужен актуальный BLE.
+    // Кнопка остаётся на месте, но disabled — карточка не меняет состав.
+    const canSelect = x.state === 'live';
     rec.select.hidden = act || pref;
     rec.current.hidden = !(act || pref);
     if (act || pref) {
@@ -348,8 +365,12 @@
       T.setText(rec.currentText, act
         ? 'Используется регулятором'
         : (waiting ? 'Выбран · ожидает восстановления' : 'Выбран'));
+    } else if (!canSelect && !rec.select.hidden) {
+      rec.select.title = 'Нет связи — выбрать источником нельзя';
+    } else {
+      rec.select.title = '';
     }
-    rec.select.disabled = bleBusy || !bleAvailable;
+    rec.select.disabled = bleBusy || !bleAvailable || !canSelect;
     rec.select.setAttribute('aria-label', 'Выбрать источником: ' + name);
     rec.rename.setAttribute('aria-label', 'Изменить имя датчика ' + name);
   }
@@ -393,7 +414,8 @@
 
   function applyBleBusy() {
     bleRows.forEach((r) => {
-      const can = !!(r.device && !r.device.act && !r.device.pref);
+      const can = !!(r.device && !r.device.act && !r.device.pref
+        && r.device.state === 'live');
       r.select.disabled = bleBusy || !bleAvailable || !can;
     });
     const ds = q('bleDsBtn');
@@ -403,6 +425,7 @@
   async function chooseBleSource(mac) {
     if (bleBusy) return;
     const r = bleRows.get(mac);
+    if (r && r.device && r.device.state !== 'live') return;
     const name = (r && r.device && r.device.name) || mac;
     bleBusy = true;
     applyBleBusy();
@@ -599,12 +622,30 @@
             <div class="sval" id="sensor0Temp">--.-- °C</div>
             <div class="srom" id="sensor0Rom">—</div>
             <span class="pill" id="sensor0State">unknown</span>
+            <details class="ble-details">
+              <summary>Подробно</summary>
+              <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD">—</b></div>
+              <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
+              <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD">—</b></div>
+              <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor0FailsD">—</b></div>
+              <div class="ble-detail-row"><span>CRC</span><b id="sensor0CrcD">—</b></div>
+              <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD">—</b></div>
+            </details>
           </div>
           <div class="sensor" id="sensor1Box">
             <div class="sname">Датчик 2</div>
             <div class="sval" id="sensor1Temp">--.-- °C</div>
             <div class="srom" id="sensor1Rom">—</div>
             <span class="pill" id="sensor1State">unknown</span>
+            <details class="ble-details">
+              <summary>Подробно</summary>
+              <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD">—</b></div>
+              <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
+              <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD">—</b></div>
+              <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor1FailsD">—</b></div>
+              <div class="ble-detail-row"><span>CRC</span><b id="sensor1CrcD">—</b></div>
+              <div class="ble-detail-row"><span>Обрыв</span><b id="sensor1LossD">—</b></div>
+            </details>
           </div>
         </div>
         <div class="row small" id="recoveryLine" hidden>
@@ -633,17 +674,6 @@
         </div>
         <div class="row small" id="bleDropped" hidden>Пропущено пакетов BLE: <b id="bleDroppedCount">0</b></div>
         <div class="row small">Датчик должен быть прошит ATC (pvvx/atc1441), рекламировать UUID 0x181A и не использовать LE Long Range. Имена хранятся на устройстве.</div>
-      </section>
-
-      <section class="card span2">
-        <h2>Подробно</h2>
-        <div class="tbl-wrap"><table class="tbl diag-tbl">
-          <thead><tr><th>Датчик</th><th>Канал</th><th>Ром-адрес</th><th class="ta-r">Ошибок</th></tr></thead>
-          <tbody>
-            <tr><td>Датчик 1</td><td data-label="Канал" id="sensor0Slot">—</td><td data-label="Ром-адрес" id="sensor0RomX">—</td><td class="ta-r" data-label="Ошибок" id="sensor0Fails">—</td></tr>
-            <tr><td>Датчик 2</td><td data-label="Канал" id="sensor1Slot">—</td><td data-label="Ром-адрес" id="sensor1RomX">—</td><td class="ta-r" data-label="Ошибок" id="sensor1Fails">—</td></tr>
-          </tbody>
-        </table></div>
       </section>
 
       <section class="card backup span2" id="backupCard" hidden>

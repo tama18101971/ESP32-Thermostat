@@ -1937,8 +1937,10 @@ static void streamStatusStep() {
             txAdd(",\"recoverySamples\":%u", (unsigned)s.recoverySamples);
             txAdd(s.recovering ? ",\"recovering\":true" : ",\"recovering\":false");
             txAdd(s.skipFilters ? ",\"skipFilters\":true" : ",\"skipFilters\":false");
-            txAdd(",\"crcErrors\":%u,\"lossEvents\":%u}",
-                  (unsigned)s.crcErrors, (unsigned)s.lossEvents);
+            txAdd(",\"crcErrors\":%u,\"lossEvents\":%u,\"crc0\":%u,\"loss0\":%u,\"crc1\":%u,\"loss1\":%u}",
+                  (unsigned)s.crcErrors, (unsigned)s.lossEvents,
+                  (unsigned)s.sensor0CrcErrors, (unsigned)s.sensor0LossEvents,
+                  (unsigned)s.sensor1CrcErrors, (unsigned)s.sensor1LossEvents);
             break;
 
         case ST_BACKUP_A:

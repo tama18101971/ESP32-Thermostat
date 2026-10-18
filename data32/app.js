@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 
 // ===========================================================================
 //  Thermostat UI 3.x — ядро (для ESP32 / ESP32-C3, каталог data32/).
@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.7.1';
+const UI_VERSION = '3.7.2';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -960,6 +960,10 @@ function mergeLive(d) {
     if (d.s0f !== undefined) merged.sensors.failures0 = d.s0f;
     if (d.s1f !== undefined) merged.sensors.failures1 = d.s1f;
     if (d.sl0 !== undefined) merged.sensors.slot0 = d.sl0;
+    if (d.crc0 !== undefined) merged.sensors.crc0 = d.crc0;
+    if (d.loss0 !== undefined) merged.sensors.loss0 = d.loss0;
+    if (d.crc1 !== undefined) merged.sensors.crc1 = d.crc1;
+    if (d.loss1 !== undefined) merged.sensors.loss1 = d.loss1;
     if (d.sl1 !== undefined) merged.sensors.slot1 = d.sl1;
   }
   merged.sensor0 = !!d.s0; merged.sensor1 = !!d.s1;

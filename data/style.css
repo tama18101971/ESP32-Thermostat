@@ -1088,32 +1088,13 @@ input.token {
 .ble-form-error.bad { color: var(--bad); }
 .ble-form-error:empty { display: none; }
 
-/* Диагностика DS18B20 на узком экране: строки вместо таблицы, чтобы
-   горизонтальная прокрутка осталась только у самой таблицы, а не у страницы. */
-.diag-tbl td::before { content: none; }
-@media (max-width: 560px) {
-  .diag-tbl thead { display: none; }
-  .diag-tbl,
-  .diag-tbl tbody,
-  .diag-tbl tr,
-  .diag-tbl td { display: block; width: 100%; }
-  .diag-tbl tr {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 2px 12px;
-    padding: 10px 12px;
-    border-top: 1px solid var(--line);
-  }
-  .diag-tbl tr:first-child { border-top: 0; }
-  .diag-tbl td { padding: 2px 0; border: 0; min-width: 0; }
-  .diag-tbl td:first-child { grid-column: 1 / -1; font-weight: 600; }
-  .diag-tbl td[data-label="Ром-адрес"] { grid-column: 1 / -1; overflow-wrap: anywhere; }
-  .diag-tbl td[data-label]::before {
-    content: attr(data-label) ': ';
-    color: var(--muted);
-    font-weight: 400;
-  }
-  .diag-tbl td.ta-r { text-align: left; }
+/* «Подробно» в карточках DS18B20: те же строки, что в карточках BLE. */
+.sensor .ble-details { margin-top: 10px; }
+/* На узком экране карточка DS не должна раздуваться: подпись может сжиматься,
+   значение остаётся справа; перенос длинного ром-адреса — в его строке. */
+@media (max-width: 380px) {
+  .sensor .ble-detail-row { gap: 8px; }
+  .sensor .ble-detail-row > span { flex: 1 1 auto; min-width: 0; }
 }
 
 /* Две карточки DS18B20 на 320–375 px тесны для «-23.45 °C»: на очень узком
