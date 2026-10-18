@@ -269,10 +269,18 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // Флаг нужны и для агрегата графика: накапливать нужно только реальные
     // измерения, а не последнее удержанное значение при отвале датчика.
     const bool measuredValid = flt::averageSensors(use0, t0, use1, t1, &measured);
+    const uint8_t dsOnline = sensors().onlineCount();
 #if TH_BLE_USE
     // Выбор активного источника и переход входа регулятора (план §6).
     // DS18B20-значение считается ровно как раньше; меняется только то, что
     // попадает в meassured_.
+    //
+    // Сохранённый BLE-выбор восстанавливаем только пока идёт BOOT и только
+    // когда DS18B20 нет: если датчики есть, они имеют приоритет. Так плата
+    // без 18B20 после перезагрузки сама возвращается на BLE, а не в SAFE.
+    if (mode_ == THERMOSTAT_MODE_BOOT && dsOnline == 0) {
+        ble::service().applySavedPreference();
+    }
     const bool bleLive = ble::service().preferredLive(nowMs);
     bleNewTick_ = ble::service().takeNewSample();
     blePreferredLive_ = bleLive;
@@ -504,7 +512,7 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         if ((int32_t)(nowMs - bootReadyMs_) < 0) {
             return;   // реле остаётся выключенным
         }
-        uint8_t online = sensors().onlineCount();
+        const uint8_t online = dsOnline;
 #if TH_BLE_USE
         // Предпочтительный BLE может быть жив уже к моменту выхода из BOOT
         // (сценарий выбора до первого тика). После перезагрузки предпочтение

@@ -53,6 +53,16 @@ public:
     /** Есть ли MAC в таблице имён (даже если имя пустое — так не бывает). */
     bool contains(const uint8_t mac[6]) const { return find(mac) != nullptr; }
 
+    /** Индекс записи в плотной таблице либо -1. */
+    int8_t indexOf(const uint8_t mac[6]) const {
+        for (uint8_t i = 0; i < TH_BLE_MAX_NAMES; i++) {
+            if (entries_[i].len > 0 && macEqual(entries_[i].mac, mac)) {
+                return (int8_t)i;
+            }
+        }
+        return -1;
+    }
+
     /**
      * Записать имя. Пустое имя запрещено (проверяется validateName).
      * @return false, если таблица полна и MAC в ней отсутствует.

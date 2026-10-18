@@ -72,6 +72,13 @@ public:
     /** Загрузить имена из REC_BLE_NAMES (после storage().begin()). */
     void loadNames();
 
+    /**
+     * Восстановить сохранённый BLE-выбор, если DS18B20 нет.
+     * Вызывается Thermostat при BOOT: наличие DS18B20 имеет приоритет.
+     * Повторные вызовы безопасны (срабатывает один раз).
+     */
+    void applySavedPreference();
+
     /** Разобрать очередь реклам; публикует снимок не чаще раза в секунду. */
     void pump(uint32_t nowMs);
 
@@ -112,6 +119,8 @@ private:
     void tryInit(uint32_t nowMs);
     void handleAdv(const AtcReading& r, uint32_t nowMs);
     bool hasMacLocked(const uint8_t mac[6]) const;
+    void activateBle(const uint8_t mac[6]);
+    void markNamesDirty();
     void publish(uint32_t nowMs, bool force);
     void saveNamesIfDue(uint32_t nowMs);
     bool writeNames();
@@ -152,6 +161,12 @@ private:
     uint32_t namesDirtyMs_ = 0;
     bool     namesSaveFailed_ = false;
     uint32_t namesRetryMs_ = 0;
+
+    // Сохранённый в NVS выбор источника. Не активируется при загрузке сам:
+    // Thermostat решает, можно ли применить BLE (нет DS18B20).
+    bool     savedBle_ = false;
+    uint8_t  savedMac_[6] = {0};
+    bool     savedApplied_ = false;
 
     mutable bool     snapValid_ = false;
     mutable uint32_t snapMs_ = 0;

@@ -304,16 +304,30 @@ struct MqttSettingsPayload {    // 176 байт
     uint32_t structureVersion;
 };
 
-// Имена BLE-датчиков (тип REC_BLE_NAMES). 191 байт:
-//   4 (version) + 1 (count) + 6 * (6 mac + 1 len + 24 name) = 191 <= 192.
-// Отдельная запись, а не SettingsPayload: тот фиксирован по размеру, и смена
-// размера заставила бы read() отвергнуть запись и сбросить настройки.
+// Имена BLE-датчиков и выбранный источник (тип REC_BLE_NAMES).
+//
+// v2 (192 байта): к именам добавлен один байт pref — выбор источника:
+//   бит 7       — 1 = предпочтителен BLE, 0 = DS18B20;
+//   биты 0..6   — индекс записи в entries (действителен при бите 7).
+// Индекс, а не MAC: MAC уже лежит в entries, а свободный байт только один.
+// Для безымянного датчика selectBle создаёт запись с именем по умолчанию,
+// поэтому у сохранённого выбора всегда есть индекс.
+//
+// v1 (191 байт) остаётся читаемым один раз для миграции: BleNamesPayloadV1.
+// Storage::read() сверяет длину, поэтому v2-чтение v1-записи не удаётся, и
+// Service::loadNames() явно пробует старый размер.
 struct BleNameRecord {          // 31 байт
     uint8_t mac[6];
     uint8_t len;                // 1..TH_BLE_MAX_NAME_BYTES
     char    name[TH_BLE_MAX_NAME_BYTES];
 };
-struct BleNamesPayload {        // 191 байт
+struct BleNamesPayload {        // 192 байта, версия 2
+    uint32_t      structureVersion;
+    uint8_t       count;
+    BleNameRecord entries[TH_BLE_MAX_NAMES];
+    uint8_t       pref;         // см. BLE_NAMES_PREF_* ниже
+};
+struct BleNamesPayloadV1 {      // 191 байт, версия 1 — только чтение
     uint32_t      structureVersion;
     uint8_t       count;
     BleNameRecord entries[TH_BLE_MAX_NAMES];
@@ -406,7 +420,10 @@ static inline uint16_t graphPageType(uint8_t page) {
 #define CYCLE_HISTORY_VERSION   3u
 #define SCHEDULE_VERSION        1u
 #define MQTT_SETTINGS_VERSION   1u
-#define BLE_NAMES_VERSION       1u
+#define BLE_NAMES_VERSION       2u
+#define BLE_NAMES_PREF_BLE      0x80u
+#define BLE_NAMES_PREF_IDX_MASK 0x7Fu
+#define BLE_NAMES_PREF_NONE     0x7Fu
 
 static_assert(sizeof(ScheduleEntryRecord) == 4,
               "ScheduleEntryRecord must stay 4 bytes (Flash layout)");
@@ -420,11 +437,14 @@ static_assert(sizeof(MqttSettingsPayload) == 176,
               "MqttSettingsPayload must stay 176 bytes (Flash layout)");
 static_assert(sizeof(MqttSettingsPayload) <= STORAGE_MAX_PAYLOAD,
               "MqttSettingsPayload must fit into STORAGE_MAX_PAYLOAD");
-// Имена BLE. Размер обязан быть 191 и <= 192: отбраковка идёт по длине.
+// Имена BLE. Размер v2 обязан быть ровно 192 (v1 — 191) и <= 192:
+// отбраковка идёт по длине, поэтому v1 читается отдельной структурой.
 static_assert(sizeof(BleNameRecord) == 31,
               "BleNameRecord must stay 31 bytes (Flash layout)");
-static_assert(sizeof(BleNamesPayload) == 191,
-              "BleNamesPayload must stay 191 bytes (Flash layout)");
+static_assert(sizeof(BleNamesPayload) == 192,
+              "BleNamesPayload must stay 192 bytes (v2 Flash layout)");
+static_assert(sizeof(BleNamesPayloadV1) == 191,
+              "BleNamesPayloadV1 must stay 191 bytes (v1 Flash layout)");
 static_assert(sizeof(BleNamesPayload) <= STORAGE_MAX_PAYLOAD,
               "BleNamesPayload must fit into STORAGE_MAX_PAYLOAD");
 // [v3] История циклов выросла с 48 до 88 байт. Проверка обязательна: при

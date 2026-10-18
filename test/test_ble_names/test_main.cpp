@@ -91,6 +91,8 @@ static void test_table_set_find_and_name_of(void) {
     t.nameOf(other, s, sizeof(s), &custom);
     TEST_ASSERT_FALSE(custom);
     TEST_ASSERT_EQUAL_STRING("LYWSD03MMC 00:00:01", s);
+    TEST_ASSERT_EQUAL_INT8(0, t.indexOf(MAC));
+    TEST_ASSERT_EQUAL_INT8(-1, t.indexOf(other));
 }
 
 static void test_table_update_existing_does_not_grow(void) {
