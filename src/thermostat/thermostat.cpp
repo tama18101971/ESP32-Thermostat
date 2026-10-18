@@ -275,10 +275,15 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // DS18B20-значение считается ровно как раньше; меняется только то, что
     // попадает в meassured_.
     //
-    // Сохранённый BLE-выбор восстанавливаем только пока идёт BOOT и только
-    // когда DS18B20 нет: если датчики есть, они имеют приоритет. Так плата
-    // без 18B20 после перезагрузки сама возвращается на BLE, а не в SAFE.
-    if (mode_ == THERMOSTAT_MODE_BOOT && dsOnline == 0) {
+    // Сохранённый BLE-выбор восстанавливаем только на старте и только когда
+    // DS18B20 нет: если датчики есть, они имеют приоритет. Ждём первый цикл
+    // опроса DS (иначе online==0 ещё до первого чтения) и ограничиваем окно,
+    // чтобы не переключаться на BLE при более поздней потере DS.
+    const uint32_t sinceBootMs = (uint32_t)(nowMs - bootMs_);
+    if (dsOnline == 0 &&
+        sinceBootMs >= (uint32_t)TH_BLE_AUTO_DS_GRACE_MS &&
+        sinceBootMs <= (uint32_t)TH_BLE_AUTO_WINDOW_MS &&
+        (mode_ == THERMOSTAT_MODE_BOOT || mode_ == THERMOSTAT_MODE_SAFE)) {
         ble::service().applySavedPreference();
     }
     const bool bleLive = ble::service().preferredLive(nowMs);
