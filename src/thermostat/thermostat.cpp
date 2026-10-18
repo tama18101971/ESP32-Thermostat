@@ -410,7 +410,9 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     {
         mrl::LatchInput li;
         li.forcedOff      = safety::relayForcedOff();
-        li.measuredValid  = measuredValid;
+        // Достоверность считается по АКТИВНОМУ источнику: при работе от BLE
+        // DS18B20 может отсутствовать, и защёлка иначе не снималась бы никогда.
+        li.measuredValid  = measuredFresh_;
         li.haveFiltered   = haveFiltered;
         li.filteredFinite = haveFiltered && flt::isFiniteValue(fAvg);
         li.backupMode     = (mode_ == THERMOSTAT_MODE_SENSOR_BACKUP);
@@ -466,7 +468,7 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // skipFilters(), а не результат averageSensors(): цепочка успевает
     // вернуть 0.00, и haveFilters при этом истинно. Ориентироваться надо
     // на skipFilters — он прямо означает «пока сырые значения».
-    if (graphHistory().isDue(nowMs) && measuredValid) {
+    if (graphHistory().isDue(nowMs) && measuredFresh_) {
         // [A-M3] Отдельной страховки «не писать 85 °C в первые 3 с» здесь
         // сознательно нет. Значение 85 °C отбрасывается на входе, в
         // readChannel(): при недоказанном преобразовании канал помечается
@@ -495,7 +497,7 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // Идёт раз в секунду, а не раз в 5 минут: агрегат должен видеть
     // температуру на всём часе, иначе в минимуме/максимуме остались бы
     // только значения, попавшие в 5-минутную сетку.
-    graphHistory().accumulateHour(measuredValid, meassured_, relay_, nowMs);
+    graphHistory().accumulateHour(measuredFresh_, meassured_, relay_, nowMs);
 
     // --- начальная инициализация режима ---
     if (mode_ == THERMOSTAT_MODE_BOOT) {
@@ -541,7 +543,10 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     //
     // Счётчик растёт и в других режимах, чтобы при возврате в NORMAL его
     // не пришлось накапливать заново: это тот же счётчик, что и в API.
-    const bool readingsLost = mdb::step(debounce_, measuredValid);
+    // Потеря измерений определяется по АКТИВНОМУ источнику, а не по DS18B20:
+    // при работе от BLE отсутствие DS18B20 — штатное состояние, и прежний
+    // критерий выбивал NORMAL в SAFE через 4 с после каждого восстановления.
+    const bool readingsLost = mdb::step(debounce_, measuredFresh_);
 
     if (mode_ == THERMOSTAT_MODE_NORMAL) {
         if (readingsLost) {

@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.6.4';
+const UI_VERSION = '3.6.7';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -1143,7 +1143,18 @@ function startPolling() {
   }, 5000);
 }
 function stopPolling() { if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; } }
-function applySnapshot(s) { state.httpAlive = true; state.last = s; onState(); applyLink(); }
+function applySnapshot(s) {
+  state.httpAlive = true;
+  // /api/status отдаёт источник блоком source, а живой кадр — полями
+  // sa/sb/sl. Без переноса 30-секундный снимок заменяет state.last и на один
+  // живой кадр теряет sourceActiveBle: подпись «Регулятор (BLE)» мигает.
+  if (s && s.source) {
+    if (s.sourceActiveBle === undefined) s.sourceActiveBle = s.source.active === 'ble';
+    if (s.sourcePreferredBle === undefined) s.sourcePreferredBle = s.source.preferred === 'ble';
+    if (s.sourcePreferredLive === undefined) s.sourcePreferredLive = !!s.source.preferredLive;
+  }
+  state.last = s; onState(); applyLink();
+}
 async function refreshStatus() {
   try { applySnapshot(await getJSON('/api/status')); }
   catch (e) { state.httpAlive = false; applyLink(); }

@@ -24,6 +24,19 @@
   // JSON не отдаётся вовсе, так что маркер разрыва держим свой.
   const NO_TEMP = -2000;
 
+  // Активный источник — BLE. В 24-часовом кольце слот raw хранит вход
+  // регулятора (meassured_), то есть именно активный источник, а слот filt —
+  // среднее DS18B20. Пока ведёт BLE, линия filt относится к другому датчику:
+  // рисовать её нельзя, иначе на экране две разные температуры.
+  function bleActiveNow() {
+    const s = T.state.last;
+    if (!s) return false;
+    // sourceActiveBle приходит живым кадром и обновляется каждую секунду;
+    // блок source остаётся от снимка /api/status и может быть устаревшим.
+    if (s.sourceActiveBle !== undefined) return !!s.sourceActiveBle;
+    return !!(s.source && s.source.active === 'ble');
+  }
+
   function hoursLabel(t) {
     const nowSec = (T.state.last && T.state.last.system) ? (T.state.last.system.uptimeSeconds || 0) : 0;
     const hoursAgo = Math.round((nowSec - t) / 3600);
@@ -74,6 +87,7 @@
 
     const css = getComputedStyle(document.documentElement);
     const C = (n) => css.getPropertyValue(n).trim();
+    const bleActive = bleActiveNow();
     const padL = 38, padR = 34, padT = 12, padB = 18;
     const iw = w - padL - padR, ih = h - padT - padB;
 
@@ -167,7 +181,9 @@
     let tmin = Infinity, tmax = -Infinity;
     for (const p of pts) {
       if (p[1] > -1000) { tmin = Math.min(tmin, p[1]); tmax = Math.max(tmax, p[1]); }
-      if (p[2] > -1000) { tmin = Math.min(tmin, p[2]); tmax = Math.max(tmax, p[2]); }
+      // DS18B20-линия скрыта при активном BLE: её значения не должны
+      // растягивать шкалу чужого источника.
+      if (!bleActive && p[2] > -1000) { tmin = Math.min(tmin, p[2]); tmax = Math.max(tmax, p[2]); }
       // Уставка в «6 сут» и сентинелы разрывов приходят <= -1000: без этой
       // проверки ось уезжала бы в -20 °C на первой же дыре. В «24 ч» слот
       // setp*100 всегда валиден — поведение не меняется.
@@ -285,8 +301,14 @@
       g.stroke();
     };
     line(3, C('--setp'), 1.5);
-    line(1, C('--raw'), 1.5);
-    line(2, C('--filt'), 2.2);
+    // Толщина линии температуры одна и та же у DS18B20 и BLE (2.2 в «24 ч»);
+    // различаться должен только цвет: filt — DS18B20, raw — BLE.
+    line(1, C('--raw'), (range === '6d') ? 1.5 : 2.2);
+    if (!bleActive) line(2, C('--filt'), 2.2);
+
+    // Плашка легенды совпадает с реально нарисованной линией.
+    const sw = q('legFiltSw');
+    if (sw) sw.className = (range === '6d' || bleActive) ? 'l-raw' : 'l-filt';
 
     // Соединитель «последнее ведро → сейчас»: сплошной, если зазор ≤ 1 ч
     // (нормальный случай — последнее ведро соседнего часа), пунктирный,
@@ -311,9 +333,10 @@
     const lastP = liveP[5] === 2 ? pts[pts.length - 2] : liveP;
     const drawDot = (p) => {
       // В «6 сут» слот filtered пуст — якорь точек берём по последней
-      // реально нарисованной линии (в «24 ч» это по-прежнему filtered).
-      const yv = p[2] > -1000 ? p[2] : p[1];
-      g.fillStyle = p[4] ? C('--heat') : C('--filt');
+      // реально нарисованной линии. При активном BLE filtered относится к
+      // DS18B20, поэтому якорь тоже берётся из raw.
+      const yv = (!bleActive && p[2] > -1000) ? p[2] : p[1];
+      g.fillStyle = p[4] ? C('--heat') : C(bleActive ? '--raw' : '--filt');
       g.beginPath(); g.arc(X(p[0]), Y(yv), 3.2, 0, Math.PI * 2); g.fill();
     };
     drawDot(lastP);
@@ -373,7 +396,7 @@
     // видимая линия на коротком окне skipFilters после старта, когда filtered
     // ещё не заполнен (-127) и его линия рвётся.
     const sw = q('legFiltSw');
-    if (sw) sw.className = (range === '6d') ? 'l-raw' : 'l-filt';
+    if (sw) sw.className = (range === '6d' || bleActiveNow()) ? 'l-raw' : 'l-filt';
   }
 
   function setRange(r) {
