@@ -474,6 +474,7 @@ void Service::publish(uint32_t nowMs, bool force) {
         memset(&v, 0, sizeof(v));
         memcpy(v.mac, e->mac, 6);
         v.format = e->format;
+        v.rssi = e->rssi;
         bool custom = false;
         names_.nameOf(e->mac, v.name, sizeof(v.name), &custom);
         v.named = custom;

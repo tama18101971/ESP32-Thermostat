@@ -3534,9 +3534,9 @@ static void handleBle() {
         j.add(",\"name\":"); j.str(d.name);
         j.add(",\"named\":"); j.raw(d.named ? "true" : "false");
         j.add(",\"hasValue\":"); j.raw(d.hasValue ? "true" : "false");
-        j.add(",\"t\":%d,\"h\":%u,\"mv\":%u,\"b\":%d",
+        j.add(",\"t\":%d,\"h\":%u,\"mv\":%u,\"b\":%d,\"rssi\":%d",
               (int)d.tempCenti, (unsigned)d.humidityCenti, (unsigned)d.voltageMv,
-              (d.battery <= 100) ? (int)d.battery : -1);
+              (d.battery <= 100) ? (int)d.battery : -1, (int)d.rssi);
         const char* st = "new";
         if (d.state == ble::DeviceState::kLive)      st = "live";
         else if (d.state == ble::DeviceState::kStale) st = "stale";

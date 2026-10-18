@@ -1007,11 +1007,11 @@
 
 // ---- sensors.js ----
 'use strict';
-// Страница «Датчики» (UI 3.x): оба DS18B20 подробно и блок SENSOR BACKUP.
-// Вердикт карточки строится на самых свежих полях: занятость канала (slot)
-// приходит живым кадром (sl0/sl1), а ром-адрес — из 30-секундного снимка и
-// может отставать, но на вердикт не влияет (BUG-043: не смешивать живое поле
-// и поле снимка в одном выводе).
+// Страница «Датчики» (UI 3.x): оба DS18B20 подробно, карточки BLE и блок
+// SENSOR BACKUP. Вердикт карточки DS строится на самых свежих полях: занятость
+// канала (slot) приходит живым кадром (sl0/sl1), а ром-адрес — из 30-секундного
+// снимка и может отставать, но на вердикт не влияет (BUG-043: не смешивать
+// живое поле и поле снимка в одном выводе).
 (function () {
   const T = window.TH;
   let root = null;
@@ -1165,10 +1165,16 @@
   // --- BLE-датчики LYWSD03MMC (только ESP32/C3) ---
   // ESP8266 отдаёт /api/ble {"supported":false}, и карточка просто скрыта.
   // Опрос отдельный от WS: список и имена меняются редко, а живой кадр
-  // по-прежнему несёт только sa/sb/sr/sl.
+  // по-прежнему несёт только sa/sb/sr/sl. DOM карточек перестраивается
+  // только при смене набора MAC, остальные поля обновляются точечно.
   let bleTimer = null;
   let blePolling = false;
+  let blePollAgain = false;
+  let blePollGen = 0;
+  let bleAvailable = true;
+  let bleBusy = false;
   let bleMacs = null;
+  let renameDialog = null;
   const bleRows = new Map();
 
   function fmtBleTemp(v) {
@@ -1183,177 +1189,410 @@
   function fmtBleMv(v) {
     return !v ? '—' : (Number(v) / 1000).toFixed(3) + ' В';
   }
+  function fmtBleRssi(v) {
+    return (v === undefined || v === null) ? '—' : Number(v) + ' дБм';
+  }
+  function fmtBleAge(sec) {
+    if (sec === undefined || sec === null) return '—';
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    if (s < 5) return 'только что';
+    if (s < 60) return s + ' с назад';
+    if (s < 3600) return Math.floor(s / 60) + ' мин назад';
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m ? h + ' ч ' + m + ' мин назад' : h + ' ч назад';
+  }
   function bleStateText(st) {
     return st === 'live' ? 'доступен'
-      : st === 'restoring' ? 'восстанавливается'
-      : st === 'stale' ? 'устарел' : 'ещё не измерен';
+      : st === 'restoring' ? 'восстановление'
+      : st === 'stale' ? 'нет связи' : 'нет данных';
   }
   function bleStateClass(st) {
     return st === 'live' ? 'pill ok'
       : st === 'restoring' ? 'pill warn'
       : st === 'stale' ? 'pill lost' : 'pill';
   }
-  function bleReasonText(r) {
-    switch (r) {
-      case 'ds18b20_preferred': return 'выбран DS18B20';
-      case 'ble_live': return 'ведёт BLE';
-      case 'ble_fallback': return 'BLE потерян — DS18B20';
-      case 'ble_restoring': return 'BLE восстанавливается';
-      case 'no_source': return 'нет источника';
-      default: return '—';
-    }
-  }
 
-  function rebuildBleSelect(d) {
-    const sel = q('bleSourceSel');
-    if (!sel) return;
-    const devs = d.devices || [];
-    const opts = ['<option value="ds18b20">DS18B20</option>'];
-    devs.forEach((x) => {
-      opts.push(`<option value="ble:${T.esc(x.mac)}">${T.esc(x.name)}</option>`);
-    });
-    const html = opts.join('');
-    if (sel.dataset.opts !== html) {
-      sel.dataset.opts = html;
-      sel.innerHTML = html;
-    }
-    const want = d.preferred && d.preferred.kind === 'ble'
-      ? 'ble:' + d.preferred.mac : 'ds18b20';
-    if (document.activeElement !== sel) sel.value = want;
+  function bleEmptyHtml(title, note) {
+    return `<div class="ble-empty"><b>${T.esc(title)}</b><span>${T.esc(note)}</span></div>`;
   }
 
   function rebuildBleRows(d) {
-    const tb = q('bleDevices');
-    if (!tb) return;
+    const box = q('bleDevices');
+    if (!box) return;
     const devs = d.devices || [];
     const macs = devs.map((x) => x.mac).join(',');
-    if (macs !== bleMacs) {
-      bleMacs = macs;
-      bleRows.clear();
-      if (!devs.length) {
-        tb.innerHTML = '<tr class="empty"><td colspan="8">Рядом нет датчиков с прошивкой ATC</td></tr>';
-      } else {
-        tb.innerHTML = devs.map((x) => `
-          <tr data-mac="${T.esc(x.mac)}">
-            <td><input type="text" class="bleName" maxlength="24" value="${T.esc(x.name)}"></td>
-            <td>${T.esc(x.mac)}</td>
-            <td class="bleFmt">—</td>
-            <td class="ta-r bleT">—</td>
-            <td class="ta-r bleH">—</td>
-            <td class="ta-r bleB">—</td>
-            <td class="ta-r bleMv">—</td>
-            <td><span class="pill bleS">—</span><div class="sub bleAge"></div><div class="row small bleBadges"></div></td>
-            <td><button class="btn sm bleSave" type="button">Сохранить</button></td>
-          </tr>`).join('');
-        tb.querySelectorAll('tr[data-mac]').forEach((row) => {
-          const mac = row.dataset.mac;
-          const rec = {
-            row,
-            fmt: row.querySelector('.bleFmt'),
-            t: row.querySelector('.bleT'),
-            h: row.querySelector('.bleH'),
-            b: row.querySelector('.bleB'),
-            mv: row.querySelector('.bleMv'),
-            s: row.querySelector('.bleS'),
-            age: row.querySelector('.bleAge'),
-            badges: row.querySelector('.bleBadges'),
-            input: row.querySelector('.bleName'),
-          };
-          bleRows.set(mac, rec);
-          row.querySelector('.bleSave').addEventListener('click', () => {
-            saveBleName(mac, rec.input.value);
-          });
-        });
-      }
+    if (macs === bleMacs) return;
+    bleMacs = macs;
+    bleRows.clear();
+    if (!devs.length) {
+      box.innerHTML = bleAvailable
+        ? bleEmptyHtml('Рядом нет датчиков LYWSD03MMC',
+          'Нужен датчик с прошивкой ATC (pvvx/atc1441) и включённым BLE.')
+        : bleEmptyHtml('BLE недоступен',
+          'Стек BLE не инициализирован; источник остаётся DS18B20.');
+      return;
     }
-    devs.forEach((x) => {
-      const r = bleRows.get(x.mac);
-      if (!r) return;
-      T.setText(r.fmt, x.fmt === 'atc' ? 'ATC' : (x.fmt === 'custom' ? 'Custom' : '—'));
-      T.setText(r.t, fmtBleTemp(x.t));
-      T.setText(r.h, fmtBleHum(x.h));
-      T.setText(r.b, fmtBleBatt(x.b));
-      T.setText(r.mv, fmtBleMv(x.mv));
-      T.setText(r.s, bleStateText(x.state));
-      r.s.className = bleStateClass(x.state);
-      T.setText(r.age, x.hasValue ? `обновлено ${T.fmtDur(x.ageS)} назад` : 'нет измерений');
-      const badges = [];
-      if (x.pref) badges.push('<span class="pill">выбран</span>');
-      if (x.act) badges.push('<span class="pill ok">регулятор</span>');
-      r.badges.innerHTML = badges.join(' ');
-      r.row.classList.toggle('ble-pref', !!x.pref);
-      if (document.activeElement !== r.input) r.input.value = x.name;
+    box.innerHTML = devs.map((x) => `
+      <article class="sensor ble-card" data-mac="${T.esc(x.mac)}">
+        <div class="ble-head">
+          <div class="ble-id">
+            <div class="ble-name"></div>
+            <div class="ble-type">LYWSD03MMC</div>
+          </div>
+          <span class="pill ble-state">—</span>
+        </div>
+        <div class="ble-temp">—</div>
+        <div class="ble-last" hidden></div>
+        <div class="ble-metrics">
+          <span class="ble-metric"><span class="ble-metric-k">Влажность</span><b class="ble-h">—</b></span>
+          <span class="ble-metric"><span class="ble-metric-k">Батарея</span><b class="ble-b">—</b></span>
+        </div>
+        <div class="ble-mac"></div>
+        <div class="ble-updated"></div>
+        <div class="ble-actions">
+          <button class="btn ble-select" type="button">Выбрать источником</button>
+          <div class="ble-current" hidden><span class="dot"></span><span class="ble-current-text"></span></div>
+          <button class="btn ghost ble-rename" type="button">Изменить имя</button>
+        </div>
+        <details class="ble-details">
+          <summary>Подробно</summary>
+          <div class="ble-detail-row"><span>MAC-адрес</span><b class="ble-d-mac"></b></div>
+          <div class="ble-detail-row"><span>RSSI</span><b class="ble-d-rssi"></b></div>
+          <div class="ble-detail-row"><span>Формат рекламы</span><b class="ble-d-fmt"></b></div>
+          <div class="ble-detail-row"><span>Напряжение</span><b class="ble-d-mv"></b></div>
+          <div class="ble-detail-row"><span>Последний пакет</span><b class="ble-d-age"></b></div>
+          <div class="ble-detail-row ble-d-lastrow" hidden><span>Последние данные</span><b class="ble-d-last"></b></div>
+        </details>
+      </article>`).join('');
+    box.querySelectorAll('.ble-card[data-mac]').forEach((el) => {
+      const mac = el.dataset.mac;
+      const rec = {
+        el,
+        device: null,
+        name: el.querySelector('.ble-name'),
+        state: el.querySelector('.ble-state'),
+        temp: el.querySelector('.ble-temp'),
+        last: el.querySelector('.ble-last'),
+        h: el.querySelector('.ble-h'),
+        b: el.querySelector('.ble-b'),
+        mac: el.querySelector('.ble-mac'),
+        updated: el.querySelector('.ble-updated'),
+        select: el.querySelector('.ble-select'),
+        current: el.querySelector('.ble-current'),
+        currentText: el.querySelector('.ble-current-text'),
+        rename: el.querySelector('.ble-rename'),
+        dMac: el.querySelector('.ble-d-mac'),
+        dRssi: el.querySelector('.ble-d-rssi'),
+        dFmt: el.querySelector('.ble-d-fmt'),
+        dMv: el.querySelector('.ble-d-mv'),
+        dAge: el.querySelector('.ble-d-age'),
+        dLastRow: el.querySelector('.ble-d-lastrow'),
+        dLast: el.querySelector('.ble-d-last'),
+      };
+      bleRows.set(mac, rec);
+      rec.select.addEventListener('click', () => chooseBleSource(mac));
+      rec.rename.addEventListener('click', () => {
+        const x = rec.device || {};
+        openBleNameDialog(mac, x.name || rec.name.textContent, rec.rename);
+      });
     });
   }
 
-  async function saveBleName(mac, name) {
+  function updateBleCard(rec, x, d) {
+    rec.device = x;
+    const live = x.state === 'live';
+    const act = !!x.act;
+    const pref = !!x.pref && !act;
+    const name = x.name || x.mac;
+
+    T.setText(rec.name, name);
+    T.setText(rec.state, bleStateText(x.state));
+    rec.state.className = bleStateClass(x.state) + ' ble-state';
+
+    T.setText(rec.temp, live ? fmtBleTemp(x.t) : '—');
+    rec.temp.classList.toggle('muted', !live);
+
+    const showLast = !live && !!x.hasValue;
+    rec.last.hidden = !showLast;
+    if (showLast) T.setText(rec.last, 'Последнее значение: ' + fmtBleTemp(x.t));
+
+    T.setText(rec.h, live ? fmtBleHum(x.h) : '—');
+    T.setText(rec.b, live ? fmtBleBatt(x.b) : '—');
+    rec.b.classList.toggle('bad', live && typeof x.b === 'number' && x.b >= 0 && x.b < 20);
+
+    T.setText(rec.mac, x.mac);
+    T.setText(rec.dMac, x.mac);
+    T.setText(rec.dRssi, fmtBleRssi(x.rssi));
+    T.setText(rec.dFmt, x.fmt === 'atc' ? 'ATC' : (x.fmt === 'custom' ? 'Custom' : '—'));
+    T.setText(rec.dMv, fmtBleMv(x.mv));
+    T.setText(rec.dAge, fmtBleAge(x.ageS));
+    rec.dLastRow.hidden = !showLast;
+    T.setText(rec.dLast, showLast
+      ? fmtBleTemp(x.t) + ' · ' + fmtBleHum(x.h) + ' · ' + fmtBleBatt(x.b) : '');
+
+    if (live) {
+      T.setText(rec.updated, 'Обновлено ' + fmtBleAge(x.ageS));
+    } else if (x.state === 'restoring') {
+      T.setText(rec.updated, 'Ожидает восстановления · ' + fmtBleAge(x.ageS));
+    } else if (x.state === 'stale') {
+      T.setText(rec.updated, 'Нет связи · последний пакет ' + fmtBleAge(x.ageS));
+    } else {
+      T.setText(rec.updated, 'Измерений ещё нет · пакет ' + fmtBleAge(x.ageS));
+    }
+
+    rec.el.classList.toggle('is-active', act);
+    rec.el.classList.toggle('is-pref', pref);
+    rec.el.classList.toggle('is-lost', !live);
+
+    const waiting = pref && (!live || x.state === 'restoring'
+      || (d.active && d.active.kind === 'ds18b20'));
+    rec.select.hidden = act || pref;
+    rec.current.hidden = !(act || pref);
+    if (act || pref) {
+      rec.current.classList.toggle('is-pref', pref);
+      const dot = rec.current.querySelector('.dot');
+      if (dot) dot.className = 'dot ' + (act ? 'on' : 'hb');
+      T.setText(rec.currentText, act
+        ? 'Используется регулятором'
+        : (waiting ? 'Выбран · ожидает восстановления' : 'Выбран'));
+    }
+    rec.select.disabled = bleBusy || !bleAvailable;
+    rec.select.setAttribute('aria-label', 'Выбрать источником: ' + name);
+    rec.rename.setAttribute('aria-label', 'Изменить имя датчика ' + name);
+  }
+
+  function updateBleSummary(d) {
+    const devs = d.devices || [];
+    T.setText(q('bleCount'), 'Обнаружено: ' + devs.length);
+
+    const act = d.active || {};
+    const pref = d.preferred || {};
+    const actDev = act.kind === 'ble' ? devs.find((x) => x.mac === act.mac) : null;
+    const prefDev = pref.kind === 'ble' ? devs.find((x) => x.mac === pref.mac) : null;
+
+    let text;
+    let dot = '';
+    if (act.kind === 'ble') {
+      text = 'Регулятор: ' + (actDev ? actDev.name : (act.mac || 'BLE')) + ' · BLE';
+      dot = 'on';
+    } else if (act.kind === 'ds18b20') {
+      text = 'Регулятор: DS18B20';
+      if (pref.kind === 'ble') {
+        text += act.reason === 'ble_restoring'
+          ? ' · BLE восстанавливается' : ' · BLE недоступен';
+        dot = 'hb';
+      }
+    } else {
+      text = 'Регулятор: нет источника';
+      if (pref.kind === 'ble') text += ' · BLE недоступен';
+    }
+    if (pref.kind === 'ble' && !prefDev) {
+      text += ' · ' + (pref.mac || 'датчик') + ' не обнаружен';
+      dot = 'hb';
+    }
+
+    T.setText(q('bleSourceText'), text);
+    const dotEl = q('bleSourceDot');
+    if (dotEl) dotEl.className = 'dot' + (dot ? ' ' + dot : '');
+    const dsBtn = q('bleDsBtn');
+    if (dsBtn) dsBtn.hidden = pref.kind !== 'ble';
+  }
+
+  function applyBleBusy() {
+    bleRows.forEach((r) => {
+      const can = !!(r.device && !r.device.act && !r.device.pref);
+      r.select.disabled = bleBusy || !bleAvailable || !can;
+    });
+    const ds = q('bleDsBtn');
+    if (ds) ds.disabled = bleBusy;
+  }
+
+  async function chooseBleSource(mac) {
+    if (bleBusy) return;
+    const r = bleRows.get(mac);
+    const name = (r && r.device && r.device.name) || mac;
+    bleBusy = true;
+    applyBleBusy();
     try {
-      await T.putJSON('/api/ble/name', { mac, name });
-      T.toast('Имя сохранено', 'ok');
-      pollBle();
+      await T.putJSON('/api/ble/source', { source: 'ble', mac });
+      T.toast('Источник: ' + name, 'ok');
+      setTimeout(pollBle, 400);
     } catch (e) {
-      T.toast('Не удалось сохранить имя: ' + e.message, 'error');
+      T.toast('Не удалось выбрать источник: ' + e.message, 'error');
+    } finally {
+      bleBusy = false;
+      applyBleBusy();
     }
   }
 
-  async function onBleSourceChange() {
-    const sel = q('bleSourceSel');
-    if (!sel) return;
-    const v = sel.value;
-    const body = v === 'ds18b20' ? { source: 'ds18b20' } : { source: 'ble', mac: v.slice(4) };
+  async function chooseDsSource() {
+    if (bleBusy) return;
+    bleBusy = true;
+    applyBleBusy();
     try {
-      await T.putJSON('/api/ble/source', body);
-      T.toast('Источник температуры применён', 'ok');
-      pollBle();
+      await T.putJSON('/api/ble/source', { source: 'ds18b20' });
+      T.toast('Источник: DS18B20', 'ok');
+      setTimeout(pollBle, 400);
     } catch (e) {
-      T.toast('Не удалось выбрать источник: ' + e.message, 'error');
+      T.toast('Не удалось вернуть DS18B20: ' + e.message, 'error');
+    } finally {
+      bleBusy = false;
+      applyBleBusy();
     }
+  }
+
+  function openBleNameDialog(mac, currentName, trigger) {
+    if (renameDialog) return;
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    const box = document.createElement('div');
+    box.className = 'modal';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', 'Имя BLE-датчика');
+
+    const h = document.createElement('h3');
+    h.textContent = 'Имя датчика';
+    const hint = document.createElement('p');
+    hint.className = 'modal-hint';
+    hint.textContent = 'MAC ' + mac + '. Имя хранится на устройстве и привязано к этому адресу.';
+
+    const form = document.createElement('form');
+    form.className = 'ble-form';
+    form.noValidate = true;
+    const label = document.createElement('label');
+    label.className = 'label';
+    label.setAttribute('for', 'bleNameInput');
+    label.textContent = 'Имя';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'bleNameInput';
+    input.maxLength = 24;
+    input.value = currentName;
+    input.autocomplete = 'off';
+    input.setAttribute('enterkeyhint', 'done');
+    const err = document.createElement('div');
+    err.className = 'ble-form-error';
+    err.setAttribute('role', 'alert');
+    const row = document.createElement('div');
+    row.className = 'row';
+    const save = document.createElement('button');
+    save.className = 'btn primary';
+    save.type = 'submit';
+    save.textContent = 'Сохранить';
+    const cancel = document.createElement('button');
+    cancel.className = 'btn ghost';
+    cancel.type = 'button';
+    cancel.textContent = 'Отмена';
+    row.append(save, cancel);
+    form.append(label, input, err, row);
+    box.append(h, hint, form);
+    back.append(box);
+    document.body.appendChild(back);
+
+    let saving = false;
+    const close = () => {
+      document.removeEventListener('keydown', onKey);
+      back.remove();
+      renameDialog = null;
+      if (trigger && trigger.focus) {
+        try { trigger.focus(); } catch (e) { }
+      }
+    };
+    const onKey = (ev) => {
+      if (ev.key !== 'Escape' || saving) return;
+      ev.preventDefault();
+      close();
+    };
+    document.addEventListener('keydown', onKey);
+    back.addEventListener('click', (ev) => {
+      if (ev.target === back && !saving) close();
+    });
+    cancel.addEventListener('click', () => { if (!saving) close(); });
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (saving) return;
+      const name = input.value.trim();
+      if (!name) {
+        err.textContent = 'Имя не может быть пустым';
+        err.classList.add('bad');
+        input.focus();
+        return;
+      }
+      saving = true;
+      save.disabled = true;
+      cancel.disabled = true;
+      input.readOnly = true;
+      err.classList.remove('bad');
+      err.textContent = 'Сохранение…';
+      try {
+        await T.putJSON('/api/ble/name', { mac, name });
+        T.toast('Имя сохранено', 'ok');
+        close();
+        setTimeout(pollBle, 200);
+      } catch (e) {
+        err.textContent = 'Не удалось сохранить имя: ' + e.message;
+        err.classList.add('bad');
+        saving = false;
+        save.disabled = false;
+        cancel.disabled = false;
+        input.readOnly = false;
+        input.focus();
+      }
+    });
+
+    renameDialog = { back, close };
+    input.focus();
+    input.select();
   }
 
   async function pollBle() {
-    if (!root || blePolling) return;
+    if (!root) return;
+    if (blePolling) { blePollAgain = true; return; }
     blePolling = true;
+    const gen = blePollGen;
+    const myRoot = root;
     try {
       const d = await T.getJSON('/api/ble');
+      if (gen !== blePollGen || root !== myRoot) return;
       const card = q('bleCard');
       if (!card) return;
       card.hidden = !d.supported;
       if (!d.supported) return;
+      bleAvailable = d.bleAvailable !== false;
 
       const hint = q('bleHint');
       if (hint) {
-        hint.hidden = d.bleAvailable !== false;
-        if (d.bleAvailable === false) {
+        hint.hidden = bleAvailable || !(d.devices || []).length;
+        if (!bleAvailable) {
           T.setText(hint, 'BLE-стек не инициализирован: источник остаётся DS18B20.');
         }
       }
-      rebuildBleSelect(d);
       rebuildBleRows(d);
-
-      const banner = q('bleBanner');
-      if (banner && d.active) {
-        const devs = d.devices || [];
-        const act = devs.find((x) => x.mac === d.active.mac);
-        if (d.active.kind === 'ble') {
-          T.setText(banner, `Регулятор: ${act ? act.name : d.active.mac} (BLE)`);
-        } else if (d.active.kind === 'ds18b20') {
-          T.setText(banner, `Регулятор: DS18B20 — ${bleReasonText(d.active.reason)}`);
-        } else {
-          T.setText(banner, 'Регулятор: нет источника');
-        }
+      (d.devices || []).forEach((x) => {
+        const r = bleRows.get(x.mac);
+        if (r) updateBleCard(r, x, d);
+      });
+      updateBleSummary(d);
+      const dropped = Number(d.dropped) || 0;
+      const dropRow = q('bleDropped');
+      if (dropRow) {
+        dropRow.hidden = dropped <= 0;
+        if (dropped > 0) T.setText(q('bleDroppedCount'), dropped);
       }
-
-      const act = q('bleActive');
-      if (act && d.active) {
-        T.setText(act, bleReasonText(d.active.reason));
-        act.className = 'pill ' + (d.active.kind === 'ble' ? 'ok'
-          : (d.active.kind === 'none' ? 'lost' : ''));
-      }
+      applyBleBusy();
     } catch (e) {
       // Карточка не критична для управления: сетевую ошибку не показываем,
       // следующий опрос через 5 с сам всё поправит.
     } finally {
-      blePolling = false;
+      if (gen === blePollGen) {
+        blePolling = false;
+        if (blePollAgain && root) {
+          blePollAgain = false;
+          setTimeout(pollBle, 0);
+        }
+      }
     }
   }
 
@@ -1362,7 +1601,7 @@
     root.innerHTML = `
       <section class="card span2">
         <h2>Датчики DS18B20</h2>
-        <div class="grid2">
+        <div class="grid2 sensor-grid">
           <div class="sensor" id="sensor0Box">
             <div class="sname">Датчик 1</div>
             <div class="sval" id="sensor0Temp">--.-- °C</div>
@@ -1385,31 +1624,32 @@
       </section>
 
       <section class="card span2" id="bleCard" hidden>
-        <h2>Датчики BLE (LYWSD03MMC)</h2>
-        <div class="row small" id="bleBanner">Регулятор: —</div>
-        <div class="row">
-          <span class="label">Источник температуры</span>
-          <select id="bleSourceSel"></select>
-          <span class="pill" id="bleActive">—</span>
+        <div class="card-head">
+          <h2>Датчики BLE (LYWSD03MMC)</h2>
+          <span class="pill" id="bleCount">—</span>
+        </div>
+        <div class="ble-summary">
+          <div class="ble-source">
+            <span class="dot" id="bleSourceDot"></span>
+            <span id="bleSourceText">Регулятор: —</span>
+          </div>
+          <button class="btn ghost" id="bleDsBtn" type="button" hidden>Вернуться на DS18B20</button>
         </div>
         <div class="row small" id="bleHint" hidden></div>
-        <div class="tbl-wrap"><table class="tbl">
-          <thead><tr>
-            <th>Имя</th><th>MAC</th><th>Тип</th><th class="ta-r">Темп.</th><th class="ta-r">Влажн.</th>
-            <th class="ta-r">Батарея</th><th class="ta-r">Напряж.</th><th>Состояние</th><th></th>
-          </tr></thead>
-          <tbody id="bleDevices"><tr class="empty"><td colspan="9">Сканирование…</td></tr></tbody>
-        </table></div>
+        <div class="ble-grid" id="bleDevices">
+          <div class="ble-empty"><b>Сканирование…</b><span>Ищем датчики с прошивкой ATC.</span></div>
+        </div>
+        <div class="row small" id="bleDropped" hidden>Пропущено пакетов BLE: <b id="bleDroppedCount">0</b></div>
         <div class="row small">Датчик должен быть прошит ATC (pvvx/atc1441), рекламировать UUID 0x181A и не использовать LE Long Range. Имена хранятся на устройстве.</div>
       </section>
 
       <section class="card span2">
         <h2>Подробно</h2>
-        <div class="tbl-wrap"><table class="tbl">
+        <div class="tbl-wrap"><table class="tbl diag-tbl">
           <thead><tr><th>Датчик</th><th>Канал</th><th>Ром-адрес</th><th class="ta-r">Ошибок</th></tr></thead>
           <tbody>
-            <tr><td>Датчик 1</td><td id="sensor0Slot">—</td><td id="sensor0RomX">—</td><td class="ta-r" id="sensor0Fails">—</td></tr>
-            <tr><td>Датчик 2</td><td id="sensor1Slot">—</td><td id="sensor1RomX">—</td><td class="ta-r" id="sensor1Fails">—</td></tr>
+            <tr><td>Датчик 1</td><td data-label="Канал" id="sensor0Slot">—</td><td data-label="Ром-адрес" id="sensor0RomX">—</td><td class="ta-r" data-label="Ошибок" id="sensor0Fails">—</td></tr>
+            <tr><td>Датчик 2</td><td data-label="Канал" id="sensor1Slot">—</td><td data-label="Ром-адрес" id="sensor1RomX">—</td><td class="ta-r" data-label="Ошибок" id="sensor1Fails">—</td></tr>
           </tbody>
         </table></div>
       </section>
@@ -1436,10 +1676,15 @@
     if (T.state.last) live(T.state.last);
     timer = setInterval(() => { if (T.state.last) live(T.state.last); }, 10000);
 
-    const sel = q('bleSourceSel');
-    if (sel) sel.addEventListener('change', onBleSourceChange);
+    const dsBtn = q('bleDsBtn');
+    if (dsBtn) dsBtn.addEventListener('click', chooseDsSource);
+    blePollGen++;
     bleMacs = null;
     bleRows.clear();
+    bleBusy = false;
+    blePolling = false;
+    blePollAgain = false;
+    bleAvailable = true;
     pollBle();
     bleTimer = setInterval(pollBle, 5000);
   }
@@ -1447,8 +1692,14 @@
   function unmount() {
     clearInterval(timer); timer = null;
     clearInterval(bleTimer); bleTimer = null;
+    if (renameDialog) renameDialog.close();
+    blePollGen++;
     bleMacs = null;
     bleRows.clear();
+    bleBusy = false;
+    blePolling = false;
+    blePollAgain = false;
+    bleAvailable = true;
     root = null;
   }
 

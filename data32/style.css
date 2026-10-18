@@ -878,6 +878,259 @@ input.token {
 .sensor .sval { font-size: 27px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.02em; margin: 4px 0 2px; }
 .sensor .srom { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 11.5px; color: var(--faint); margin-bottom: 8px; overflow-wrap: anywhere; }
 
+/* -------------------------------------------------------------- BLE-датчики */
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.card-head > h2 { margin-bottom: 0; }
+
+.ble-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.ble-source {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.ble-source #bleSourceText { min-width: 0; overflow-wrap: anywhere; }
+.ble-source .dot { flex: none; }
+
+/* Одна колонка на телефоне; 720 px — уже планшет/десктоп, где две карточки
+   в ряд читаются без сжатия имени, MAC и кнопок. */
+.ble-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: stretch;
+}
+@media (min-width: 720px) {
+  .ble-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.ble-empty {
+  grid-column: 1 / -1;
+  padding: 18px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  text-align: center;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.ble-empty b { display: block; color: var(--fg); margin-bottom: 4px; }
+
+.ble-card { display: flex; flex-direction: column; min-width: 0; }
+.ble-card.is-lost:not(.is-pref) { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
+.ble-card.is-pref {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--line));
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface-2));
+}
+.ble-card.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-2));
+}
+
+.ble-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ble-id { min-width: 0; flex: 1 1 150px; }
+.ble-name {
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+.ble-type {
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.ble-state { flex: none; font-size: 10.5px; padding: 3px 8px; }
+
+.ble-temp {
+  margin: 10px 0 2px;
+  font-size: 30px;
+  font-weight: 650;
+  line-height: 1.05;
+  letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums;
+}
+.ble-temp.muted { color: var(--muted); }
+.ble-last { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+
+.ble-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+.ble-metric { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.ble-metric-k {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.ble-metric b {
+  color: var(--fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ble-metric b.bad { color: var(--bad); }
+
+.ble-mac {
+  margin-top: 7px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+.ble-updated {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.ble-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 12px;
+}
+.ble-actions .btn { min-height: 44px; padding: 9px 12px; font-size: 13px; }
+.ble-select { flex: 1 1 150px; }
+.ble-rename { flex: 0 1 auto; }
+.ble-current {
+  flex: 1 1 150px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ok);
+}
+.ble-current .dot { flex: none; }
+.ble-current.is-pref { color: var(--warn); }
+
+.ble-details { margin-top: 10px; border-top: 1px solid var(--line); }
+.ble-details summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.ble-details summary::-webkit-details-marker { display: none; }
+.ble-details summary::after {
+  content: '›';
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 17px;
+  line-height: 1;
+  transition: transform .15s ease;
+}
+.ble-details[open] summary::after { transform: rotate(90deg); }
+.ble-detail-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.ble-detail-row > span { flex: none; }
+.ble-detail-row > b {
+  min-width: 0;
+  text-align: right;
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.ble-form .label { display: block; margin-bottom: 6px; }
+.ble-form-error {
+  min-height: 1.2em;
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.ble-form-error.bad { color: var(--bad); }
+.ble-form-error:empty { display: none; }
+
+/* Диагностика DS18B20 на узком экране: строки вместо таблицы, чтобы
+   горизонтальная прокрутка осталась только у самой таблицы, а не у страницы. */
+.diag-tbl td::before { content: none; }
+@media (max-width: 560px) {
+  .diag-tbl thead { display: none; }
+  .diag-tbl,
+  .diag-tbl tbody,
+  .diag-tbl tr,
+  .diag-tbl td { display: block; width: 100%; }
+  .diag-tbl tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 2px 12px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--line);
+  }
+  .diag-tbl tr:first-child { border-top: 0; }
+  .diag-tbl td { padding: 2px 0; border: 0; min-width: 0; }
+  .diag-tbl td:first-child { grid-column: 1 / -1; font-weight: 600; }
+  .diag-tbl td[data-label="Ром-адрес"] { grid-column: 1 / -1; overflow-wrap: anywhere; }
+  .diag-tbl td[data-label]::before {
+    content: attr(data-label) ': ';
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .diag-tbl td.ta-r { text-align: left; }
+}
+
+/* Две карточки DS18B20 на 320–375 px тесны для «-23.45 °C»: на очень узком
+   экране они идут одна под другой. На 390 px и шире остаётся две колонки. */
+@media (max-width: 380px) {
+  .sensor-grid { grid-template-columns: minmax(0, 1fr); }
+  /* На 320–375 px топбар с длинным режимом (SENSOR BACKUP) не должен
+     выталкивать кнопку темы за экран. */
+  .topbar { padding-left: 10px; padding-right: 10px; gap: 8px; }
+  .topmeta { gap: 6px; }
+  .brand h1 { font-size: 14px; letter-spacing: .10em; }
+}
+@media (max-width: 360px) {
+  .conn { display: none; }
+  .badge { max-width: 100px; white-space: normal; text-align: center; line-height: 1.15; }
+}
+
 /* ------------------------------------------------------------ расписание */
 .sched-pts { display: flex; flex-direction: column; gap: 8px; }
 .sched-pt { display: flex; gap: 8px; align-items: center; }

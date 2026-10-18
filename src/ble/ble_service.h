@@ -32,6 +32,7 @@ enum class DeviceState : uint8_t {
 struct DeviceView {
     uint8_t  mac[6];
     uint8_t  format;   ///< AtcFormat: 1 = Custom, 2 = ATC
+    int8_t   rssi;     ///< RSSI последней рекламы, dBm (последнее известное)
     char     name[TH_BLE_MAX_NAME_BYTES + 1];
     bool     named;
     bool     hasValue;
