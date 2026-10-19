@@ -17,7 +17,6 @@
 #include "ble/ble_names.h"
 #include "ble/ble_registry.h"
 #include "ble/ble_scan_cycle.h"
-#include "filters/filters.h"
 
 namespace th {
 namespace ble {
@@ -91,7 +90,10 @@ public:
     /** Растёт при каждом выборе: Thermostat по нему вызывает src::setPreferred. */
     uint8_t  preferenceVersion() const { return prefVersion_; }
     bool     preferredLive(uint32_t nowMs) const;
-    float    preferredFiltered() const { return filtered_; }
+    /** Значение выбранного BLE-датчика: СЫРОЕ, без фильтрации. BLE-датчики
+     *  идут без Median3/Kalman — они показывают готовую температуру, а лаг
+     *  цепочки заставлял регулятор отставать от карточки датчика. */
+    float    preferredValue() const { return value_; }
     bool     takeNewSample() { const bool v = newSample_; newSample_ = false; return v; }
     const uint8_t* preferredMac() const { return preferredMac_; }
     /** Копия MAC под блокировкой: HTTP-поток не должен читать указатель. */
@@ -147,10 +149,9 @@ private:
     uint8_t  prefVersion_ = 0;
     uint8_t  preferredMac_[6] = {0};
     bool     newSample_ = false;
-    bool     hasFiltered_ = false;
-    float    filtered_ = 0.0f;
+    bool     hasValue_ = false;
+    float    value_ = 0.0f;
     uint32_t lastPreferredNewMs_ = 0;
-    FilterChain bleFilter_;
 
     bool     activeBle_ = false;
     bool     restoring_ = false;

@@ -46,10 +46,9 @@ void Service::begin(uint32_t nowMs) {
     prefVersion_ = 0;
     memset(preferredMac_, 0, sizeof(preferredMac_));
     newSample_ = false;
-    hasFiltered_ = false;
-    filtered_ = 0.0f;
+    hasValue_ = false;
+    value_ = 0.0f;
     lastPreferredNewMs_ = 0;
-    bleFilter_.reset();
 
     activeBle_ = false;
     restoring_ = false;
@@ -215,27 +214,23 @@ void Service::handleAdv(const AtcReading& r, uint32_t nowMs) {
     if (!e) return;
 
     const float v = (float)e->tempCenti * 0.01f;
-    const bool gap = hasFiltered_ &&
+    const bool gap = hasValue_ &&
                      (uint32_t)(nowMs - lastPreferredNewMs_) > Registry::staleMs(*e);
 
     if (ing == Ingest::kNewMeasurement || ing == Ingest::kNewDevice) {
-        if (!hasFiltered_ || gap) {
-            // Засев первым измерением после (пере)появления: цепочка не
-            // должна начинать с нуля (BUG-041), иначе BLE-значение уедет вниз.
-            bleFilter_.seed(v);
-            filtered_ = v;
-            hasFiltered_ = true;
-        } else {
-            filtered_ = bleFilter_.process(v);
-        }
+        // BLE без фильтрации: сырое измерение уходит регулятору как есть.
+        // Median3/Kalman не нужны: пакет уже проверен на диапазон и конфликт
+        // счётчика в реестре, а лаг цепочки заставлял регулятор отставать от
+        // показаний датчика в интерфейсе.
+        value_ = v;
+        hasValue_ = true;
         lastPreferredNewMs_ = nowMs;
         newSample_ = true;
-    } else if (!hasFiltered_ || gap) {
-        // Повтор с тем же счётчиком после паузы: значение актуально, но
-        // цепочку надо засеять, чтобы не отдавать ноль.
-        bleFilter_.seed(v);
-        filtered_ = v;
-        hasFiltered_ = true;
+    } else if (!hasValue_ || gap) {
+        // Повтор с тем же счётчиком после паузы: значение актуально,
+        // обновляем его, чтобы не отдавать устаревшее.
+        value_ = v;
+        hasValue_ = true;
         lastPreferredNewMs_ = e->lastNewMs;
     }
 }
@@ -265,7 +260,7 @@ void Service::activateBle(const uint8_t mac[6]) {
     prefVersion_++;
     memcpy(preferredMac_, mac, 6);
     newSample_ = false;
-    hasFiltered_ = false;
+    hasValue_ = false;
     lastPreferredNewMs_ = 0;
 
     const Entry* e = registry_.find(mac);
@@ -273,9 +268,8 @@ void Service::activateBle(const uint8_t mac[6]) {
         // Выбор уже живого датчика действует немедленно: регулятор не должен
         // получить ноль, пока не придёт следующее измерение.
         const float v = (float)e->tempCenti * 0.01f;
-        bleFilter_.seed(v);
-        filtered_ = v;
-        hasFiltered_ = true;
+        value_ = v;
+        hasValue_ = true;
         lastPreferredNewMs_ = e->lastNewMs;
         newSample_ = true;
     }
@@ -291,7 +285,7 @@ void Service::selectDs18b20() {
     preferredBle_ = false;
     prefVersion_++;
     newSample_ = false;
-    hasFiltered_ = false;
+    hasValue_ = false;
     lastPreferredNewMs_ = 0;
     savedBle_ = false;
     memset(savedMac_, 0, sizeof(savedMac_));

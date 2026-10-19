@@ -311,7 +311,7 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     float activeTarget = 0.0f;
     if (sout.active == src::Kind::kBle) {
         activeValid  = bleLive;
-        activeTarget = ble::service().preferredFiltered();
+        activeTarget = ble::service().preferredValue();
     } else if (sout.active == src::Kind::kDs18b20) {
         activeValid  = measuredValid;
         activeTarget = measured;
@@ -1474,7 +1474,7 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
         if (!bleNewTick_) return;
         if (recoverySamples_ < 0xFF) recoverySamples_++;
 
-        const float f = ble::service().preferredFiltered();
+        const float f = ble::service().preferredValue();
         if (!recoveryHasFirst_) {
             recoveryFirst_    = f;
             recoveryHasFirst_ = true;
