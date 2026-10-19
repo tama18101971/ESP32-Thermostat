@@ -72,7 +72,7 @@ public:
         if (!e) {
             if (count_ >= TH_BLE_MAX_NAMES) return false;
             e = &entries_[count_++];
-            memset(e, 0, sizeof(*e));
+            *e = NameEntry();
             macCopy(e->mac, mac);
         }
         if (len > TH_BLE_MAX_NAME_BYTES) len = TH_BLE_MAX_NAME_BYTES;

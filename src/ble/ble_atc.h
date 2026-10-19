@@ -93,8 +93,7 @@ inline ParseStatus parseAtc(const uint8_t* adv, size_t len,
             else if (adLen == 16) fmt = AtcFormat::kAtc;
             else                  return ParseStatus::kBadLength;
 
-            AtcReading r;
-            memset(&r, 0, sizeof(r));
+            AtcReading r{};   // value-init: mac обнуляется, поля — NSDMI
             r.format = fmt;
 
             // MAC: Custom — LSB-first, ATC — MSB-first.

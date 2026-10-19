@@ -106,33 +106,36 @@ inline const EventSpec& eventSpec(Ev e) {
     return t[(i < n) ? i : 0];
 }
 
-/** Таблица сущностей. Порядок стабилен: по нему публикуется discovery. */
+/** Таблица сущностей. Порядок стабилен: по нему публикуется discovery.
+ *  Поля инициализируются ЯВНО все до последнего (-Wmissing-field-initializers):
+ *  молчаливо добавленный в структуру флаг иначе обнуляется в 18 строках разом
+ *  и меняет поведение HA-конфигов без единой правки в этом файле. */
 inline const EntitySpec* entities(uint8_t& count) {
     static const EntitySpec kTable[] = {
         // --- измерения ---
-        {"temp",            "sensor",        "Temperature",        "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false},
-        {"sensor0",         "sensor",        "Sensor 0",           "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false},
-        {"sensor1",         "sensor",        "Sensor 1",           "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false},
-        {"active_setpoint", "sensor",        "Active setpoint",    "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false},
+        {"temp",            "sensor",        "Temperature",        "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false, false},
+        {"sensor0",         "sensor",        "Sensor 0",           "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false, false},
+        {"sensor1",         "sensor",        "Sensor 1",           "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false, false},
+        {"active_setpoint", "sensor",        "Active setpoint",    "\xC2\xB0""C", "temperature",     "measurement", nullptr, false, false, false, false, false},
         // --- управление ---
         {"setpoint",        "number",        "Setpoint",           "\xC2\xB0""C", "temperature",     nullptr,       nullptr, false, true,  true,  false, true},
-        {"auto_mode",       "switch",        "Regulation",         nullptr,       nullptr,           nullptr,       nullptr, false, true,  false, false},
-        {"schedule_enabled","switch",        "Schedule",           nullptr,       nullptr,           nullptr,       nullptr, false, true,  false, false},
+        {"auto_mode",       "switch",        "Regulation",         nullptr,       nullptr,           nullptr,       nullptr, false, true,  false, false, false},
+        {"schedule_enabled","switch",        "Schedule",           nullptr,       nullptr,           nullptr,       nullptr, false, true,  false, false, false},
         // --- состояния ---
-        {"relay",           "binary_sensor", "Relay",              nullptr,       "power",           nullptr,       nullptr, false, false, false, false},
-        {"mode",            "sensor",        "Mode",               nullptr,       nullptr,           nullptr,       nullptr, false, false, false, false},
-        {"schedule_state",  "sensor",        "Schedule state",     nullptr,       nullptr,           nullptr,       nullptr, false, false, false, false},
-        {"sensor_backup",   "binary_sensor", "Sensor backup",      nullptr,       "problem",         nullptr,       nullptr, false, false, false, false},
+        {"relay",           "binary_sensor", "Relay",              nullptr,       "power",           nullptr,       nullptr, false, false, false, false, false},
+        {"mode",            "sensor",        "Mode",               nullptr,       nullptr,           nullptr,       nullptr, false, false, false, false, false},
+        {"schedule_state",  "sensor",        "Schedule state",     nullptr,       nullptr,           nullptr,       nullptr, false, false, false, false, false},
+        {"sensor_backup",   "binary_sensor", "Sensor backup",      nullptr,       "problem",         nullptr,       nullptr, false, false, false, false, false},
         // --- диагностика ---
-        {"sensor0_ok",      "binary_sensor", "Sensor 0 online",    nullptr,       "connectivity",    nullptr,       nullptr, true,  false, false, false},
-        {"sensor1_ok",      "binary_sensor", "Sensor 1 online",    nullptr,       "connectivity",    nullptr,       nullptr, true,  false, false, false},
-        {"latch_no_data",   "binary_sensor", "Latch no data",      nullptr,       "problem",         nullptr,       nullptr, true,  false, false, false},
-        {"clock_valid",     "binary_sensor", "Clock valid",        nullptr,       "connectivity",    nullptr,       nullptr, true,  false, false, false},
-        {"uptime",          "sensor",        "Uptime",             "s",           "duration",        "total_increasing", "mdi:timer-outline", true, false, false, false},
-        {"free_heap",       "sensor",        "Free heap",          "B",           nullptr,           "measurement", "mdi:memory", true, false, false, false},
-        {"rssi",            "sensor",        "WiFi RSSI",          "dBm",         "signal_strength","measurement", "mdi:wifi",   true, false, false, false},
+        {"sensor0_ok",      "binary_sensor", "Sensor 0 online",    nullptr,       "connectivity",    nullptr,       nullptr, true,  false, false, false, false},
+        {"sensor1_ok",      "binary_sensor", "Sensor 1 online",    nullptr,       "connectivity",    nullptr,       nullptr, true,  false, false, false, false},
+        {"latch_no_data",   "binary_sensor", "Latch no data",      nullptr,       "problem",         nullptr,       nullptr, true,  false, false, false, false},
+        {"clock_valid",     "binary_sensor", "Clock valid",        nullptr,       "connectivity",    nullptr,       nullptr, true,  false, false, false, false},
+        {"uptime",          "sensor",        "Uptime",             "s",           "duration",        "total_increasing", "mdi:timer-outline", true, false, false, false, false},
+        {"free_heap",       "sensor",        "Free heap",          "B",           nullptr,           "measurement", "mdi:memory", true, false, false, false, false},
+        {"rssi",            "sensor",        "WiFi RSSI",          "dBm",         "signal_strength","measurement", "mdi:wifi",   true, false, false, false, false},
         // --- события ---
-        {"event",           "event",         "Event",              nullptr,       nullptr,           nullptr,       nullptr, false, false, false, true},
+        {"event",           "event",         "Event",              nullptr,       nullptr,           nullptr,       nullptr, false, false, false, true, false},
     };
     count = (uint8_t)(sizeof(kTable) / sizeof(kTable[0]));
     return kTable;

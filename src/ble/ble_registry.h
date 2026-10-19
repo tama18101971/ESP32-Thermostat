@@ -107,7 +107,7 @@ public:
             e = allocSlot(preferredMac);
             if (!e) return Ingest::kOverflow;
 
-            memset(e, 0, sizeof(*e));
+            *e = Entry();
             e->used = true;
             macCopy(e->mac, r.mac);
             e->addrType = r.addrType;
