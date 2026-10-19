@@ -468,9 +468,6 @@ main:focus { outline: none; }
 .btn.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
 .btn.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
 .btn.sm { min-height: 36px; padding: 6px 13px; font-size: 13px; border-radius: 10px; }
-/* Сворачиваемая зона настроек (карточка MQTT): шеврон » поворачивается в » вниз. */
-.chev { display: inline-block; margin-left: 6px; transition: transform .15s ease; }
-[aria-expanded="true"] > .chev { transform: rotate(90deg); }
 .btnrow { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
 
@@ -668,46 +665,6 @@ input[type="range"]:disabled::-moz-range-thumb { border-color: var(--faint); }
 }
 .toast-x:hover { color: var(--fg); background: var(--surface-2); }
 
-/* ---------------------------------------------------------------- модалки */
-.modal-back {
-  position: fixed;
-  inset: 0;
-  z-index: 50;
-  background: rgba(0, 0, 0, .55);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 18px;
-}
-.modal {
-  width: 100%;
-  max-width: 440px;
-  /* vh-fallback: без него на старых мобильных (нет 100dvh) модал OTA
-     растёт выше экрана и не скроллится — кнопка «Закрыть» недостижима. */
-  max-height: calc(100vh - 36px);
-  max-height: calc(100dvh - 36px);
-  overflow: auto;
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 20px;
-  animation: sheet-in .18s ease-out;
-}
-/* Кнопка закрытия модального окна: при переполнении (OTA-страница)
-   прилипает к нижнему краю и остаётся видимой при прокрутке. */
-.modal-close {
-  position: sticky;
-  bottom: 0;
-  width: 100%;
-  margin-top: 12px;
-  background: var(--surface);
-  box-shadow: 0 -8px 12px -10px rgba(0, 0, 0, .5);
-}
-@media (max-height: 620px) { .modal { padding: 14px 16px; } }
-.modal h3 { font-size: 16.5px; margin-bottom: 8px; }
-.modal-hint { font-size: 13.5px; color: var(--muted); line-height: 1.5; margin: 0 0 14px; }
-.modal .row { justify-content: flex-end; }
 .ota-status { font-size: 13px; color: var(--muted); margin-top: 10px; min-height: 1em; overflow-wrap: anywhere; }
 
 /* Поля токена: два блока по 8 hex-символов. Флекс, а не фиксированная ширина:
@@ -878,165 +835,6 @@ input.token {
 .sensor .sval { font-size: 27px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.02em; margin: 4px 0 2px; }
 .sensor .srom { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 11.5px; color: var(--faint); margin-bottom: 8px; overflow-wrap: anywhere; }
 
-/* -------------------------------------------------------------- BLE-датчики */
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-.card-head > h2 { margin-bottom: 0; }
-
-.ble-summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-.ble-source {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  font-size: 13.5px;
-  color: var(--muted);
-}
-.ble-source #bleSourceText { min-width: 0; overflow-wrap: anywhere; }
-.ble-source .dot { flex: none; }
-
-/* Одна колонка на телефоне; 720 px — уже планшет/десктоп, где две карточки
-   в ряд читаются без сжатия имени, MAC и кнопок. */
-.ble-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-  align-items: stretch;
-}
-@media (min-width: 720px) {
-  .ble-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-.ble-empty {
-  grid-column: 1 / -1;
-  padding: 18px 14px;
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--radius-sm);
-  text-align: center;
-  color: var(--muted);
-  font-size: 13.5px;
-  line-height: 1.5;
-}
-.ble-empty b { display: block; color: var(--fg); margin-bottom: 4px; }
-
-.ble-card { display: flex; flex-direction: column; min-width: 0; }
-.ble-card.is-lost:not(.is-pref) { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
-.ble-card.is-pref {
-  border-color: color-mix(in srgb, var(--accent) 58%, var(--line));
-  background: color-mix(in srgb, var(--accent) 4%, var(--surface-2));
-}
-.ble-card.is-active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 6%, var(--surface-2));
-}
-
-.ble-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.ble-id { min-width: 0; flex: 1 1 150px; }
-.ble-name {
-  font-size: 16px;
-  font-weight: 650;
-  line-height: 1.25;
-  overflow-wrap: anywhere;
-}
-.ble-type {
-  margin-top: 2px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-  color: var(--faint);
-}
-.ble-state { flex: none; font-size: 10.5px; padding: 3px 8px; }
-
-.ble-temp {
-  margin: 10px 0 2px;
-  font-size: 30px;
-  font-weight: 650;
-  line-height: 1.05;
-  letter-spacing: -.02em;
-  font-variant-numeric: tabular-nums;
-}
-.ble-temp.muted { color: var(--muted); }
-.ble-last { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
-
-.ble-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 3px 14px;
-  margin-top: 8px;
-  font-size: 13px;
-}
-.ble-metric { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
-.ble-metric-k {
-  font-size: 10.5px;
-  font-weight: 650;
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  color: var(--faint);
-}
-.ble-metric b {
-  color: var(--fg);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.ble-metric b.bad { color: var(--bad); }
-
-.ble-mac {
-  margin-top: 7px;
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  font-size: 12px;
-  color: var(--faint);
-  overflow-wrap: anywhere;
-}
-.ble-updated {
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-
-.ble-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: auto;
-  padding-top: 12px;
-}
-.ble-actions .btn { min-height: 44px; padding: 9px 12px; font-size: 13px; }
-.ble-select { flex: 1 1 150px; }
-.ble-rename { flex: 0 1 auto; }
-.ble-current {
-  flex: 1 1 150px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  padding: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ok);
-}
-.ble-current .dot { flex: none; }
-.ble-current.is-pref { color: var(--warn); }
-
 .ble-details { margin-top: 10px; border-top: 1px solid var(--line); }
 .ble-details summary {
   display: flex;
@@ -1076,19 +874,10 @@ input.token {
   font-variant-numeric: tabular-nums;
 }
 
-.ble-form .label { display: block; margin-bottom: 6px; }
-.ble-form-error {
-  min-height: 1.2em;
-  margin: 8px 0 0;
-  font-size: 12.5px;
-  line-height: 1.4;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.ble-form-error.bad { color: var(--bad); }
-.ble-form-error:empty { display: none; }
 
-/* «Подробно» в карточках DS18B20: те же строки, что в карточках BLE. */
+/* «Подробно» в карточках DS18B20. Классы ble-details/ble-detail-row унаследованы
+   от общей разметки модулей (единственный источник — data32/), поэтому имена
+   сохранены; самой BLE-карточки на ESP8266 нет. */
 .sensor .ble-details { margin-top: 10px; }
 /* На узком экране карточка DS не должна раздуваться: подпись может сжиматься,
    значение остаётся справа; перенос длинного ром-адреса — в его строке. */

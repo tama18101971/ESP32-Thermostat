@@ -30,6 +30,31 @@ const check = (name, cond) => {
 
 const MODULES = ['climate', 'graph', 'history', 'schedule', 'sensors', 'system'];
 
+// Правила сборки ESP8266-бандла (scripts/ui8266_strip.json) — тот же файл
+// читает scripts/gzip_data.py: правила живут в одном месте, чтобы генератор
+// и проверка не разъезжались. Вырезаются фичи без аппаратной поддержки
+// (BLE: на ESP8266 нет BLE-стека, TH_BLE_USE=0) и решённые не реализовывать
+// для ESP8266 (MQTT: только ESP32/C3, TH_MQTT_USE=0).
+const stripRules = JSON.parse(read('scripts/ui8266_strip.json'));
+const applyStripRules = (text) => {
+  let t = text;
+  for (const r of (stripRules.ranges || [])) {
+    const start = t.indexOf(r.from);
+    if (start < 0) continue;            // якорь живёт в другом модуле
+    let end = t.indexOf(r.to, start + r.from.length);
+    if (end < 0) continue;
+    if (r.toInclusive) {
+      const nl = t.indexOf('\n', end);
+      end = nl >= 0 ? nl + 1 : t.length;
+    }
+    t = t.slice(0, start) + t.slice(end);
+  }
+  for (const r of (stripRules.replaces || [])) {
+    t = t.split(r.from).join(r.to);
+  }
+  return t;
+};
+
 // --- 0. Состав data/: shell + бандл, БЕЗ отдельных модулей ------------------
 // Отдельные копии модулей в data/ запрещены: они не загружаются рантаймом
 // (только бандл) и неизбежно становятся третьим местом правки (BUG-065
@@ -78,17 +103,26 @@ check('bundle load retries with growing pause (BUG-064)',
 check('bundle resolved only after pages.js registers',
   /modulesLoaded\.pages = true; finish\(\)/.test(js));
 
-// Бандл обязан быть СВЕЖИМ слепком модулей data32/: его пересобирает
-// gzip_data.py при сборке FS, а эта проверка ловит «поправил data32,
-// забыл пересобрать». Сравнение по содержимому каждого модуля, заголовок
+// Бандл обязан быть СВЕЖИМ слепком модулей data32/ ПОСЛЕ правил
+// ui8266_strip: его пересобирает gzip_data.py при сборке FS, а эта проверка
+// ловит «поправил data32, забыл пересобрать». Сравнение по содержимому
+// каждого модуля с применением тех же правил вырезания, заголовок
 // проверяется маркером. Исходники data32 лежат в CRLF, а бандл собирается
 // Python'ом в LF — сравнение нормализует окончания строк.
 check('pages.js carries the generated header', pages.includes('СОБИРАЕТСЯ АВТОМАТИЧЕСКИ'));
 for (const m of MODULES) {
   const src = modules32[m].replace(/\r\n/g, '\n').trim();
-  check(`pages.js embeds current data32/${m}.js`,
-    pages.includes(src) && pages.includes(`// ---- ${m}.js ----`));
+  check(`pages.js embeds current data32/${m}.js (после ui8266_strip)`,
+    pages.includes(applyStripRules(src)) && pages.includes(`// ---- ${m}.js ----`));
 }
+// В ESP8266-бандле и стилях запрещены фичи без аппаратной поддержки (BLE)
+// и решённые не реализовывать для ESP8266 (MQTT): правила вырезания — в
+// scripts/ui8266_strip.json, применяет их build_pages_bundle (gzip_data.py).
+check('pages.js free of unsupported BLE/MQTT UI',
+  (stripRules.forbidden || []).every((bad) => !pages.includes(bad)));
+check('style.css free of BLE card / MQTT / modal styles',
+  !css.includes('.ble-grid') && !css.includes('.ble-card') && !css.includes('.ble-summary')
+  && !css.includes('.chev') && !css.includes('.modal-back') && !css.includes('.ble-form'));
 check('gzip_data.py builds the bundle for data/',
   /def build_pages_bundle\(/.test(read('scripts/gzip_data.py'))
   && /basename\(os\.path\.normpath\(src_dir\)\) == "data"/.test(read('scripts/gzip_data.py')));

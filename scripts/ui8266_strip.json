@@ -1,0 +1,88 @@
+{
+  "_comment": [
+    "Правила сборки ESP8266-бандла data/pages.js (применяются в build_pages_bundle,",
+    "scripts/gzip_data.py). ЕДИНСТВЕННЫЙ источник правил: их читают и генератор,",
+    "и tools/check_ui.js (свежесть бандла против data32/).",
+    "Вырезаются фичи, которых НЕТ в прошивке ESP8266:",
+    "  * BLE-карточка LYWSD03MMC — на ESP8266 нет BLE-стека (TH_BLE_USE=0);",
+    "  * MQTT/HA — решение владельца 17.10.2026: MQTT только на ESP32/C3",
+    "    (TH_MQTT_USE=0; на стенде .109 MQTT ронял кучу ниже порога).",
+    "data32/ не изменяется: там эти фичи остаются в полном виде (ESP32/C3).",
+    "Если якорь правила не найден — сборка ПАДАЕТ с ошибкой: лучше ошибка сборки,",
+    "чем молча уехавший в прошивку интерфейс несуществующей функции.",
+    "Не трогаются осознанно: инертные проверки поля sourceActiveBle в общей",
+    "отрисовке графика/среднего (поле с ESP8266 не приходит, ветка всегда",
+    "ложна) и классы ble-details/ble-detail-row — ими пользуются карточки",
+    "DS18B20 («Подробно»), их единственный источник — data32/."
+  ],
+  "ranges": [
+    {
+      "why": "весь BLE-блок модуля sensors: карточка, опрос /api/ble, выбор источника, переименование",
+      "from": "  // --- BLE-датчики LYWSD03MMC (только ESP32/C3) ---",
+      "to": "  function mount(el) {",
+      "toInclusive": false
+    },
+    {
+      "why": "весь MQTT-блок модуля system: карточка брокера, опрос /api/mqtt",
+      "from": "  // -------------------------------------------------------------------- MQTT",
+      "to": "  // ------------------------------------------------------------------- OTA",
+      "toInclusive": false
+    },
+    {
+      "why": "разметка BLE-карточки в шаблоне mount (sensors)",
+      "from": "      <section class=\"card span2\" id=\"bleCard\" hidden>",
+      "to": "      </section>",
+      "toInclusive": true
+    },
+    {
+      "why": "разметка MQTT-карточки в шаблоне mount (system)",
+      "from": "      <section class=\"card span2\" id=\"mqttCard\">",
+      "to": "      </section>",
+      "toInclusive": true
+    },
+    {
+      "why": "хвост mount (sensors): привязка кнопки DS18B20 и запуск BLE-опроса",
+      "from": "    const dsBtn = q('bleDsBtn');\n    if (dsBtn) dsBtn.addEventListener('click', chooseDsSource);",
+      "to": "    bleTimer = setInterval(pollBle, 5000);",
+      "toInclusive": true
+    },
+    {
+      "why": "хвост unmount (sensors): сброс BLE-состояния",
+      "from": "    clearInterval(bleTimer); bleTimer = null;\n    if (renameDialog) renameDialog.close();",
+      "to": "    bleAvailable = true;",
+      "toInclusive": true
+    },
+    {
+      "why": "привязки MQTT-кнопок и восстановление свёрнутости в mount (system)",
+      "from": "    q('btnMqttSave').addEventListener('click', saveMqtt);",
+      "to": "    applyMqttDetails(mqttDetailsOpen);",
+      "toInclusive": true
+    },
+    {
+      "why": "загрузка MQTT-формы и запуск опроса в mount (system)",
+      "from": "    loadMqttForm();",
+      "to": "    startMqttPoll();",
+      "toInclusive": true
+    }
+  ],
+  "replaces": [
+    {
+      "why": "unmount (system): вызов stopMqttPoll удалён вместе с MQTT-блоком",
+      "from": "stopWifiPoll(); stopMqttPoll(); root = null;",
+      "to": "stopWifiPoll(); root = null;"
+    }
+  ],
+  "forbidden": [
+    "LYWSD03MMC",
+    "/api/ble",
+    "/api/mqtt",
+    "mqttCard",
+    "bleCard",
+    "Датчики BLE",
+    "MQTT / Home Assistant",
+    "pollBle",
+    "loadMqttForm",
+    "saveMqtt",
+    "chooseDsSource"
+  ]
+}

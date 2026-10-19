@@ -39,6 +39,7 @@ data/pages.js — и дубль в data/ убран). ESP8266 не может г
 """
 
 import gzip
+import json
 import os
 import re
 
@@ -86,6 +87,62 @@ UI_CONSUMER = "index.html"
 UI_VERSION_RE = re.compile(r"const UI_VERSION\s*=\s*'([0-9A-Za-z.\-]+)'")
 
 
+def load_strip_rules(project_dir):
+    """Правила сборки ESP8266-бандла (scripts/ui8266_strip.json).
+
+    Единый источник правил: их же читает tools/check_ui.js при проверке
+    свежести бандла, чтобы два источника истины не разъезжались.
+    """
+    path = os.path.join(project_dir, "scripts", "ui8266_strip.json")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def apply_strip_rules(text, rules, name, fired):
+    """Вырезать из текста модуля фичи, неподдерживаемые на ESP8266.
+
+    Правила — диапазоны (от from до to) и замены. Якорь живёт в ОДНОМ модуле,
+    поэтому правило, не нашедшее себя в этом модуле, пропускается; сборка
+    в конце требует, чтобы КАЖДОЕ правило сработало ровно один раз на весь
+    бандл (счётчик fired). Так правило не «отваливается» молча при правке
+    data32: молча отдать бандл с интерфейсом несуществующей функции хуже,
+    чем упасть сборкой.
+    """
+    for i, r in enumerate(rules.get("ranges", [])):
+        start = text.find(r["from"])
+        if start < 0:
+            continue
+        end = text.find(r["to"], start + len(r["from"]))
+        if end < 0:
+            raise SystemExit(
+                "ui8266_strip: якорь to не найден в %s (%s): %r"
+                % (name, r.get("why", ""), r["to"][:60]))
+        if r.get("toInclusive"):
+            nl = text.find("\n", end)
+            end = (nl + 1) if nl >= 0 else len(text)
+        text = text[:start] + text[end:]
+        fired["range:%d" % i] = fired.get("range:%d" % i, 0) + 1
+    for i, r in enumerate(rules.get("replaces", [])):
+        if r["from"] not in text:
+            continue
+        text = text.replace(r["from"], r["to"])
+        fired["replace:%d" % i] = fired.get("replace:%d" % i, 0) + 1
+    return text
+
+
+def check_strip_rules(rules, fired):
+    """Каждое правило обязано сработать ровно один раз на весь бандл."""
+    keys = ["range:%d" % i for i in range(len(rules.get("ranges", [])))] + \
+           ["replace:%d" % i for i in range(len(rules.get("replaces", [])))]
+    for key in keys:
+        n = fired.get(key, 0)
+        if n != 1:
+            raise SystemExit(
+                "ui8266_strip: правило %s сработало %d раз (нужен ровно 1) — "
+                "якорь пропал или стал неоднозначным; см. scripts/ui8266_strip.json"
+                % (key, n))
+
+
 def build_pages_bundle(project_dir):
     """Собрать data/pages.js из модулей data32/ (единственный экземпляр).
 
@@ -101,12 +158,21 @@ def build_pages_bundle(project_dir):
         # уехали бы страницы месячной давности.
         raise SystemExit(
             "gzip_data: каталог data32 не найден — не из чего собрать data/pages.js")
+    rules = load_strip_rules(project_dir)
+    fired = {}
     parts = [PAGES_HEADER]
     for name in PAGE_MODULES:
         with open(os.path.join(src_dir, name), "r", encoding="utf-8") as f:
-            parts.append("\n// ---- %s ----\n" % name)
-            parts.append(f.read().rstrip() + "\n")
+            content = apply_strip_rules(f.read().rstrip() + "\n", rules, name, fired)
+        parts.append("\n// ---- %s ----\n" % name)
+        parts.append(content)
+    check_strip_rules(rules, fired)
     bundle = "".join(parts)
+    for bad in rules.get("forbidden", []):
+        if bad in bundle:
+            raise SystemExit(
+                "ui8266_strip: в ESP8266-бандле остался запрещённый фрагмент %r "
+                "(см. scripts/ui8266_strip.json)" % bad)
     if os.path.exists(out):
         with open(out, "r", encoding="utf-8") as f:
             if f.read() == bundle:
