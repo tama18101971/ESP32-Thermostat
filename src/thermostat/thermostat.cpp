@@ -723,8 +723,9 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
     const bool want = regulator_.getResultAt(nowMs);
 
     // Гард минимального цикла: регулятор не переключает реле чаще, чем раз
-    // в TH_MIN_RELAY_INTERVAL_S (по умолчанию 20 мин — антидребезг, решение
-    // владельца). Стоит ЗДЕСЬ, а не в setRelay(): аварийные пути (stuck,
+    // в TH_MIN_RELAY_INTERVAL_S (в сборках 300 с = 5 минут — антидребезг,
+    // решение владельца от 20.10.2026; запасное значение в config.h — 1200 с).
+    // Стоит ЗДЕСЬ, а не в setRelay(): аварийные пути (stuck,
     // SAFE, watchdog, OTA, ручной режим) и SENSOR_BACKUP зовут setRelay()
     // напрямую и гард не проходят — они всегда должны суметь погасить реле.
     // Пропуск этого тика не теряет состояние порта: getResultAt() уже вызван,
