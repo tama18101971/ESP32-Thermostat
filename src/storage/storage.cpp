@@ -366,7 +366,14 @@ bool Storage::rotate(uint16_t skipType) {
             continue;
         }
 
-        // Страница графика: вычитываем из слота-источника до смены active_.
+        // Страница графика: вычитываем из слота-источника (того, из которого
+        // ротируем) — active_ к этому моменту уже переключён на стёртый слот.
+        //
+        // [AUD-005] Раньше здесь стоял readUncached(t, pg, wantLen) без указания
+        // слота: поиск шёл с активного (пустого) слота, а затем по всем
+        // остальным В ПОРЯДКЕ ИНДЕКСОВ — то есть бралась самая старая копия
+        // страницы. Копия получала новый sequence, выигрывала при чтении и
+        // затирала свежую страницу, записанную незадолго до ротации.
         //
         // [BUG-013] Буфер раньше объявлялся здесь, то есть на СТЕКЕ:
         // 192 байта при документированном бюджете ~1.5 КБ на весь стек.
@@ -377,7 +384,7 @@ bool Storage::rotate(uint16_t skipType) {
         // это безопасный scratch-буфер, которому не нужно переживать вызов.
         static uint8_t pg[STORAGE_MAX_PAYLOAD];
         const uint16_t wantLen = (uint16_t)sizeof(GraphPage);
-        if (!readUncached(t, pg, wantLen)) continue;   // страницы может не быть
+        if (!readUncached(t, pg, wantLen, prevActive)) continue;  // страницы может не быть
         if (!appendRecord(t, pg, wantLen)) {
             active_   = prevActive;
             nextSeq_  = prevNextSeq;
@@ -472,14 +479,20 @@ if (!validateRange()) {
     ready_ = true;
     // Смещение первого слота внутри области и сама область — разные вещи,
     // поэтому в журнал выводятся обе величины.
+    //
+    // [AUD-016] Номер раскладки тоже выводится: config.h требует, чтобы
+    // несовместимая раскладка была ВИДНА в журнале. Раньше константа
+    // TH_FLASH_LAYOUT_ID вообще нигде не использовалась, и плата с другой
+    // таблицей разделов молча разбирала журнал как чужой.
     LOG_I("NVS",
          "base=0x%08X slot0@+0x%06X slots=%u sector=%u capacity=%u "
-         "active=%d nextSeq=%u erases=%u",
+         "active=%d nextSeq=%u erases=%u layout=%u",
          (unsigned)base_, (unsigned)slotAddr(0),
              (unsigned)TH_NVS_SLOT_COUNT,
              (unsigned)TH_NVS_SECTOR_SIZE,
              (unsigned)port::flashJournal().capacityBytes(),
-             (int)active_, (unsigned)nextSeq_, (unsigned)statErases_);
+             (int)active_, (unsigned)nextSeq_, (unsigned)statErases_,
+             (unsigned)TH_FLASH_LAYOUT_ID);
     return true;
 }
 
@@ -498,7 +511,13 @@ bool Storage::exists(uint16_t type) const {
 // Страница графика не кэшируется, поэтому её приходится искать в Flash
 // каждый раз. Ищем с активного слота (там запись лежит последней) и,
 // если не нашли, по всем остальным подряд.
-bool Storage::readUncached(uint16_t type, void* out, size_t len) {
+//
+// [AUD-005] preferSlot задаёт слот, который проверяется первым. При ротации
+// это слот-источник: active_ к этому моменту уже переключён на стёртый
+// слот, и без preferSlot поиск ушёл бы в первый слот по индексу — то есть
+// в самую старую копию страницы. Копия ставилась с НОВЫМ sequence, поэтому
+// выигрывала при чтении и затирала свежую страницу.
+bool Storage::readUncached(uint16_t type, void* out, size_t len, int16_t preferSlot) {
     const RecordType firstPage = REC_GRAPH_P0;
     const RecordType lastPage  = (RecordType)(REC_GRAPH_P0 + TH_GRAPH_PAGE_COUNT - 1);
     if (type < firstPage || type > lastPage) return false;
@@ -527,12 +546,15 @@ bool Storage::readUncached(uint16_t type, void* out, size_t len) {
         for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
             uint32_t slot;
             if (pass == 0) {
-                // Первый проход: только активный слот.
-                if (active_ < 0) return false;
-                slot = (uint32_t)active_;
+                // Первый проход: preferSlot (или активный слот, если он не
+                // задан). Там запись типа лежит последней.
+                const int16_t first = (preferSlot >= 0) ? preferSlot : active_;
+                if (first < 0) return false;
+                slot = (uint32_t)first;
             } else {
                 slot = i;
-                if (active_ >= 0 && slot == (uint32_t)active_) continue;
+                const int16_t first = (preferSlot >= 0) ? preferSlot : active_;
+                if (first >= 0 && slot == (uint32_t)first) continue;
             }
             if (!slots_[slot].headerValid) continue;
 
@@ -623,8 +645,31 @@ bool Storage::eraseAll() {
     if (!ready_) return false;
 
     const uint32_t t0 = millis();
+
+    // [AUD-013] Стираем слоты В ПОРЯДКЕ «от свежего к старому»: активный слот
+    // (в нём самые новые записи) стирается ПЕРВЫМ. Если питание пропадёт
+    // посреди стирания, останутся только более старые копии — то есть
+    // СОГЛАСОВАННАЯ старая конфигурация. Раньше слоты стирались по индексу, и
+    // обрыв оставлял смесь: часть слотов пустая, часть со старыми записями, а
+    // factory-значения (Wi-Fi, уставка) уже записаны поверх — пользователь
+    // видел «сброс выполнен» при частично старых настройках.
+    //
+    // Порядок не влияет на результат штатной работы: после стирания всех
+    // слотов создаётся чистый слот 0 (rotate ниже), а загрузчик при старте
+    // всегда выбирает запись с максимальной sequence.
+    // Порядок стирания: активный слот (в нём самые новые записи) — первым,
+    // остальные — по индексу.
+    uint32_t order[TH_NVS_SLOT_COUNT];
+    uint32_t n = 0;
+    if (active_ >= 0 && (uint32_t)active_ < TH_NVS_SLOT_COUNT) {
+        order[n++] = (uint32_t)active_;
+    }
     for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
-        if (!flashEraseSlot(i)) { lastError_ = ERR_FLASH_ERASE; return false; }
+        if (active_ >= 0 && i == (uint32_t)active_) continue;
+        order[n++] = i;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        if (!flashEraseSlot(order[k])) { lastError_ = ERR_FLASH_ERASE; return false; }
         statErases_++;
     }
 

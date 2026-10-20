@@ -40,20 +40,48 @@ def main():
     time.sleep(0.3)
     s.reset_input_buffer()
 
+    # [AUD-030] У ESP32-C3 с НАТИВНЫМ USB (VID 303A) иначе назначены выводы
+    # DTR/RTS: DTR -> GPIO9 (загрузочный strap), RTS -> EN. Прежняя
+    # последовательность (DTR вниз на время сброса) прижимала GPIO9, и плата
+    # уходила в загрузчик (boot:0x5 DOWNLOAD) и переставала отвечать — её
+    # приходилось выводить из загрузчика перепрошивкой. Для таких плат нужен
+    # обычный сброс: GPIO9 держим ВЫСОКИМ, импульсируем только EN.
+    native_usb = False
+    try:
+        from serial.tools import list_ports
+        want = port.replace('-', '').upper()
+        for p in list_ports.comports():
+            if p.device.replace('-', '').upper() == want:
+                native_usb = (p.vid == 0x303A)
+                break
+    except Exception:
+        native_usb = False
+
     if do_reset:
-        # Импульс «покажи» — та же цепь автосброса, только инвертированная
-        # последовательность: GPIO0 (DTR) вниз, затем EN (RTS) вниз и вверх.
-        # Сначала DTR, чтобы модуль не завис в загрузчике.
-        s.dtr = False
-        s.rts = False
-        time.sleep(0.2)
-        s.dtr = True
-        time.sleep(0.05)
-        s.rts = False
-        time.sleep(0.1)
-        s.rts = True
-        time.sleep(0.05)
-        s.dtr = True
+        if native_usb:
+            # ESP32-C3 (нативный USB): GPIO9 ВЫСОКИЙ (не загрузчик), сброс
+            # только через EN.
+            s.dtr = True
+            s.rts = True
+            time.sleep(0.05)
+            s.rts = False      # EN вниз -> сброс
+            time.sleep(0.1)
+            s.rts = True       # EN вверх -> старт приложения
+            time.sleep(0.05)
+        else:
+            # Импульс «покажи» — та же цепь автосброса, только инвертированная
+            # последовательность: GPIO0 (DTR) вниз, затем EN (RTS) вниз и вверх.
+            # Сначала DTR, чтобы модуль не завис в загрузчике.
+            s.dtr = False
+            s.rts = False
+            time.sleep(0.2)
+            s.dtr = True
+            time.sleep(0.05)
+            s.rts = False
+            time.sleep(0.1)
+            s.rts = True
+            time.sleep(0.05)
+            s.dtr = True
 
     deadline = time.time() + secs
     t0 = time.monotonic()

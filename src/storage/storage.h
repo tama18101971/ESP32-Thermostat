@@ -553,8 +553,14 @@ private:
     bool     rotate(uint16_t skipType);
     bool     writeSlotHeader(uint32_t slot, uint32_t baseSeq);
     bool     tailIsErased(uint32_t slot, uint32_t fromOffset) const;
-    /** Прямое чтение типа из Flash без кэша (страницы графика). */
-    bool     readUncached(uint16_t type, void* out, size_t len);
+    /** Прямое чтение типа из Flash без кэша (страницы графика).
+     *
+     *  @param preferSlot слот, который проверяется ПЕРВЫМ (-1 — активный).
+     *         Нужен при ротации: страницу надо переносить из слота-источника
+     *         (того, из которого ротируем), а не из первого по индексу —
+     *         иначе в новый слот попадает самая старая копия страницы.
+     */
+    bool     readUncached(uint16_t type, void* out, size_t len, int16_t preferSlot = -1);
 
     // --- низкий уровень ---
     // Всё обращение к флешу идёт через port::flashJournal(), который адресует

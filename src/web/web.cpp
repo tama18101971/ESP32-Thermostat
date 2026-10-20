@@ -78,6 +78,13 @@ static bool           g_fsMounted = false;
 // принудительное отключение реле ДО записи во Flash.
 static bool g_otaActive   = false;   // идёт прошивка
 static bool g_otaRelayOff = false;   // реле принудительно отключено на время OTA
+// [AUD-012] Метка последнего прогресса OTA-сессии. Обновляется на каждой
+// порции загрузки (otaUploadProgress). Если сессия оборвалась без kEnd
+// (закрытая вкладка, обрыв связи), прогресс прекращается — и петля снимает
+// зависший g_otaActive по этому таймауту. Раньше флаг оставался в true
+// навсегда: port::setOtaBusy(true) глушил WebSocket, и живые кадры не шли
+// до перезагрузки.
+static uint32_t g_otaLastProgressMs = 0;
 // Сколько байт образа принято загрузчику — port::otaWritten() [шаг 7 плана
 // порта, п. 4]. Счётчик живёт в шве и обновляется otaWrite(): «принято»
 // означает «передано загрузчику», а не «получено по сети». Раньше считалось
@@ -1017,6 +1024,23 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
     // что и у обычного ответа. Нужно health-check'ам и прокси, которые
     // опрашивают существование ресурса без загрузки тела.
     const bool headOnly = g_server.req().method() == port::Method::kHead;
+
+    // [AUD-011] На ESP32 запросы обслуживаются НЕСКОЛЬКИМИ задачами AsyncTCP
+    // (это отмечено в port/http.cpp:325-333), а буфер потока и его состояние
+    // — общие, одни на все запросы. Второй запрос, начавший поток, обнулял
+    // g_stream/g_txBuf НА СЕРЕДИНЕ первого, и клиент получал смесь двух
+    // документов (не ошибку памяти, а именно подмену содержимого).
+    // Теперь, пока идёт поток, второй запрос получает 503 «повторите» —
+    // это честнее, чем отдать чужому клиенту чужой документ.
+    // На ESP8266 ветка недостижима: там один клиент за раз, поток в это время
+    // уже отдан.
+    if (!headOnly && g_stream.kind != STREAM_NONE) {
+        LOG_W("HTTP", "%s: another stream is in progress - busy", g_stream.path);
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"device busy, retry\"}");
+        return false;
+    }
+
     if (!headOnly) streamBegin(kind);
 
     // Начало документа — обычный текст. На ESP32 оно уходит в тот же
@@ -2002,6 +2026,11 @@ static void streamStatusStep() {
             txAdd(",\"nvsDropped\":%u,\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u",
                   (unsigned)s.nvsDropped, (unsigned)s.nvsWrites,
                   (unsigned)s.nvsErases, (unsigned)s.nvsRotations);
+            // [AUD-016] Номер раскладки хранилища: по нему видно, что журнал
+            // на устройстве соответствует текущей прошивке. Раньше константа
+            // TH_FLASH_LAYOUT_ID не использовалась нигде, хотя config.h
+            // требовал показывать её и в журнале, и в API.
+            txAdd(",\"nvsLayout\":%u", (unsigned)TH_FLASH_LAYOUT_ID);
             txAdd(",\"nvsEraseMsLast\":%u,\"nvsEraseMsMax\":%u",
                   (unsigned)s.nvsEraseMsLast, (unsigned)s.nvsEraseMsMax);
             txAdd(s.settingsDirty ? ",\"settingsDirty\":true" : ",\"settingsDirty\":false");
@@ -3321,6 +3350,12 @@ static bool requireAuth() {
 }
 
 static void handleWifiScan() {
+    // [AUD-003] Скан меняет состояние радио: он останавливает ответы точки
+    // доступа и приостанавливает сканирование BLE (web.cpp:3143-3145). Раньше
+    // маршрут был открыт, то есть любой, кто видит HTTP-порт, мог запускать
+    // сканы и собирать список SSID/BSSID соседей. Теперь — только с токеном.
+    if (!requireAuth()) return;
+
     // Нет свежего результата и скан не идёт -> ставим ЗАПРОС на запуск.
     // Сам запуск выполнит wifiScanTick() на следующем проходе loop(),
     // то есть уже ПОСЛЕ того, как этот ответ уйдёт клиенту.
@@ -4627,8 +4662,15 @@ static void otaPrepare() {
 // Flash, и возврат управления нагревателем пришёлся бы именно на этот
 // момент. Если связь оборвётся, port upload прекратится, продление
 // прекратится тоже, и блокировка снимется по таймауту.
+//
+// [AUD-012] Здесь же обновляется метка последнего прогресса сессии: по ней
+// петля снимает ЗАВИСШУЮ сессию, оборванную без kEnd (закрытая вкладка).
+// Раньше такой сессии не было — флаг g_otaActive оставался в true навсегда,
+// port::setOtaBusy(true) глушил WebSocket, и живые кадры не шли до
+// перезагрузки.
 void otaUploadProgress() {
     safety::otaTouch();
+    g_otaLastProgressMs = (uint32_t)millis();
 }
 
 // [BUG-064] ЧИСТЫЙ ОТКАЗ НА ПРИЁМ: ответ клиенту и РАЗРЫВ соединения.
@@ -4915,6 +4957,16 @@ static void handleUpdatePost() {
 static void handleUpdateConfirm() {
     if (!requireAuth()) return;          // [BUG-003] снимает защиту реле
     logRequest(g_server.req().uri().c_str());
+
+    // [AUD-009] Пока идёт запись образа, блокировку снимать нельзя: реле
+    // вернулось бы под управление регулятора в середине стирания и записи
+    // флеша. Раньше обработчик снимал блокировку безусловно, и второй
+    // клиент с токеном мог открыть ворота прямо во время прошивки.
+    if (g_otaActive) {
+        g_server.res().send(409, "application/json",
+                            "{\"ok\":false,\"error\":\"update in progress\"}");
+        return;
+    }
 
     g_otaRelayOff = false;
     g_otaActive   = false;
@@ -5592,8 +5644,9 @@ bool begin() {
                         return;
                     }
 
-                    otaPrepare();
-                    g_otaActive = true;
+    otaPrepare();
+    g_otaActive = true;
+    g_otaLastProgressMs = (uint32_t)millis();   // [AUD-012] метка прогресса сессии
                     // Счётчик принятого обнуляет otaBegin()/otaBeginFs() ниже
                     // (port::otaWritten()); держать второй — значит разъехаться.
                     otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
@@ -5982,6 +6035,21 @@ void loop() {
     // риск вернуться в доказанный крэш blob'а. Флаг переносится здесь, а не
     // пишется по месту изменения: g_otaActive меняется в девяти ветках
     // OTA-обработчика, одна синхронизация в петле не оставит расхождений.
+    //
+    // [AUD-012] Снятие ЗАВИСШЕЙ сессии: если с последнего прогресса прошло
+    // больше срока OTA-блокировки, загрузки больше нет (обрыв, закрытая
+    // вкладка), а флаг остался в true. Такой флаг навсегда глушил WebSocket.
+    // Срок блокировки здесь уместен: он и есть ограничение на «зависшую»
+    // сессию, а пользователь всё равно может подтвердить снятие блокировки
+    // через POST /api/update/confirm.
+    if (g_otaActive) {
+        const uint32_t idleMs = (uint32_t)(millis() - g_otaLastProgressMs);
+        if (idleMs > (uint32_t)TH_OTA_LOCK_TIMEOUT_MS) {
+            LOG_W("OTA", "stale session cleared (no progress for %u ms)",
+                  (unsigned)idleMs);
+            g_otaActive = false;
+        }
+    }
     port::setOtaBusy(g_otaActive);
 
     // [AUD-030] ТРЕТИЙ ЭШЕЛОН: аварийный провал (резерв отдан, куча была ниже

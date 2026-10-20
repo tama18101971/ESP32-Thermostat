@@ -165,16 +165,19 @@
   }
 
   let wifiChannels = {};
-  // Скан неблокирующий на устройстве: GET /api/wifi/scan отвечает
+  // Скан неблокирующий на устройстве: POST /api/wifi/scan отвечает
   // {scanning:true}, пока чип перебирает каналы (на это время точка доступа
   // почти не отвечает — отдельные таймауты опроса нормальны).
+  // [AUD-003] Запрос идёт методом POST с токеном: скан меняет состояние
+  // радио (останавливает ответы точки доступа, приостанавливает BLE-скан),
+  // поэтому он не может быть открытым для любого, кто видит HTTP-порт.
   async function scanWifi() {
     const box = q('scanState');
     T.setText(box, 'Сканирование…');
     let lastErr = '';
     for (let attempt = 0; attempt < 20; attempt++) {
       try {
-        const r = await T.getJSON('/api/wifi/scan');
+        const r = await T.post('/api/wifi/scan');
         if (!r.scanning) {
           fillNetworks(r.networks || []);
           T.setText(box, r.error === 'scan failed'
