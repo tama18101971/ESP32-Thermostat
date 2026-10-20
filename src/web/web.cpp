@@ -3032,6 +3032,15 @@ static bool buildWsMessage(char* buf, size_t cap) {
     j.add(",\"s1o\":");  j.raw(s.sensor1Online ? "true" : "false");
     j.add(",\"s0f\":%u", (unsigned)s.sensor0Failures);
     j.add(",\"s1f\":%u", (unsigned)s.sensor1Failures);
+    // [AUD-017] Счётчики по каналу в ЖИВОМ кадре. Интерфейс ждёт их именно
+    // живыми (mergeLive в data32/app.js разбирает crc0/loss0/crc1/loss1), но
+    // прошивка присылала их только в 30-секундном снимке: карточка датчика
+    // обновлялась раз в полминуты, хотя остальные её поля — каждый кадр.
+    // Четыре числа занимают ~40 байт из 1024 (худший расчётный кадр ~620).
+    j.add(",\"crc0\":%u", (unsigned)s.sensor0CrcErrors);
+    j.add(",\"loss0\":%u", (unsigned)s.sensor0LossEvents);
+    j.add(",\"crc1\":%u", (unsigned)s.sensor1CrcErrors);
+    j.add(",\"loss1\":%u", (unsigned)s.sensor1LossEvents);
     // [BUG-043] Занятость канала в живом кадре. Раньше слот приходил только из
     // 30-секундного снимка /api/status, а температуры и «достоверность» — из
     // живого кадра. В итоге карточка датчика смешивала данные разной давности и

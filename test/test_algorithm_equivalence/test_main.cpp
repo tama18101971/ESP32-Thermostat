@@ -1093,6 +1093,42 @@ static void test_divergence_picks_stuck_channel(void) {
     TEST_ASSERT_TRUE_MESSAGE(s.base0 == 18.00f, "stuck channel must not drift");
 }
 
+// [AUD-019] Расхождение должно ДЕРЖАТЬСЯ: если разница упала ниже порога
+// тревоги (но выше порога снятия), таймер эпизода сбрасывается. Раньше он
+// продолжал идти, и канал исключался даже при разнице меньше порога тревоги —
+// то есть ложное срабатывание.
+static void test_divergence_timer_resets_below_alarm(void) {
+    const float    MAXC   = 2.0f;
+    const float    CLEARC = 1.0f;
+    const uint32_t TRIP   = 600000UL;
+    const uint32_t T0     = 500000UL;
+
+    th::dvg::State s;
+
+    // Расхождение выше порога тревоги: эпизод открыт.
+    th::dvg::step(s, true, 18.00f, 22.00f, T0, MAXC, CLEARC, TRIP);
+    TEST_ASSERT_TRUE(s.sinceMs != 0);
+
+    // Разница упала в «мёртвую зону» (1 < dt <= 2): эпизод сбрасывается.
+    th::dvg::step(s, true, 20.50f, 22.00f, T0 + 1000, MAXC, CLEARC, TRIP);
+    TEST_ASSERT_EQUAL_UINT32(0, s.sinceMs);
+    TEST_ASSERT_FALSE(s.excluded);
+
+    // Разница снова выше порога тревоги, но десяти минут не прошло: канал не
+    // исключается (таймер пошёл заново).
+    th::dvg::step(s, true, 18.00f, 22.00f, T0 + 2000, MAXC, CLEARC, TRIP);
+    for (uint32_t t = T0 + 3000; t < T0 + TRIP; t += 1000) {
+        th::dvg::step(s, true, 18.00f, 22.00f, t, MAXC, CLEARC, TRIP);
+    }
+    TEST_ASSERT_FALSE(s.excluded);
+
+    // Держится непрерывно десять минут — тогда исключается.
+    for (uint32_t t = T0 + TRIP; t <= T0 + TRIP + 2000; t += 1000) {
+        th::dvg::step(s, true, 18.00f, 22.00f, t, MAXC, CLEARC, TRIP);
+    }
+    TEST_ASSERT_TRUE(s.excluded);
+}
+
 // [8.3 п.2] Дебаунс потери измерений: одиночный сбой не должен менять режим.
 static void test_mode_debounce_single_drop_ignored(void) {
     th::mdb::State s;
@@ -3349,6 +3385,7 @@ int main(int, char**) {
     RUN_TEST(test_settings_clamp_infinity);
     RUN_TEST(test_sensor_divergence);
     RUN_TEST(test_divergence_picks_stuck_channel);
+    RUN_TEST(test_divergence_timer_resets_below_alarm);
     RUN_TEST(test_mode_debounce_single_drop_ignored);
     RUN_TEST(test_mode_debounce_resets_on_valid);
     RUN_TEST(test_mode_debounce_saturates);

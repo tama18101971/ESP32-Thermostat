@@ -304,7 +304,13 @@ bool Service::selectBle(const uint8_t mac[6]) {
         NameTable::defaultName(mac, def, sizeof(def));
         const uint8_t n = (uint8_t)strlen(def);
         if (!names_.set(mac, def, n)) {
-            LOG_W("BLE", "names full: BLE choice will not survive reboot");
+            // [AUD-020] Таблица имён полна — выбор НЕ сохранится: writeNames()
+            // пишет MAC выбранного источника только если тот есть в таблице,
+            // то есть после перезагрузки источник вернулся бы к DS18B20.
+            // Раньше выбор принимался, а проблема оставалась только в журнале;
+            // теперь отказ честный, и UI покажет ошибку.
+            LOG_W("BLE", "names table is full: BLE source cannot be saved");
+            return false;
         }
     }
 

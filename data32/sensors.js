@@ -63,6 +63,12 @@
     const bleActive = !!s.sourceActiveBle;
     T.setText(q('sensorsAvgLabel'), bleActive ? 'Регулятор (BLE)' : 'Средняя (регулятор)');
     if (avg) T.setText(avg, s.temperatureValid ? s.temperature.toFixed(2) + ' °C' : '--.-- °C');
+    // [AUD-018] Прогрев фильтров: в первые секунды после загрузки (и после
+    // восстановления) регулятор работает по СЫРОМУ значению. Раньше признак
+    // был только в API, и в интерфейсе незаметно было, что температура
+    // «прыгает» — владелец искал причину в датчике.
+    const skipLine = q('skipFiltersLine');
+    if (skipLine) skipLine.hidden = !s.skipFilters;
     const dsRow = q('sensorsDsRow');
     if (dsRow) {
       dsRow.hidden = !bleActive;
@@ -628,7 +634,7 @@
               <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
               <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD">—</b></div>
               <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor0FailsD">—</b></div>
-              <div class="ble-detail-row"><span>CRC</span><b id="sensor0CrcD">—</b></div>
+              <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor0CrcD">—</b></div>
               <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD">—</b></div>
             </details>
           </div>
@@ -643,13 +649,16 @@
               <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
               <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD">—</b></div>
               <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor1FailsD">—</b></div>
-              <div class="ble-detail-row"><span>CRC</span><b id="sensor1CrcD">—</b></div>
+              <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor1CrcD">—</b></div>
               <div class="ble-detail-row"><span>Обрыв</span><b id="sensor1LossD">—</b></div>
             </details>
           </div>
         </div>
         <div class="row small" id="recoveryLine" hidden>
           Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
+        </div>
+        <div class="row small" id="skipFiltersLine" hidden>
+          Фильтры прогреваются: показывается сырое значение датчика
         </div>
         <div class="row"><span class="pill warn" id="sensorDivergence" hidden></span></div>
         <div class="stat-row"><span class="k" id="sensorsAvgLabel">Средняя (регулятор)</span><span class="v" id="sensorsAvg">—</span></div>

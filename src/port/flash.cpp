@@ -59,8 +59,15 @@ bool FlashJournal::begin() {
     //    FS_end берётся из ld-скрипта, поэтому при смене разметки
     //    Flash проверка остаётся верной автоматически.
     if (TH_NVS_BASE_ADDR < mapBase || relBase < (FS_end - mapBase)) return false;
-    // 2) NVS не должен перекрывать служебные секторы rfcal/wifi.
-    if (relBase + need > (TH_NVS_FORBIDDEN_FROM - mapBase)) return false;
+    // 2) NVS не должен перекрывать служебные секторы rfcal/wifi И сектор
+    //    EEPROM. Раньше запрещённая граница была TH_NVS_FORBIDDEN_FROM
+    //    (0x405FC000), а EEPROM_start из ld-скрипта — 0x405FB000, то есть на
+    //    один сектор НИЖЕ: область NVS, попавшая в 0x405F8000..0x405FC000,
+    //    перекрыла бы штатный EEPROM. Теперь берётся более ранняя граница.
+    const uint32_t forbiddenFrom = (EEPROM_start > TH_NVS_FORBIDDEN_FROM)
+                                     ? (uint32_t)EEPROM_start
+                                     : TH_NVS_FORBIDDEN_FROM;
+    if (relBase + need > (forbiddenFrom - mapBase)) return false;
     // 3) NVS должен помещаться в физическую микросхему.
     if (relBase + need > chipSize) return false;
     // 4) Номер сектора должен помещаться в uint16_t, который принимает
@@ -147,6 +154,38 @@ bool FlashJournal::begin() {
               (unsigned)TH_NVS_SLOT_COUNT, (unsigned)blockSize());
         s_part = nullptr;
         return false;
+    }
+
+    // [AUD-024] Стирание в IDF идёт ЦЕЛЫМИ секторами флеша: при секторе
+    // 8/16 КБ стирание «4 КБ» задело бы СОСЕДНИЙ слот журнала, то есть
+    // уничтожило бы живые записи. Публичного API «размер сектора» в IDF 4.4
+    // нет, поэтому гранулярность проверяется ПРОБОЙ в свободном хвосте
+    // раздела: журнал занимает 32 КБ из 64 КБ, и хвост никогда не пишется.
+    // Метка кладётся за 8 КБ до конца, стирается последние 4 КБ — если метка
+    // исчезла, значит сектор крупнее 4 КБ, а такая раскладка не
+    // поддерживается. Молча портить данные нельзя.
+    if (capacity_ >= (2 * blockSize_)) {
+        const uint32_t markerOff = capacity_ - (2 * blockSize_);
+        const uint32_t eraseOff  = capacity_ - blockSize_;
+        uint8_t marker[8];
+        memset(marker, 0xA5, sizeof(marker));
+        bool ok = esp_partition_write(s_part, markerOff, marker, sizeof(marker)) == ESP_OK;
+        if (ok) {
+            ok = esp_partition_erase_range(s_part, eraseOff, blockSize()) == ESP_OK;
+        }
+        uint8_t back[8];
+        memset(back, 0, sizeof(back));
+        if (ok) {
+            ok = esp_partition_read(s_part, markerOff, back, sizeof(back)) == ESP_OK;
+        }
+        if (ok && memcmp(marker, back, sizeof(marker)) != 0) {
+            LOG_E("NVS",
+                  "flash erase granularity is larger than %u B - journal is not "
+                  "supported on this flash layout",
+                  (unsigned)blockSize());
+            s_part = nullptr;
+            return false;
+        }
     }
 
     ready_ = true;

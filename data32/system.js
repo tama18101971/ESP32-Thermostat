@@ -108,6 +108,9 @@
     const healthy = hasSen ? [0, 1].filter((i) => sen['online' + i] && sen['valid' + i]).length : null;
     // lossEvents — СОБЫТИЯ потери канала (online -> lost), по одному на канал;
     // readGlitches — одиночные неудачные чтения, которые канал пережил.
+    // crcErrors — НЕ ошибки CRC шины: библиотека отдаёт -127 и при обрыве, и
+    // при ошибке CRC, поэтому такие случаи считаются обрывами. Сюда попадают
+    // только значения ВНЕ диапазона (-55..125 °C) и NaN.
     const crc = ds.crcErrors ?? 0, bus = ds.lossEvents ?? 0, resets = ds.powerOnResets ?? 0, stuck = ds.stuckTrips ?? 0;
     const glitch = ds.readGlitches ?? 0;
     const faults = crc + bus + resets + stuck;

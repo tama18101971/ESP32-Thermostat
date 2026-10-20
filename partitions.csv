@@ -27,6 +27,11 @@
 #               NOT reuse the system "nvs" partition: the project journal has
 #               its own format (SlotHeader / RecordHeader / CRC32 / slot ring,
 #               see src/storage) which is incompatible with ESP-IDF NVS.
+#               For that reason its subtype is a CUSTOM one (0x40), not "nvs":
+#               otherwise the IDF NVS subsystem could pick the partition up and
+#               write its own keys there, mixing two formats in one area.
+#               The partition address and size are unchanged, so the journal on
+#               the device stays valid.
 #
 # Sizes:
 #   thnvs    64 KB, of which the journal uses 8 slots * 4096 B = 32 KB - the
@@ -66,4 +71,4 @@ otadata,  data, ota,     0xE000,   0x2000,
 app0,     app,  ota_0,   0x10000,  0x180000,
 app1,     app,  ota_1,   0x190000, 0x180000,
 littlefs, data, spiffs,  0x310000, 0xE0000,
-thnvs,    data, nvs,     0x3F0000, 0x10000,
+thnvs,    data, 0x40,    0x3F0000, 0x10000,

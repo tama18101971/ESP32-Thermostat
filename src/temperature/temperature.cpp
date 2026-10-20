@@ -624,15 +624,23 @@ void TemperatureSensors::tick(uint32_t nowMs) {
     // и смутило при замене. Свободный канал длится секунды, так что цена
     // учащённого ROM-search ничтожна.
     bool needRescan = false;
-    bool freeChannel = false;
     for (uint8_t i = 0; i < 2; i++) {
-        if (ch_[i].slotOf_ < 0) { needRescan = true; freeChannel = true; break; }
+        if (ch_[i].slotOf_ < 0) { needRescan = true; break; }
         if (!ch_[i].info.online) { needRescan = true; break; }
     }
     if (needRescan && (int32_t)(nowMs - rescanDueMs_) >= 0) {
         rescan(nowMs);
-        rescanDueMs_ = nowMs + (freeChannel ? TH_SENSOR_FREE_CHANNEL_RESCAN_MS
-                                           : TH_SENSOR_RESCAN_MS);
+        // [AUD-022] Свободный канал считаем ПОСЛЕ перескана: канал мог
+        // освободиться прямо в нём (датчик вынут), и раньше такая ситуация
+        // планировала следующую попытку через 10 с вместо 2 с — «вставленный
+        // датчик ждал». Состояние «канал занят» после перескана, наоборот,
+        // означает, что быстрый перескан больше не нужен.
+        bool freeNow = false;
+        for (uint8_t i = 0; i < 2; i++) {
+            if (ch_[i].slotOf_ < 0) { freeNow = true; break; }
+        }
+        rescanDueMs_ = nowMs + (freeNow ? TH_SENSOR_FREE_CHANNEL_RESCAN_MS
+                                        : TH_SENSOR_RESCAN_MS);
     }
 }
 

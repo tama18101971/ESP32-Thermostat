@@ -90,6 +90,13 @@ check('schedule GET points are centi (*100 on edit)', /\.setpoint = Math\.round\
 check('home steppers PUT setpoint', /putJSON\('\/api\/settings', \{ setpoint: val \}\)/.test(js));
 check('system wifi gating by AP ip', /location\.hostname === wg\.apIp/.test(system));
 check('system OTA confirm on modal close', js.includes("/api/update/confirm"));
+// [AUD-014] Счётчик счётчиков переименован: он НЕ считает ошибки CRC шины
+// (библиотека отдаёт -127 и при обрыве, и при CRC), а только значения вне
+// диапазона. Старая подпись «CRC» вводила в заблуждение.
+// [AUD-018] Прогрев фильтров виден в интерфейсе, а не только в API.
+check('sensors page names the out-of-range counter honestly',
+  sensors.includes('Значение вне диапазона') && !sensors.includes('>CRC<'));
+check('sensors page shows the filter warm-up', sensors.includes('skipFiltersLine'));
 
 // --- 5. Темы: обе объявлены, без мигания на загрузке -------------------------
 const cssCode = css.replace(/\/\*[\s\S]*?\*\//g, '');

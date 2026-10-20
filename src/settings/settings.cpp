@@ -67,15 +67,18 @@ void SettingsStore::begin() {
         // об этом нельзя: снаружи это выглядит как «настройки сбросились
         // сами». Именно так выглядел переход на новую версию структуры:
         // в журнале было «no SSID configured» без единого объяснения.
-        SettingsPayload probe;
-        memset(&probe, 0, sizeof(probe));
-        if (storage().read(REC_SETTINGS, &probe, sizeof(probe)) &&
-            probe.structureVersion != 1) {
+        //
+        // [AUD-027] Проверка наличия идёт ОТДЕЛЬНО от чтения: Storage::read()
+        // отбраковывает запись по длине, поэтому проба тем же размером не могла
+        // увидеть запись ДРУГОЙ длины (например, реестр датчиков версии 1 —
+        // 24 байта против 49). Такой случай молча выглядел как «записи нет»,
+        // и счётчик потерянных записей (nvsDropped) не рос. Теперь наличие
+        // записи спрашивается у журнала напрямую.
+        if (storage().exists(REC_SETTINGS)) {
             dropped_++;
             LOG_W("CFG",
-                  "NVS record REJECTED (structureVersion=%u expected 1)"
-                  " - settings reset to factory",
-                  (unsigned)probe.structureVersion);
+                  "NVS record REJECTED (length or version differs) "
+                  "- settings reset to factory");
         } else {
             LOG_W("CFG", "not found in NVS, using defaults");
         }
@@ -90,15 +93,15 @@ void SettingsStore::begin() {
         // [BUG-003] Как и для настроек: потерянные настройки сети должны
         // быть сказаны прямо. Раньше этот случай не оставлял в журнале
         // ничего, и владелец видел только пустую форму сети.
-        NetworkPayload probe;
-        memset(&probe, 0, sizeof(probe));
-        if (storage().read(REC_NETWORK, &probe, sizeof(probe)) &&
-            probe.structureVersion != 1) {
+        //
+        // [AUD-027] Наличие записи проверяется отдельно от чтения: запись
+        // другой длины (или другой версии) не читается вовсе, и без этой
+        // проверки потеря сети выглядела бы как «сети никогда не было».
+        if (storage().exists(REC_NETWORK)) {
             dropped_++;
             LOG_W("CFG",
-                  "network NVS record REJECTED (structureVersion=%u expected 1)"
-                  " - WiFi reset to firmware defaults",
-                  (unsigned)probe.structureVersion);
+                  "network NVS record REJECTED (length or version differs) "
+                  "- WiFi reset to firmware defaults");
         }
         memset(&net_, 0, sizeof(net_));
         strncpy(net_.ssid, TH_WIFI_SSID, sizeof(net_.ssid) - 1);
@@ -121,14 +124,15 @@ void SettingsStore::begin() {
     // при этом ничего, кроме привязок: настройки лежат в другой записи.
     memset(&addrs_, 0, sizeof(addrs_));
     if (!storage().read(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_))) {
-        SensorAddrsPayload probe;
-        memset(&probe, 0, sizeof(probe));
-        if (storage().read(REC_SENSOR_ADDRS, &probe, sizeof(probe))) {
+        // [AUD-027] Наличие записи проверяется отдельно: запись версии 1
+        // (24 байта) не читается из-за длины, и без этой проверки отказ
+        // оставался бы вовсе без записи в журнале — владелец увидел бы пустые
+        // датчики и решил бы, что они сгорели.
+        if (storage().exists(REC_SENSOR_ADDRS)) {
             dropped_++;
             LOG_W("CFG",
-                  "sensor registry NVS record REJECTED (structureVersion=%u"
-                  " expected 2) - registry rebuilt, bindings lost",
-                  (unsigned)probe.structureVersion);
+                  "sensor registry NVS record REJECTED (length or version differs)"
+                  " - registry rebuilt, bindings lost");
         }
         memset(&addrs_, 0, sizeof(addrs_));
     }
@@ -361,18 +365,23 @@ void SettingsStore::markSensorAddrsDirty(uint32_t nowMs) {
     // Запись состояла, а теперь состоит — отложенная попытка бессмысленна.
     if (!addrsDirty_) addrsDirtySinceMs_ = nowMs;
     addrsDirty_ = true;
-    addrsRetryMs_ = SENSOR_ADDRS_SAVE_DELAY;
+    // [AUD-021] addrsRetryMs_ — АБСОЛЮТНЫЙ момент, с которого запись можно
+    // повторить (0 — ограничения нет). Сюда раньше клалось относительное
+    // SENSOR_ADDRS_SAVE_DELAY, а сравнение идёт как (nowMs - addrsRetryMs_):
+    // значение вычиталось из «сейчас», проверка теряла смысл, и 60-секундный
+    // откат после неудачной записи затирался следующим же markSensorAddrsDirty().
+    // Теперь откат переживает пометку «грязно» и снимается только успехом.
 }
 
 void SettingsStore::tickAddrs(uint32_t nowMs) {
     if (!addrsDirty_) return;
     if ((int32_t)(nowMs - addrsDirtySinceMs_) < (int32_t)SENSOR_ADDRS_SAVE_DELAY) return;
-    if ((int32_t)(nowMs - addrsRetryMs_) < 0) return;
+    if (addrsRetryMs_ != 0 && (int32_t)(nowMs - addrsRetryMs_) < 0) return;
 
     addrsDirty_ = false;
     addrs_.structureVersion = SENSOR_ADDRS_VERSION;
     if (storage().write(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_))) {
-        addrsRetryMs_ = SENSOR_ADDRS_SAVE_DELAY;
+        addrsRetryMs_ = 0;   // отката больше нет
         uint8_t known = 0;
         for (uint8_t k = 0; k < 4; k++) { if (addrs_.known[k]) known++; }
         LOG_I("CFG", "sensor registry saved: %u known address(es)", (unsigned)known);

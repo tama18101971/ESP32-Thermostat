@@ -333,7 +333,7 @@ struct BleNamesPayloadV1 {      // 191 байт, версия 1 — только
     BleNameRecord entries[TH_BLE_MAX_NAMES];
 };
 
-struct NetworkPayload {     // 144 байта
+struct NetworkPayload {     // 143 байта: 33 + 65 + 33 + 1 + 7 + 4
     char     ssid[33];
     char     password[65];
     char     hostname[33];
@@ -457,6 +457,21 @@ static_assert(sizeof(CycleHistoryPayload) == 128,
               "CycleHistoryPayload must stay 128 bytes (v3, with cycle starts)");
 static_assert(sizeof(CycleHistoryPayload) <= STORAGE_MAX_PAYLOAD,
               "CycleHistoryPayload must fit into STORAGE_MAX_PAYLOAD");
+
+// [AUD-026] Размеры остальных записей тоже обязаны быть зафиксированы:
+// отбраковка идёт по ДЛИНЕ, поэтому добавление поля в структуру молча
+// обнуляло бы запись (сеть, секрет, настройки) — без единого предупреждения
+// компилятора и без записи в журнал.
+static_assert(sizeof(SettingsPayload) == 24,
+              "SettingsPayload must stay 24 bytes (Flash layout)");
+static_assert(sizeof(NetworkPayload) == 143,
+              "NetworkPayload must stay 143 bytes (Flash layout)");
+static_assert(sizeof(RuntimePayload) == 16,
+              "RuntimePayload must stay 16 bytes (Flash layout)");
+static_assert(sizeof(AuthTokenPayload) == 21,
+              "AuthTokenPayload must stay 21 bytes (Flash layout)");
+static_assert(sizeof(SensorAddrsPayload) == 49,
+              "SensorAddrsPayload must stay 49 bytes (Flash layout)");
 
 static_assert(sizeof(RecordHeader) == 20, "RecordHeader must stay 20 bytes (4-byte aligned)");
 static_assert(sizeof(SlotHeader)  == 16, "SlotHeader must stay 16 bytes (4-byte aligned)");
