@@ -72,6 +72,7 @@ const css = read('data/style.css');
 const js = read('data/app.js');
 const pages = read('data/pages.js');
 const js32 = read('data32/app.js');
+const css32 = read('data32/style.css');
 const modules32 = {};
 for (const m of MODULES) modules32[m] = read(`data32/${m}.js`);
 const cssCode = css.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -89,9 +90,11 @@ check('reqChain survives a failing request',
   /_reqChain = run\.then\(\(\) => \{ \}, \(\) => \{ \}\);/.test(js));
 // OTA-загрузка (2 МБ тела) в очередь НЕ ставится: она заняла бы её на весь
 // приём. Вместо этого сессия state.otaBusy глушит опросы, и очередь пуста.
+// [AUD-014] Загрузка идёт через fetchAuth (он сам разбирается с 401), но по-прежнему
+// напрямую, мимо очереди.
 check('OTA upload stays out of reqChain',
-  /fetch\(target, \{ method: 'POST', headers: authHeaders\(\), body: fd \}\)/.test(js)
-  && !/enqueueReq\([^)]*body: fd/.test(js));
+  /fetchAuth\(target, \{ method: 'POST', headers: authHeaders\(\), body: (fd|uploadBody) \}\)/.test(js)
+  && !/enqueueReq\([^)]*body: (fd|uploadBody)/.test(js));
 check('otaBusy silences polls and reconnects', /if \(state\.otaBusy\) return;/.test(js));
 
 // --- 3. [L-03] Страницы грузятся ОДНИМ бандлом /pages.js ---------------------
@@ -120,9 +123,14 @@ for (const m of MODULES) {
 // scripts/ui8266_strip.json, применяет их build_pages_bundle (gzip_data.py).
 check('pages.js free of unsupported BLE/MQTT UI',
   (stripRules.forbidden || []).every((bad) => !pages.includes(bad)));
-check('style.css free of BLE card / MQTT / modal styles',
-  !css.includes('.ble-grid') && !css.includes('.ble-card') && !css.includes('.ble-summary')
-  && !css.includes('.chev') && !css.includes('.modal-back') && !css.includes('.ble-form'));
+// [AUD-015] Стили двух линий должны СОВПАДАТЬ: правила модальных окон нужны
+// и на ESP8266 (там окно «Ключ доступа» — единственный способ ввести новый
+// токен). Разъединение линий однажды оставило .109 без этих правил: окно
+// уезжало в конец длинной страницы, и кнопка «Изменить сеть» выглядела
+// нерабочей. Модули app.js у линий РАЗНЫЕ намеренно (очередь запросов ради
+// кучи ESP8266), а стили — общие: правила BLE/MQTT на ESP8266 просто не
+// используются, но держать два набора стилей — значит снова получить расхождение.
+check('style.css is the same in both lines', css === css32);
 check('gzip_data.py builds the bundle for data/',
   /def build_pages_bundle\(/.test(read('scripts/gzip_data.py'))
   && /basename\(os\.path\.normpath\(src_dir\)\) == "data"/.test(read('scripts/gzip_data.py')));

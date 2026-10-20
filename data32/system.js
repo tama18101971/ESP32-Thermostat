@@ -394,7 +394,11 @@
       T.setToken(v);
     }
     try {
-      const r = await fetch('/update', { headers: T.authHeaders(), cache: 'no-store' });
+      // [AUD-014] 401 обрабатывается так же, как в остальных запросах: токен
+      // мог устареть (секрет сменился при обновлении прошивки) — тогда
+      // спрашиваем новый и повторяем. Раньше здесь был голый тост
+      // «Ошибка: HTTP 401», из-за которого кнопка выглядела нерабочей.
+      const r = await T.fetchAuth('/update', { cache: 'no-store' });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       T.openHtmlModal('', await r.text());
     } catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }

@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.7.8';
+const UI_VERSION = '3.7.9';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -202,6 +202,30 @@ function authHeaders(extra) {
   const t = getToken();
   if (t) h['X-Auth-Token'] = t;
   return h;
+}
+
+// Запрос, который сам разбирается с 401.
+//
+// [AUD-014] Токен в браузере мог устареть: секрет устройства меняется при
+// обновлении прошивки (с 2.2.1 он случайный и не выводится из MAC-адреса),
+// и прежний токен перестаёт работать. Раньше новый токен спрашивали только
+// putJSON()/post(), а окно OTA (GET /update) и сама отправка образа отвечали
+// голым «Ошибка: HTTP 401» — пользователь не понимал, что нужно ввести новый
+// токен, и решал, что «кнопка не работает».
+//
+// Заголовки пересобираются на каждой попытке, чтобы повтор ушёл с новым
+// токеном; тело (File/FormData) при повторе переиспользуется — это Blob,
+// его можно передать повторно.
+async function fetchAuth(url, options, prompted) {
+  const opts = Object.assign({}, options || {});
+  opts.headers = authHeaders(opts.headers);
+  const r = await fetch(url, opts);
+  if (r.status === 401 && !prompted) {
+    const e = await authError(r, url);
+    if (e === 'retry') return fetchAuth(url, options, true);
+    if (e) throw e;
+  }
+  return r;
 }
 
 let tokenAskPending = null;
@@ -510,7 +534,7 @@ function openHtmlModal(title, html) {
         for (;;) {
           let r, txt;
           try {
-            r = await fetch(target, { method: 'POST', headers: uploadHeaders, body: uploadBody });
+            r = await fetchAuth(target, { method: 'POST', headers: uploadHeaders, body: uploadBody });
             txt = await r.text();
           } catch (e) {
             // [BUG-064] Обрыв соединения — не приговор: отказ по куче/обрыв
@@ -1561,7 +1585,7 @@ function init() {
 // Публичный API для страниц-модулей.
 const TH = {
   UI_VERSION, state, pages, register, toast, askConfirm, askToken,
-  getToken, setToken, authHeaders, getJSON, putJSON, post, openHtmlModal,
+  getToken, setToken, authHeaders, getJSON, putJSON, post, fetchAuth, openHtmlModal,
   activeSetpointOf, nextPointMinute, scheduleOverrides, minStr, parseMinStr, offsetStr,
   fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
   // Оболочка пишет th.theme через evaluateJavascript и зовёт applyTheme(),
