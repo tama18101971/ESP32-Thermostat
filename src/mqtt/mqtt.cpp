@@ -159,14 +159,27 @@ void MqttManager::ensureClient() {
 }
 
 void MqttManager::closeClient() {
-    if (s_client && s_client->connected()) s_client->disconnect();
+    if (s_client && s_client->connected()) {
+        // [RA-011, аудит 20.10.2026] Штатное отключение отменяет LWT по
+        // спецификации MQTT (will публикуется только при НЕштатном обрыве),
+        // поэтому перед disconnect() объявляем offline сами. Иначе retained
+        // availability остаётся «online», и HA держит устройство доступным с
+        // устаревшими значениями — воспроизведено: retained «online» у платы
+        // th_3c0f02a3, у которой MQTT выключен с 18.10, а HA показывал её
+        // показания того дня как текущие.
+        publishAvailability("offline");
+        s_client->disconnect();
+    }
     clientReady_   = false;
     discoveryDone_ = false;
     availSent_     = false;
 }
 
 void MqttManager::reconfigure() {
-    if (s_client && s_client->connected()) s_client->disconnect();
+    if (s_client && s_client->connected()) {
+        publishAvailability("offline");   // [RA-011] см. closeClient()
+        s_client->disconnect();
+    }
     clientReady_   = false;
     discoveryDone_ = false;
     availSent_     = false;
