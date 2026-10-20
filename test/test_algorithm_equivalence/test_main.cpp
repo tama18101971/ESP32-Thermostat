@@ -3346,6 +3346,24 @@ static void test_token_degenerate_detection(void) {
     TEST_ASSERT_EQUAL_UINT8(1, th::auth::tokenDistinctBytes(same, sizeof(same)));
 }
 
+// [AUD-001] Какие версии структуры записи секрета принимаются.
+//
+// Версия 3 — старый токен, ПРОИЗВОДИМЫЙ от chip ID и MAC-адреса (MAC отдаётся
+// в /api/status без токена, то есть такой секрет вычислим любым, кто видит
+// HTTP-порт). Он принимается, но помечается устаревшим: иначе обновление по
+// OTA обнулило бы доступ владельца к устройству без COM-порта (реальный котёл).
+// Версия 4 — текущая, случайные 8 байт из ГСЧ.
+static void test_token_versions_accepted(void) {
+    TEST_ASSERT_TRUE(th::auth::tokenVersionAccepted(3));
+    TEST_ASSERT_TRUE(th::auth::tokenVersionAccepted(4));
+    TEST_ASSERT_FALSE(th::auth::tokenVersionAccepted(0));
+    TEST_ASSERT_FALSE(th::auth::tokenVersionAccepted(2));
+    TEST_ASSERT_FALSE(th::auth::tokenVersionAccepted(5));
+
+    TEST_ASSERT_TRUE(th::auth::tokenVersionIsLegacy(3));
+    TEST_ASSERT_FALSE(th::auth::tokenVersionIsLegacy(4));
+}
+
 // [AUD-002] Когда разрешено восстановить сохранённый BLE-выбор.
 //
 // Дефект был в исключении режима SENSOR_BACKUP: при отказе DS18B20 устройство
@@ -3522,6 +3540,8 @@ int main(int, char**) {
     RUN_TEST(test_token_mixing_breaks_zero_runs);
     // Отбраковка вырожденной случайности в секрете.
     RUN_TEST(test_token_degenerate_detection);
+    // Какие версии структуры секрета принимаются (устаревший — помечается).
+    RUN_TEST(test_token_versions_accepted);
     // Восстановление BLE-выбора при отказе DS18B20 (SENSOR_BACKUP).
     RUN_TEST(test_ble_auto_restore_allowed);
     // MQTT / Home Assistant: кольцо команд, discovery, парсер команд.

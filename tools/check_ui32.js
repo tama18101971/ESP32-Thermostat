@@ -100,6 +100,12 @@ check('sensors page names the out-of-range counter honestly',
 check('system page uses the same wording for the same counter',
   system.includes('вне диапазона') && !system.includes('CRC: ${crc}'));
 check('sensors page shows the filter warm-up', sensors.includes('skipFiltersLine'));
+// [AUD-001] Смена секрета — единственный способ получить новый секрет на
+// устройстве без COM-порта (реальный котёл): кнопка в интерфейсе плюс
+// предупреждение об устаревшем (вычислимом по MAC) секрете.
+check('system page offers the secret rotation',
+  system.includes('btnRotateToken') && system.includes('/api/auth/rotate'));
+check('system page warns about a legacy secret', system.includes('tokenLegacyWarn'));
 
 // --- 5. Темы: обе объявлены, без мигания на загрузке -------------------------
 const cssCode = css.replace(/\/\*[\s\S]*?\*\//g, '');

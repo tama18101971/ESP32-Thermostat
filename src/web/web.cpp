@@ -1884,6 +1884,10 @@ static void streamStatusStep() {
             txAdd(s.latchNoData ? ",\"relayLatchedNoData\":true" : ",\"relayLatchedNoData\":false");
             txAdd(safety::otaLocked() ? ",\"otaLocked\":true" : ",\"otaLocked\":false");
             txAdd(s.autoMode ? ",\"autoMode\":true" : ",\"autoMode\":false");
+            // [AUD-001] Признак устаревшего (вычислимого по MAC) секрета: на
+            // устройстве без COM-порта это единственный путь получить новый
+            // секрет — кнопка в интерфейсе (POST /api/auth/rotate).
+            txAdd(s.tokenLegacy ? ",\"tokenLegacy\":true" : ",\"tokenLegacy\":false");
             txAdd(s.sensor0Valid ? ",\"sensor0\":true" : ",\"sensor0\":false");
             txAdd(s.sensor1Valid ? ",\"sensor1\":true" : ",\"sensor1\":false");
             break;
@@ -5186,6 +5190,46 @@ static void handleApEnable() {
     sendJson(j.c_str());
 }
 
+// --- POST /api/auth/rotate ---
+//
+// Смена секрета API по явному запросу владельца. Требует ДЕЙСТВУЮЩЕГО
+// секрета (requireAuth), поэтому её может вызвать только владелец.
+//
+// Зачем это нужно. После обновления прошивки старый секрет может стать
+// непригодным, а новый раньше можно было прочитать ТОЛЬКО из Serial-порта.
+// Для устройства без COM-порта, доступного лишь по сети (реальный котёл),
+// это означало бы потерю доступа к настройкам, OTA и сбросу. Теперь новый
+// секрет приходит ОДИН раз — в ответе на этот запрос; устройство больше
+// нигде его не публикует (ни один GET-маршрут секрет не отдаёт).
+//
+// Пароль точки доступа — производная от секрета, поэтому меняется вместе с
+// ним; отдаём новый, чтобы владелец сразу знал актуальный.
+static void handleAuthRotate() {
+    if (!requireAuth()) return;
+    logRequest(g_server.req().uri().c_str());
+
+    char fresh[TH_AUTH_TOKEN_LEN];
+    memset(fresh, 0, sizeof(fresh));
+    if (!auth::rotateToken(fresh, sizeof(fresh))) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"rotate failed\"}");
+        return;
+    }
+
+    char ap[16];
+    memset(ap, 0, sizeof(ap));
+    auth::apPassword(ap, sizeof(ap));
+
+    Json j;
+    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
+    j.add("{\"ok\":true,\"token\":");
+    j.str(fresh);
+    j.add(",\"apPassword\":");
+    j.str(ap);
+    j.add(",\"tokenLegacy\":false}");
+    sendJson(j.c_str());
+}
+
 // --- POST /api/factory-reset ---
 static void handleFactoryReset() {
     // [BUG-003] Стирает NVS вместе с ром-адресами
@@ -5563,6 +5607,10 @@ bool begin() {
 #endif
     g_server.on("/api/reboot", port::Method::kPost, handleReboot);
     g_server.on("/api/ap/enable", port::Method::kPost, handleApEnable);
+    // [AUD-001] Смена секрета по запросу владельца: единственный способ
+    // получить новый секрет на устройстве без COM-порта (реальный котёл,
+    // доступный только по сети).
+    g_server.on("/api/auth/rotate", port::Method::kPost, handleAuthRotate);
     g_server.on("/api/factory-reset", port::Method::kPost, handleFactoryReset);
 
     // --- OTA [SPEC §25] ---
