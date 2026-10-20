@@ -123,11 +123,6 @@ check('pages.js free of unsupported BLE/MQTT UI',
 check('style.css free of BLE card / MQTT / modal styles',
   !css.includes('.ble-grid') && !css.includes('.ble-card') && !css.includes('.ble-summary')
   && !css.includes('.chev') && !css.includes('.modal-back') && !css.includes('.ble-form'));
-// [AUD-001] Смена секрета доступна и в ESP8266-бандле (системный модуль
-// общий): кнопка и предупреждение об устаревшем (вычислимом по MAC) секрете.
-check('bundle offers the secret rotation',
-  pages.includes('btnRotateToken') && pages.includes('/api/auth/rotate'));
-check('bundle warns about a legacy secret', pages.includes('tokenLegacyWarn'));
 check('gzip_data.py builds the bundle for data/',
   /def build_pages_bundle\(/.test(read('scripts/gzip_data.py'))
   && /basename\(os\.path\.normpath\(src_dir\)\) == "data"/.test(read('scripts/gzip_data.py')));

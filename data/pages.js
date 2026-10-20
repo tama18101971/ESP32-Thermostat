@@ -1335,12 +1335,6 @@
       : 'NVS недоступна');
     T.setText(q('buildTime'), sy.buildTime || '—');
 
-    // [AUD-001] Предупреждение о секрете, который вычислим по MAC-адресу.
-    // Кнопка смены доступна всегда, но показывать предупреждение имеет смысл
-    // только для устаревшего секрета.
-    const legacyWarn = q('tokenLegacyWarn');
-    if (legacyWarn) legacyWarn.hidden = !s.tokenLegacy;
-
     // [UI 3.3.4] Ссылка .local — ТОЛЬКО при реально включённом mDNS:
     // mdnsUrl пуст при TH_MDNS_USE=0 (ESP8266), и строка не должна
     // рекламировать адрес, который не резолвится. Поле имени скрыто
@@ -1568,31 +1562,6 @@
     } catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
   }
 
-  // ------------------------------------------------------------- секрет доступа
-  //
-  // [AUD-001] Смена секрета по запросу владельца: маршрут требует ДЕЙСТВУЮЩИЙ
-  // секрет, поэтому её может вызвать только владелец. Новый секрет приходит
-  // один раз — в ответе, и сохраняется в localStorage. Для устройства без
-  // COM-порта (реальный котёл, доступный только по сети) это единственный
-  // способ получить новый секрет: в Serial-журнале его не прочитать.
-  async function rotateToken() {
-    const box = q('tokenRotateState');
-    T.setText(box, 'Меняю секрет…');
-    try {
-      const r = await T.post('/api/auth/rotate');
-      if (!r || !r.token) {
-        T.setText(box, 'Устройство не вернуло новый секрет');
-        return;
-      }
-      T.setToken(r.token);
-      T.setText(box, 'Секрет сменён. Новый секрет: ' + r.token
-        + (r.apPassword ? ' — новый пароль точки доступа: ' + r.apPassword : '')
-        + '. Он сохранён в браузере — запишите его.');
-    } catch (e) {
-      T.setText(box, 'Не удалось сменить секрет: ' + e.message);
-    }
-  }
-
   function live(s) {
     if (!root) return;
     renderClock(s);
@@ -1610,22 +1579,6 @@
         <div class="kv"><span>Uptime</span><b id="uptime">—</b></div>
         <div class="kv"><span>Свободная память</span><b id="heap">—</b></div>
         <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
-      </section>
-
-      <section class="card span2" id="tokenCard">
-        <h2>Безопасность</h2>
-        <div class="banner warn" id="tokenLegacyWarn" hidden>
-          Секрет доступа устарел: он вычисляется из MAC-адреса, а MAC-адрес
-          устройство само отдаёт в /api/status без токена — то есть подобрать
-          секрет может любой, кто видит HTTP-порт. Смените секрет: новый будет
-          показан один раз, здесь и в Serial-журнале.
-        </div>
-        <div class="ctrl">
-          <div class="ctrl-row">
-            <button id="btnRotateToken" class="btn sm" type="button">Сменить секрет</button>
-          </div>
-          <div class="row small" id="tokenRotateState"></div>
-        </div>
       </section>
 
       <section class="card span2">

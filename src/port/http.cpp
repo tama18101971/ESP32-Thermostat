@@ -158,7 +158,7 @@ bool otaBegin(size_t sizeHint) {
     // «Aborted» на end(false) — именно то, что наблюдалось на стенде.
     //
     // Теперь — как в эталонном ESP8266HTTPUpdateServer из состава ядра:
-    // begin(maxSketchSpace), то есть со МАКСИМАЛЬНЫМ доступным местом, а
+    // begin(maxSketchSpace), то есть с МАКСИМАЛЬНЫМ доступным местом, а
     // фактический размер образа фиксируется в otaEnd() через Update.end(true).
     // Безопасность прежней проверки «не записать обрывок» сохраняется другим
     // путём: eboot-команда пишется ТОЛЬКО при успешном end(), поэтому обрыв
@@ -167,10 +167,24 @@ bool otaBegin(size_t sizeHint) {
     (void)sizeHint;
     const uint32_t maxSketchSpace =
         (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
-    return Update.begin(maxSketchSpace);
+    const bool ok = Update.begin(maxSketchSpace);
+    // [AUD-013] Загрузчик не должен остаться «занятым»: end() без аргументов
+    // сбрасывает состояние сессии (_abort() -> _reset()), и следующая попытка
+    // обновления снова может начаться. На ESP8266 у Update нет abort() — end()
+    // делает то же (Updater.cpp: _abort() -> _reset()).
+    if (!ok) Update.end();
+    return ok;
 #else
     (void)sizeHint;
-    return Update.begin(UPDATE_SIZE_UNKNOWN);
+    const bool ok = Update.begin(UPDATE_SIZE_UNKNOWN);
+    // [AUD-013] Начало приёма не удалось — состояние загрузчика обязано быть
+    // сброшено. Иначе он остаётся «занятым» (_size > 0), и ВСЕ следующие
+    // попытки обновления отвергаются молча: Update.begin() в этом состоянии
+    // возвращает false, НЕ ставя код ошибки, — клиент видел «Ошибка
+    // обновления / No Error», и обновить устройство по сети было уже нельзя
+    // (стенд 20.10.2026: .105 и .168 после сорванной загрузки).
+    if (!ok) Update.abort();
+    return ok;
 #endif
 }
 
@@ -186,7 +200,10 @@ bool otaBeginFs(size_t sizeHint) {
     // [FS_start, FS_end), и лишний размер = UPDATE_ERROR_SPACE.
     (void)sizeHint;
     const uint32_t fsBytes = (uint32_t)(FS_end - FS_start);
-    return Update.begin(fsBytes, U_FS);
+    const bool ok = Update.begin(fsBytes, U_FS);
+    // [AUD-013] То же, что и для прошивки (см. комментарий в otaBegin()).
+    if (!ok) Update.end();
+    return ok;
 #else
     // [BUG-058] Образ FS на ESP32 идёт в раздел с подтипом spiffs по метке
     // FS_PARTITION_LABEL ("littlefs" в partitions.csv). UPDATE_SIZE_UNKNOWN
@@ -194,8 +211,12 @@ bool otaBeginFs(size_t sizeHint) {
     // отвергает файл крупнее — но наш собственный порог TH_OTA_FS_MAX_SIZE
     // проверяется раньше и даёт внятное сообщение.
     (void)sizeHint;
-    return Update.begin(UPDATE_SIZE_UNKNOWN, U_SPIFFS, -1, 0,
-                        port::FS_PARTITION_LABEL);
+    const bool ok = Update.begin(UPDATE_SIZE_UNKNOWN, U_SPIFFS, -1, 0,
+                                port::FS_PARTITION_LABEL);
+    // [AUD-013] То же, что и для прошивки: неудачное начало приёма не должно
+    // оставлять загрузчик занятым — иначе следующая попытка отвергается молча.
+    if (!ok) Update.end();
+    return ok;
 #endif
 }
 

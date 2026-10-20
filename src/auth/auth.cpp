@@ -37,11 +37,6 @@ namespace auth {
 static char     s_token[TH_AUTH_TOKEN_LEN] = {0};
 static bool     s_ready       = false;
 static bool     s_regenerated = false;
-// [AUD-001] Секрет УСТАРЕВШИЙ: выводится из chip ID и MAC-адреса, которые
-// устройство само отдаёт в /api/status без токена. Принимается, но помечается:
-// интерфейс предлагает сменить его (rotateToken), иначе после обновления по
-// OTA владелец устройства без Serial-порта потерял бы доступ к настройкам.
-static bool     s_legacy      = false;
 static uint32_t s_rejected    = 0;
 
 // ---------------------------------------------------------------------------
@@ -114,7 +109,6 @@ static bool tokenLooksValid(const char* t) {
 bool begin() {
     s_ready = false;
     s_regenerated = false;
-    s_legacy = false;
 
     AuthTokenPayload p;
     memset(&p, 0, sizeof(p));
@@ -125,34 +119,21 @@ bool begin() {
     // реакция: старый секрет всё равно неизвестен пользователю, если
     // формат менялся вместе с прошивкой.
     //
-    // [AUD-001] ИСКЛЮЧЕНИЕ для версии 3: её секрет ПРОИЗВОДИМ от chip ID и
-    // MAC-адреса, а MAC устройство само отдаёт в /api/status без токена.
-    // Такой секрет принимается, но помечается УСТАРЕВШИМ: иначе обновление
-    // по OTA обнулило бы доступ владельца к устройству, доступному только по
-    // сети (реальный котёл без COM-порта), — а новый секрет без Serial-порта
-    // не прочитать. Вместо этого интерфейс предлагает смену (rotateToken),
-    // которая выдаёт новый секрет по защищённому маршруту.
-    if (storage().read(REC_AUTH_TOKEN, &p, sizeof(p)) && tokenLooksValid(p.token)) {
-        const uint32_t ver = p.structureVersion;
-        if (tokenVersionAccepted(ver)) {
-            memcpy(s_token, p.token, sizeof(s_token));
-            s_token[sizeof(s_token) - 1] = '\0';
-            s_ready = true;
-            s_legacy = tokenVersionIsLegacy(ver);
-            if (s_legacy) {
-                LOG_W("AUTH",
-                      "API token is LEGACY (derived from chip ID / MAC - "
-                      "computable by anyone who sees the HTTP port). "
-                      "Rotate it: POST /api/auth/rotate");
-            } else {
-                LOG_I("AUTH", "API token loaded from NVS");
-            }
-        }
+    // Принимается ТОЛЬКО текущая версия структуры (4 — случайный секрет).
+    // Прежние версии (3 — производный от chip ID и MAC) больше не
+    // принимаются: такой секрет вычислим любым, кто видит HTTP-порт, а
+    // MAC устройство отдаёт в /api/status без токена.
+    if (storage().read(REC_AUTH_TOKEN, &p, sizeof(p)) &&
+        p.structureVersion == TH_AUTH_TOKEN_STRUCT_VERSION &&
+        tokenLooksValid(p.token)) {
+        memcpy(s_token, p.token, sizeof(s_token));
+        s_token[sizeof(s_token) - 1] = '\0';
+        s_ready = true;
+        LOG_I("AUTH", "API token loaded from NVS");
     }
     if (!s_ready) {
         generateToken(s_token, sizeof(s_token));
         s_regenerated = true;
-        s_legacy = false;
 
         memset(&p, 0, sizeof(p));
         p.structureVersion = TH_AUTH_TOKEN_STRUCT_VERSION;
@@ -170,46 +151,6 @@ bool begin() {
 
     s_ready = (s_token[0] != '\0');
     return s_ready;
-}
-
-bool tokenIsLegacy() { return s_legacy; }
-
-/**
- * Смена секрета по явному запросу владельца.
- *
- * Требует текущего секрета (маршрут защищён requireAuth), поэтому её может
- * вызвать только тот, кто знает действующий токен. НОВЫЙ секрет отдаётся
- * один раз — в ответе на этот запрос: устройство больше нигде его не
- * публикует (ни один GET-маршрут секрет не отдаёт).
- */
-bool rotateToken(char* out, size_t outLen) {
-    if (!out || outLen == 0) return false;
-    if (!s_ready) return false;
-
-    char fresh[TH_AUTH_TOKEN_MAX_LEN + 1];
-    memset(fresh, 0, sizeof(fresh));
-    generateToken(fresh, sizeof(fresh));
-
-    AuthTokenPayload p;
-    memset(&p, 0, sizeof(p));
-    p.structureVersion = TH_AUTH_TOKEN_STRUCT_VERSION;
-    strncpy(p.token, fresh, sizeof(p.token) - 1);
-    if (!storage().write(REC_AUTH_TOKEN, &p, sizeof(p))) {
-        // Запись не удалась — оставляем прежний секрет: устройство продолжает
-        // работать с ним, а не с тем, которого нет в NVS.
-        LOG_E("AUTH", "token rotation aborted: NVS write failed");
-        return false;
-    }
-
-    memcpy(s_token, fresh, sizeof(s_token));
-    s_token[sizeof(s_token) - 1] = '\0';
-    s_legacy = false;
-    s_regenerated = true;
-
-    strncpy(out, s_token, outLen - 1);
-    out[outLen - 1] = '\0';
-    LOG_W("AUTH", "API token rotated (new random secret stored)");
-    return true;
 }
 
 void token(char* out, size_t outLen) {

@@ -9,7 +9,6 @@
 #include "storage/storage.h"
 #include "clock/clock.h"
 #include "schedule/schedule.h"
-#include "auth/auth.h"          // [AUD-001] признак устаревшего секрета
 #include "log.h"
 #include "port/sys.h"
 #include <stdlib.h>
@@ -41,7 +40,6 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.lastReason   = t.lastModeReason();   // [8.3 п.5] причина, а не только режим
     o.relay        = t.relayState();
     o.autoMode     = s.autoMode;
-    o.tokenLegacy  = auth::tokenIsLegacy();   // [AUD-001] секрет вычислим по MAC
     o.forcedOff    = safety::relayForcedOff();
     // [AUD-02] Защёлка стоит, а достоверных измерений нет — снять её некому.
     // Именно это состояние раньше нельзя было отличить от штатной фазы

@@ -90,25 +90,5 @@ inline bool tokenBytesDegenerate(const uint8_t* rnd, size_t n) {
     return tokenDistinctBytes(rnd, n) < 4;
 }
 
-/**
- * Какие версии структуры записи секрета принимаются.
- *
- * Версия 3 — СТАРЫЙ токен, производный от chip ID и MAC-адреса. MAC
- * устройство само отдаёт в /api/status без токена, то есть такой секрет
- * вычислим любым, кто видит HTTP-порт. Он принимается, но помечается как
- * УСТАРЕВШИЙ: иначе обновление прошивки по OTA обнулило бы доступ
- * владельца к настройкам устройства, доступного только по сети (реальный
- * котёл без COM-порта), — а новый токен без Serial-порта не прочитать.
- * Версия 4 — текущая: случайные 8 байт из ГСЧ.
- */
-inline bool tokenVersionAccepted(uint32_t version) {
-    return version == 3u || version == 4u;
-}
-
-/** Устаревшая (вычислимая по публичным данным) версия секрета. */
-inline bool tokenVersionIsLegacy(uint32_t version) {
-    return version == 3u;
-}
-
 } // namespace auth
 } // namespace th

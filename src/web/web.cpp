@@ -1884,10 +1884,6 @@ static void streamStatusStep() {
             txAdd(s.latchNoData ? ",\"relayLatchedNoData\":true" : ",\"relayLatchedNoData\":false");
             txAdd(safety::otaLocked() ? ",\"otaLocked\":true" : ",\"otaLocked\":false");
             txAdd(s.autoMode ? ",\"autoMode\":true" : ",\"autoMode\":false");
-            // [AUD-001] Признак устаревшего (вычислимого по MAC) секрета: на
-            // устройстве без COM-порта это единственный путь получить новый
-            // секрет — кнопка в интерфейсе (POST /api/auth/rotate).
-            txAdd(s.tokenLegacy ? ",\"tokenLegacy\":true" : ",\"tokenLegacy\":false");
             txAdd(s.sensor0Valid ? ",\"sensor0\":true" : ",\"sensor0\":false");
             txAdd(s.sensor1Valid ? ",\"sensor1\":true" : ",\"sensor1\":false");
             break;
@@ -5037,8 +5033,14 @@ static void handleUpdateConfirm() {
     // теперь получил бы отказ — и нагрев остался бы выключенным на минуты.
     // Поэтому зависшая сессия (нет прогресса дольше срока блокировки) больше
     // не мешает: её можно подтвердить.
-    const uint32_t idleMs = (uint32_t)(millis() - g_otaLastProgressMs);
-    const bool stale = g_otaActive && idleMs > (uint32_t)TH_OTA_LOCK_TIMEOUT_MS;
+    //
+    // [AUD-012, регрессия 20.10.2026] Разность ЗНАКОВАЯ: отметку прогресса
+    // обновляет задача AsyncTCP, и между чтением millis() и чтением отметки
+    // отметка успевает уехать вперёд на пару миллисекунд. Беззнаковая
+    // разность переполнялась и считала это «простоем 4294967294 мс» — то есть
+    // и здесь, и в петле, живая загрузка объявлялась зависшей.
+    const int32_t idleMs = (int32_t)((uint32_t)millis() - g_otaLastProgressMs);
+    const bool stale = g_otaActive && idleMs > (int32_t)TH_OTA_LOCK_TIMEOUT_MS;
     if (g_otaActive && !stale) {
         g_server.res().send(409, "application/json",
                             "{\"ok\":false,\"error\":\"update in progress\"}");
@@ -5187,46 +5189,6 @@ static void handleApEnable() {
     j.add(",\"apPassword\":");
     j.str(g_apPassword);
     j.add("}");
-    sendJson(j.c_str());
-}
-
-// --- POST /api/auth/rotate ---
-//
-// Смена секрета API по явному запросу владельца. Требует ДЕЙСТВУЮЩЕГО
-// секрета (requireAuth), поэтому её может вызвать только владелец.
-//
-// Зачем это нужно. После обновления прошивки старый секрет может стать
-// непригодным, а новый раньше можно было прочитать ТОЛЬКО из Serial-порта.
-// Для устройства без COM-порта, доступного лишь по сети (реальный котёл),
-// это означало бы потерю доступа к настройкам, OTA и сбросу. Теперь новый
-// секрет приходит ОДИН раз — в ответе на этот запрос; устройство больше
-// нигде его не публикует (ни один GET-маршрут секрет не отдаёт).
-//
-// Пароль точки доступа — производная от секрета, поэтому меняется вместе с
-// ним; отдаём новый, чтобы владелец сразу знал актуальный.
-static void handleAuthRotate() {
-    if (!requireAuth()) return;
-    logRequest(g_server.req().uri().c_str());
-
-    char fresh[TH_AUTH_TOKEN_LEN];
-    memset(fresh, 0, sizeof(fresh));
-    if (!auth::rotateToken(fresh, sizeof(fresh))) {
-        g_server.res().send(503, "application/json",
-                            "{\"ok\":false,\"error\":\"rotate failed\"}");
-        return;
-    }
-
-    char ap[16];
-    memset(ap, 0, sizeof(ap));
-    auth::apPassword(ap, sizeof(ap));
-
-    Json j;
-    j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"ok\":true,\"token\":");
-    j.str(fresh);
-    j.add(",\"apPassword\":");
-    j.str(ap);
-    j.add(",\"tokenLegacy\":false}");
     sendJson(j.c_str());
 }
 
@@ -5607,10 +5569,6 @@ bool begin() {
 #endif
     g_server.on("/api/reboot", port::Method::kPost, handleReboot);
     g_server.on("/api/ap/enable", port::Method::kPost, handleApEnable);
-    // [AUD-001] Смена секрета по запросу владельца: единственный способ
-    // получить новый секрет на устройстве без COM-порта (реальный котёл,
-    // доступный только по сети).
-    g_server.on("/api/auth/rotate", port::Method::kPost, handleAuthRotate);
     g_server.on("/api/factory-reset", port::Method::kPost, handleFactoryReset);
 
     // --- OTA [SPEC §25] ---
@@ -6185,8 +6143,22 @@ void loop() {
     // сессию, а пользователь всё равно может подтвердить снятие блокировки
     // через POST /api/update/confirm.
     if (g_otaActive) {
-        const uint32_t idleMs = (uint32_t)(millis() - g_otaLastProgressMs);
-        if (idleMs > (uint32_t)TH_OTA_LOCK_TIMEOUT_MS) {
+        // [AUD-012, регрессия 20.10.2026] Разность ЗНАКОВАЯ.
+        //
+        // Отметку прогресса обновляет задача AsyncTCP (otaUploadProgress() на
+        // каждой порции), а проверка идёт в петле main. Между чтением millis()
+        // и чтением отметки отметка успевает уехать ВПЕРЁД на пару
+        // миллисекунд: беззнаковая разность переполнялась и давала «простоя
+        // 4294967294 мс» — сессия убивалась В СЕРЕДИНЕ загрузки, и OTA
+        // перестала работать совсем (стенд 20.10.2026: .168 и .105, оба
+        // получали «Ошибка обновления / No Error», потому что загрузчик
+        // оставался в состоянии «сессия идёт» и следующий begin() отвергал
+        // образ). Со знаком отрицательная разность (отметка свежее чтения
+        // millis()) означает «прогресс был только что» — и зависанием не
+        // считается. Переполнение самого millis() через 49,7 сут знак тоже
+        // переживает: срок блокировки заведомо меньше 2^31 мс.
+        const int32_t idleMs = (int32_t)((uint32_t)millis() - g_otaLastProgressMs);
+        if (idleMs > (int32_t)TH_OTA_LOCK_TIMEOUT_MS) {
             LOG_W("OTA", "stale session cleared (no progress for %u ms)",
                   (unsigned)idleMs);
             g_otaActive = false;
