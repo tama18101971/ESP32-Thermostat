@@ -37,6 +37,18 @@
     return !!(s.source && s.source.active === 'ble');
   }
 
+  // [находка владельца 19.10.2026] Легенда обязана объяснять, что означает
+  // цвет линии: в «24 ч» цвет различает ИСТОЧНИК (сглаженное DS18B20 / вход
+  // BLE), а не две разные температуры; в «6 сут» линия — часовая средняя.
+  // Плашка и текст обновляются вместе и из одного места.
+  function syncLegend() {
+    const sw = q('legFiltSw');
+    if (sw) sw.className = (range === '6d' || bleActiveNow()) ? 'l-raw' : 'l-filt';
+    const lt = q('legFiltText');
+    if (lt) T.setText(lt, range === '6d' ? 'температура (средняя за час)'
+      : (bleActiveNow() ? 'температура · источник BLE' : 'температура · источник DS18B20'));
+  }
+
   function hoursLabel(t) {
     const nowSec = (T.state.last && T.state.last.system) ? (T.state.last.system.uptimeSeconds || 0) : 0;
     const hoursAgo = Math.round((nowSec - t) / 3600);
@@ -70,7 +82,8 @@
         + '(кольцо живёт только в ОЗУ, после перезагрузки начинается заново)');
     } else {
       const h = graphInterval * graph.length / 3600;
-      T.setText(el, `24 ч · шаг 5 мин, из памяти · доступно ${h.toFixed(1)} ч`);
+      T.setText(el, `24 ч · шаг 5 мин, из памяти · доступно ${h.toFixed(1)} ч`
+        + ' · цвет линии — активный источник');
     }
   }
 
@@ -307,9 +320,8 @@
     line(1, C((range === '6d' || bleActive) ? '--raw' : '--filt'),
          (range === '6d') ? 1.5 : 2.2);
 
-    // Плашка легенды совпадает с реально нарисованной линией.
-    const sw = q('legFiltSw');
-    if (sw) sw.className = (range === '6d' || bleActive) ? 'l-raw' : 'l-filt';
+    // Плашка и текст легенды совпадают с реально нарисованной линией.
+    syncLegend();
 
     // Соединитель «последнее ведро → сейчас»: сплошной, если зазор ≤ 1 ч
     // (нормальный случай — последнее ведро соседнего часа), пунктирный,
@@ -390,8 +402,7 @@
     // Слот filt не рисуется: он относится только к DS18B20 и при BLE или
     // переходе источника давал вторую линию. raw всегда содержит вход
     // регулятора (meassured_) и заполнен уже на окне skipFilters.
-    const sw = q('legFiltSw');
-    if (sw) sw.className = (range === '6d' || bleActiveNow()) ? 'l-raw' : 'l-filt';
+    syncLegend();
   }
 
   function setRange(r) {
@@ -412,7 +423,7 @@
         </div>
         <canvas id="chart" height="240" role="img" aria-label="График температуры за выбранный период"></canvas>
         <div class="legend">
-          <span id="legFilt"><i id="legFiltSw" class="l-filt"></i>температура</span>
+          <span id="legFilt"><i id="legFiltSw" class="l-filt"></i><span id="legFiltText">температура</span></span>
           <span id="legSetp"><i class="l-setp"></i>уставка</span>
           <span id="legRel"><i class="l-relay"></i>реле</span>
         </div>

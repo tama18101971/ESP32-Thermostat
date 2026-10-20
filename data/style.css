@@ -1150,8 +1150,6 @@ input.token {
 .netstatus[data-state="ok"] .dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
 .netstatus[data-state="bad"] .dot { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .netstatus[data-state="warn"] .dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
-.diag-bad { color: var(--bad); }
-.diag-none { color: var(--faint); }
 .card.danger { border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
 .card.backup { border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
 

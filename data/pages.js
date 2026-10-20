@@ -62,10 +62,18 @@
       T.setText(q('saveState'), `Применено (${cur}). Запись во Flash через 5 с…`);
       setTimeout(async () => {
         try {
-          const st = await T.getJSON('/api/status');
-          T.setText(q('saveState'), st.system.settingsDirty
-            ? `Не записано во Flash (устройство сообщает об отказе; ${cur}). Смотрите журнал.`
-            : `Сохранено во Flash (${cur}).`);
+          // [находка владельца 19.10.2026] Снимок обновляется и в общем
+          // состоянии: иначе счётчик «Записи в Flash» на «Системе» ждал
+          // ближайший 30-секундный опрос или F5.
+          await T.refreshStatus();
+          const st = T.state.last || {};
+          if (!T.state.httpAlive) {
+            T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
+          } else if (st.system && st.system.settingsDirty) {
+            T.setText(q('saveState'), `Не записано во Flash (устройство сообщает об отказе; ${cur}). Смотрите журнал.`);
+          } else {
+            T.setText(q('saveState'), `Сохранено во Flash (${cur}).`);
+          }
         } catch (e) {
           T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
         }
@@ -244,6 +252,18 @@
     return !!(s.source && s.source.active === 'ble');
   }
 
+  // [находка владельца 19.10.2026] Легенда обязана объяснять, что означает
+  // цвет линии: в «24 ч» цвет различает ИСТОЧНИК (сглаженное DS18B20 / вход
+  // BLE), а не две разные температуры; в «6 сут» линия — часовая средняя.
+  // Плашка и текст обновляются вместе и из одного места.
+  function syncLegend() {
+    const sw = q('legFiltSw');
+    if (sw) sw.className = (range === '6d' || bleActiveNow()) ? 'l-raw' : 'l-filt';
+    const lt = q('legFiltText');
+    if (lt) T.setText(lt, range === '6d' ? 'температура (средняя за час)'
+      : (bleActiveNow() ? 'температура · источник BLE' : 'температура · источник DS18B20'));
+  }
+
   function hoursLabel(t) {
     const nowSec = (T.state.last && T.state.last.system) ? (T.state.last.system.uptimeSeconds || 0) : 0;
     const hoursAgo = Math.round((nowSec - t) / 3600);
@@ -277,7 +297,8 @@
         + '(кольцо живёт только в ОЗУ, после перезагрузки начинается заново)');
     } else {
       const h = graphInterval * graph.length / 3600;
-      T.setText(el, `24 ч · шаг 5 мин, из памяти · доступно ${h.toFixed(1)} ч`);
+      T.setText(el, `24 ч · шаг 5 мин, из памяти · доступно ${h.toFixed(1)} ч`
+        + ' · цвет линии — активный источник');
     }
   }
 
@@ -514,9 +535,8 @@
     line(1, C((range === '6d' || bleActive) ? '--raw' : '--filt'),
          (range === '6d') ? 1.5 : 2.2);
 
-    // Плашка легенды совпадает с реально нарисованной линией.
-    const sw = q('legFiltSw');
-    if (sw) sw.className = (range === '6d' || bleActive) ? 'l-raw' : 'l-filt';
+    // Плашка и текст легенды совпадают с реально нарисованной линией.
+    syncLegend();
 
     // Соединитель «последнее ведро → сейчас»: сплошной, если зазор ≤ 1 ч
     // (нормальный случай — последнее ведро соседнего часа), пунктирный,
@@ -597,8 +617,7 @@
     // Слот filt не рисуется: он относится только к DS18B20 и при BLE или
     // переходе источника давал вторую линию. raw всегда содержит вход
     // регулятора (meassured_) и заполнен уже на окне skipFilters.
-    const sw = q('legFiltSw');
-    if (sw) sw.className = (range === '6d' || bleActiveNow()) ? 'l-raw' : 'l-filt';
+    syncLegend();
   }
 
   function setRange(r) {
@@ -619,7 +638,7 @@
         </div>
         <canvas id="chart" height="240" role="img" aria-label="График температуры за выбранный период"></canvas>
         <div class="legend">
-          <span id="legFilt"><i id="legFiltSw" class="l-filt"></i>температура</span>
+          <span id="legFilt"><i id="legFiltSw" class="l-filt"></i><span id="legFiltText">температура</span></span>
           <span id="legSetp"><i class="l-setp"></i>уставка</span>
           <span id="legRel"><i class="l-relay"></i>реле</span>
         </div>
@@ -917,6 +936,10 @@
       });
       sched.dirty = false;
       await load(true);   // точки перечитываем, галочку НЕ трогаем (см. load)
+      // [находка владельца 19.10.2026] Снимок обновляется и после записи
+      // расписания во Flash: счётчик «Записи в Flash» на «Системе» не ждёт
+      // ближайший 30-секундный опрос.
+      setTimeout(() => T.refreshStatus(), 6500);
       T.setText(q('schedSaveState'),
         `Принято: точек ${res.count}. Устройство запишет во Flash через 5 с без изменений.`);
       T.toast('Расписание сохранено', 'ok');
@@ -1087,6 +1110,30 @@
       }
     }
 
+    // [находка владельца 19.10.2026] Системные счётчики неисправностей жили
+    // картой «Диагностика» на «Системе» и дублировали карточку датчика. Теперь
+    // они здесь: строка видна ТОЛЬКО когда что-то случилось — «исправно» уже
+    // говорят плашки OK. Поканальные счётчики — в «Подробно» карточки выше.
+    // lossEvents — СОБЫТИЯ потери канала; readGlitches — одиночные неудачные
+    // чтения, которые канал пережил; crcErrors — значения ВНЕ диапазона, а не
+    // ошибки CRC шины (библиотека отдаёт -127 и при обрыве, и при CRC).
+    const dg = (s.system && s.system.diagnostics) || {};
+    const dgParts = [];
+    if (dg.crcErrors) dgParts.push(`вне диапазона: ${dg.crcErrors}`);
+    if (dg.lossEvents) dgParts.push(`обрыв: ${dg.lossEvents}`);
+    if (dg.powerOnResets) dgParts.push(`перезапуск: ${dg.powerOnResets}`);
+    if (dg.stuckTrips) dgParts.push(`залипаний: ${dg.stuckTrips}`);
+    if (dg.stuckFalseAlarms) dgParts.push(`ложных тревог: ${dg.stuckFalseAlarms}`);
+    if (dg.readGlitches) dgParts.push(`сбоев чтения: ${dg.readGlitches}`);
+    const dgLine = q('sensorDiagLine');
+    if (dgLine) {
+      dgLine.hidden = dgParts.length === 0;
+      if (dgParts.length) {
+        T.setText(dgLine, 'Неисправности с перезагрузки — ' + dgParts.join(' · ')
+          + '. Подробно — в карточке датчика.');
+      }
+    }
+
     const recSamples = s.recoverySamples !== undefined ? s.recoverySamples : sen.recoverySamples;
     const recLine = q('recoveryLine');
     if (recSamples !== undefined && recSamples > 0 && recSamples < 5) {
@@ -1219,6 +1266,7 @@
             </details>
           </div>
         </div>
+        <div class="row small" id="sensorDiagLine" hidden></div>
         <div class="row small" id="recoveryLine" hidden>
           Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
         </div>
@@ -1265,8 +1313,9 @@
 
 // ---- system.js ----
 'use strict';
-// Страница «Система» (UI 3.x): время, сеть, прошивка, OTA, диагностика,
-// опасная зона. Данные: /api/status (часы/система/сеть) и /api/wifi (форма).
+// Страница «Система» (UI 3.x): время, сеть, прошивка, OTA, опасная зона.
+// Диагностика датчиков со «Системы» убрана (дублировала карточку датчика) —
+// счётчики неисправностей показывает страница «Датчики».
 //
 // AP-флаг берём ТОЛЬКО из /api/wifi: снимок /api/status сообщает
 // apActive=false, когда STA подключён, хотя точка доступа при этом поднята
@@ -1367,32 +1416,10 @@
       T.setText(nsText, 'сеть не настроена');
     }
 
-    // Диагностика датчиков: единственный источник — system.diagnostics.
-    const sen = s.sensors || {};
-    const ds = (s.system && s.system.diagnostics) || s.diagnostics || {};
-    const hasSen = typeof sen.online0 === 'boolean';
-    const healthy = hasSen ? [0, 1].filter((i) => sen['online' + i] && sen['valid' + i]).length : null;
-    // lossEvents — СОБЫТИЯ потери канала (online -> lost), по одному на канал;
-    // readGlitches — одиночные неудачные чтения, которые канал пережил.
-    // crcErrors — НЕ ошибки CRC шины: библиотека отдаёт -127 и при обрыве, и
-    // при ошибке CRC, поэтому такие случаи считаются обрывами. Сюда попадают
-    // только значения ВНЕ диапазона (-55..125 °C) и NaN.
-    const crc = ds.crcErrors ?? 0, bus = ds.lossEvents ?? 0, resets = ds.powerOnResets ?? 0, stuck = ds.stuckTrips ?? 0;
-    const glitch = ds.readGlitches ?? 0;
-    const faults = crc + bus + resets + stuck;
-    let diagText;
-    if (!hasSen) diagText = 'нет данных';
-    else {
-      diagText = `Исправно ${healthy}`;
-      if (faults > 0) {
-        diagText += ` · вне диапазона: ${crc} · обрыв: ${bus} · перезапуск: ${resets} · залипаний: ${stuck} (с перезагрузки)`;
-      }
-      if (glitch > 0) diagText += ` · сбоев чтения: ${glitch}`;
-      if ((ds.stuckFalseAlarms ?? 0) > 0) diagText += ` · ложных тревог: ${ds.stuckFalseAlarms}`;
-    }
-    const diagEl = q('sensorDiag');
-    T.setText(diagEl, diagText);
-    diagEl.className = hasSen ? (healthy < 2 ? 'diag-bad' : '') : 'diag-none';
+    // Диагностика датчиков со «Системы» УДАЛЕНА (находка владельца 19.10.2026:
+    // дублировала карточку датчика). Счётчики неисправностей показывает
+    // страница «Датчики»: поканальные — в «Подробно» карточки, системные —
+    // строкой-предупреждением, и только когда что-то случилось.
   }
 
   // ------------------------------------------------------------------ Wi-Fi
@@ -1575,6 +1602,11 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
+      <!-- [RA-008] Поля пароля живут вне <form> (сохранение — JS-обработчиками),
+           и браузер помечал это подсказкой в консоли. Форма-владелец скрыта и
+           ничего не отправляет: onsubmit всегда false, ассоциация — атрибутом
+           form= у самих полей. -->
+      <form id="pwForm" onsubmit="return false" hidden></form>
       <section class="card span2">
         <h2>Прошивка</h2>
         <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
@@ -1609,7 +1641,7 @@
           <div class="ctrl">
             <label for="wifiPass">Пароль сети</label>
             <div class="ctrl-row">
-              <input type="password" id="wifiPass" class="netinput" autocomplete="off"
+              <input type="password" id="wifiPass" class="netinput" autocomplete="off" form="pwForm"
                      placeholder="оставьте пустым, чтобы не менять">
               <button id="btnShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
             </div>
@@ -1637,11 +1669,6 @@
         <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
         <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
         <div class="banner warn" id="clockWarn" hidden></div>
-      </section>
-
-      <section class="card span2">
-        <h2>Диагностика</h2>
-        <div class="kv"><span>Датчики</span><b id="sensorDiag">—</b></div>
       </section>
 
       <section class="card span2">

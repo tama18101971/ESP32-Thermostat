@@ -97,8 +97,31 @@ check('system OTA confirm on modal close', js.includes("/api/update/confirm"));
 // [AUD-018] Прогрев фильтров виден в интерфейсе, а не только в API.
 check('sensors page names the out-of-range counter honestly',
   sensors.includes('Значение вне диапазона') && !sensors.includes('>CRC<'));
-check('system page uses the same wording for the same counter',
-  system.includes('вне диапазона') && !system.includes('CRC: ${crc}'));
+// [находка владельца 19.10.2026] Карта «Диагностика» на «Системе» дублировала
+// карточку датчика и убрана: поканальные счётчики — в «Подробно» карточки,
+// системные — строкой на «Датчиках», видимой только при неисправностях.
+check('system page has no duplicate diagnostics card',
+  !system.includes('<h2>Диагностика</h2>') && !system.includes('sensorDiag'));
+check('sensors page carries the system fault counters',
+  sensors.includes('sensorDiagLine') && /dg\.lossEvents/.test(sensors)
+    && /dg\.stuckTrips/.test(sensors) && /dg\.readGlitches/.test(sensors));
+// [находка владельца 19.10.2026] Подпись «filtered» на главной — английское
+// слово и ложь при BLE (filteredTemperature = 0). Теперь подпись русская и
+// показывает число только при реально работающем фильтре.
+check('dashboard meta line is Russian and honest',
+  js.includes('сглаженная') && !/`filtered /.test(js)
+    && /!bleActiveOf\(s\)/.test(js) && /!s\.skipFilters/.test(js));
+// [находка владельца 19.10.2026] Легенда графика обязана объяснять, что цвет
+// линии означает ИСТОЧНИК (BLE/DS18B20), а не молча менять плашку.
+check('graph legend names the temperature source',
+  graph.includes('legFiltText') && graph.includes('источник BLE')
+    && graph.includes('источник DS18B20') && graph.includes('средняя за час'));
+// [Этап 1 плана 20.10.2026] Снимок /api/status обновляется сразу после
+// записи настроек во Flash: счётчик «Записи в Flash» не ждал 30-секундный
+// опрос и не требовал F5.
+check('snapshot refreshes after save',
+  js.includes('refreshStatus, bleActiveOf') && /T\.refreshStatus\(\)/.test(climate)
+    && /T\.refreshStatus\(\)/.test(schedule) && /T\.refreshStatus\(\)/.test(system));
 check('sensors page shows the filter warm-up', sensors.includes('skipFiltersLine'));
 
 // --- 5. Темы: обе объявлены, без мигания на загрузке -------------------------

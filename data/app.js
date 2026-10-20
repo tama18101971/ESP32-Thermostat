@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.7.9';
+const UI_VERSION = '3.7.10';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -688,6 +688,14 @@ function activeSetpointOf(s) {
 // Отсюда и текст сообщений, и disabled у кнопок «±» и ползунка «Климата».
 function scheduleOverrides(s) {
   return !!(s && s.schedule && s.schedule.state === 'active');
+}
+// Активный источник — BLE? Поле sourceActiveBle приходит живым кадром (sa) и
+// обновляется каждую секунду; блок source остаётся от 30-секундного снимка и
+// может отставать. На сборках без BLE (ESP8266) поля нет вовсе — тогда false.
+function bleActiveOf(s) {
+  if (!s) return false;
+  if (s.sourceActiveBle !== undefined) return !!s.sourceActiveBle;
+  return !!(s.source && s.source.active === 'ble');
 }
 function nextPointMinute(epoch) {
   if (!epoch) return 0;
@@ -1515,8 +1523,14 @@ const dashboard = {
     rs.className = 'relay-state' + (on ? ' on' : '');
     setText(q('cycle'), s.currentCycle || '00:00:00');
 
+    // [находка владельца 19.10.2026 + аудит RA-005] Подпись была английской
+    // («filtered»), а при активном BLE-источнике и при прогреве фильтров
+    // filteredTemperature равен 0 — строка показывала «filtered 0.00°» при
+    // реальных 24 °C. Число показывается, только когда фильтр действительно
+    // его даёт (на ESP8266 BLE-ветка всегда ложна, но правило общее).
+    const filtOk = s.temperatureValid && !bleActiveOf(s) && !s.skipFilters;
     setText(q('meta'),
-      `filtered ${s.temperatureValid ? s.filteredTemperature.toFixed(2) : '--.--'}°`
+      `сглаженная ${filtOk ? s.filteredTemperature.toFixed(2) : '--.--'}°`
       + ` · гистерезис ${(s.hysteresis || 0).toFixed(2)}° · k ${(s.k || 0).toFixed(2)}`);
 
     const sen = s.sensors || {};
@@ -1627,6 +1641,7 @@ function init() {
 const TH = {
   UI_VERSION, state, pages, register, toast, askConfirm, askToken,
   getToken, setToken, authHeaders, getJSON, putJSON, post, fetchAuth, openHtmlModal,
+  refreshStatus, bleActiveOf,
   activeSetpointOf, nextPointMinute, scheduleOverrides, minStr, parseMinStr, offsetStr,
   fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
   // Оболочка пишет th.theme через evaluateJavascript и зовёт applyTheme(),

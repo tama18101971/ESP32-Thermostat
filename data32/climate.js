@@ -44,10 +44,18 @@
       T.setText(q('saveState'), `Применено (${cur}). Запись во Flash через 5 с…`);
       setTimeout(async () => {
         try {
-          const st = await T.getJSON('/api/status');
-          T.setText(q('saveState'), st.system.settingsDirty
-            ? `Не записано во Flash (устройство сообщает об отказе; ${cur}). Смотрите журнал.`
-            : `Сохранено во Flash (${cur}).`);
+          // [находка владельца 19.10.2026] Снимок обновляется и в общем
+          // состоянии: иначе счётчик «Записи в Flash» на «Системе» ждал
+          // ближайший 30-секундный опрос или F5.
+          await T.refreshStatus();
+          const st = T.state.last || {};
+          if (!T.state.httpAlive) {
+            T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
+          } else if (st.system && st.system.settingsDirty) {
+            T.setText(q('saveState'), `Не записано во Flash (устройство сообщает об отказе; ${cur}). Смотрите журнал.`);
+          } else {
+            T.setText(q('saveState'), `Сохранено во Flash (${cur}).`);
+          }
         } catch (e) {
           T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
         }

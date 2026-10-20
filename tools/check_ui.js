@@ -341,11 +341,15 @@ check('graph stream applies the slot base (uptimeSec)',
   && !/\(uint32_t\)p\.ts \* TH_GRAPH_SLOT_SEC/.test(read('src/web/web.cpp')));
 // «Обрыв» в диагностике — СОБЫТИЯ потери канала (lossEvents), а не каждое
 // неудачное чтение: дебаунс потери превращал один обрыв шины в «обрыв: 3» на
-// канал. Глитчи без потери идут отдельным счётчиком readGlitches.
+// канал. Глитчи без потери идут отдельным счётчиком readGlitches. Счётчики
+// переехали со «Системы» (карта-дубликат убрана) на страницу «Датчики».
 check('sensor diagnostics count loss events, not read attempts',
-  /ds\.lossEvents/.test(modules32.system) && !/ds\.busErrors/.test(modules32.system)
+  /dg\.lossEvents/.test(modules32.sensors) && !/busErrors/.test(modules32.sensors)
   && /lossEvents\(\)/.test(read('src/temperature/temperature.h'))
   && /readGlitches\(\)/.test(read('src/temperature/temperature.h')));
+check('system diagnostics card removed, counters live on sensors page',
+  !/sensorDiag/.test(modules32.system) && !/sensorDiagLine/.test(modules32.system)
+  && /sensorDiagLine/.test(modules32.sensors));
 check('thermostat core still reads one setpoint value',
   /regulator_\.setpoint   = schedule\(\)\.activeSetpoint\(s\.setpoint\);/.test(read('src/thermostat/thermostat.cpp')));
 check('schedule never touches the relay pin',

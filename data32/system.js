@@ -1,6 +1,7 @@
 'use strict';
-// Страница «Система» (UI 3.x): время, сеть, прошивка, OTA, диагностика,
-// опасная зона. Данные: /api/status (часы/система/сеть) и /api/wifi (форма).
+// Страница «Система» (UI 3.x): время, сеть, прошивка, OTA, опасная зона.
+// Диагностика датчиков со «Системы» убрана (дублировала карточку датчика) —
+// счётчики неисправностей показывает страница «Датчики».
 //
 // AP-флаг берём ТОЛЬКО из /api/wifi: снимок /api/status сообщает
 // apActive=false, когда STA подключён, хотя точка доступа при этом поднята
@@ -101,32 +102,10 @@
       T.setText(nsText, 'сеть не настроена');
     }
 
-    // Диагностика датчиков: единственный источник — system.diagnostics.
-    const sen = s.sensors || {};
-    const ds = (s.system && s.system.diagnostics) || s.diagnostics || {};
-    const hasSen = typeof sen.online0 === 'boolean';
-    const healthy = hasSen ? [0, 1].filter((i) => sen['online' + i] && sen['valid' + i]).length : null;
-    // lossEvents — СОБЫТИЯ потери канала (online -> lost), по одному на канал;
-    // readGlitches — одиночные неудачные чтения, которые канал пережил.
-    // crcErrors — НЕ ошибки CRC шины: библиотека отдаёт -127 и при обрыве, и
-    // при ошибке CRC, поэтому такие случаи считаются обрывами. Сюда попадают
-    // только значения ВНЕ диапазона (-55..125 °C) и NaN.
-    const crc = ds.crcErrors ?? 0, bus = ds.lossEvents ?? 0, resets = ds.powerOnResets ?? 0, stuck = ds.stuckTrips ?? 0;
-    const glitch = ds.readGlitches ?? 0;
-    const faults = crc + bus + resets + stuck;
-    let diagText;
-    if (!hasSen) diagText = 'нет данных';
-    else {
-      diagText = `Исправно ${healthy}`;
-      if (faults > 0) {
-        diagText += ` · вне диапазона: ${crc} · обрыв: ${bus} · перезапуск: ${resets} · залипаний: ${stuck} (с перезагрузки)`;
-      }
-      if (glitch > 0) diagText += ` · сбоев чтения: ${glitch}`;
-      if ((ds.stuckFalseAlarms ?? 0) > 0) diagText += ` · ложных тревог: ${ds.stuckFalseAlarms}`;
-    }
-    const diagEl = q('sensorDiag');
-    T.setText(diagEl, diagText);
-    diagEl.className = hasSen ? (healthy < 2 ? 'diag-bad' : '') : 'diag-none';
+    // Диагностика датчиков со «Системы» УДАЛЕНА (находка владельца 19.10.2026:
+    // дублировала карточку датчика). Счётчики неисправностей показывает
+    // страница «Датчики»: поканальные — в «Подробно» карточки, системные —
+    // строкой-предупреждением, и только когда что-то случилось.
   }
 
   // ------------------------------------------------------------------ Wi-Fi
@@ -383,6 +362,9 @@
       T.toast('Настройки MQTT сохранены', 'ok');
       q('mqttPass').value = '';
       setTimeout(loadMqttForm, 1500);
+      // [находка владельца 19.10.2026] Снимок обновляется и после записи MQTT
+      // во Flash: счётчик «Записи в Flash» на «Системе» не ждёт 30-секундный опрос.
+      setTimeout(() => T.refreshStatus(), 6500);
     } catch (e) { T.setText(st, 'Ошибка сохранения: ' + e.message); }
   }
 
@@ -413,6 +395,11 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
+      <!-- [RA-008] Поля пароля живут вне <form> (сохранение — JS-обработчиками),
+           и браузер помечал это подсказкой в консоли. Форма-владелец скрыта и
+           ничего не отправляет: onsubmit всегда false, ассоциация — атрибутом
+           form= у самих полей. -->
+      <form id="pwForm" onsubmit="return false" hidden></form>
       <section class="card span2">
         <h2>Прошивка</h2>
         <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
@@ -447,7 +434,7 @@
           <div class="ctrl">
             <label for="wifiPass">Пароль сети</label>
             <div class="ctrl-row">
-              <input type="password" id="wifiPass" class="netinput" autocomplete="off"
+              <input type="password" id="wifiPass" class="netinput" autocomplete="off" form="pwForm"
                      placeholder="оставьте пустым, чтобы не менять">
               <button id="btnShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
             </div>
@@ -495,7 +482,7 @@
           <div class="ctrl">
             <label for="mqttPass">Пароль брокера</label>
             <div class="ctrl-row">
-              <input type="password" id="mqttPass" class="netinput" autocomplete="off"
+              <input type="password" id="mqttPass" class="netinput" autocomplete="off" form="pwForm"
                      placeholder="оставьте пустым, чтобы не менять">
               <button id="btnMqttShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
             </div>
@@ -519,11 +506,6 @@
         <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
         <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
         <div class="banner warn" id="clockWarn" hidden></div>
-      </section>
-
-      <section class="card span2">
-        <h2>Диагностика</h2>
-        <div class="kv"><span>Датчики</span><b id="sensorDiag">—</b></div>
       </section>
 
       <section class="card span2">

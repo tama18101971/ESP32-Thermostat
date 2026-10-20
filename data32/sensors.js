@@ -79,6 +79,30 @@
       }
     }
 
+    // [находка владельца 19.10.2026] Системные счётчики неисправностей жили
+    // картой «Диагностика» на «Системе» и дублировали карточку датчика. Теперь
+    // они здесь: строка видна ТОЛЬКО когда что-то случилось — «исправно» уже
+    // говорят плашки OK. Поканальные счётчики — в «Подробно» карточки выше.
+    // lossEvents — СОБЫТИЯ потери канала; readGlitches — одиночные неудачные
+    // чтения, которые канал пережил; crcErrors — значения ВНЕ диапазона, а не
+    // ошибки CRC шины (библиотека отдаёт -127 и при обрыве, и при CRC).
+    const dg = (s.system && s.system.diagnostics) || {};
+    const dgParts = [];
+    if (dg.crcErrors) dgParts.push(`вне диапазона: ${dg.crcErrors}`);
+    if (dg.lossEvents) dgParts.push(`обрыв: ${dg.lossEvents}`);
+    if (dg.powerOnResets) dgParts.push(`перезапуск: ${dg.powerOnResets}`);
+    if (dg.stuckTrips) dgParts.push(`залипаний: ${dg.stuckTrips}`);
+    if (dg.stuckFalseAlarms) dgParts.push(`ложных тревог: ${dg.stuckFalseAlarms}`);
+    if (dg.readGlitches) dgParts.push(`сбоев чтения: ${dg.readGlitches}`);
+    const dgLine = q('sensorDiagLine');
+    if (dgLine) {
+      dgLine.hidden = dgParts.length === 0;
+      if (dgParts.length) {
+        T.setText(dgLine, 'Неисправности с перезагрузки — ' + dgParts.join(' · ')
+          + '. Подробно — в карточке датчика.');
+      }
+    }
+
     const recSamples = s.recoverySamples !== undefined ? s.recoverySamples : sen.recoverySamples;
     const recLine = q('recoveryLine');
     if (recSamples !== undefined && recSamples > 0 && recSamples < 5) {
@@ -662,6 +686,7 @@
             </details>
           </div>
         </div>
+        <div class="row small" id="sensorDiagLine" hidden></div>
         <div class="row small" id="recoveryLine" hidden>
           Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
         </div>
