@@ -56,5 +56,39 @@ inline size_t formatTokenFromBytes(const uint8_t* rnd, size_t rndLen,
     return n * 2;
 }
 
+/**
+ * Сколько РАЗНЫХ значений в наборе байт (не больше 8).
+ *
+ * Нужно, чтобы отличить настоящую случайность от вырожденной: если все
+ * байты оказались одинаковыми (холодный или слишком часто опрашиваемый
+ * генератор), такой набор не годится для секрета — перебор из нескольких
+ * сотен вариантов.
+ */
+inline uint8_t tokenDistinctBytes(const uint8_t* rnd, size_t n) {
+    if (!rnd) return 0;
+    uint8_t seen[8];
+    uint8_t distinct = 0;
+    for (size_t i = 0; i < n && distinct < 8; i++) {
+        bool found = false;
+        for (uint8_t k = 0; k < distinct; k++) {
+            if (seen[k] == rnd[i]) { found = true; break; }
+        }
+        if (!found) seen[distinct++] = rnd[i];
+    }
+    return distinct;
+}
+
+/**
+ * Вырожденный ли набор байт: меньше четырёх разных значений.
+ *
+ * [AUD-001, ревью] Секрет из такого набора перебирается за сотни попыток,
+ * поэтому такой результат нельзя сохранять: auth::generateToken() берёт
+ * его повторно, а в крайнем случае смешивает с данными устройства и
+ * предупреждает в журнале.
+ */
+inline bool tokenBytesDegenerate(const uint8_t* rnd, size_t n) {
+    return tokenDistinctBytes(rnd, n) < 4;
+}
+
 } // namespace auth
 } // namespace th

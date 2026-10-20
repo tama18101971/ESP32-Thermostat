@@ -26,6 +26,8 @@
 #include "log.h"
 #include "auth/token_gen.h"
 #include "port/crypto.h"
+#include "port/board.h"
+#include "port/sys.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -51,7 +53,34 @@ static uint32_t s_rejected    = 0;
 
 static void generateToken(char* out, size_t outLen) {
     uint8_t rnd[8];
+
     port::randomBytes(rnd, sizeof(rnd));
+
+    // [AUD-001, ревью] Отбраковка вырожденной случайности. Если генератор
+    // отдаёт одно и то же (холодный TRNG, слишком частые чтения), секрет
+    // получил бы несколько бит энтропии и перебирался за сотни попыток.
+    // Сначала — ещё одна попытка; если и она вырожденная, смешиваем с
+    // данными, уникальными для устройства и загрузки, и честно говорим об
+    // этом в журнале: секрет тогда слабее, но не предсказуем на всех
+    // устройствах сразу.
+    if (tokenBytesDegenerate(rnd, sizeof(rnd))) {
+        uint8_t again[8];
+        port::randomBytes(again, sizeof(again));
+        if (!tokenBytesDegenerate(again, sizeof(again))) {
+            memcpy(rnd, again, sizeof(rnd));
+        } else {
+            uint8_t chip[4];
+            port::boardChipId(chip);
+            const uint32_t mix = (uint32_t)port::sysFreeHeap()
+                               ^ ((uint32_t)chip[0] << 24) ^ ((uint32_t)chip[1] << 16)
+                               ^ ((uint32_t)chip[2] << 8) ^ (uint32_t)chip[3];
+            for (uint8_t i = 0; i < sizeof(rnd); i++) {
+                rnd[i] = (uint8_t)(mix >> (8u * (i & 3u))) ^ chip[i & 3u] ^ (uint8_t)(i * 37u);
+            }
+            LOG_W("AUTH", "hardware RNG looks degenerate - secret mixed with device data");
+        }
+    }
+
     // Смешивание и сборка — в чистом заголовке, чтобы правило проверялось
     // нативным тестом (src/auth/token_gen.h).
     mixTokenBytes(rnd, sizeof(rnd));
@@ -240,28 +269,26 @@ bool csrfOk(const char* origin, const char* host) {
 
 void apPassword(char* out, size_t outLen) {
     if (!out || outLen < 9) return;
-    // [AUD-001] Раньше пароль был производной от chip ID — того же
-    // идентификатора, из которого выводился токен, — а значит, вычислимым
-    // по публично доступному MAC. Теперь пароль берётся из САМОГО секрета:
-    // он стабилен между перезагрузками (секрет живёт в NVS) и не выводится
-    // из публичных данных. 32 бита секрета → 8 hex-символов, плюс префикс
-    // 'th' — 10 символов, WPA2 их принимает.
-    if (s_ready && s_token[0]) {
-        char hex[9];
-        uint8_t i = 0;
-        for (; i < 8 && s_token[i]; i++) hex[i] = s_token[i];
-        hex[i] = '\0';
-        snprintf(out, outLen, "th%s", hex);
+    // [AUD-001] Пароль точки доступа — производная от того же случайного
+    // секрета: стабилен между перезагрузками (секрет живёт в NVS) и не
+    // выводится из публичных данных.
+    //
+    // [AUD-012, ревью] Резервного «случайного» пароля здесь нет намеренно:
+    // auth::begin() вызывается раньше любого подъёма точки доступа, так что
+    // секрет к этому моменту всегда готов. Случайный запасной вариант давал
+    // бы РАЗНЫЙ пароль при каждом вызове — то есть не тот, на котором точка
+    // доступа реально работает. Если секрета нет, пароль пустой, и точку
+    // доступа поднимать нельзя: пустой пароль — это открытая сеть.
+    if (!s_ready || !s_token[0]) {
+        LOG_E("AUTH", "AP password unavailable: secret is not ready");
+        out[0] = '\0';
         return;
     }
-    // Секрет ещё не готов (AP поднимается раньше auth::begin на некоторых
-    // путях запуска). Пароль всё равно нужен, чтобы клиент мог подключиться;
-    // в этом состоянии защищённые операции всё равно недоступны, потому что
-    // authorized() при s_ready == false отклоняет всё.
-    uint8_t rnd[4];
-    port::randomBytes(rnd, sizeof(rnd));
-    snprintf(out, outLen, "th%02x%02x%02x%02x",
-             (unsigned)rnd[0], (unsigned)rnd[1], (unsigned)rnd[2], (unsigned)rnd[3]);
+    char hex[9];
+    uint8_t i = 0;
+    for (; i < 8 && s_token[i]; i++) hex[i] = s_token[i];
+    hex[i] = '\0';
+    snprintf(out, outLen, "th%s", hex);
 }
 
 } // namespace auth

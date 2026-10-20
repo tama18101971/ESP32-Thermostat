@@ -3321,6 +3321,31 @@ static void test_token_mixing_breaks_zero_runs(void) {
     TEST_ASSERT_TRUE(same < (uint8_t)sizeof(z));
 }
 
+// [AUD-001, ревью] Отбраковка вырожденной случайности: секрет из набора, где
+// меньше четырёх разных байт, перебирается за сотни попыток. Такое бывает,
+// когда ГСЧ отдаёт одно и то же (холодный TRNG, слишком частые чтения).
+static void test_token_degenerate_detection(void) {
+    uint8_t same[8];
+    for (uint8_t i = 0; i < 8; i++) same[i] = 0xA5;
+    TEST_ASSERT_TRUE(th::auth::tokenBytesDegenerate(same, sizeof(same)));
+
+    uint8_t zeros[8] = {0};
+    TEST_ASSERT_TRUE(th::auth::tokenBytesDegenerate(zeros, sizeof(zeros)));
+
+    // Два разных значения — всё ещё вырождено (2^8 вариантов).
+    uint8_t two[8];
+    for (uint8_t i = 0; i < 8; i++) two[i] = (i & 1) ? 0xBB : 0xAA;
+    TEST_ASSERT_TRUE(th::auth::tokenBytesDegenerate(two, sizeof(two)));
+
+    // Четыре разных значения — приемлемо.
+    uint8_t four[8];
+    for (uint8_t i = 0; i < 8; i++) four[i] = (uint8_t)(0x10 + (i % 4));
+    TEST_ASSERT_FALSE(th::auth::tokenBytesDegenerate(four, sizeof(four)));
+
+    TEST_ASSERT_EQUAL_UINT8(4, th::auth::tokenDistinctBytes(four, sizeof(four)));
+    TEST_ASSERT_EQUAL_UINT8(1, th::auth::tokenDistinctBytes(same, sizeof(same)));
+}
+
 // [AUD-002] Когда разрешено восстановить сохранённый BLE-выбор.
 //
 // Дефект был в исключении режима SENSOR_BACKUP: при отказе DS18B20 устройство
@@ -3495,6 +3520,8 @@ int main(int, char**) {
     RUN_TEST(test_token_format_is_16_hex);
     RUN_TEST(test_token_depends_only_on_random_bytes);
     RUN_TEST(test_token_mixing_breaks_zero_runs);
+    // Отбраковка вырожденной случайности в секрете.
+    RUN_TEST(test_token_degenerate_detection);
     // Восстановление BLE-выбора при отказе DS18B20 (SENSOR_BACKUP).
     RUN_TEST(test_ble_auto_restore_allowed);
     // MQTT / Home Assistant: кольцо команд, discovery, парсер команд.

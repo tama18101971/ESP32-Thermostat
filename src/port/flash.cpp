@@ -63,8 +63,12 @@ bool FlashJournal::begin() {
     //    EEPROM. Раньше запрещённая граница была TH_NVS_FORBIDDEN_FROM
     //    (0x405FC000), а EEPROM_start из ld-скрипта — 0x405FB000, то есть на
     //    один сектор НИЖЕ: область NVS, попавшая в 0x405F8000..0x405FC000,
-    //    перекрыла бы штатный EEPROM. Теперь берётся более ранняя граница.
-    const uint32_t forbiddenFrom = (EEPROM_start > TH_NVS_FORBIDDEN_FROM)
+    //    перекрыла бы штатный EEPROM.
+    //
+    //    [AUD-003, ревью] Берётся МЕНЬШИЙ из двух адресов: нужна более ранняя
+    //    граница. С max() получалось ровно прежнее 0x405FC000, то есть
+    //    защита оставалась инертной, а комментарий обещал обратное.
+    const uint32_t forbiddenFrom = (EEPROM_start < TH_NVS_FORBIDDEN_FROM)
                                      ? (uint32_t)EEPROM_start
                                      : TH_NVS_FORBIDDEN_FROM;
     if (relBase + need > (forbiddenFrom - mapBase)) return false;
@@ -160,31 +164,74 @@ bool FlashJournal::begin() {
     // 8/16 КБ стирание «4 КБ» задело бы СОСЕДНИЙ слот журнала, то есть
     // уничтожило бы живые записи. Публичного API «размер сектора» в IDF 4.4
     // нет, поэтому гранулярность проверяется ПРОБОЙ в свободном хвосте
-    // раздела: журнал занимает 32 КБ из 64 КБ, и хвост никогда не пишется.
-    // Метка кладётся за 8 КБ до конца, стирается последние 4 КБ — если метка
-    // исчезла, значит сектор крупнее 4 КБ, а такая раскладка не
-    // поддерживается. Молча портить данные нельзя.
-    if (capacity_ >= (2 * blockSize_)) {
-        const uint32_t markerOff = capacity_ - (2 * blockSize_);
-        const uint32_t eraseOff  = capacity_ - blockSize_;
-        uint8_t marker[8];
-        memset(marker, 0xA5, sizeof(marker));
-        bool ok = esp_partition_write(s_part, markerOff, marker, sizeof(marker)) == ESP_OK;
-        if (ok) {
-            ok = esp_partition_erase_range(s_part, eraseOff, blockSize()) == ESP_OK;
-        }
-        uint8_t back[8];
-        memset(back, 0, sizeof(back));
-        if (ok) {
-            ok = esp_partition_read(s_part, markerOff, back, sizeof(back)) == ESP_OK;
-        }
-        if (ok && memcmp(marker, back, sizeof(marker)) != 0) {
-            LOG_E("NVS",
-                  "flash erase granularity is larger than %u B - journal is not "
-                  "supported on this flash layout",
-                  (unsigned)blockSize());
-            s_part = nullptr;
-            return false;
+    // раздела.
+    //
+    // [AUD-002, ревью] Хвост считается ОТ ЖУРНАЛА (need), а не от конца
+    // раздела: раздел может оказаться ровно по размеру журнала, и проба
+    // тогда стёрла бы слоты 6-7, то есть живые записи, на каждой загрузке.
+    // Нужно три свободных сектора: метка «проверено», маркер пробы и
+    // стираемый сектор.
+    //
+    // [AUD-009, ревью] Проба разрушительна (стирает сектор), а гранулярность
+    // — постоянное свойство чипа. Поэтому вердикт запоминается в своём
+    // секторе, и проба выполняется ОДИН раз: дальше достаточно прочитать
+    // метку. Эрэйз на каждую загрузку жег бы флеш впустую (при
+    // циклостойкости 10 000 эрэйзов это 2.7 года при десяти включениях в
+    // сутки — больше, чем весь остальной журнал).
+    static const uint8_t kProbeSig[4] = {'G', 'O', 'K', '1'};
+    const uint32_t probeNeed = need + 3 * blockSize_;
+    if (capacity_ < probeNeed) {
+        // Места под проверку нет: журнал занимает весь раздел. Пробу не
+        // выполняем — стирать нечего, а ломать слоты нельзя.
+        LOG_W("NVS",
+              "no free tail for the erase-granularity probe (%u B of %u B used) "
+              "- probe skipped",
+              (unsigned)need, (unsigned)capacity_);
+    } else {
+        const uint32_t sigOff    = need;                    // «проверено»
+        const uint32_t markerOff = need + blockSize_;       // маркер пробы
+        const uint32_t eraseOff  = need + 2 * blockSize_;   // стираемый сектор
+
+        uint8_t sig[4];
+        memset(sig, 0, sizeof(sig));
+        const bool verified =
+            esp_partition_read(s_part, sigOff, sig, sizeof(sig)) == ESP_OK &&
+            memcmp(sig, kProbeSig, sizeof(kProbeSig)) == 0;
+
+        if (verified) {
+            // Вердикт уже сохранён: разрушительная проба не повторяется
+            // (иначе каждая загрузка жегла бы по сектору флеша впустую).
+            LOG_I("NVS", "erase granularity already verified - probe skipped");
+        } else {
+            uint8_t marker[8];
+            memset(marker, 0xA5, sizeof(marker));
+            bool ok = esp_partition_write(s_part, markerOff, marker, sizeof(marker)) == ESP_OK;
+            if (ok) {
+                ok = esp_partition_erase_range(s_part, eraseOff, blockSize()) == ESP_OK;
+            }
+            uint8_t back[8];
+            memset(back, 0, sizeof(back));
+            if (ok) {
+                ok = esp_partition_read(s_part, markerOff, back, sizeof(back)) == ESP_OK;
+            }
+            if (!ok) {
+                LOG_W("NVS", "erase-granularity probe could not run - skipped");
+            } else if (memcmp(marker, back, sizeof(marker)) != 0) {
+                // Маркер исчез: стирание «4 КБ» задело и соседний сектор —
+                // такая раскладка не поддерживается, и молча портить данные
+                // нельзя.
+                LOG_E("NVS",
+                      "flash erase granularity is larger than %u B - journal is not "
+                      "supported on this flash layout",
+                      (unsigned)blockSize());
+                s_part = nullptr;
+                return false;
+            } else if (esp_partition_write(s_part, sigOff, kProbeSig, sizeof(kProbeSig)) != ESP_OK) {
+                LOG_W("NVS", "granularity probe passed, but the verdict was not saved "
+                             "(it will be repeated at next boot)");
+            } else {
+                LOG_I("NVS", "erase granularity verified (4 KB sectors)");
+            }
         }
     }
 

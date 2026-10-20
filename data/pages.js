@@ -1385,7 +1385,7 @@
     else {
       diagText = `Исправно ${healthy}`;
       if (faults > 0) {
-        diagText += ` · CRC: ${crc} · обрыв: ${bus} · перезапуск: ${resets} · залипаний: ${stuck} (с перезагрузки)`;
+        diagText += ` · вне диапазона: ${crc} · обрыв: ${bus} · перезапуск: ${resets} · залипаний: ${stuck} (с перезагрузки)`;
       }
       if (glitch > 0) diagText += ` · сбоев чтения: ${glitch}`;
       if ((ds.stuckFalseAlarms ?? 0) > 0) diagText += ` · ложных тревог: ${ds.stuckFalseAlarms}`;

@@ -47,22 +47,32 @@ size_t base64Encode(const uint8_t* src, size_t len, char* dst, size_t dstSize) {
 /**
  * Случайные байты из АППАРАТУРНОГО генератора микросхемы.
  *
- * Зачем в порту: на ESP8266 это os_random() (TRNG радиотракта), на ESP32 и
- * ESP32-C3 — esp_random(). Имена и заголовки разные, а вызывать их вне
- * src/port/ запрещает platform_guard.
+ * Зачем в порту: на ESP8266 это SDK-функции os_get_random()/os_random()
+ * (TRNG радиотракта), на ESP32 и ESP32-C3 — esp_fill_random()/esp_random().
+ * Имена и заголовки разные, а вызывать их вне src/port/ запрещает
+ * platform_guard.
  *
  * [AUD-001] Этим генерируется секрет API: он больше не выводится из публичных
  * данных (chip ID и MAC-адрес отдаются в /api/status без токена).
+ *
+ * [AUD-001, ревью] На ESP8266 TRNG обновляется НЕ каждый такт: подряд идущие
+ * вызовы os_random() могут вернуть одно и то же 32-битное слово. Прежняя
+ * реализация брала по одному МЛАДШЕМУ байту из восьми таких чтений — при
+ * вырожденном генераторе все 8 байт совпадали, и секрет сохранял ~8 бит
+ * энтропии (перебор из 256 вариантов). Теперь используется os_get_random() —
+ * поддерживаемый SDK-способ получить N байт с учётом частоты обновления
+ * регистра. На ESP32/C3 esp_fill_random() берёт целые 32-битные слова.
  */
 void randomBytes(uint8_t* out, size_t len) {
-    if (!out) return;
-    for (size_t i = 0; i < len; i++) {
+    if (!out || len == 0) return;
 #if defined(TH_PLATFORM_ESP8266)
-        out[i] = (uint8_t)(os_random() & 0xFF);
+    if (os_get_random(out, len) == (int)len) return;
+    // SDK не смог — нули в буфере были бы предсказуемы, поэтому запасной
+    // путь на os_random(): вырожденность поймает auth::generateToken().
+    for (size_t i = 0; i < len; i++) out[i] = (uint8_t)(os_random() & 0xFF);
 #else
-        out[i] = (uint8_t)(esp_random() & 0xFF);
+    esp_fill_random(out, len);
 #endif
-    }
 }
 
 } // namespace port

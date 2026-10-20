@@ -370,5 +370,39 @@ check('MQTT card hides the password (placeholder, no value)',
   /id="mqttPass"[\s\S]{0,200}?placeholder/.test(read('data32/system.js')) &&
   !/mqttPass"[\s\S]{0,60}?value=/.test(read('data32/system.js')));
 
+// --- 18. Секреты не хранятся в репозитории ------------------------------------
+// [AUD-008, ревью] Проход по секретам 20.10.2026 убрал пароль брокера MQTT и
+// токены устройств из отслеживаемых файлов, но часть осталась: пароль точки
+// доступа в плане и токен в примере документа. Проверка ниже не даёт этому
+// вернуться.
+//
+// Шаблоны узкие и РЕГИСТРОЗАВИСИМЫЕ: `TH_MQTT_USE` — это имя МАКРОСА, а не
+// пароль, и отличить их можно только по регистру.
+const SECRET_PATTERNS = [
+  { re: /th_mqtt_[A-Za-z0-9]{6,}/, what: 'пароль брокера MQTT' },
+  { re: /`[0-9a-f]{8}-[0-9a-f]{8}`/, what: 'токен устройства' },
+  { re: /`th[0-9a-f]{6}`/, what: 'пароль точки доступа' },
+];
+const SECRET_FILES = [
+  'README.md', 'OPEN_ISSUES.md', 'USER_GUIDE_RU.md', 'TROUBLESHOOTING_RU.md', 'QUICK_START_RU.md',
+  '.kilo/skills/ha-cleanup/SKILL.md', '.kilo/skills/ota-deploy/SKILL.md',
+  '.kilo/skills/ui-release/SKILL.md',
+].concat(
+  fs.readdirSync(path.join(root, '.serena/memories')).map((f) => '.serena/memories/' + f),
+  fs.readdirSync(path.join(root, '.kilo/plans')).map((f) => '.kilo/plans/' + f),
+);
+let secretHits = 0;
+for (const f of SECRET_FILES) {
+  let text;
+  try { text = read(f); } catch (e) { continue; }
+  for (const p of SECRET_PATTERNS) {
+    if (p.re.test(text)) {
+      console.log('FAIL ' + f + ': похоже на ' + p.what);
+      secretHits++;
+    }
+  }
+}
+check('no device secrets in tracked docs, memories, skills and plans', secretHits === 0);
+
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nAll UI checks passed');
 process.exit(failed ? 1 : 0);

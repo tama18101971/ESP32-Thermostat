@@ -378,10 +378,14 @@ void SettingsStore::tickAddrs(uint32_t nowMs) {
     if ((int32_t)(nowMs - addrsDirtySinceMs_) < (int32_t)SENSOR_ADDRS_SAVE_DELAY) return;
     if (addrsRetryMs_ != 0 && (int32_t)(nowMs - addrsRetryMs_) < 0) return;
 
-    addrsDirty_ = false;
     addrs_.structureVersion = SENSOR_ADDRS_VERSION;
     if (storage().write(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_))) {
-        addrsRetryMs_ = 0;   // отката больше нет
+        // [AUD-006, ревью] Флаг «грязно» снимается ТОЛЬКО после успешной
+        // записи. Раньше он снимался ДО неё, и откат (60 с) был обещан, но
+        // повтора не происходило: tick() выходил по «!addrsDirty_» — и потеря
+        // реестра датчиков молчала до перезагрузки.
+        addrsDirty_    = false;
+        addrsRetryMs_  = 0;   // отката больше нет
         uint8_t known = 0;
         for (uint8_t k = 0; k < 4; k++) { if (addrs_.known[k]) known++; }
         LOG_I("CFG", "sensor registry saved: %u known address(es)", (unsigned)known);
@@ -430,13 +434,17 @@ void SettingsStore::setMqtt(const MqttSettings& in) {
 
     if (!mqttDirty_) mqttDirtySinceMs_ = millis();
     mqttDirty_ = true;
-    mqttRetryMs_ = MQTT_SAVE_DELAY;
+    // [AUD-006, ревью] Откат (mqttRetryMs_) намеренно НЕ сбрасывается: он
+    // означает «хранилище недавно отказало», и новая правка не должна его
+    // стирать — иначе отказ приводит к повторной записи каждые 5 с.
 }
 
 void SettingsStore::tickMqtt(uint32_t nowMs) {
     if (!mqttDirty_) return;
     if ((int32_t)(nowMs - mqttDirtySinceMs_) < (int32_t)MQTT_SAVE_DELAY) return;
-    if ((int32_t)(nowMs - mqttRetryMs_) < 0) return;
+    // [AUD-006, ревью] Контракт тот же, что у реестра датчиков: mqttRetryMs_
+    // — абсолютный момент повтора, 0 — ограничения нет.
+    if (mqttRetryMs_ != 0 && (int32_t)(nowMs - mqttRetryMs_) < 0) return;
 
     MqttSettingsPayload mp;
     memset(&mp, 0, sizeof(mp));
@@ -454,7 +462,7 @@ void SettingsStore::tickMqtt(uint32_t nowMs) {
         // лишь в ОЗУ и молча пропали после перезагрузки, а строка «retry»
         // обещала бы повтор, которого не будет (top-guard `!mqttDirty_`).
         mqttDirty_   = false;
-        mqttRetryMs_ = MQTT_SAVE_DELAY;
+        mqttRetryMs_ = 0;   // отката больше нет
         LOG_I("MQTT", "settings saved: host=%s port=%u enabled=%d pass=%s",
               mqtt_.host, (unsigned)mqtt_.port, (int)mqtt_.enabled,
               mqtt_.password[0] ? "set" : "none");

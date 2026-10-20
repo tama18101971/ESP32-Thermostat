@@ -1030,14 +1030,16 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
     // — общие, одни на все запросы. Второй запрос, начавший поток, обнулял
     // g_stream/g_txBuf НА СЕРЕДИНЕ первого, и клиент получал смесь двух
     // документов (не ошибку памяти, а именно подмену содержимого).
-    // Теперь, пока идёт поток, второй запрос получает 503 «повторите» —
-    // это честнее, чем отдать чужому клиенту чужой документ.
-    // На ESP8266 ветка недостижима: там один клиент за раз, поток в это время
-    // уже отдан.
+    //
+    // [AUD-004, ревью] Основная проверка стоит В ОБРАБОТЧИКАХ (refuseIfStreamBusy)
+    // — до того, как они трогают g_stream.path/g_stream.snap. Здесь остаётся
+    // запасной вариант на случай, если какой-то путь запуска потока забудет про
+    // раннюю проверку. Текст отказа отличается от отказа по нехватке памяти
+    // («device busy»), чтобы по коду ответа было видно, что произошло.
     if (!headOnly && g_stream.kind != STREAM_NONE) {
         LOG_W("HTTP", "%s: another stream is in progress - busy", g_stream.path);
         g_server.res().send(503, "application/json",
-                            "{\"ok\":false,\"error\":\"device busy, retry\"}");
+                            "{\"ok\":false,\"error\":\"stream in progress, retry\"}");
         return false;
     }
 
@@ -2523,6 +2525,15 @@ static void startApFallback(const __FlashStringHelper* reason) {
 
     computeApCredentials();
 
+    // [AUD-012, ревью] Точка доступа с ПУСТЫМ паролем — это открытая сеть.
+    // Так может выйти, только если секрет не готов (auth::apPassword() вернул
+    // пусто): в этом случае точку не поднимаем вовсе. Обход через Wi-Fi
+    // тогда невозможен, но и чужие к нам не попадут.
+    if (!g_apPassword[0]) {
+        LOG_E("WIFI", "AP fallback: no password (secret not ready) - not starting");
+        return;
+    }
+
     // ВАЖЕН ПОРЯДОК: softAPConfig() ДО softAP(). При обратном порядке
     // точка доступа поднимается со старым IP, а адрес меняется уже после,
     // из-за чего часть соединений (в т.ч. TCP) может не доходить.
@@ -3358,6 +3369,24 @@ static bool requireAuth() {
     return true;
 }
 
+// [AUD-004, ревью] Отказать новому запросу, пока идёт поток, ДО того как он
+// тронет общее состояние потока (g_stream.path / g_stream.snap).
+//
+// Проверка внутри streamRespondHead() была слишком поздно: обработчик к
+// этому моменту уже подменял path и снимок у идущего потока — то есть
+// документы смешивались ровно так, как проверка и должна была мешать.
+//
+// Текст отказа отличается от отказа по нехватке памяти («device busy»), иначе
+// по коду ответа нельзя понять, что именно произошло.
+static bool refuseIfStreamBusy() {
+    if (g_stream.kind == STREAM_NONE) return false;
+    LOG_W("HTTP", "another stream is in progress (%s) - request refused",
+          g_stream.path);
+    g_server.res().send(503, "application/json",
+                        "{\"ok\":false,\"error\":\"stream in progress, retry\"}");
+    return true;
+}
+
 static void handleWifiScan() {
     // [AUD-003] Скан меняет состояние радио: он останавливает ответы точки
     // доступа и приостанавливает сканирование BLE (web.cpp:3143-3145). Раньше
@@ -3429,6 +3458,9 @@ static void handleWifiScan() {
     // streamRespondHead(): streamBegin() обнуляет состояние потока, и запись
     // total до вызова давала "count":0 с пустым списком при реально найденных
     // сетях. Тот же порядок, что в handleGraph() и handleGraphHistory().
+    // [AUD-004, ревью] Пока идёт другой поток, состояние потока не трогаем.
+    if (refuseIfStreamBusy()) return;
+
     const uint32_t scanTotal = (uint32_t)g_scanCount;
 
     g_stream.index = 0;
@@ -3651,6 +3683,17 @@ static void handlePutBleSource() {
                                 "{\"ok\":false,\"error\":\"unknown mac\"}");
             return;
         }
+        // [AUD-007, ревью] Проверяем ВМЕСТИМОСТЬ таблицы имён ЗДЕСЬ, до
+        // постановки команды. Раньше отказ наступал в отложенном применении
+        // (ble::service::selectBle()), когда HTTP-ответ «ok:true» уже ушёл, а
+        // интерфейс показал «Источник: <имя>»: устройство молча оставалось на
+        // DS18B20, и таблица (в которой нет API удаления) оставалась полной —
+        // выбрать датчик было уже нельзя.
+        if (!ble::service().canName(pay.bleSelect.mac)) {
+            g_server.res().send(409, "application/json",
+                                "{\"ok\":false,\"error\":\"names table is full\"}");
+            return;
+        }
         pay.bleSelect.kind = 1;
     } else {
         g_server.res().send(400, "application/json",
@@ -3750,6 +3793,9 @@ static void handlePutBleName() {
 // оборачивается обрывом потока с журналом, который виден на стенде
 // (streamService: «client is not reading» / «response buffer overflow»).
 static void handleStatus() {
+    // [AUD-004, ревью] Пока идёт другой поток, состояние потока не трогаем.
+    if (refuseIfStreamBusy()) return;
+
     api().snapshot(g_stream.snap);
     strncpy(g_stream.path, "status", sizeof(g_stream.path) - 1);
     const StreamHeaders hdr = {nullptr, nullptr, nullptr, true, 0};
@@ -4158,6 +4204,9 @@ static void streamHistoryStep() {
 static void handleHistory() {
     logRequest(g_server.req().uri().c_str());
 
+    // [AUD-004, ревью] Пока идёт другой поток, состояние потока не трогаем.
+    if (refuseIfStreamBusy()) return;
+
     // Заморозка счётчиков и оценок ДО старта потока — см. поля hist* у
     // g_stream: иначе цикл, завершившийся между проходами петли, развёл бы
     // "counts" с длиной уже отданных массивов.
@@ -4372,6 +4421,9 @@ static void handleGraph() {
     // петлю занято дольше TH_SAFETY_LOOP_TIMEOUT_MS и гасил отопление.
     // [AUD-03] Заголовки и начало документа уходят сразу, тело — между
     // проходами петли. См. разбор у streamRespondHead(): режим ядра
+    // [AUD-004, ревью] Пока идёт другой поток, состояние потока не трогаем.
+    if (refuseIfStreamBusy()) return;
+
     // использовать нельзя, он завершает поток сразу после обработчика.
     strncpy(g_stream.path, "graph", sizeof(g_stream.path) - 1);
     const StreamHeaders hdr = {nullptr, nullptr, nullptr, false, 0};
@@ -4568,6 +4620,9 @@ static void handlePutMqtt() {
 static void handleGraphHistory() {
     logRequest(g_server.req().uri().c_str());
     GraphHistory& g = graphHistory();
+
+    // [AUD-004, ревью] Пока идёт другой поток, состояние потока не трогаем.
+    if (refuseIfStreamBusy()) return;
 
     // [AUD-06] Сортировка по hourIdx исчезла вместе с двумя статическими
     // массивами по 288 байт (576 байт DRAM). persistedGet() теперь сам
@@ -4971,10 +5026,23 @@ static void handleUpdateConfirm() {
     // вернулось бы под управление регулятора в середине стирания и записи
     // флеша. Раньше обработчик снимал блокировку безусловно, и второй
     // клиент с токеном мог открыть ворота прямо во время прошивки.
-    if (g_otaActive) {
+    //
+    // [AUD-005, ревью] Но оборванная загрузка (закрытая вкладка, потеря
+    // линии) до kEnd не доходит, и g_otaActive остаётся истинным до
+    // таймаута. Раньше (до 409) пользователь мог снять блокировку сразу, а
+    // теперь получил бы отказ — и нагрев остался бы выключенным на минуты.
+    // Поэтому зависшая сессия (нет прогресса дольше срока блокировки) больше
+    // не мешает: её можно подтвердить.
+    const uint32_t idleMs = (uint32_t)(millis() - g_otaLastProgressMs);
+    const bool stale = g_otaActive && idleMs > (uint32_t)TH_OTA_LOCK_TIMEOUT_MS;
+    if (g_otaActive && !stale) {
         g_server.res().send(409, "application/json",
                             "{\"ok\":false,\"error\":\"update in progress\"}");
         return;
+    }
+    if (stale) {
+        LOG_W("OTA", "confirm: stale session (no progress for %u ms) - releasing lock",
+              (unsigned)idleMs);
     }
 
     g_otaRelayOff = false;
@@ -5014,6 +5082,9 @@ static void handleUpdateConfirm() {
 // выгрузки и внешние скрипты разбора.
 static void handleExport() {
     logRequest(g_server.req().uri().c_str());
+
+    // [AUD-004, ревью] Пока идёт другой поток, состояние потока не трогаем.
+    if (refuseIfStreamBusy()) return;
 
     // Снимок и настройки берутся ОДИН раз и живут в g_stream до конца
     // выгрузки. Иначе поля менялись бы посреди документа и он вышел бы
@@ -5072,6 +5143,14 @@ static void handleApEnable() {
     // эффектов не имеет, поэтому из сетевого обработчика безопасно.
     // Сам подъём - уже через очередь.
     computeApCredentials();
+    // [AUD-012, ревью] Без пароля точку доступа поднимать нельзя: пустой
+    // пароль — это открытая сеть. Секрет к этому моменту обычно готов, но
+    // если нет — отвечаем честно, а не поднимаем точку без пароля.
+    if (!g_apPassword[0]) {
+        g_server.res().send(503, "application/json",
+                            "{\"ok\":false,\"error\":\"secret not ready\"}");
+        return;
+    }
     if (!postCommand(Command{Cmd::kApEnable, 0})) {
         g_server.res().send(503, "application/json",
                             "{\"ok\":false,\"error\":\"queue busy\"}");
@@ -5170,6 +5249,9 @@ static bool beginFileStream(const char* realPath, size_t size,
             (uint32_t)atoi(g_server.req().arg("txdelay").c_str()));
     }
 #endif
+
+    // [AUD-004, ревью] Пока идёт другой поток, состояние потока не трогаем.
+    if (refuseIfStreamBusy()) return false;
 
     strncpy(g_stream.path, realPath, sizeof(g_stream.path) - 1);
     g_stream.path[sizeof(g_stream.path) - 1] = '\0';
@@ -5992,7 +6074,10 @@ void serviceCommands() {
                     if (!ble::service().selectBle(p.bleSelect.mac)) {
                         char mac[18];
                         ble::formatMac(mac, sizeof(mac), p.bleSelect.mac);
-                        LOG_W("BLE", "select %s rejected at apply: unknown mac", mac);
+                        // Причина отказа проверена в обработчике (canName) —
+                        // здесь она уже исключена, но состояние могло измениться
+                        // между постановкой команды и её применением.
+                        LOG_W("BLE", "select %s rejected at apply", mac);
                     }
                 } else {
                     LOG_W("BLE", "select rejected at apply: kind %u",

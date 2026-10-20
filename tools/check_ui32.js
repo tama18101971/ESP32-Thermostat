@@ -92,10 +92,13 @@ check('system wifi gating by AP ip', /location\.hostname === wg\.apIp/.test(syst
 check('system OTA confirm on modal close', js.includes("/api/update/confirm"));
 // [AUD-014] Счётчик счётчиков переименован: он НЕ считает ошибки CRC шины
 // (библиотека отдаёт -127 и при обрыве, и при CRC), а только значения вне
-// диапазона. Старая подпись «CRC» вводила в заблуждение.
+// диапазона. Старая подпись «CRC» вводила в заблуждение — и в карточке
+// датчика, и в строке диагностики на «Системе».
 // [AUD-018] Прогрев фильтров виден в интерфейсе, а не только в API.
 check('sensors page names the out-of-range counter honestly',
   sensors.includes('Значение вне диапазона') && !sensors.includes('>CRC<'));
+check('system page uses the same wording for the same counter',
+  system.includes('вне диапазона') && !system.includes('CRC: ${crc}'));
 check('sensors page shows the filter warm-up', sensors.includes('skipFiltersLine'));
 
 // --- 5. Темы: обе объявлены, без мигания на загрузке -------------------------
