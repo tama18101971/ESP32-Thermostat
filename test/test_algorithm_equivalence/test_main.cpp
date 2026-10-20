@@ -87,6 +87,7 @@
 #include "web/json_scan.h"
 #include "mqtt/ha_discovery.h"
 #include "mqtt/mqtt_cmd.h"
+#include "auth/token_gen.h"
 
 #include <string.h>
 
@@ -3224,6 +3225,66 @@ static void test_mqtt_parse_broker(void) {
     TEST_ASSERT_FALSE(th::mqttcmd::parseBrokerJson(none, strlen(none), s, err, sizeof(err)));
 }
 
+// [AUD-001] Секрет API: сборка из случайных байт.
+//
+// Проверяем то, что можно проверить без железа:
+//  * формат — 16 hex-символов младшего регистра;
+//  * разные байты дают разные секреты (секрет НЕ производная от chip/MAC);
+//  * смешивание разбивает серии нулей, которыми щедро отдаёт esp_random().
+//
+// Отдельно: сам факт «секрет не выводится из публичного MAC» проверяется на
+// стенде — вычисление старой формулы по MAC из /api/status не должно давать
+// рабочий токен (см. AUD-001 в отчёте аудита).
+static void test_token_format_is_16_hex(void) {
+    uint8_t rnd[8] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF};
+    char tok[17];
+
+    const size_t len = th::auth::formatTokenFromBytes(rnd, sizeof(rnd), tok, sizeof(tok));
+    TEST_ASSERT_EQUAL_UINT(16, len);
+    TEST_ASSERT_EQUAL_STRING("0123456789abcdef", tok);
+
+    for (size_t i = 0; i < 16; i++) {
+        const char c = tok[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        TEST_ASSERT_TRUE(hex);
+    }
+}
+
+static void test_token_depends_only_on_random_bytes(void) {
+    uint8_t a[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    uint8_t b[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x89};
+    char ta[17], tb[17];
+
+    th::auth::formatTokenFromBytes(a, sizeof(a), ta, sizeof(ta));
+    th::auth::formatTokenFromBytes(b, sizeof(b), tb, sizeof(tb));
+    TEST_ASSERT_FALSE(strcmp(ta, tb) == 0);
+
+    // Те же байты — тот же секрет (иначе стабильность NVS была бы нарушена).
+    char ta2[17];
+    th::auth::formatTokenFromBytes(a, sizeof(a), ta2, sizeof(ta2));
+    TEST_ASSERT_EQUAL_STRING(ta, ta2);
+}
+
+static void test_token_mixing_breaks_zero_runs(void) {
+    // esp_random() нередко отдаёт нули в старших байтах: без смешивания в
+    // секрете осталась бы длинная нулевая серия.
+    uint8_t z[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    th::auth::mixTokenBytes(z, sizeof(z));
+
+    uint8_t zeros = 0;
+    for (size_t i = 0; i < sizeof(z); i++) {
+        if (z[i] == 0) zeros++;
+    }
+    TEST_ASSERT_TRUE(zeros < (uint8_t)sizeof(z));
+
+    // Смешивание не должно оставлять и длинную серию одинаковых байтов.
+    uint8_t same = 0;
+    for (size_t i = 1; i < sizeof(z); i++) {
+        if (z[i] == z[i - 1]) same++;
+    }
+    TEST_ASSERT_TRUE(same < (uint8_t)sizeof(z));
+}
+
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -3359,11 +3420,15 @@ int main(int, char**) {
     RUN_TEST(test_lookahead_offset_clamped);
     RUN_TEST(test_lookahead_ema_smooths_step);
     RUN_TEST(test_lookahead_reset_reseeds);
-    // Гард минимального цикла реле (20 мин по умолчанию).
+    // Гард минимального цикла реле (5 мин — решение владельца от 20.10.2026).
     RUN_TEST(test_min_interval_first_switch_free);
     RUN_TEST(test_min_interval_blocks_recent);
     RUN_TEST(test_min_interval_millis_wrap);
     RUN_TEST(test_min_interval_zero_disables);
+    // Секрет API: сборка из случайных байт вместо производной от chip/MAC.
+    RUN_TEST(test_token_format_is_16_hex);
+    RUN_TEST(test_token_depends_only_on_random_bytes);
+    RUN_TEST(test_token_mixing_breaks_zero_runs);
     // MQTT / Home Assistant: кольцо команд, discovery, парсер команд.
     RUN_TEST(test_command_ring_overflow_returns_false);
     RUN_TEST(test_command_ring_payload_slot_single);

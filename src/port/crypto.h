@@ -49,6 +49,21 @@ void sha1(const void* data, size_t len, uint8_t digest[20]);
 size_t base64Encode(const uint8_t* src, size_t len,
                     char* dst, size_t dstSize);
 
+/** Случайные байты из аппаратного ГСЧ микросхемы.
+ *
+ *  На ESP8266 — os_random() (TRNG радиотракта), на ESP32/ESP32-C3 —
+ *  esp_random(). Функция живёт в порту, потому что имена и заголовки у
+ *  платформ разные, а вне src/port/ платформенные вызовы запрещены
+ *  (scripts/platform_guard.py).
+ *
+ *  [AUD-001] Этим генерируется секрет API: он не выводится из публичных
+ *  данных, поэтому перебор по chip ID и MAC невозможен.
+ *
+ *  @param out  буфер, не меньше len байт.
+ *  @param len  сколько байт получить.
+ */
+void randomBytes(uint8_t* out, size_t len);
+
 } // namespace port
 
 #endif // TH_PORT_CRYPTO_H

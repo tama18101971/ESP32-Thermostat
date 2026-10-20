@@ -1,29 +1,31 @@
 /**
  * auth.cpp — аутентификация и защита от CSRF для REST API.
  *
- * Секрет: 16 шестнадцатеричных символов (64 бита), производные от ESP8266
- * chip ID плюс MAC. Чип ID уникален для каждой микросхемы, поэтому секрет
- * уникален для каждого устройства и не может быть извлечён из прошивки — в
- * отличие от константы в исходном коде, которая была опубликована вместе
- * с ним.
+ * Секрет: 16 шестнадцатеричных символов (64 бита) СЛУЧАЙНЫХ данных от ГСЧ
+ * микросхемы. Секрет хранится в NVS (запись REC_AUTH_TOKEN) и переживает
+ * перезагрузку; генерируется заново, только если записи нет или её версия
+ * устарела.
+ *
+ * [AUD-001] Раньше секрет был ПРОИЗВОДНОЙ от chip ID и MAC-адреса по FNV-1a
+ * с солями, известными из исходного кода, а MAC отдаётся в /api/status без
+ * токена. Значит, секрет вычислялся любым, кто видит HTTP-порт: это не
+ * защита, а её отсутствие (полный доступ к отопительному прибору, включая
+ * загрузку произвольной прошивки). Теперь секрет случайный и хранится только
+ * в NVS и в Serial-журнале при первой генерации.
+ *
+ * Пароль резервной точки доступа — производная от того же случайного
+ * секрета: он тоже перестал быть вычислимым из публичного MAC.
  *
  * Раньше длина была 32 символа. На телефоне такой ввод давал постоянные
  * ошибки (две причины: длина и регистр — клавиатура подставляет заглавные
  * буквы), из-за чего отопление невозможно было включить. Сейчас 16 символов
  * двумя блоками по 8, сравнение регистронезависимое, пробелы допускаются.
- *
- * Хеш-функция — FNV-1a 32 с разными солями. Это НЕ криптографический хеш
- * и не защита от офлайн-перебора: секрет не извлекаем из прошивки. Здесь
- * важно лишь получить стабильный непустой секрет из chip ID и не держать
- * его открытым текстом в репозитории.
  */
 #include "auth.h"
 #include "storage/storage.h"
 #include "log.h"
-#include "port/board.h"
-// Wi-Fi нужен здесь ради одного вызова — WiFi.macAddress() в генераторе токена.
-// Сам заголовок платформенный, поэтому берётся через порт.
-#include "port/net_headers.h"
+#include "auth/token_gen.h"
+#include "port/crypto.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -36,42 +38,24 @@ static bool     s_regenerated = false;
 static uint32_t s_rejected    = 0;
 
 // ---------------------------------------------------------------------------
-//  FNV-1a с солью
+//  Генерация секрета
 // ---------------------------------------------------------------------------
-static uint32_t fnv1a(const uint8_t* data, size_t len, uint32_t seed) {
-    uint32_t h = seed ? seed : 0x811C9DC5u;
-    for (size_t i = 0; i < len; i++) {
-        h ^= data[i];
-        h *= 0x01000193u;
-    }
-    return h;
-}
+//
+// [AUD-001] Секрет — 8 случайных байт от ГСЧ микросхемы (esp_random()).
+// Никакой производной от chip ID и MAC: те данные публичны (MAC отдаёт
+// /api/status без токена), поэтому производная от них секретом не является.
+//
+// ГСЧ на ESP8266 и ESP32/C3 — аппаратный, он же питает генератор ключей
+// TLS-стека. Дополнительно смешиваем байты между собой, чтобы нули в
+// старших байтах не давали предсказуемой структуры секрета.
 
 static void generateToken(char* out, size_t outLen) {
-    // Идентификатор микросхемы приходит через слой порта: на ESP8266 это
-    // ESP.getChipId(), на ESP32 — байты MAC-адреса STA. Арифметика токена
-    // (FNV-1a с солью, ротация, склейка двух 32-битных слов) от платформы
-    // не зависит и остаётся здесь без изменений.
-    uint8_t chip[4];
-    port::boardChipId(chip);
-
-    uint8_t mac[6] = {0};
-    WiFi.macAddress(mac);
-
-    const uint32_t a = fnv1a(chip, sizeof(chip), 0x811C9DC5u);
-    const uint32_t b = fnv1a(chip, sizeof(chip), 0x1B873593u)
-                     ^ fnv1a(mac, sizeof(mac), 0x9E3779B9u);
-    const uint32_t c = fnv1a(chip, sizeof(chip), 0x85EBCA6Bu)
-                     + fnv1a(mac, sizeof(mac), 0xC2B2AE35u);
-    const uint32_t d = fnv1a(chip, sizeof(chip), 0x27D4EB2Fu) ^ (a * 0x045D9F3Bu);
-
-    // 16 hex-символов (64 бита). Раньше склеивались четыре 32-битных слова
-    // (32 символа) — на телефоне такой ввод был источником постоянных ошибок.
-    // Печатается двумя блоками по 8, но хранится слитно: пробел — только
-    // для читаемости, в заголовок уходит строка без него.
-    const uint32_t w1 = a ^ b;
-    const uint32_t w2 = ((c << 11) | (c >> 21)) ^ d;
-    snprintf(out, outLen, "%08x%08x", (unsigned)w1, (unsigned)w2);
+    uint8_t rnd[8];
+    port::randomBytes(rnd, sizeof(rnd));
+    // Смешивание и сборка — в чистом заголовке, чтобы правило проверялось
+    // нативным тестом (src/auth/token_gen.h).
+    mixTokenBytes(rnd, sizeof(rnd));
+    formatTokenFromBytes(rnd, sizeof(rnd), out, outLen);
 }
 
 static bool tokenLooksValid(const char* t) {
@@ -119,9 +103,6 @@ bool begin() {
         generateToken(s_token, sizeof(s_token));
         s_regenerated = true;
 
-        uint8_t chipForLog[4];
-        port::boardChipId(chipForLog);
-
         memset(&p, 0, sizeof(p));
         p.structureVersion = TH_AUTH_TOKEN_STRUCT_VERSION;
         strncpy(p.token, s_token, sizeof(p.token) - 1);
@@ -130,9 +111,10 @@ bool begin() {
             // после — будет сгенерирован новый. Сообщаем честно.
             LOG_E("AUTH", "token generated but NVS write failed");
         }
-        LOG_W("AUTH", "new API token generated (chip %08X",
-              (unsigned)((uint32_t)chipForLog[0] | ((uint32_t)chipForLog[1] << 8) |
-                         ((uint32_t)chipForLog[2] << 16) | ((uint32_t)chipForLog[3] << 24)));
+        // [AUD-001] Ничего не печатаем про источник секрета: раньше здесь был
+        // выведен chip ID, из которого секрет выводился, — теперь это было бы
+        // просто подсказкой для подбора.
+        LOG_W("AUTH", "new API token generated (random) - read it from Serial");
     }
 
     s_ready = (s_token[0] != '\0');
@@ -258,15 +240,28 @@ bool csrfOk(const char* origin, const char* host) {
 
 void apPassword(char* out, size_t outLen) {
     if (!out || outLen < 9) return;
-    // Тот же идентификатор, что и у токена (port::boardChipId), поэтому
-    // пароль точки доступа и токен API связаны с одной и той же микросхемой.
-    // Берём младшие 24 бита: 8 символов 'th' + 6 hex — ровно минимум WPA2.
-    uint8_t chip[4];
-    port::boardChipId(chip);
-    const uint32_t id = (uint32_t)chip[0]
-                      | ((uint32_t)chip[1] << 8)
-                      | ((uint32_t)chip[2] << 16);
-    snprintf(out, outLen, "th%06x", (unsigned)(id & 0xFFFFFFu));
+    // [AUD-001] Раньше пароль был производной от chip ID — того же
+    // идентификатора, из которого выводился токен, — а значит, вычислимым
+    // по публично доступному MAC. Теперь пароль берётся из САМОГО секрета:
+    // он стабилен между перезагрузками (секрет живёт в NVS) и не выводится
+    // из публичных данных. 32 бита секрета → 8 hex-символов, плюс префикс
+    // 'th' — 10 символов, WPA2 их принимает.
+    if (s_ready && s_token[0]) {
+        char hex[9];
+        uint8_t i = 0;
+        for (; i < 8 && s_token[i]; i++) hex[i] = s_token[i];
+        hex[i] = '\0';
+        snprintf(out, outLen, "th%s", hex);
+        return;
+    }
+    // Секрет ещё не готов (AP поднимается раньше auth::begin на некоторых
+    // путях запуска). Пароль всё равно нужен, чтобы клиент мог подключиться;
+    // в этом состоянии защищённые операции всё равно недоступны, потому что
+    // authorized() при s_ready == false отклоняет всё.
+    uint8_t rnd[4];
+    port::randomBytes(rnd, sizeof(rnd));
+    snprintf(out, outLen, "th%02x%02x%02x%02x",
+             (unsigned)rnd[0], (unsigned)rnd[1], (unsigned)rnd[2], (unsigned)rnd[3]);
 }
 
 } // namespace auth
