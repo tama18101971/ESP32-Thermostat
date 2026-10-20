@@ -279,11 +279,13 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // DS18B20 нет: если датчики есть, они имеют приоритет. Ждём первый цикл
     // опроса DS (иначе online==0 ещё до первого чтения) и ограничиваем окно,
     // чтобы не переключаться на BLE при более поздней потере DS.
+    //
+    // [AUD-002] Восстановление разрешено и в SENSOR_BACKUP: раньше этот режим
+    // был исключён, и при отказе DS18B20 устройство оставалось в резервном
+    // режиме (работа по таймеру, вслепую), хотя сохранённый BLE-датчик был
+    // рядом. Правило вынесено в thermostat.h, его проверяет нативный тест.
     const uint32_t sinceBootMs = (uint32_t)(nowMs - bootMs_);
-    if (dsOnline == 0 &&
-        sinceBootMs >= (uint32_t)TH_BLE_AUTO_DS_GRACE_MS &&
-        sinceBootMs <= (uint32_t)TH_BLE_AUTO_WINDOW_MS &&
-        (mode_ == THERMOSTAT_MODE_BOOT || mode_ == THERMOSTAT_MODE_SAFE)) {
+    if (bleAutoRestoreAllowed(mode_, dsOnline, sinceBootMs)) {
         ble::service().applySavedPreference();
     }
     const bool bleLive = ble::service().preferredLive(nowMs);
