@@ -724,29 +724,47 @@ bool uiSingleBundle() {
 
 namespace {
 
-ContentProvider s_provider = nullptr;
-
-size_t onStreamContent(uint8_t* data, size_t len, size_t index) {
-    (void)index;   // смещение наполненного сервер ведёт сам
-    ContentProvider p = s_provider;
-    return p ? p(data, len) : 0;
-}
+// [BUG-067] Токен активного потока. Нужен, чтобы ответ, переживший своё
+// соединение, не читал состояние уже начавшегося следующего потока: его
+// провайдер видит чужой токен и возвращает 0 (конец СВОЕГО документа).
+// 0 — ответ без состояния (HEAD); такие ответы не делят g_stream.
+uint32_t s_providerToken = 0;
+StreamClosedHandler s_streamClosed = nullptr;
 
 } // namespace
 
+void setChunkedStreamClosedHandler(StreamClosedHandler handler) {
+    s_streamClosed = handler;
+}
+
 bool beginChunkedStream(int code, const char* contentType,
                         const char* cacheControl, const char* contentEncoding,
-                        ContentProvider provider) {
+                        ContentProvider provider, uint32_t token) {
 #if defined(TH_PLATFORM_ESP8266)
     // На ESP8266 потоком управляет web.cpp из петли: ответ нельзя пережить
     // границу обработчика средствами ядра, см. объявление в http.h.
     (void)code; (void)contentType; (void)cacheControl; (void)contentEncoding;
-    (void)provider;
+    (void)provider; (void)token;
     return false;
 #else
     (void)code;
     if (!s_req || !provider) return false;
-    s_provider = provider;
+    // Токен публикуется ДО ответа: провайдер, вызванный из задачи AsyncTCP,
+    // увидит его уже при первом обращении.
+    if (token != 0) s_providerToken = token;
+    // [BUG-067] Разрыв клиента обязан освободить состояние потока в web.cpp.
+    // Провайдер — единственный, кто сообщает «документ окончен»; после RST
+    // сетевой стек его больше не зовёт, и без этого уведомления g_stream
+    // навсегда остаётся занятым (все GET-API отвечают 503 до перезагрузки).
+    // Токен захватывается в лямбду: старое соединение может закрыться уже
+    // после старта следующего потока, и тогда трогать его состояние нельзя.
+    if (token != 0) {
+        const uint32_t streamToken = token;
+        s_req->onDisconnect([streamToken]() {
+            StreamClosedHandler h = s_streamClosed;
+            if (h) h(streamToken);
+        });
+    }
     // [BUG-052] Ответ БЕЗ обрамления тела: ни Content-Length, ни
     // Transfer-Encoding. Браузер получает полный валидный JSON и НАВСЕГДА
     // ждёт продолжения, потому что конца тела ждать неоткуда — тело по
@@ -769,8 +787,17 @@ bool beginChunkedStream(int code, const char* contentType,
     // Проверено на стенде: у /api/graph и /api/graph/history не было ни того,
     // ни другого заголовка, а у ESP8266 в том же проекте стоит
     // Transfer-Encoding: chunked и браузер отдаёт документ за 61 мс.
+    // Каждый ответ несёт СВОЙ провайдер в замыкании, а не общий указатель.
+    // Иначе HEAD во время потока или «старый» ответ после снятия потока
+    // подменял бы провайдер и читал чужой документ [BUG-067]. Токен в
+    // замыкании отсекает ответ, переживший смену активного потока.
+    auto filler = [provider, token](uint8_t* data, size_t len, size_t index) -> size_t {
+        (void)index;   // смещение наполненного сервер ведёт сам
+        if (token != 0 && s_providerToken != token) return 0;
+        return provider ? provider(data, len) : 0;
+    };
     AsyncWebServerResponse* r =
-        s_req->beginChunkedResponse(contentType, onStreamContent);
+        s_req->beginChunkedResponse(contentType, filler);
     if (!r) return false;
     if (cacheControl) r->addHeader("Cache-Control", cacheControl);
     if (contentEncoding) {
@@ -1436,6 +1463,10 @@ void Server::begin(uint16_t port) {
 // сюда не доходит.
 bool chunkedStreamAvailable() { return false; }
 
+// [BUG-067] Здесь поток ведёт петля, и пропажу сокета она замечает сама
+// (streamService). Обратный вызов разрыва на этой платформе не нужен.
+void setChunkedStreamClosedHandler(StreamClosedHandler) {}
+
 bool uiSingleBundle() {
     // ESP8266 (data/): шесть страниц-модулей собраны в один /pages.js [L-03],
     // отдельных файлов в образе нет — держать их маршруты значило бы платить
@@ -1445,9 +1476,9 @@ bool uiSingleBundle() {
 
 bool beginChunkedStream(int code, const char* contentType,
                         const char* cacheControl, const char* contentEncoding,
-                        ContentProvider provider) {
+                        ContentProvider provider, uint32_t token) {
     (void)code; (void)contentType; (void)cacheControl; (void)contentEncoding;
-    (void)provider;
+    (void)provider; (void)token;
     return false;
 }
 

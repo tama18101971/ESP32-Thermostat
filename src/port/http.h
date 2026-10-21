@@ -623,12 +623,31 @@ uint32_t getStreamWriteDelayUs();
 uint32_t effectiveStreamWriteDelayUs();
 #endif // TH_HTTP_STREAM_DIAG
 
+/** Обработчик «клиент ушёл, не дочитав chunked-ответ».
+ *
+ *  [BUG-067] Нужен только там, где ответом владеет сетевой стек (ESP32).
+ *  Провайдер — единственный, кто сообщает web-слою о конце потока (возврат 0).
+ *  Если клиент разорвал соединение, стек больше не зовёт провайдера, и
+ *  состояние потока в web.cpp остаётся занятым навсегда: все последующие
+ *  GET-API отвечают 503 «stream in progress, retry» до перезагрузки.
+ *
+ *  token — номер потока, для которого открыт ответ. По нему web-слой
+ *  отличает «закрылся тот самый поток» от «закрылось старое соединение уже
+ *  после того, как начался следующий поток».
+ */
+using StreamClosedHandler = void (*)(uint32_t token);
+
+/** Назначить обработчик разрыва клиента (ESP8266: не вызывается никогда). */
+void setChunkedStreamClosedHandler(StreamClosedHandler handler);
+
 /** Открыть потоковый ответ и отдать его провайдеру.
+ *  @param token номер потока для onClosed-обработчика; 0 — ответ без потока
+ *         (HEAD), разрыв такого ответа состояние потока не трогает.
  *  @return false, если ответ не открылся (тогда вызывающий обязан сам
  *          отдать клиенту обычный ответ, иначе клиент получит 501). */
 bool beginChunkedStream(int code, const char* contentType,
                         const char* cacheControl, const char* contentEncoding,
-                        ContentProvider provider);
+                        ContentProvider provider, uint32_t token);
 
 /**
  * ВРЕМЕННО (розыск Exception 29). Ставит собственный обработчик

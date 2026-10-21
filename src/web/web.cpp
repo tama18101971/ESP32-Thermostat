@@ -465,6 +465,11 @@ static struct {
     // ровно то, что нужно уступке: сколько слот уже занят.
     uint32_t   bornMs = 0;
 
+    // [BUG-067] Номер потока. Порт возвращает его в обработчик разрыва
+    // клиента (только там, где ответом владеет сетевой стек), чтобы закрытие
+    // СТАРОГО соединения не сбросило состояние УЖЕ НАЧАВШЕГОСЯ потока.
+    uint32_t   token = 0;
+
     // Бюджет текущего прохода.
     uint32_t   startMs = 0;
     uint32_t   sent    = 0;
@@ -909,7 +914,34 @@ static void streamAbort() {
     g_server.rawClient().stop();
 }
 
+// [BUG-067] Клиент разорвал chunked-ответ, не дочитав документ.
+//
+// Провайдер — единственный, кто сообщает о конце потока (возврат 0), и стек
+// перестаёт его звать сразу после разрыва. Без этого уведомления состояние
+// потока остаётся занятым: следующий GET получает 503 «stream in progress,
+// retry» и так до перезагрузки. На стенде .168 (ESP32-C3) это воспроизводится
+// RST посреди /api/graph/history, на котле .105 выглядело как «страницы
+// График и История открываются, но данных нет».
+//
+// Токен обязателен: разрыв старого соединения может прийти уже после старта
+// следующего потока (клиент закрывает сокет асинхронно). Сбрасывать чужой
+// поток по этому событию нельзя.
+static void streamClientGone(uint32_t token) {
+    if (g_stream.kind == STREAM_NONE || token == 0 || g_stream.token != token) return;
+    LOG_W("HTTP", "%s: client gone before document end - stream released",
+          g_stream.path);
+    streamAbort();
+}
+
+// Номер следующего потока. 0 зарезервирован за ответами без состояния (HEAD).
+static uint32_t s_streamSeq = 0;
+
 static void streamBegin(StreamKind kind) {
+    // [BUG-067] Токен публикуется ДО kind. Обратный порядок оставлял окно, в
+    // котором kind уже новый, а token ещё старый: запоздавший onDisconnect
+    // прошлого потока совпадал по токену и сбрасывал только что начатый.
+    if (++s_streamSeq == 0) ++s_streamSeq;
+    g_stream.token   = s_streamSeq;
     g_stream.kind    = kind;
     g_stream.index   = 0;
     g_stream.step    = 0;
@@ -1036,6 +1068,11 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
     // запасной вариант на случай, если какой-то путь запуска потока забудет про
     // раннюю проверку. Текст отказа отличается от отказа по нехватке памяти
     // («device busy»), чтобы по коду ответа было видно, что произошло.
+    //
+    // [BUG-067] HEAD по-прежнему не занимает слот: он не заводит состояние
+    // g_stream и с 2.2.5 несёт СВОЙ провайдер в замыкании порта, поэтому
+    // больше не может подменить провайдер идущего GET. Проверка занятости
+    // относится только к настоящим потокам.
     if (!headOnly && g_stream.kind != STREAM_NONE) {
         LOG_W("HTTP", "%s: another stream is in progress - busy", g_stream.path);
         g_server.res().send(503, "application/json",
@@ -1056,7 +1093,8 @@ static bool streamRespondHead(StreamKind kind, const char* contentType,
         if (!port::beginChunkedStream(200, contentType, cache,
                                       extra.contentEncoding,
                                       headOnly ? streamHeadOnlyProvider
-                                               : streamContentProvider)) {
+                                               : streamContentProvider,
+                                      headOnly ? 0 : g_stream.token)) {
             LOG_W("HTTP", "%s: cannot open chunked response",
                   g_stream.path);
             streamAbort();
@@ -1620,7 +1658,19 @@ static size_t streamHeadOnlyProvider(uint8_t* data, size_t len) {
     return 0;
 }
 
+// [BUG-067] Провайдер исполняется в задаче AsyncTCP, а сторож — в петле.
+// Флаг не даёт сторожу снять поток, пока провайдер внутри: иначе сброс
+// накопителя из петли мог бы разойтись с копированием в провайдере.
+// На ESP8266 провайдер не вызывается (поток ведёт петля) — флаг всегда false.
+static volatile bool s_providerBusy = false;
+
+struct ProviderBusyGuard {
+    ProviderBusyGuard()  { s_providerBusy = true; }
+    ~ProviderBusyGuard() { s_providerBusy = false; }
+};
+
 static size_t streamContentProvider(uint8_t* data, size_t len) {
+    const ProviderBusyGuard busyGuard;
     if (g_stream.kind == STREAM_NONE) return 0;
 
     if (g_stream.ovf || g_stream.stalled) {
@@ -1669,6 +1719,10 @@ static size_t streamContentProvider(uint8_t* data, size_t len) {
     memmove(g_txBuf, g_txBuf + n, g_txLen - n);
     g_txLen -= n;
     g_stream.sent += (uint32_t)n;
+    // [BUG-067] Прогресс для сторожа в web::loop(). На ESP32 streamService()
+    // выходит раньше собственных проверок простоя, и без этой отметки у
+    // брошенного потока не было бы никакого срока снятия.
+    g_stream.lastProgressMs = millis();
     return n;
 }
 
@@ -5439,6 +5493,11 @@ bool begin() {
     // инициализацию сети — уже попало в ловушку.
     port::installCrashDiag();
 
+    // [BUG-067] Разрыв клиента посреди chunked-ответа обязан освободить
+    // поток. На ESP8266 обратный вызов не приходит (поток ведёт петля и сама
+    // видит пропажу сокета), на ESP32 без него слот остаётся занятым навсегда.
+    port::setChunkedStreamClosedHandler(streamClientGone);
+
     // --- файловая система с Web UI ---
     // Монтирование - через шов: на ESP8266 аргументов нет, на ESP32 ядру нужна
     // метка раздела, иначе ищется "spiffs" и файловая система не находится.
@@ -6202,7 +6261,36 @@ void loop() {
     // Порядок обратный: сначала handleClient() (он может вызвать обработчик,
     // который ТОЛЬКО НАЧНЁТ поток и выйдет), затем — продолжение потока.
     if (g_stream.kind != STREAM_NONE) {
-        streamService();
+        if (port::chunkedStreamAvailable()) {
+            // [BUG-067] Второй эшелон защиты от брошенного потока. Порт
+            // освобождает состояние по разрыву клиента, но если уведомление
+            // почему-то не придёт (или поток остался без провайдера), слот
+            // обязан освободиться сам: иначе ВСЕ GET-API навсегда отвечают
+            // 503 «stream in progress, retry», а страницы открываются пустыми.
+            // Порог тот же, что у предохранителя ESP8266: 30 с без единого
+            // байта прогресса — это мёртвый поток, а не медленный клиент.
+            // [BUG-067] Разность ЗНАКОВАЯ и millis() читается здесь же:
+            // lastProgressMs пишет задача AsyncTCP, и она могла уехать вперёд
+            // относительно now, снятого в начале петли. Беззнаковая разность
+            // тогда переполнялась бы в ~4.29e9 мс и рвала ЖИВОЙ поток.
+            const int32_t idleMs =
+                (int32_t)((uint32_t)millis() - g_stream.lastProgressMs);
+            if (!s_providerBusy && idleMs > (int32_t)TH_HTTP_STREAM_STALL_MS) {
+                LOG_W("HTTP",
+                      "%s: no progress for %d ms - stream released, retry the request",
+                      g_stream.path, (int)idleMs);
+                // Только снимаем занятость. Полный streamAbort() из петли
+                // трогал бы g_txLen/file, пока провайдер работает в задаче
+                // AsyncTCP: memmove в провайдере увидел бы обнулённый g_txLen.
+                // Накопитель освободит следующий streamBegin()/провайдер, а
+                // filler, привязанный к токену, не даст старому ответу
+                // прочитать уже начавшийся новый поток.
+                g_stream.kind    = STREAM_NONE;
+                g_stream.stalled = false;
+            }
+        } else {
+            streamService();
+        }
     } else {
         g_server.poll();
         // Обработчик мог запустить поток, который не поместился в этот проход.
