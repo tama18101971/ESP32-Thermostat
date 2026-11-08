@@ -508,8 +508,12 @@
         <div class="netstatus" id="mqttStatus" data-state="idle">
           <span class="dot"></span><span id="mqttStatusText">выключено</span>
         </div>
-        <div class="ctrl">
-          <label class="check"><input type="checkbox" id="mqttEnabled"> включить MQTT</label>
+        <div class="ctrl switch" style="padding:0.75rem 0;border-bottom:1px solid var(--line-light)">
+          <div>
+            <label for="mqttEnabled" style="font-weight:600;font-size:0.95rem">Включить MQTT</label>
+            <div class="hint" style="margin-top:2px;font-size:0.8rem;color:var(--muted)">Интеграция с брокером и Home Assistant</div>
+          </div>
+          <input type="checkbox" id="mqttEnabled" class="toggle" role="switch">
         </div>
         <div class="btnrow">
           <button id="btnMqttDetails" class="btn sm" type="button"
