@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.7.15';
+const UI_VERSION = '3.7.16';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -1365,7 +1365,7 @@ const dashboard = {
             <div class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></div>
           </div>
           <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
-            <svg class="dial" viewBox="0 0 260 260" data-role="dial" role="img"
+            <svg class="dial" viewBox="-24 -24 308 308" data-role="dial" role="img"
                  aria-label="Шкала температуры"></svg>
             <div class="dial-center">
               <div class="dial-flame" data-role="flame">${icon('flame')}</div>
