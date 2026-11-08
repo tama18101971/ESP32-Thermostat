@@ -81,11 +81,15 @@
       }
     }
 
-    // [UI 3.3.4] Ссылка .local — ТОЛЬКО при реально включённом mDNS:
+    // [UI 3.3.4/3.7.15] Ссылка .local — при реально включённом mDNS:
     // mdnsUrl пуст при TH_MDNS_USE=0 (ESP8266), и строка не должна
     // рекламировать адрес, который не резолвится. Поле имени скрыто
     // по тому же признаку (wifiHostRow ниже).
-    const mdns = (wf.mdns && wf.mdnsUrl) ? wf.mdns : '';
+    // mdnsUrl есть в /api/wifi (wifiInfo), а имя хоста передаётся
+    // и в snapshot (wf.mdns / sy.mdns).
+    const host = wf.mdns || wg.mdns || (sy && sy.mdns) || '';
+    const hasMdns = wg.mdnsUrl !== undefined ? !!wg.mdnsUrl : (host !== '');
+    const mdns = (hasMdns && host) ? host : '';
     T.setText(q('wifiNet'), wf.connected
       ? `${wf.ip || '—'}${mdns ? ` · http://${mdns}.local` : ''}`
       : '—');
@@ -95,8 +99,13 @@
       apRow.hidden = !wg.apActive;
       if (wg.apActive) T.setText(q('apInfo'), wg.apSsid + ' ' + String.fromCharCode(0x2192) + ' ' + wg.apIp);
     }
+    const isAp = !!(wg.apActive && location.hostname === wg.apIp);
     const wc = q('wifiCard');
-    if (wc) wc.hidden = !(wg.apActive && location.hostname === wg.apIp);
+    if (wc) wc.hidden = !isAp;
+    const btnChange = q('btnChangeWifi');
+    if (btnChange && btnChange.parentElement) {
+      btnChange.parentElement.hidden = isAp;
+    }
 
     const ns = q('netStatus'), nsText = q('netStatusText');
     if (wf.connected) {
@@ -256,14 +265,26 @@
   async function changeWifi() {
     const st = q('changeWifiState');
     st.hidden = false;
+    st.className = 'banner warn';
+    st.style.marginTop = '0.75rem';
     T.setText(st, 'Поднимаем точку доступа…');
     try {
       const r = await T.post('/api/ap/enable');
-      if (!r.apActive) { T.setText(st, 'Не удалось поднять точку доступа. Смотрите журнал в Serial.'); return; }
-      st.innerHTML = 'Подключитесь к сети <b>' + r.apSsid + '</b> и откройте <b>' + r.apIp + '</b> '
-        + '(пароль: <b>' + r.apPassword + '</b>). Карточка «Сеть» появится там сама.';
-      T.toast('Точка доступа поднята: ' + r.apSsid, 'ok');
-    } catch (e) { T.setText(st, 'Ошибка: ' + e.message); }
+      if (!r.apActive) {
+        st.className = 'banner bad';
+        T.setText(st, 'Не удалось поднять точку доступа. Смотрите журнал в Serial.');
+        return;
+      }
+      const ssid = r.apSsid || (wifiInfo && wifiInfo.apSsid) || 'устройства';
+      const ip = r.apIp || '192.168.4.1';
+      const pass = r.apPassword ? ' (пароль: <b>' + T.esc(r.apPassword) + '</b>)' : '';
+      st.innerHTML = 'Настройка сети доступна через точку доступа. Подключитесь к сети <b>«'
+        + T.esc(ssid) + '»</b>' + pass + ' и откройте адрес <b>http://' + ip + '</b>.';
+      T.toast('Точка доступа поднята: ' + ssid, 'ok');
+    } catch (e) {
+      st.className = 'banner bad';
+      T.setText(st, 'Ошибка: ' + e.message);
+    }
   }
 
   function togglePassVisibility() {
@@ -445,8 +466,6 @@
         <div class="kv" id="apRow" hidden><span>Резервная точка</span><b id="apInfo">—</b></div>
 
         <div id="wifiCard" class="wifi-card-box" hidden>
-          <div class="banner warn">Настройка сети доступна через точку доступа.
-            Подключитесь к сети устройства и откройте её адрес.</div>
           <div class="ctrl">
             <label for="ssid">Сеть (SSID)</label>
             <div class="ctrl-row">

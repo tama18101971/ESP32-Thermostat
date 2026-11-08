@@ -513,22 +513,27 @@
     const form = document.createElement('form');
     form.className = 'ble-form';
     form.noValidate = true;
+
+    const ctrl = document.createElement('div');
+    ctrl.className = 'ctrl';
     const label = document.createElement('label');
-    label.className = 'label';
     label.setAttribute('for', 'bleNameInput');
-    label.textContent = 'Имя';
+    label.textContent = 'Имя датчика';
     const input = document.createElement('input');
     input.type = 'text';
     input.id = 'bleNameInput';
+    input.className = 'netinput';
     input.maxLength = 24;
     input.value = currentName;
     input.autocomplete = 'off';
     input.setAttribute('enterkeyhint', 'done');
+    ctrl.append(label, input);
+
     const err = document.createElement('div');
     err.className = 'ble-form-error';
     err.setAttribute('role', 'alert');
     const row = document.createElement('div');
-    row.className = 'row';
+    row.className = 'btnrow';
     const save = document.createElement('button');
     save.className = 'btn primary';
     save.type = 'submit';
@@ -538,7 +543,7 @@
     cancel.type = 'button';
     cancel.textContent = 'Отмена';
     row.append(save, cancel);
-    form.append(label, input, err, row);
+    form.append(ctrl, err, row);
     box.append(h, hint, form);
     back.append(box);
     document.body.appendChild(back);
