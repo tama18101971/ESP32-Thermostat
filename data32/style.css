@@ -770,7 +770,7 @@ input, select, textarea {
   position: relative;
   width: min(250px, 80vw);
   height: min(250px, 80vw);
-  margin: 0.25rem auto -0.25rem;
+  margin: 0.25rem auto -3rem;
   align-self: center;
   display: flex;
   align-items: center;
