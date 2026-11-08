@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.7.16';
+const UI_VERSION = '3.7.17';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -1324,7 +1324,7 @@ const dashboard = {
             <div class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></div>
           </div>
           <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
-            <svg class="dial" viewBox="-24 -24 308 308" data-role="dial" role="img"
+            <svg class="dial" viewBox="-16 -16 292 292" data-role="dial" role="img"
                  aria-label="Шкала температуры"></svg>
             <div class="dial-center">
               <div class="dial-flame" data-role="flame">${icon('flame')}</div>
@@ -1377,10 +1377,8 @@ const dashboard = {
             <h2 class="card-title">${icon('system')}<span>Связь и системное время</span></h2>
             <a href="#/system" class="btn sm ghost">Система →</a>
           </div>
-          <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0.5rem 1.5rem;">
-            <div class="stat-row"><span class="k">Wi-Fi сеть</span><span class="v" data-role="wifi">—</span></div>
-            <div class="stat-row"><span class="k">Системное время</span><span class="v tabular" data-role="time">—</span></div>
-          </div>
+          <div class="stat-row"><span class="k">Wi-Fi сеть</span><span class="v" data-role="wifi">—</span></div>
+          <div class="stat-row"><span class="k">Системное время</span><span class="v tabular" data-role="time">—</span></div>
         </section>
 
         <section class="card backup span12" data-role="backupWarn" hidden>
