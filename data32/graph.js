@@ -146,7 +146,7 @@
         }
         // В агрегате часа есть только средняя сырая температура (и min/max):
         // уставки там нет, а relaySec — секунды нагрева за час, и превращать
-        // их в «гре́л весь час» нельзя (котёл на .105 греет ~9 мин/час — на
+        // их в «грел весь час» нельзя (котёл на .105 греет ~9 мин/час — на
         // прежних полосах это выглядело непрерывным нагревом на 6 суток).
         // Рисуем одну честную линию (слот raw = «температура»), уставка,
         // filtered и реле в этом виде не показываются.
@@ -225,24 +225,14 @@
     g.textAlign = 'center'; g.textBaseline = 'top';
     if (useEpoch) {
       // [BUG-065] Ось времени с привязкой к событиям: круглые метки HH:MM и
-      // разделитель суток с подписью даты РОВНО на границе суток. Раньше дата
-      // рисовалась в геометрическом центре окна («14.10» стояла над 08:00):
-      // слева/справа было время, в центре — дата неизвестно чего, и привязать
-      // событие ко времени было нельзя.
+      // разделитель суток с подписью даты РОВНО на границе суток.
       const off = (T.state.clock.offsetMin || 0) * 60;
-      // «24 ч» держит геометрию в UTC-эпохе, «6 сут» — в локальных
-      // epoch-секундах (baseHour — локальный час ведра). Сетку считаем в
-      // локальных секундах (tl), на экран — через geoOf, а dateStr/timeStr
-      // получают UTC-эпоху и сами прибавляют offsetMin.
       const toLocal = (x) => (range === '6d' ? x : x + off);
       const geoOf = (tl) => (range === '6d' ? tl : tl - off);
       const fmtT = (tl) => T.timeStr(tl - off).slice(0, 5);
       const fmtD = (tl) => T.dateStr(tl - off).slice(0, 5);
       const DAY = 86400;
       const l0 = toLocal(t0), l1 = toLocal(t1);
-      // Шаг метки — первый «круглый», что влезает в ширину графика (~54 px
-      // на «HH:MM»). Все шаги делят сутки, поэтому полночь всегда попадает
-      // в сетку и получает подпись даты.
       const STEPS = [900, 1800, 3600, 2 * 3600, 3 * 3600, 4 * 3600, 6 * 3600,
                      8 * 3600, 12 * 3600, 24 * 3600];
       const maxLabels = Math.max(2, Math.floor(iw / 54));
@@ -254,12 +244,8 @@
         marks.push({ x: X(geoOf(tl)), text: day ? fmtD(tl) : fmtT(tl),
                      prio: day ? 3 : 1, line: true, day });
       }
-      // Края окна — точные границы данных: слева время начала (у «6 сут» —
-      // дата: начало там не круглый час), справа «сейчас».
       marks.push({ x: padL, text: range === '6d' ? fmtD(l0) : fmtT(l0), prio: 2, line: false, day: false });
       marks.push({ x: w - padR, text: fmtT(l1), prio: 2, line: false, day: false });
-      // Вертикали: лёгкая сетка на метках, заметный разделитель на границе
-      // суток — это и есть момент смены даты.
       for (const m of marks) {
         if (!m.line) continue;
         g.strokeStyle = m.day ? C('--muted') : C('--line');
@@ -267,8 +253,6 @@
         g.beginPath(); g.moveTo(m.x, padT); g.lineTo(m.x, padT + ih); g.stroke();
       }
       g.globalAlpha = 1;
-      // Подписи — в один ряд; при наложении выигрывает более точная метка
-      // (дата > край окна > время), чтобы полночь у края не теряла дату.
       const yLab = h - padB + 4;
       const placed = [];
       marks.sort((a, b) => b.prio - a.prio);
@@ -303,9 +287,6 @@
       g.beginPath();
       let started = false;
       for (const p of pts) {
-        // Живую точку «сейчас» (mode 2) линия не трогает: к ней ведёт
-        // отдельный соединитель ниже — сплошной при обычном зазоре и
-        // пунктирный, когда перед «сейчас» в истории дыра.
         if (p[5] === 2) continue;
         if (p[idx] <= -1000) { started = false; continue; }
         const x = X(p[0]), y = Y(p[idx]);
@@ -314,19 +295,13 @@
       g.stroke();
     };
     line(3, C('--setp'), 1.5);
-    // Одна линия температуры при любом источнике: raw — вход регулятора.
-    // Толщина как у прежней DS18B20-линии (2.2 в «24 ч»); цвет различает
-    // источник: filt — DS18B20, raw — BLE (в «6 сут» всегда raw).
     line(1, C((range === '6d' || bleActive) ? '--raw' : '--filt'),
          (range === '6d') ? 1.5 : 2.2);
 
     // Плашка и текст легенды совпадают с реально нарисованной линией.
     syncLegend();
 
-    // Соединитель «последнее ведро → сейчас»: сплошной, если зазор ≤ 1 ч
-    // (нормальный случай — последнее ведро соседнего часа), пунктирный,
-    // если больше (честно показывает «между записями был перерыв»). Цвет и
-    // толщина — как у линии температуры, к которой он примыкает.
+    // Соединитель «последнее ведро → сейчас»
     const liveP = pts[pts.length - 1];
     if (range === '6d' && liveP[5] === 2) {
       const prev = pts[pts.length - 2];
@@ -341,12 +316,8 @@
       }
     }
 
-    // Точку последнего ведра рисуем как раньше (в «24 ч» это и есть
-    // последняя точка), живая точка «сейчас» — поверх, цветом линии.
     const lastP = liveP[5] === 2 ? pts[pts.length - 2] : liveP;
     const drawDot = (p) => {
-      // Точка стоит на видимой линии raw (вход регулятора), а не на filt:
-      // при смене источника filt относится к DS18B20 и уводит маркер вбок.
       g.fillStyle = p[4] ? C('--heat')
         : C((range === '6d' || bleActive) ? '--raw' : '--filt');
       g.beginPath(); g.arc(X(p[0]), Y(p[1]), 3.2, 0, Math.PI * 2); g.fill();
@@ -382,26 +353,15 @@
     updateHint(); draw();
   }
 
-  // Синхронизация кнопок и легенды с текущим range. range — переменная
-  // модуля и переживает unmount, а разметка mount() всегда стартует с «24 ч»:
-  // без вызова здесь повторный вход со страницы в состоянии «6 сут» показал
-  // бы нажатую «24 ч» и полную легенду под нарисованным агрегатом.
   function syncRangeUI() {
     q('range24').classList.toggle('on', range === '24h');
     q('range24').setAttribute('aria-pressed', range === '24h' ? 'true' : 'false');
     q('range6d').classList.toggle('on', range === '6d');
     q('range6d').setAttribute('aria-pressed', range === '6d' ? 'true' : 'false');
-    // Легенда перечисляет только то, что реально рисуется: агрегат часа несёт
-    // одну среднюю температуру — уставки и реле в «6 сут» нет.
     for (const id of ['legSetp', 'legRel']) {
       const el = q(id);
       if (el) el.hidden = (range === '6d');
     }
-    // [BUG-065] Плашка «температура» подписывает единственную линию raw:
-    // цвет --raw при активном BLE и --filt при DS18B20; в «6 сут» — --raw.
-    // Слот filt не рисуется: он относится только к DS18B20 и при BLE или
-    // переходе источника давал вторую линию. raw всегда содержит вход
-    // регулятора (meassured_) и заполнен уже на окне skipFilters.
     syncLegend();
   }
 
@@ -415,20 +375,24 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2">
-        <h2>График температуры</h2>
-        <div class="seg" role="group" aria-label="Период графика">
-          <button id="range24" class="segbtn on" type="button" aria-pressed="true">24 ч</button>
-          <button id="range6d" class="segbtn" type="button" aria-pressed="false">6 сут</button>
-        </div>
-        <canvas id="chart" height="240" role="img" aria-label="График температуры за выбранный период"></canvas>
-        <div class="legend">
-          <span id="legFilt"><i id="legFiltSw" class="l-filt"></i><span id="legFiltText">температура</span></span>
-          <span id="legSetp"><i class="l-setp"></i>уставка</span>
-          <span id="legRel"><i class="l-relay"></i>реле</span>
-        </div>
-        <div class="row small" id="graphHint">—</div>
-      </section>`;
+      <div class="grid">
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('graph')}<span>График температуры</span></h2>
+            <div class="seg" role="group" aria-label="Период графика">
+              <button id="range24" class="segbtn on" type="button" aria-pressed="true">24 ч</button>
+              <button id="range6d" class="segbtn" type="button" aria-pressed="false">6 сут</button>
+            </div>
+          </div>
+          <canvas id="chart" height="280" role="img" aria-label="График температуры за выбранный период"></canvas>
+          <div class="legend">
+            <span id="legFilt"><i id="legFiltSw" class="l-filt"></i><span id="legFiltText">температура · источник DS18B20</span></span>
+            <span id="legSetp"><i class="l-setp"></i>уставка</span>
+            <span id="legRel"><i class="l-relay"></i>реле</span>
+          </div>
+          <div class="row small" id="graphHint" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);margin-top:0.5rem;color:var(--muted)">—</div>
+        </section>
+      </div>`;
     q('range24').addEventListener('click', () => setRange('24h'));
     q('range6d').addEventListener('click', () => setRange('6d'));
     syncRangeUI();
@@ -440,8 +404,6 @@
   }
 
   function live() {
-    // Живой кадр двигает правую точку: перерисовываем не чаще раза в 5 с,
-    // иначе canvas гонял бы полный рендер на каждый кадр WS.
     const now = Date.now();
     if (now - lastDraw > 5000) { lastDraw = now; draw(); }
   }

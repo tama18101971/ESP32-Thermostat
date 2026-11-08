@@ -20,7 +20,10 @@
     if (n && document.activeElement !== n) n.value = Number(value).toFixed(2);
   }
 
-  function markSave() { settingsDirtyLocal = true; if (q('saveState')) T.setText(q('saveState'), 'Изменение ожидает сохранения…'); }
+  function markSave() {
+    settingsDirtyLocal = true;
+    if (q('saveState')) T.setText(q('saveState'), 'Изменение ожидает сохранения…');
+  }
 
   function scheduleSave(field) {
     localDirty.add(field);
@@ -88,7 +91,7 @@
     const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
     const active = T.activeSetpointOf(s);
     // Расписание ведёт уставку (sc = active) — ручная уставка не действует, и
-    // ползунок с полом выключаются, а причина объясняется под ними. Иначе
+    // ползунок с полем выключаются, а причина объясняется под ними. Иначе
     // ползунок двигается, значение в поле меняется, в ответ — тишина: ручная
     // уставка применена, но её перебивает расписание.
     const off = T.scheduleOverrides(s);
@@ -96,10 +99,9 @@
     if (note) {
       if (off && manual !== null && active !== null) {
         note.hidden = false;
-        note.innerHTML = `Расписание ведёт уставку: сейчас действует `
-          + `<b>${active.toFixed(2)} °C</b>, ручная <b>${manual.toFixed(2)} °C</b> `
-          + `не применяется — ползунок и поле отключены до выключения расписания. `
-          + `<a href="#/schedule">Расписание →</a>`;
+        note.className = 'climate-sched-note';
+        note.innerHTML = `<div class="climate-sched-info">${T.icon('schedule')}<span>Действует расписание (${active.toFixed(2)} °C) — ручная уставка (${manual.toFixed(2)} °C) заблокирована</span></div>`
+          + `<a class="climate-sched-link" href="#/schedule">Расписание →</a>`;
       } else {
         note.hidden = true;
       }
@@ -114,45 +116,69 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2" id="climateCard">
-        <h2>Управление отоплением</h2>
-
-        <div class="ctrl switch">
-          <label for="autoMode">Регулирование (автоматический режим)</label>
-          <input type="checkbox" id="autoMode" class="toggle" role="switch" checked>
-        </div>
-        <div class="row small">Выкл — реле удерживается выключенным, фазы резервного
-          режима замораживаются. Это «ручной OFF», а не пауза одного цикла.</div>
-
-        <div class="ctrl">
-          <label for="setpoint">Ручная уставка <span class="hint" id="setpointHint">10 … 30 °C</span></label>
-          <div class="ctrl-row">
-            <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25" aria-label="Ручная уставка, ползунок">
-            <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00" aria-label="Ручная уставка, значение">
+      <div class="grid">
+        <section class="card span12" id="climateCard">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('climate')}<span>Управление отоплением</span></h2>
           </div>
-        </div>
 
-        <div class="stat-row"><span class="k">Действующая уставка</span><span class="v" id="activeSp">—</span></div>
-        <div class="row small" id="setpointActiveNote" hidden></div>
-
-        <div class="ctrl">
-          <label for="hysteresis">Гистерезис <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span></label>
-          <div class="ctrl-row">
-            <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
-            <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50" aria-label="Гистерезис, значение">
+          <div class="ctrl switch" style="padding:0.75rem 0;border-bottom:1px solid var(--line-light)">
+            <div>
+              <label for="autoMode" style="font-weight:600;font-size:0.95rem">Автоматическое регулирование</label>
+              <div class="hint" style="margin-top:2px;font-size:0.8rem;color:var(--muted)">Управление нагревом по уставке и гистерезису</div>
+            </div>
+            <input type="checkbox" id="autoMode" class="toggle" role="switch" checked>
           </div>
-        </div>
-
-        <div class="ctrl">
-          <label for="k">K — скорость изменения <span class="hint" id="kHint">0.00 … 1.00</span></label>
-          <div class="ctrl-row">
-            <input type="range" id="k" min="0" max="1" step="0.01" value="0.5" aria-label="K, ползунок">
-            <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50" aria-label="K, значение">
+          <div class="small" style="color:var(--faint);line-height:1.4">
+            Выкл — реле удерживается выключенным, фазы аварийного режима замораживаются. Это «ручной OFF», а не пауза одного цикла.
           </div>
-        </div>
 
-        <div class="row small" id="saveState">Изменения сохраняются в Flash через 5 с после последнего изменения.</div>
-      </section>`;
+          <div class="stat-row" style="background:var(--surface-hover);padding:0.75rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin:0.5rem 0">
+            <span class="k" style="font-weight:600">Действующая уставка</span>
+            <span class="v tabular" id="activeSp" style="font-weight:700;font-size:1.15rem;color:var(--setp)">—</span>
+          </div>
+          <div class="climate-sched-note" id="setpointActiveNote" hidden></div>
+
+          <div class="ctrl" style="margin-top:0.5rem">
+            <label for="setpoint">
+              <span>Ручная уставка</span>
+              <span class="hint" id="setpointHint">10 … 30 °C</span>
+            </label>
+            <div class="ctrl-row">
+              <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25" aria-label="Ручная уставка, ползунок">
+              <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00" aria-label="Ручная уставка, значение" style="width:110px">
+            </div>
+          </div>
+
+          <div class="ctrl" style="margin-top:0.75rem">
+            <label for="hysteresis">
+              <span>Гистерезис</span>
+              <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span>
+            </label>
+            <div class="ctrl-row">
+              <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
+              <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50" aria-label="Гистерезис, значение" style="width:110px">
+            </div>
+            <span class="hint" style="color:var(--faint);font-size:0.75rem">Ширина окна переключения: реле включается ниже Sp - Hy/2 и выключается выше Sp + Hy/2</span>
+          </div>
+
+          <div class="ctrl" style="margin-top:0.75rem">
+            <label for="k">
+              <span>K — сглаживание измерений</span>
+              <span class="hint" id="kHint">0.00 … 1.00</span>
+            </label>
+            <div class="ctrl-row">
+              <input type="range" id="k" min="0" max="1" step="0.01" value="0.5" aria-label="K, ползунок">
+              <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50" aria-label="K, значение" style="width:110px">
+            </div>
+            <span class="hint" style="color:var(--faint);font-size:0.75rem">Весовой коэффициент фильтра: больше значение — быстрее реакция, меньше — стабильнее при шумах</span>
+          </div>
+
+          <div class="row small" id="saveState" style="margin-top:1rem;padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
+            Изменения сохраняются в Flash через 5 с после последнего изменения.
+          </div>
+        </section>
+      </div>`;
 
     bindRange('setpoint');
     bindRange('hysteresis');

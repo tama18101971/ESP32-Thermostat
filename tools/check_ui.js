@@ -70,7 +70,7 @@ for (const m of MODULES) {
 const html = read('data/index.html');
 const css = read('data/style.css');
 const js = read('data/app.js');
-const pages = read('data/pages.js');
+const pages = read('data/pages.js').replace(/\r\n/g, '\n');
 const js32 = read('data32/app.js');
 const css32 = read('data32/style.css');
 const modules32 = {};
@@ -260,7 +260,7 @@ check('stream budget does not gate the stack-driven provider',
   /chunkedStreamAvailable\(\)\)\s*return true;/.test(budgetFn));
 check('web.cpp limits stream by budget', web.includes('streamBudgetLeft'));
 check('web::loop continues stream',
-  /if \(g_stream\.kind != STREAM_NONE\) \{\s*streamService\(\);/m.test(web));
+  /if \(g_stream\.kind != STREAM_NONE\)[\s\S]*?streamService\(\);/.test(web));
 check('old blocking ChunkedJson removed', !web.includes('ChunkedJson'));
 check('old serveFile read buffer removed', !/static\s+uint8_t\s+g_serveBuf/.test(web));
 

@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 // ===========================================================================
 //  Thermostat UI 3.x — ядро (для ESP32 / ESP32-C3, каталог data32/).
@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.7.10';
+const UI_VERSION = '3.7.13';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -727,11 +727,36 @@ function appSettingsItem() {
 function buildNav() {
   const top = $('navTop');
   const bottom = $('navBottom');
+  const sidebar = $('navSidebar');
   const more = $('moreItems');
   if (top) {
     top.innerHTML = Object.entries(ROUTES)
       .map(([k, r]) => `<a href="#/${k}" data-route="${k}">${icon(r.icon)}<span>${r.title}</span></a>`)
       .join('');
+  }
+  if (sidebar) {
+    const groups = [
+      { label: 'Управление', keys: ['home', 'climate', 'schedule'] },
+      { label: 'Мониторинг', keys: ['graph', 'history', 'sensors'] },
+      { label: 'Устройство', keys: ['system'] }
+    ];
+    let h = '';
+    for (const g of groups) {
+      h += `<div class="nav-group-title">${g.label}</div>`;
+      for (const k of g.keys) {
+        const r = ROUTES[k];
+        h += `<a href="#/${k}" data-route="${k}">${icon(r.icon)}<span>${r.title}</span></a>`;
+      }
+    }
+    if (nativeHost()) {
+      h += `<div class="nav-group-title">Приложение</div>` + appSettingsItem();
+    }
+    sidebar.innerHTML = h;
+    sidebar.addEventListener('click', (ev) => {
+      if (!ev.target.closest('[data-app-settings]')) return;
+      ev.preventDefault();
+      try { window.ThermostatApp.openAppSettings(); } catch (e) { }
+    });
   }
   if (bottom) {
     bottom.innerHTML = BOTTOM_ROUTES
@@ -1285,59 +1310,90 @@ const spTxt = (v) => (typeof v === 'number' ? v.toFixed(2) + '°' : '—');
 const dashboard = {
   mount(root) {
     root.innerHTML = `
-      <section class="card hero span2" id="cardHero">
-        <div class="hero-head">
-          <span class="label">Термостат</span>
-          <span class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></span>
-        </div>
-        <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
-          <svg class="dial" viewBox="0 0 260 260" data-role="dial" role="img"
-               aria-label="Шкала температуры"></svg>
-          <div class="dial-center">
-            <div class="dial-flame" data-role="flame">${icon('flame')}</div>
-            <div class="dial-temp"><span data-role="temp">--.--</span><span class="unit"> °C</span></div>
-            <div class="dial-target">уставка <b data-role="target">--.--°</b></div>
+      <div class="grid">
+        <section class="card hero span12" id="cardHero">
+          <div class="hero-head">
+            <div>
+              <span class="label">Климат-контроль</span>
+              <span class="hero-sub" data-role="hsub" style="font-size:0.75rem;color:var(--muted);display:block;margin-top:2px;">Автономный термостат</span>
+            </div>
+            <div class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></div>
           </div>
-        </div>
-        <div class="dial-ctl" data-role="dialCtl">
-          <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
-          <span class="step-label">Уставка<br>± 0.5°</span>
-          <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
-        </div>
-        <div class="row" data-role="schedRow" hidden style="justify-content:center">
-          <span class="pill warn" data-role="schedSp"></span>
-          <a class="pill" href="#/schedule">Расписание →</a>
-        </div>
-        <div class="hero-relay" data-role="relaybox">
-          <span class="relay-state" data-role="relay">Ожидание</span>
-          <span class="cycle" data-role="cycle">00:00:00</span>
-        </div>
-        <div class="hero-meta" data-role="meta"></div>
-        <div class="row" data-role="manualRow" hidden style="justify-content:center">
-          <a class="pill lost" href="#/climate">Регулирование выключено — реле удерживается OFF</a>
-        </div>
-      </section>
+          <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
+            <svg class="dial" viewBox="0 0 260 260" data-role="dial" role="img"
+                 aria-label="Шкала температуры"></svg>
+            <div class="dial-center">
+              <div class="dial-flame" data-role="flame">${icon('flame')}</div>
+              <div class="dial-temp"><span data-role="temp">--.--</span><span class="unit"> °C</span></div>
+              <div class="dial-target">уставка <b data-role="target">--.--°</b></div>
+            </div>
+          </div>
+          <div class="dial-ctl" data-role="dialCtl">
+            <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
+            <span class="step-label">Уставка<br>± 0.5°</span>
+            <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
+          </div>
+          <div class="hero-sched-banner" data-role="schedRow" hidden>
+            <div class="hero-sched-content">
+              <span class="hero-sched-ic" aria-hidden="true">${icon('schedule')}</span>
+              <span class="hero-sched-text" data-role="schedSp"></span>
+            </div>
+            <a class="hero-sched-btn" href="#/schedule">Настроить</a>
+          </div>
+          <div class="hero-relay" data-role="relaybox">
+            <span class="relay-state" data-role="relay">Ожидание</span>
+            <span class="cycle tabular" data-role="cycle">00:00:00</span>
+          </div>
+          <div class="hero-meta" data-role="meta"></div>
+          <div class="row" data-role="manualRow" hidden style="justify-content:center">
+            <a class="pill lost" href="#/climate">Регулирование выключено — реле удерживается OFF</a>
+          </div>
+        </section>
 
-      <section class="card span2">
-        <h2>Состояние</h2>
-        <div class="stat-row"><span class="k">Датчик 1</span><span class="v" data-role="s0">—</span></div>
-        <div class="stat-row"><span class="k">Датчик 2</span><span class="v" data-role="s1">—</span></div>
-        <div class="stat-row"><span class="k">Расписание</span><span class="v" data-role="sched">—</span></div>
-        <div class="stat-row"><span class="k">Следующая смена</span><span class="v" data-role="next">—</span></div>
-        <div class="stat-row"><span class="k">Wi-Fi</span><span class="v" data-role="wifi">—</span></div>
-        <div class="stat-row"><span class="k">Время</span><span class="v" data-role="time">—</span></div>
-      </section>
+        <section class="card span6">
+          <div class="card-header">
+            <h2 class="card-title">${icon('sensors')}<span>Датчики температуры</span></h2>
+            <a href="#/sensors" class="btn sm ghost">Все датчики →</a>
+          </div>
+          <div class="stat-row"><span class="k">Датчик 1 (DS18B20)</span><span class="v tabular" data-role="s0">—</span></div>
+          <div class="stat-row"><span class="k">Датчик 2 (DS18B20)</span><span class="v tabular" data-role="s1">—</span></div>
+        </section>
 
-      <section class="card backup span2" data-role="backupWarn" hidden>
-        <h2>Датчики недоступны</h2>
-        <div class="small" data-role="backupWarnText"></div>
-        <div class="row"><a class="btn" href="#/sensors">Подробнее →</a></div>
-      </section>
+        <section class="card span6">
+          <div class="card-header">
+            <h2 class="card-title">${icon('schedule')}<span>Расписание</span></h2>
+            <a href="#/schedule" class="btn sm ghost">График →</a>
+          </div>
+          <div class="stat-row"><span class="k">Статус расписания</span><span class="v" data-role="sched">—</span></div>
+          <div class="stat-row"><span class="k">Следующая смена</span><span class="v tabular" data-role="next">—</span></div>
+        </section>
 
-      <section class="card span2" data-role="otaNote" hidden>
-        <div class="small">Реле принудительно выключено защитой. Смотрите
-          <a href="#/system">Систему</a> и журнал устройства.</div>
-      </section>`;
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${icon('system')}<span>Связь и системное время</span></h2>
+            <a href="#/system" class="btn sm ghost">Система →</a>
+          </div>
+          <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0.5rem 1.5rem;">
+            <div class="stat-row"><span class="k">Wi-Fi сеть</span><span class="v" data-role="wifi">—</span></div>
+            <div class="stat-row"><span class="k">Системное время</span><span class="v tabular" data-role="time">—</span></div>
+          </div>
+        </section>
+
+        <section class="card backup span12" data-role="backupWarn" hidden>
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--warn)">${icon('alert')}<span>Датчики недоступны (Аварийный цикл)</span></h2>
+          </div>
+          <div class="small" data-role="backupWarnText"></div>
+          <div class="row" style="margin-top:0.5rem"><a class="btn warn sm" href="#/sensors">Подробнее о фазе аварии →</a></div>
+        </section>
+
+        <section class="card danger span12" data-role="otaNote" hidden>
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--bad)">${icon('alert')}<span>Защитная блокировка реле</span></h2>
+          </div>
+          <div class="small">Реле принудительно выключено защитой. Перейдите в раздел <a href="#/system">«Система»</a> и проверьте журнал устройства.</div>
+        </section>
+      </div>`;
     this.rootEl = root;
     this.dialRefs = buildDial(this.q('dial'));
     // Маркер уставки: точка на шкале, движется за значением.
@@ -1467,12 +1523,21 @@ const dashboard = {
       schedRow.hidden = !overrides;
       if (overrides) {
         setText(q('schedSp'),
-          `Включено расписание: действует ${spTxt(active)}, ручная уставка выключена`);
+          `Расписание: действует ${spTxt(active)}, ручная выключена`);
       }
     }
 
     const manualRow = q('manualRow');
     if (manualRow) manualRow.hidden = s.autoMode !== false;
+
+    const hsub = q('hsub');
+    if (hsub) {
+      let sub = 'Автоматический климат-контроль';
+      if (s.autoMode === false) sub = 'Ручной режим — нагрев выключен';
+      else if (s.mode === 'SENSOR BACKUP') sub = 'Аварийный цикл по таймеру';
+      else if (s.mode === 'SAFE MODE') sub = 'Аварийная остановка (SAFE MODE)';
+      setText(hsub, sub);
+    }
 
     this.paintDial(s, this.spEdit);
 

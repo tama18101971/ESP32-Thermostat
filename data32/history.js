@@ -19,8 +19,8 @@
       const start = hasTime && c.startLocal ? c.startLocal.slice(11) : null;
       const title = hasTime && c.startLocal ? `${c.startLocal} — ${T.fmtDur(c.seconds)}` : 'время неизвестно';
       return `<tr title="${T.esc(title)}">
-        <td${hasTime && start ? '' : ' class="no-time"'}>${start || '—'}</td>
-        <td class="ta-r">${T.fmtDur(c.seconds)}</td>
+        <td class="${hasTime && start ? 'tabular' : 'no-time'}">${start || '—'}</td>
+        <td class="ta-r tabular">${T.fmtDur(c.seconds)}</td>
       </tr>`;
     }).join('');
   }
@@ -57,8 +57,10 @@
       return;
     }
     body.innerHTML = rows.map((r) => `<tr>
-        <td>${r.date}</td><td>${r.start}</td>
-        <td class="${r.cls}">${r.type}</td><td>${r.dur}</td>
+        <td class="tabular">${r.date}</td>
+        <td class="tabular">${r.start}</td>
+        <td class="${r.cls}" style="font-weight:700">${r.type}</td>
+        <td class="ta-r tabular" style="font-weight:600">${r.dur}</td>
       </tr>`).join('');
 
     const noStart = rows.filter((r) => r.start === '—').length;
@@ -110,47 +112,66 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2">
-        <h2>Последние циклы</h2>
-        <div class="grid2">
-          <div><div class="label">Нагрев</div><div class="value sm" id="lastHeating">--</div></div>
-          <div><div class="label">Остывание</div><div class="value sm" id="lastCooling">--</div></div>
-        </div>
-        <div class="stat-row"><span class="k">Текущий цикл</span><span class="v" id="curCycle">--</span></div>
-        <div class="row small" id="interrupted" hidden></div>
-        <div class="row small" id="lostCycles" hidden></div>
-      </section>
+      <div class="grid">
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('history')}<span>Последние циклы работы</span></h2>
+          </div>
+          <div class="history-tiles">
+            <div class="history-tile">
+              <div class="label">Последний нагрев</div>
+              <div class="value tabular" id="lastHeating" style="color:var(--heat)">--</div>
+            </div>
+            <div class="history-tile">
+              <div class="label">Последнее остывание</div>
+              <div class="value tabular" id="lastCooling" style="color:var(--cold)">--</div>
+            </div>
+            <div class="history-tile">
+              <div class="label">Текущий цикл</div>
+              <div class="value tabular" id="curCycle" style="color:var(--fg)">--</div>
+            </div>
+          </div>
+          <div class="banner warn" id="interrupted" hidden style="margin-top:0.75rem"></div>
+          <div class="banner bad" id="lostCycles" hidden style="margin-top:0.75rem"></div>
+        </section>
 
-      <section class="card span2">
-        <h2>История циклов</h2>
-        <div class="grid2">
-          <div>
-            <h3 class="label">Нагрев</h3>
-            <div class="tbl-wrap"><table class="tbl">
-              <thead><tr><th>Начало</th><th class="ta-r">Длит.</th></tr></thead>
+        <section class="card span6">
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--heat)">${T.icon('flame')}<span>Циклы нагрева</span></h2>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
               <tbody id="heatingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
-            </table></div>
+            </table>
           </div>
-          <div>
-            <h3 class="label">Остывание</h3>
-            <div class="tbl-wrap"><table class="tbl">
-              <thead><tr><th>Начало</th><th class="ta-r">Длит.</th></tr></thead>
-              <tbody id="coolingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
-            </table></div>
-          </div>
-        </div>
-      </section>
+        </section>
 
-      <section class="card span2">
-        <h2>Журнал циклов</h2>
-        <div class="tbl-wrap">
-          <table class="tbl">
-            <thead><tr><th>Дата</th><th>Начало</th><th>Тип</th><th>Длительность</th></tr></thead>
-            <tbody id="cycTableBody"><tr class="empty"><td colspan="4">нет данных</td></tr></tbody>
-          </table>
-        </div>
-        <div class="row small" id="cycTableNote" hidden></div>
-      </section>`;
+        <section class="card span6">
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--cold)">${T.icon('climate')}<span>Циклы остывания</span></h2>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
+              <tbody id="coolingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('history')}<span>Журнал циклов</span></h2>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th>Дата</th><th>Начало</th><th>Тип</th><th class="ta-r">Длительность</th></tr></thead>
+              <tbody id="cycTableBody"><tr class="empty"><td colspan="4">нет данных</td></tr></tbody>
+            </table>
+          </div>
+          <div class="row small" id="cycTableNote" hidden style="padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.75rem"></div>
+        </section>
+      </div>`;
 
     if (T.state.last) live(T.state.last);
     loadHistory();

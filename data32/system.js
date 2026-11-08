@@ -70,6 +70,17 @@
       : 'NVS недоступна');
     T.setText(q('buildTime'), sy.buildTime || '—');
 
+    const db = q('diagBadge');
+    if (db) {
+      if (!sy.nvsHealthy) {
+        db.className = 'badge safe';
+        T.setText(db, 'NVS СБОЙ');
+      } else {
+        db.className = 'badge normal';
+        T.setText(db, 'НОРМА');
+      }
+    }
+
     // [UI 3.3.4] Ссылка .local — ТОЛЬКО при реально включённом mDNS:
     // mdnsUrl пуст при TH_MDNS_USE=0 (ESP8266), и строка не должна
     // рекламировать адрес, который не резолвится. Поле имени скрыто
@@ -401,7 +412,13 @@
            form= у самих полей. -->
       <form id="pwForm" onsubmit="return false" hidden></form>
       <section class="card span2">
-        <h2>Прошивка</h2>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-system"></use></svg>
+            <span>Прошивка и диагностика</span>
+          </div>
+          <span class="badge normal" id="diagBadge">НОРМА</span>
+        </div>
         <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
         <div class="kv"><span>Web UI</span><b id="uiVersion">—</b></div>
         <div class="kv"><span>Сборка прошивки</span><b id="buildTime">—</b></div>
@@ -411,14 +428,19 @@
       </section>
 
       <section class="card span2">
-        <h2>Сеть Wi-Fi</h2>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-wifi"></use></svg>
+            <span>Сеть Wi-Fi</span>
+          </div>
+        </div>
         <div class="netstatus" id="netStatus" data-state="idle">
           <span class="dot"></span><span id="netStatusText">состояние неизвестно</span>
         </div>
         <div class="kv"><span>IP / mDNS</span><b id="wifiNet">—</b></div>
         <div class="kv" id="apRow" hidden><span>Резервная точка</span><b id="apInfo">—</b></div>
 
-        <div id="wifiCard" hidden>
+        <div id="wifiCard" class="wifi-card-box" hidden>
           <div class="banner warn">Настройка сети доступна через точку доступа.
             Подключитесь к сети устройства и откройте её адрес.</div>
           <div class="ctrl">
@@ -445,7 +467,7 @@
             <label for="wifiHost">Имя устройства (mDNS)</label>
             <input type="text" id="wifiHost" class="netinput" autocomplete="off" placeholder="thermostat">
           </div>
-          <div class="btnrow"><button id="btnWifiSave" class="btn primary">Сохранить и подключиться</button></div>
+          <div class="btnrow" style="margin-top:0.75rem"><button id="btnWifiSave" class="btn primary">Сохранить и подключиться</button></div>
           <div class="row small" id="wifiSaveState">Настройки сети сохраняются в NVS. Устройство продолжит работать автономно, пока подключается.</div>
         </div>
 
@@ -454,7 +476,12 @@
       </section>
 
       <section class="card span2" id="mqttCard">
-        <h2>MQTT / Home Assistant</h2>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-refresh"></use></svg>
+            <span>MQTT / Home Assistant</span>
+          </div>
+        </div>
         <div class="netstatus" id="mqttStatus" data-state="idle">
           <span class="dot"></span><span id="mqttStatusText">выключено</span>
         </div>
@@ -499,8 +526,13 @@
       </section>
 
       <section class="card span2">
-        <h2>Время</h2>
-        <div class="value sm" id="clockNow">—</div>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-clock"></use></svg>
+            <span>Системное время</span>
+          </div>
+        </div>
+        <div class="value sm" id="clockNow" style="font-size: 1.5rem; margin: 0.25rem 0 0.75rem; color: var(--accent); font-family: monospace;">—</div>
         <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
         <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
         <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
@@ -509,7 +541,12 @@
       </section>
 
       <section class="card span2">
-        <h2>Обновление и сервис</h2>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-download"></use></svg>
+            <span>Обновление и сервис</span>
+          </div>
+        </div>
         <div class="btnrow">
           <button id="btnUpdate" class="btn" type="button">Обновить прошивку (OTA)</button>
           <button id="btnExport" class="btn">Скачать данные (JSON)</button>
@@ -520,7 +557,12 @@
       </section>
 
       <section class="card danger span2">
-        <h2>Опасная зона</h2>
+        <div class="card-header">
+          <div class="card-title" style="color: var(--bad);">
+            <svg class="card-icon"><use href="#ic-alert"></use></svg>
+            <span>Опасная зона</span>
+          </div>
+        </div>
         <div class="btnrow">
           <button id="btnReboot" class="btn warn">Перезагрузить ESP</button>
           <button id="btnFactory" class="btn bad">Заводские настройки</button>

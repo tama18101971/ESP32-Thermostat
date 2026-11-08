@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Страница «Датчики» (UI 3.x): оба DS18B20 подробно, карточки BLE и блок
 // SENSOR BACKUP. Вердикт карточки DS строится на самых свежих полях: занятость
 // канала (slot) приходит живым кадром (sl0/sl1), а ром-адрес — из 30-секундного
@@ -652,90 +652,106 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2">
-        <h2>Датчики DS18B20</h2>
-        <div class="grid2 sensor-grid">
-          <div class="sensor" id="sensor0Box">
-            <div class="sname">Датчик 1</div>
-            <div class="sval" id="sensor0Temp">--.-- °C</div>
-            <div class="srom" id="sensor0Rom">—</div>
-            <span class="pill" id="sensor0State">unknown</span>
-            <details class="ble-details">
-              <summary>Подробно</summary>
-              <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD">—</b></div>
-              <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
-              <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD">—</b></div>
-              <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor0FailsD">—</b></div>
-              <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor0CrcD">—</b></div>
-              <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD">—</b></div>
-            </details>
+      <div class="grid">
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('sensors')}<span>Датчики температуры DS18B20</span></h2>
           </div>
-          <div class="sensor" id="sensor1Box">
-            <div class="sname">Датчик 2</div>
-            <div class="sval" id="sensor1Temp">--.-- °C</div>
-            <div class="srom" id="sensor1Rom">—</div>
-            <span class="pill" id="sensor1State">unknown</span>
-            <details class="ble-details">
-              <summary>Подробно</summary>
-              <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD">—</b></div>
-              <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
-              <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD">—</b></div>
-              <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor1FailsD">—</b></div>
-              <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor1CrcD">—</b></div>
-              <div class="ble-detail-row"><span>Обрыв</span><b id="sensor1LossD">—</b></div>
-            </details>
+          <div class="sensor-grid" style="display:grid;grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; align-items: start;">
+            <div class="sensor" id="sensor0Box" style="background:var(--surface-hover);padding:1.15rem;border-radius:var(--radius-sm);border:1px solid var(--line);display:flex;flex-direction:column;gap:0.5rem">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <div class="sname" style="font-weight:700;font-size:1.05rem">Датчик 1</div>
+                <span class="pill" id="sensor0State">unknown</span>
+              </div>
+              <div class="sval tabular" id="sensor0Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
+              <div class="srom tabular" id="sensor0Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
+              <details class="ble-details" style="margin-top:0.5rem">
+                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
+                <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor0FailsD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor0CrcD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD" class="tabular">—</b></div>
+              </details>
+            </div>
+            <div class="sensor" id="sensor1Box" style="background:var(--surface-hover);padding:1.15rem;border-radius:var(--radius-sm);border:1px solid var(--line);display:flex;flex-direction:column;gap:0.5rem">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <div class="sname" style="font-weight:700;font-size:1.05rem">Датчик 2</div>
+                <span class="pill" id="sensor1State">unknown</span>
+              </div>
+              <div class="sval tabular" id="sensor1Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
+              <div class="srom tabular" id="sensor1Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
+              <details class="ble-details" style="margin-top:0.5rem">
+                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
+                <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor1FailsD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor1CrcD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Обрыв</span><b id="sensor1LossD" class="tabular">—</b></div>
+              </details>
+            </div>
           </div>
-        </div>
-        <div class="row small" id="sensorDiagLine" hidden></div>
-        <div class="row small" id="recoveryLine" hidden>
-          Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
-        </div>
-        <div class="row small" id="skipFiltersLine" hidden>
-          Фильтры прогреваются: показывается сырое значение датчика
-        </div>
-        <div class="row"><span class="pill warn" id="sensorDivergence" hidden></span></div>
-        <div class="stat-row"><span class="k" id="sensorsAvgLabel">Средняя (регулятор)</span><span class="v" id="sensorsAvg">—</span></div>
-        <div class="stat-row" id="sensorsDsRow" hidden><span class="k">Среднее DS18B20</span><span class="v" id="sensorsDsAvg">—</span></div>
-      </section>
+          <div class="row small" id="sensorDiagLine" hidden style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem"></div>
+          <div class="row small" id="recoveryLine" hidden style="padding:0.65rem 0.85rem;background:var(--warn-soft);border-radius:var(--radius-xs);color:var(--warn);margin-top:0.5rem">
+            Восстановление: <b id="recoverySamples" class="tabular">0</b> / 5 валидных измерений
+          </div>
+          <div class="row small" id="skipFiltersLine" hidden style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem">
+            Фильтры прогреваются: показывается сырое значение датчика
+          </div>
+          <div class="row" style="margin-top:0.5rem"><span class="pill warn" id="sensorDivergence" hidden></span></div>
+          <div class="stat-row" style="background:var(--surface-hover);padding:0.75rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin-top:0.75rem">
+            <span class="k" id="sensorsAvgLabel" style="font-weight:600">Средняя (регулятор)</span>
+            <span class="v tabular" id="sensorsAvg" style="font-weight:700;font-size:1.15rem;color:var(--fg)">—</span>
+          </div>
+          <div class="stat-row" id="sensorsDsRow" hidden style="background:var(--surface-hover);padding:0.65rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin-top:0.35rem">
+            <span class="k">Среднее DS18B20</span>
+            <span class="v tabular" id="sensorsDsAvg" style="font-weight:600">—</span>
+          </div>
+        </section>
 
-      <section class="card span2" id="bleCard" hidden>
-        <div class="card-head">
-          <h2>Датчики BLE (LYWSD03MMC)</h2>
-          <span class="pill" id="bleCount">—</span>
-        </div>
-        <div class="ble-summary">
-          <div class="ble-source">
-            <span class="dot" id="bleSourceDot"></span>
-            <span id="bleSourceText">Регулятор: —</span>
+        <section class="card span2" id="bleCard" hidden>
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('bluetooth')}<span>Беспроводные датчики BLE (LYWSD03MMC)</span></h2>
+            <span class="pill" id="bleCount">—</span>
           </div>
-          <button class="btn ghost" id="bleDsBtn" type="button" hidden>Вернуться на DS18B20</button>
-        </div>
-        <div class="row small" id="bleHint" hidden></div>
-        <div class="ble-grid" id="bleDevices">
-          <div class="ble-empty"><b>Сканирование…</b><span>Ищем датчики с прошивкой ATC.</span></div>
-        </div>
-        <div class="row small" id="bleDropped" hidden>Пропущено пакетов BLE: <b id="bleDroppedCount">0</b></div>
-        <div class="row small">Датчик должен быть прошит ATC (pvvx/atc1441), рекламировать UUID 0x181A и не использовать LE Long Range. Имена хранятся на устройстве.</div>
-      </section>
+          <div class="ble-summary" style="display:flex;align-items:center;justify-content:space-between;padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);flex-wrap:wrap;gap:0.75rem">
+            <div class="ble-source" style="display:flex;align-items:center;gap:0.5rem">
+              <span class="dot" id="bleSourceDot"></span>
+              <span id="bleSourceText" style="font-weight:600;font-size:0.92rem">Регулятор: —</span>
+            </div>
+            <button class="btn ghost sm" id="bleDsBtn" type="button" hidden>Вернуться на DS18B20</button>
+          </div>
+          <div class="row small" id="bleHint" hidden></div>
+          <div class="ble-grid" id="bleDevices" style="display:grid;grid-template-columns:repeat(auto-fill, minmax(280px, 1fr));gap:1rem;margin-top:0.75rem;align-items:start">
+            <div class="ble-empty"><b>Сканирование…</b><span>Ищем датчики с прошивкой ATC.</span></div>
+          </div>
+          <div class="row small" id="bleDropped" hidden style="color:var(--faint);margin-top:0.5rem">Пропущено пакетов BLE: <b id="bleDroppedCount">0</b></div>
+          <div class="row small" style="color:var(--faint);line-height:1.4;margin-top:0.5rem">Датчик должен быть прошит ATC (pvvx/atc1441), рекламировать UUID 0x181A и не использовать LE Long Range. Имена хранятся на устройстве.</div>
+        </section>
 
-      <section class="card backup span2" id="backupCard" hidden>
-        <h2>Sensor backup</h2>
-        <div class="banner warn" style="margin:0 0 12px" id="backupBanner"></div>
-        <div class="grid2">
-          <div>
-            <div class="label">Текущая фаза</div>
-            <div class="value sm" id="backupPhase">—</div>
-            <div class="sub" id="backupElapsed">прошло 00:00:00</div>
+        <section class="card backup span2" id="backupCard" hidden>
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--warn)">${T.icon('alert')}<span>Аварийный режим управления (Sensor backup)</span></h2>
           </div>
-          <div>
-            <div class="label">Осталось</div>
-            <div class="value sm" id="backupRemaining">—</div>
-            <div class="sub" id="backupDuration">из 00:00:00</div>
+          <div class="banner warn" style="margin:0.25rem 0 0.75rem" id="backupBanner"></div>
+          <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:1rem">
+            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
+              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Текущая фаза</div>
+              <div class="value tabular" id="backupPhase" style="font-size:1.35rem;font-weight:700;color:var(--fg);margin:0.25rem 0">—</div>
+              <div class="sub tabular" id="backupElapsed" style="font-size:0.82rem;color:var(--muted)">прошло 00:00:00</div>
+            </div>
+            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
+              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Осталось в фазе</div>
+              <div class="value tabular" id="backupRemaining" style="font-size:1.35rem;font-weight:700;color:var(--warn);margin:0.25rem 0">—</div>
+              <div class="sub tabular" id="backupDuration" style="font-size:0.82rem;color:var(--muted)">из 00:00:00</div>
+            </div>
           </div>
-        </div>
-        <div class="row small" id="backupReason">—</div>
-        <div class="row small" id="backupCycles"></div>
-      </section>`;
+          <div class="row small" id="backupReason" style="margin-top:0.75rem;color:var(--muted);line-height:1.45">—</div>
+          <div class="row small" id="backupCycles" style="color:var(--faint);line-height:1.45;margin-top:0.25rem"></div>
+        </section>
+      </div>`;
 
     if (T.state.last) live(T.state.last);
     timer = setInterval(() => { if (T.state.last) live(T.state.last); }, 10000);

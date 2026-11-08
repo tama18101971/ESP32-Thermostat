@@ -38,7 +38,10 @@
     if (n && document.activeElement !== n) n.value = Number(value).toFixed(2);
   }
 
-  function markSave() { settingsDirtyLocal = true; if (q('saveState')) T.setText(q('saveState'), 'Изменение ожидает сохранения…'); }
+  function markSave() {
+    settingsDirtyLocal = true;
+    if (q('saveState')) T.setText(q('saveState'), 'Изменение ожидает сохранения…');
+  }
 
   function scheduleSave(field) {
     localDirty.add(field);
@@ -106,7 +109,7 @@
     const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
     const active = T.activeSetpointOf(s);
     // Расписание ведёт уставку (sc = active) — ручная уставка не действует, и
-    // ползунок с полом выключаются, а причина объясняется под ними. Иначе
+    // ползунок с полем выключаются, а причина объясняется под ними. Иначе
     // ползунок двигается, значение в поле меняется, в ответ — тишина: ручная
     // уставка применена, но её перебивает расписание.
     const off = T.scheduleOverrides(s);
@@ -114,10 +117,9 @@
     if (note) {
       if (off && manual !== null && active !== null) {
         note.hidden = false;
-        note.innerHTML = `Расписание ведёт уставку: сейчас действует `
-          + `<b>${active.toFixed(2)} °C</b>, ручная <b>${manual.toFixed(2)} °C</b> `
-          + `не применяется — ползунок и поле отключены до выключения расписания. `
-          + `<a href="#/schedule">Расписание →</a>`;
+        note.className = 'climate-sched-note';
+        note.innerHTML = `<div class="climate-sched-info">${T.icon('schedule')}<span>Действует расписание (${active.toFixed(2)} °C) — ручная уставка (${manual.toFixed(2)} °C) заблокирована</span></div>`
+          + `<a class="climate-sched-link" href="#/schedule">Расписание →</a>`;
       } else {
         note.hidden = true;
       }
@@ -132,45 +134,69 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2" id="climateCard">
-        <h2>Управление отоплением</h2>
-
-        <div class="ctrl switch">
-          <label for="autoMode">Регулирование (автоматический режим)</label>
-          <input type="checkbox" id="autoMode" class="toggle" role="switch" checked>
-        </div>
-        <div class="row small">Выкл — реле удерживается выключенным, фазы резервного
-          режима замораживаются. Это «ручной OFF», а не пауза одного цикла.</div>
-
-        <div class="ctrl">
-          <label for="setpoint">Ручная уставка <span class="hint" id="setpointHint">10 … 30 °C</span></label>
-          <div class="ctrl-row">
-            <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25" aria-label="Ручная уставка, ползунок">
-            <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00" aria-label="Ручная уставка, значение">
+      <div class="grid">
+        <section class="card span12" id="climateCard">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('climate')}<span>Управление отоплением</span></h2>
           </div>
-        </div>
 
-        <div class="stat-row"><span class="k">Действующая уставка</span><span class="v" id="activeSp">—</span></div>
-        <div class="row small" id="setpointActiveNote" hidden></div>
-
-        <div class="ctrl">
-          <label for="hysteresis">Гистерезис <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span></label>
-          <div class="ctrl-row">
-            <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
-            <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50" aria-label="Гистерезис, значение">
+          <div class="ctrl switch" style="padding:0.75rem 0;border-bottom:1px solid var(--line-light)">
+            <div>
+              <label for="autoMode" style="font-weight:600;font-size:0.95rem">Автоматическое регулирование</label>
+              <div class="hint" style="margin-top:2px;font-size:0.8rem;color:var(--muted)">Управление нагревом по уставке и гистерезису</div>
+            </div>
+            <input type="checkbox" id="autoMode" class="toggle" role="switch" checked>
           </div>
-        </div>
-
-        <div class="ctrl">
-          <label for="k">K — скорость изменения <span class="hint" id="kHint">0.00 … 1.00</span></label>
-          <div class="ctrl-row">
-            <input type="range" id="k" min="0" max="1" step="0.01" value="0.5" aria-label="K, ползунок">
-            <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50" aria-label="K, значение">
+          <div class="small" style="color:var(--faint);line-height:1.4">
+            Выкл — реле удерживается выключенным, фазы аварийного режима замораживаются. Это «ручной OFF», а не пауза одного цикла.
           </div>
-        </div>
 
-        <div class="row small" id="saveState">Изменения сохраняются в Flash через 5 с после последнего изменения.</div>
-      </section>`;
+          <div class="stat-row" style="background:var(--surface-hover);padding:0.75rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin:0.5rem 0">
+            <span class="k" style="font-weight:600">Действующая уставка</span>
+            <span class="v tabular" id="activeSp" style="font-weight:700;font-size:1.15rem;color:var(--setp)">—</span>
+          </div>
+          <div class="climate-sched-note" id="setpointActiveNote" hidden></div>
+
+          <div class="ctrl" style="margin-top:0.5rem">
+            <label for="setpoint">
+              <span>Ручная уставка</span>
+              <span class="hint" id="setpointHint">10 … 30 °C</span>
+            </label>
+            <div class="ctrl-row">
+              <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25" aria-label="Ручная уставка, ползунок">
+              <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00" aria-label="Ручная уставка, значение" style="width:110px">
+            </div>
+          </div>
+
+          <div class="ctrl" style="margin-top:0.75rem">
+            <label for="hysteresis">
+              <span>Гистерезис</span>
+              <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span>
+            </label>
+            <div class="ctrl-row">
+              <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
+              <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50" aria-label="Гистерезис, значение" style="width:110px">
+            </div>
+            <span class="hint" style="color:var(--faint);font-size:0.75rem">Ширина окна переключения: реле включается ниже Sp - Hy/2 и выключается выше Sp + Hy/2</span>
+          </div>
+
+          <div class="ctrl" style="margin-top:0.75rem">
+            <label for="k">
+              <span>K — сглаживание измерений</span>
+              <span class="hint" id="kHint">0.00 … 1.00</span>
+            </label>
+            <div class="ctrl-row">
+              <input type="range" id="k" min="0" max="1" step="0.01" value="0.5" aria-label="K, ползунок">
+              <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50" aria-label="K, значение" style="width:110px">
+            </div>
+            <span class="hint" style="color:var(--faint);font-size:0.75rem">Весовой коэффициент фильтра: больше значение — быстрее реакция, меньше — стабильнее при шумах</span>
+          </div>
+
+          <div class="row small" id="saveState" style="margin-top:1rem;padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
+            Изменения сохраняются в Flash через 5 с после последнего изменения.
+          </div>
+        </section>
+      </div>`;
 
     bindRange('setpoint');
     bindRange('hysteresis');
@@ -361,7 +387,7 @@
         }
         // В агрегате часа есть только средняя сырая температура (и min/max):
         // уставки там нет, а relaySec — секунды нагрева за час, и превращать
-        // их в «гре́л весь час» нельзя (котёл на .105 греет ~9 мин/час — на
+        // их в «грел весь час» нельзя (котёл на .105 греет ~9 мин/час — на
         // прежних полосах это выглядело непрерывным нагревом на 6 суток).
         // Рисуем одну честную линию (слот raw = «температура»), уставка,
         // filtered и реле в этом виде не показываются.
@@ -440,24 +466,14 @@
     g.textAlign = 'center'; g.textBaseline = 'top';
     if (useEpoch) {
       // [BUG-065] Ось времени с привязкой к событиям: круглые метки HH:MM и
-      // разделитель суток с подписью даты РОВНО на границе суток. Раньше дата
-      // рисовалась в геометрическом центре окна («14.10» стояла над 08:00):
-      // слева/справа было время, в центре — дата неизвестно чего, и привязать
-      // событие ко времени было нельзя.
+      // разделитель суток с подписью даты РОВНО на границе суток.
       const off = (T.state.clock.offsetMin || 0) * 60;
-      // «24 ч» держит геометрию в UTC-эпохе, «6 сут» — в локальных
-      // epoch-секундах (baseHour — локальный час ведра). Сетку считаем в
-      // локальных секундах (tl), на экран — через geoOf, а dateStr/timeStr
-      // получают UTC-эпоху и сами прибавляют offsetMin.
       const toLocal = (x) => (range === '6d' ? x : x + off);
       const geoOf = (tl) => (range === '6d' ? tl : tl - off);
       const fmtT = (tl) => T.timeStr(tl - off).slice(0, 5);
       const fmtD = (tl) => T.dateStr(tl - off).slice(0, 5);
       const DAY = 86400;
       const l0 = toLocal(t0), l1 = toLocal(t1);
-      // Шаг метки — первый «круглый», что влезает в ширину графика (~54 px
-      // на «HH:MM»). Все шаги делят сутки, поэтому полночь всегда попадает
-      // в сетку и получает подпись даты.
       const STEPS = [900, 1800, 3600, 2 * 3600, 3 * 3600, 4 * 3600, 6 * 3600,
                      8 * 3600, 12 * 3600, 24 * 3600];
       const maxLabels = Math.max(2, Math.floor(iw / 54));
@@ -469,12 +485,8 @@
         marks.push({ x: X(geoOf(tl)), text: day ? fmtD(tl) : fmtT(tl),
                      prio: day ? 3 : 1, line: true, day });
       }
-      // Края окна — точные границы данных: слева время начала (у «6 сут» —
-      // дата: начало там не круглый час), справа «сейчас».
       marks.push({ x: padL, text: range === '6d' ? fmtD(l0) : fmtT(l0), prio: 2, line: false, day: false });
       marks.push({ x: w - padR, text: fmtT(l1), prio: 2, line: false, day: false });
-      // Вертикали: лёгкая сетка на метках, заметный разделитель на границе
-      // суток — это и есть момент смены даты.
       for (const m of marks) {
         if (!m.line) continue;
         g.strokeStyle = m.day ? C('--muted') : C('--line');
@@ -482,8 +494,6 @@
         g.beginPath(); g.moveTo(m.x, padT); g.lineTo(m.x, padT + ih); g.stroke();
       }
       g.globalAlpha = 1;
-      // Подписи — в один ряд; при наложении выигрывает более точная метка
-      // (дата > край окна > время), чтобы полночь у края не теряла дату.
       const yLab = h - padB + 4;
       const placed = [];
       marks.sort((a, b) => b.prio - a.prio);
@@ -518,9 +528,6 @@
       g.beginPath();
       let started = false;
       for (const p of pts) {
-        // Живую точку «сейчас» (mode 2) линия не трогает: к ней ведёт
-        // отдельный соединитель ниже — сплошной при обычном зазоре и
-        // пунктирный, когда перед «сейчас» в истории дыра.
         if (p[5] === 2) continue;
         if (p[idx] <= -1000) { started = false; continue; }
         const x = X(p[0]), y = Y(p[idx]);
@@ -529,19 +536,13 @@
       g.stroke();
     };
     line(3, C('--setp'), 1.5);
-    // Одна линия температуры при любом источнике: raw — вход регулятора.
-    // Толщина как у прежней DS18B20-линии (2.2 в «24 ч»); цвет различает
-    // источник: filt — DS18B20, raw — BLE (в «6 сут» всегда raw).
     line(1, C((range === '6d' || bleActive) ? '--raw' : '--filt'),
          (range === '6d') ? 1.5 : 2.2);
 
     // Плашка и текст легенды совпадают с реально нарисованной линией.
     syncLegend();
 
-    // Соединитель «последнее ведро → сейчас»: сплошной, если зазор ≤ 1 ч
-    // (нормальный случай — последнее ведро соседнего часа), пунктирный,
-    // если больше (честно показывает «между записями был перерыв»). Цвет и
-    // толщина — как у линии температуры, к которой он примыкает.
+    // Соединитель «последнее ведро → сейчас»
     const liveP = pts[pts.length - 1];
     if (range === '6d' && liveP[5] === 2) {
       const prev = pts[pts.length - 2];
@@ -556,12 +557,8 @@
       }
     }
 
-    // Точку последнего ведра рисуем как раньше (в «24 ч» это и есть
-    // последняя точка), живая точка «сейчас» — поверх, цветом линии.
     const lastP = liveP[5] === 2 ? pts[pts.length - 2] : liveP;
     const drawDot = (p) => {
-      // Точка стоит на видимой линии raw (вход регулятора), а не на filt:
-      // при смене источника filt относится к DS18B20 и уводит маркер вбок.
       g.fillStyle = p[4] ? C('--heat')
         : C((range === '6d' || bleActive) ? '--raw' : '--filt');
       g.beginPath(); g.arc(X(p[0]), Y(p[1]), 3.2, 0, Math.PI * 2); g.fill();
@@ -597,26 +594,15 @@
     updateHint(); draw();
   }
 
-  // Синхронизация кнопок и легенды с текущим range. range — переменная
-  // модуля и переживает unmount, а разметка mount() всегда стартует с «24 ч»:
-  // без вызова здесь повторный вход со страницы в состоянии «6 сут» показал
-  // бы нажатую «24 ч» и полную легенду под нарисованным агрегатом.
   function syncRangeUI() {
     q('range24').classList.toggle('on', range === '24h');
     q('range24').setAttribute('aria-pressed', range === '24h' ? 'true' : 'false');
     q('range6d').classList.toggle('on', range === '6d');
     q('range6d').setAttribute('aria-pressed', range === '6d' ? 'true' : 'false');
-    // Легенда перечисляет только то, что реально рисуется: агрегат часа несёт
-    // одну среднюю температуру — уставки и реле в «6 сут» нет.
     for (const id of ['legSetp', 'legRel']) {
       const el = q(id);
       if (el) el.hidden = (range === '6d');
     }
-    // [BUG-065] Плашка «температура» подписывает единственную линию raw:
-    // цвет --raw при активном BLE и --filt при DS18B20; в «6 сут» — --raw.
-    // Слот filt не рисуется: он относится только к DS18B20 и при BLE или
-    // переходе источника давал вторую линию. raw всегда содержит вход
-    // регулятора (meassured_) и заполнен уже на окне skipFilters.
     syncLegend();
   }
 
@@ -630,20 +616,24 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2">
-        <h2>График температуры</h2>
-        <div class="seg" role="group" aria-label="Период графика">
-          <button id="range24" class="segbtn on" type="button" aria-pressed="true">24 ч</button>
-          <button id="range6d" class="segbtn" type="button" aria-pressed="false">6 сут</button>
-        </div>
-        <canvas id="chart" height="240" role="img" aria-label="График температуры за выбранный период"></canvas>
-        <div class="legend">
-          <span id="legFilt"><i id="legFiltSw" class="l-filt"></i><span id="legFiltText">температура</span></span>
-          <span id="legSetp"><i class="l-setp"></i>уставка</span>
-          <span id="legRel"><i class="l-relay"></i>реле</span>
-        </div>
-        <div class="row small" id="graphHint">—</div>
-      </section>`;
+      <div class="grid">
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('graph')}<span>График температуры</span></h2>
+            <div class="seg" role="group" aria-label="Период графика">
+              <button id="range24" class="segbtn on" type="button" aria-pressed="true">24 ч</button>
+              <button id="range6d" class="segbtn" type="button" aria-pressed="false">6 сут</button>
+            </div>
+          </div>
+          <canvas id="chart" height="280" role="img" aria-label="График температуры за выбранный период"></canvas>
+          <div class="legend">
+            <span id="legFilt"><i id="legFiltSw" class="l-filt"></i><span id="legFiltText">температура · источник DS18B20</span></span>
+            <span id="legSetp"><i class="l-setp"></i>уставка</span>
+            <span id="legRel"><i class="l-relay"></i>реле</span>
+          </div>
+          <div class="row small" id="graphHint" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);margin-top:0.5rem;color:var(--muted)">—</div>
+        </section>
+      </div>`;
     q('range24').addEventListener('click', () => setRange('24h'));
     q('range6d').addEventListener('click', () => setRange('6d'));
     syncRangeUI();
@@ -655,8 +645,6 @@
   }
 
   function live() {
-    // Живой кадр двигает правую точку: перерисовываем не чаще раза в 5 с,
-    // иначе canvas гонял бы полный рендер на каждый кадр WS.
     const now = Date.now();
     if (now - lastDraw > 5000) { lastDraw = now; draw(); }
   }
@@ -692,8 +680,8 @@
       const start = hasTime && c.startLocal ? c.startLocal.slice(11) : null;
       const title = hasTime && c.startLocal ? `${c.startLocal} — ${T.fmtDur(c.seconds)}` : 'время неизвестно';
       return `<tr title="${T.esc(title)}">
-        <td${hasTime && start ? '' : ' class="no-time"'}>${start || '—'}</td>
-        <td class="ta-r">${T.fmtDur(c.seconds)}</td>
+        <td class="${hasTime && start ? 'tabular' : 'no-time'}">${start || '—'}</td>
+        <td class="ta-r tabular">${T.fmtDur(c.seconds)}</td>
       </tr>`;
     }).join('');
   }
@@ -730,8 +718,10 @@
       return;
     }
     body.innerHTML = rows.map((r) => `<tr>
-        <td>${r.date}</td><td>${r.start}</td>
-        <td class="${r.cls}">${r.type}</td><td>${r.dur}</td>
+        <td class="tabular">${r.date}</td>
+        <td class="tabular">${r.start}</td>
+        <td class="${r.cls}" style="font-weight:700">${r.type}</td>
+        <td class="ta-r tabular" style="font-weight:600">${r.dur}</td>
       </tr>`).join('');
 
     const noStart = rows.filter((r) => r.start === '—').length;
@@ -783,47 +773,66 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2">
-        <h2>Последние циклы</h2>
-        <div class="grid2">
-          <div><div class="label">Нагрев</div><div class="value sm" id="lastHeating">--</div></div>
-          <div><div class="label">Остывание</div><div class="value sm" id="lastCooling">--</div></div>
-        </div>
-        <div class="stat-row"><span class="k">Текущий цикл</span><span class="v" id="curCycle">--</span></div>
-        <div class="row small" id="interrupted" hidden></div>
-        <div class="row small" id="lostCycles" hidden></div>
-      </section>
+      <div class="grid">
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('history')}<span>Последние циклы работы</span></h2>
+          </div>
+          <div class="history-tiles">
+            <div class="history-tile">
+              <div class="label">Последний нагрев</div>
+              <div class="value tabular" id="lastHeating" style="color:var(--heat)">--</div>
+            </div>
+            <div class="history-tile">
+              <div class="label">Последнее остывание</div>
+              <div class="value tabular" id="lastCooling" style="color:var(--cold)">--</div>
+            </div>
+            <div class="history-tile">
+              <div class="label">Текущий цикл</div>
+              <div class="value tabular" id="curCycle" style="color:var(--fg)">--</div>
+            </div>
+          </div>
+          <div class="banner warn" id="interrupted" hidden style="margin-top:0.75rem"></div>
+          <div class="banner bad" id="lostCycles" hidden style="margin-top:0.75rem"></div>
+        </section>
 
-      <section class="card span2">
-        <h2>История циклов</h2>
-        <div class="grid2">
-          <div>
-            <h3 class="label">Нагрев</h3>
-            <div class="tbl-wrap"><table class="tbl">
-              <thead><tr><th>Начало</th><th class="ta-r">Длит.</th></tr></thead>
+        <section class="card span6">
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--heat)">${T.icon('flame')}<span>Циклы нагрева</span></h2>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
               <tbody id="heatingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
-            </table></div>
+            </table>
           </div>
-          <div>
-            <h3 class="label">Остывание</h3>
-            <div class="tbl-wrap"><table class="tbl">
-              <thead><tr><th>Начало</th><th class="ta-r">Длит.</th></tr></thead>
-              <tbody id="coolingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
-            </table></div>
-          </div>
-        </div>
-      </section>
+        </section>
 
-      <section class="card span2">
-        <h2>Журнал циклов</h2>
-        <div class="tbl-wrap">
-          <table class="tbl">
-            <thead><tr><th>Дата</th><th>Начало</th><th>Тип</th><th>Длительность</th></tr></thead>
-            <tbody id="cycTableBody"><tr class="empty"><td colspan="4">нет данных</td></tr></tbody>
-          </table>
-        </div>
-        <div class="row small" id="cycTableNote" hidden></div>
-      </section>`;
+        <section class="card span6">
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--cold)">${T.icon('climate')}<span>Циклы остывания</span></h2>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
+              <tbody id="coolingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('history')}<span>Журнал циклов</span></h2>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th>Дата</th><th>Начало</th><th>Тип</th><th class="ta-r">Длительность</th></tr></thead>
+              <tbody id="cycTableBody"><tr class="empty"><td colspan="4">нет данных</td></tr></tbody>
+            </table>
+          </div>
+          <div class="row small" id="cycTableNote" hidden style="padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.75rem"></div>
+        </section>
+      </div>`;
 
     if (T.state.last) live(T.state.last);
     loadHistory();
@@ -851,28 +860,67 @@
   const sched = { points: [], enabled: false, dirty: false, loaded: false };
   const q = (id) => root && root.querySelector('#' + id);
 
+  function renderTimeline() {
+    const bar = q('schedTimeline');
+    if (!bar) return;
+    if (!sched.points.length) {
+      bar.innerHTML = '<div style="padding:0.75rem;text-align:center;color:var(--faint);font-size:0.8rem">Расписание не задано — постоянная уставка 24 ч</div>';
+      return;
+    }
+    const sorted = sched.points.slice().sort((a, b) => a.minute - b.minute);
+    let h = '<div class="sched-bar" style="display:flex;height:24px;border-radius:var(--radius-xs);overflow:hidden;border:1px solid var(--line);background:var(--surface-hover);position:relative">';
+    const lastSp = sorted[sorted.length - 1].setpoint / 100;
+
+    let prevMin = 0;
+    let prevSp = lastSp; // Wrap-around midnight
+
+    for (let i = 0; i < sorted.length; i++) {
+      const p = sorted[i];
+      const dur = p.minute - prevMin;
+      if (dur > 0) {
+        const pct = (dur / 1440 * 100).toFixed(1);
+        h += `<div style="width:${pct}%;background:var(--accent-soft);border-right:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:0.68rem;font-weight:700;color:var(--accent);overflow:hidden" title="${T.minStr(prevMin)}–${T.minStr(p.minute)}: ${prevSp.toFixed(1)}°C">${prevSp.toFixed(1)}°</div>`;
+      }
+      prevMin = p.minute;
+      prevSp = p.setpoint / 100;
+    }
+    const rem = 1440 - prevMin;
+    if (rem > 0) {
+      const pct = (rem / 1440 * 100).toFixed(1);
+      h += `<div style="width:${pct}%;background:var(--accent-soft);display:flex;align-items:center;justify-content:center;font-size:0.68rem;font-weight:700;color:var(--accent);overflow:hidden" title="${T.minStr(prevMin)}–24:00: ${prevSp.toFixed(1)}°C">${prevSp.toFixed(1)}°</div>`;
+    }
+    h += '</div>';
+    h += '<div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--faint);margin-top:4px"><span class="tabular">00:00</span><span class="tabular">06:00</span><span class="tabular">12:00</span><span class="tabular">18:00</span><span class="tabular">24:00</span></div>';
+    bar.innerHTML = h;
+  }
+
   function renderEditor() {
     const box = q('schedPoints');
+    const cnt = q('schedPointCount');
+    if (cnt) T.setText(cnt, `${sched.points.length} / 8`);
+    renderTimeline();
     if (!box) return;
     if (!sched.points.length) {
-      box.innerHTML = '<div class="small">Точек нет. Добавьте первую — расписание станет '
-        + 'суточным: уставка между точками постоянна.</div>';
+      box.innerHTML = '<div class="small" style="padding:1rem;text-align:center;color:var(--muted);background:var(--surface-hover);border-radius:var(--radius-sm);border:1px dashed var(--line)">'
+        + 'Точек нет. Добавьте первую — расписание станет суточным: уставка между точками постоянна.</div>';
       return;
     }
     box.innerHTML = sched.points.map((p, i) => `
       <div class="sched-pt" data-i="${i}">
-        <input type="time" class="sp-min" value="${T.minStr(p.minute)}" step="60"
+        <span class="tabular sched-pt-num">#${i + 1}</span>
+        <input type="time" class="sp-min tabular" value="${T.minStr(p.minute)}" step="60"
                aria-label="Время точки ${i + 1}">
-        <input type="number" class="sp-val" value="${(p.setpoint / 100).toFixed(2)}"
+        <input type="number" class="sp-val tabular" value="${(p.setpoint / 100).toFixed(2)}"
                step="0.01" min="10" max="30" aria-label="Уставка точки ${i + 1}">
         <span class="unit">°C</span>
         <button type="button" class="sched-x" data-del="${i}"
-                aria-label="Удалить точку ${i + 1}">×</button>
+                aria-label="Удалить точку ${i + 1}" title="Удалить точку">×</button>
       </div>`).join('');
   }
 
   function markDirty() {
     sched.dirty = true;
+    renderTimeline();
     if (q('schedSaveState')) T.setText(q('schedSaveState'), 'Есть несохранённые правки. Нажмите «Сохранить».');
   }
 
@@ -885,11 +933,6 @@
     const sc = s.schedule || {};
     if (q('schedState')) T.setText(q('schedState'), T.SCHED_STATE_TEXT[sc.state] || T.SCHED_STATE_TEXT.off);
 
-    // Чекбокс «Расписание включено» следует за ЖИВЫМ состоянием: его могли
-    // переключить извне (HA через MQTT, другая вкладка). Без этого страница
-    // противоречила себе — текст «Расписание выключено», а галочка стоит, и
-    // лечила это только перезагрузка. Пока есть несохранённые правки или поле в
-    // фокусе — не трогаем (иначе затрём ввод пользователя).
     const en = q('schedEnabled');
     if (en && !sched.dirty && document.activeElement !== en) en.checked = !!sc.enabled;
 
@@ -909,11 +952,6 @@
         sched.points = (r.points || []).map((p) => ({ minute: p.minute, setpoint: p.setpoint }));
         sched.enabled = !!r.enabled;
         const en = q('schedEnabled');
-        // keepCheckbox — сразу после «Сохранить»: ответ PUT уходит ДО применения
-        // команды, поэтому повторное чтение может вернуть СТАРОЕ enabled и
-        // откатить только что поставленную галочку (владелец описал это как
-        // «кнопка Сохранить работает странно»). Не трогаем её: живой кадр WS
-        // (поле se) подтвердит истинное состояние за ~1 с.
         if (en && !keepCheckbox && document.activeElement !== en) en.checked = !!r.enabled;
       }
       sched.loaded = true;
@@ -935,10 +973,7 @@
         enabled: q('schedEnabled').checked, minutes, setpoints,
       });
       sched.dirty = false;
-      await load(true);   // точки перечитываем, галочку НЕ трогаем (см. load)
-      // [находка владельца 19.10.2026] Снимок обновляется и после записи
-      // расписания во Flash: счётчик «Записи в Flash» на «Системе» не ждёт
-      // ближайший 30-секундный опрос.
+      await load(true);
       setTimeout(() => T.refreshStatus(), 6500);
       T.setText(q('schedSaveState'),
         `Принято: точек ${res.count}. Устройство запишет во Flash через 5 с без изменений.`);
@@ -952,32 +987,55 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2">
-        <h2>Расписание</h2>
-        <div class="ctrl switch">
-          <label for="schedEnabled">Расписание включено</label>
-          <input type="checkbox" id="schedEnabled" class="toggle" role="switch">
-        </div>
+      <div class="grid">
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('schedule')}<span>Суточное расписание</span></h2>
+            <span class="pill" id="schedPointCount">0 / 8</span>
+          </div>
 
-        <div class="grid2">
-          <div><div class="label">Ручная уставка</div><div class="value sm" id="schedManual">—</div></div>
-          <div><div class="label">Действующая уставка</div><div class="value sm" id="schedActive">—</div></div>
-        </div>
+          <div class="ctrl switch" style="padding:0.65rem 0;border-bottom:1px solid var(--line-light)">
+            <div>
+              <label for="schedEnabled" style="font-weight:600;font-size:0.95rem">Расписание активно</label>
+              <div class="hint" style="margin-top:2px;font-size:0.8rem;color:var(--muted)">Автоматическая смена уставки по суточным точкам</div>
+            </div>
+            <input type="checkbox" id="schedEnabled" class="toggle" role="switch">
+          </div>
 
-        <div class="row small" id="schedState">—</div>
-        <div class="row small" id="schedNext">—</div>
+          <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin-top: 0.5rem;">
+            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
+              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Ручная уставка</div>
+              <div class="value tabular" id="schedManual" style="font-size:1.35rem;font-weight:700;color:var(--fg);margin-top:0.25rem">—</div>
+            </div>
+            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
+              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Действующая уставка</div>
+              <div class="value tabular" id="schedActive" style="font-size:1.35rem;font-weight:700;color:var(--setp);margin-top:0.25rem">—</div>
+            </div>
+          </div>
 
-        <h3 class="label">Точки расписания</h3>
-        <div id="schedPoints" class="sched-pts"></div>
+          <div class="row small" id="schedState" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem">—</div>
+          <div class="row small" id="schedNext" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.35rem">—</div>
 
-        <div class="btnrow">
-          <button id="btnSchedAdd" class="btn" type="button">Добавить точку</button>
-          <button id="btnSchedSave" class="btn primary" type="button">Сохранить</button>
-        </div>
-        <div class="row small" id="schedSaveState">
-          Изменения применяются сразу и записываются во Flash через 5 с без изменений.
-        </div>
-      </section>`;
+          <div style="margin-top:1rem">
+            <h3 class="label" style="margin-bottom:0.5rem;text-transform:uppercase;font-size:0.75rem;font-weight:700;color:var(--muted)">Суточный профиль</h3>
+            <div id="schedTimeline"></div>
+          </div>
+
+          <div style="margin-top:1.25rem">
+            <h3 class="label" style="margin-bottom:0.5rem;text-transform:uppercase;font-size:0.75rem;font-weight:700;color:var(--muted)">Точки переключения</h3>
+            <div id="schedPoints" class="sched-pts"></div>
+          </div>
+
+          <div class="btnrow" style="margin-top:1.25rem">
+            <button id="btnSchedAdd" class="btn" type="button">${T.icon('plus')} Добавить точку</button>
+            <button id="btnSchedSave" class="btn primary" type="button">Сохранить</button>
+          </div>
+
+          <div class="row small" id="schedSaveState" style="margin-top:0.85rem;padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
+            Изменения применяются сразу и записываются во Flash через 5 с без изменений.
+          </div>
+        </section>
+      </div>`;
 
     q('schedPoints').addEventListener('input', (ev) => {
       const row = ev.target.closest('.sched-pt');
@@ -1029,7 +1087,7 @@
 })();
 
 // ---- sensors.js ----
-﻿'use strict';
+'use strict';
 // Страница «Датчики» (UI 3.x): оба DS18B20 подробно, карточки BLE и блок
 // SENSOR BACKUP. Вердикт карточки DS строится на самых свежих полях: занятость
 // канала (slot) приходит живым кадром (sl0/sl1), а ром-адрес — из 30-секундного
@@ -1232,71 +1290,87 @@
   function mount(el) {
     root = el;
     root.innerHTML = `
-      <section class="card span2">
-        <h2>Датчики DS18B20</h2>
-        <div class="grid2 sensor-grid">
-          <div class="sensor" id="sensor0Box">
-            <div class="sname">Датчик 1</div>
-            <div class="sval" id="sensor0Temp">--.-- °C</div>
-            <div class="srom" id="sensor0Rom">—</div>
-            <span class="pill" id="sensor0State">unknown</span>
-            <details class="ble-details">
-              <summary>Подробно</summary>
-              <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD">—</b></div>
-              <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
-              <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD">—</b></div>
-              <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor0FailsD">—</b></div>
-              <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor0CrcD">—</b></div>
-              <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD">—</b></div>
-            </details>
+      <div class="grid">
+        <section class="card span12">
+          <div class="card-header">
+            <h2 class="card-title">${T.icon('sensors')}<span>Датчики температуры DS18B20</span></h2>
           </div>
-          <div class="sensor" id="sensor1Box">
-            <div class="sname">Датчик 2</div>
-            <div class="sval" id="sensor1Temp">--.-- °C</div>
-            <div class="srom" id="sensor1Rom">—</div>
-            <span class="pill" id="sensor1State">unknown</span>
-            <details class="ble-details">
-              <summary>Подробно</summary>
-              <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD">—</b></div>
-              <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
-              <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD">—</b></div>
-              <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor1FailsD">—</b></div>
-              <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor1CrcD">—</b></div>
-              <div class="ble-detail-row"><span>Обрыв</span><b id="sensor1LossD">—</b></div>
-            </details>
+          <div class="sensor-grid" style="display:grid;grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; align-items: start;">
+            <div class="sensor" id="sensor0Box" style="background:var(--surface-hover);padding:1.15rem;border-radius:var(--radius-sm);border:1px solid var(--line);display:flex;flex-direction:column;gap:0.5rem">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <div class="sname" style="font-weight:700;font-size:1.05rem">Датчик 1</div>
+                <span class="pill" id="sensor0State">unknown</span>
+              </div>
+              <div class="sval tabular" id="sensor0Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
+              <div class="srom tabular" id="sensor0Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
+              <details class="ble-details" style="margin-top:0.5rem">
+                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
+                <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor0FailsD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor0CrcD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD" class="tabular">—</b></div>
+              </details>
+            </div>
+            <div class="sensor" id="sensor1Box" style="background:var(--surface-hover);padding:1.15rem;border-radius:var(--radius-sm);border:1px solid var(--line);display:flex;flex-direction:column;gap:0.5rem">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <div class="sname" style="font-weight:700;font-size:1.05rem">Датчик 2</div>
+                <span class="pill" id="sensor1State">unknown</span>
+              </div>
+              <div class="sval tabular" id="sensor1Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
+              <div class="srom tabular" id="sensor1Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
+              <details class="ble-details" style="margin-top:0.5rem">
+                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
+                <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor1FailsD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor1CrcD" class="tabular">—</b></div>
+                <div class="ble-detail-row"><span>Обрыв</span><b id="sensor1LossD" class="tabular">—</b></div>
+              </details>
+            </div>
           </div>
-        </div>
-        <div class="row small" id="sensorDiagLine" hidden></div>
-        <div class="row small" id="recoveryLine" hidden>
-          Восстановление: <b id="recoverySamples">0</b> / 5 валидных измерений
-        </div>
-        <div class="row small" id="skipFiltersLine" hidden>
-          Фильтры прогреваются: показывается сырое значение датчика
-        </div>
-        <div class="row"><span class="pill warn" id="sensorDivergence" hidden></span></div>
-        <div class="stat-row"><span class="k" id="sensorsAvgLabel">Средняя (регулятор)</span><span class="v" id="sensorsAvg">—</span></div>
-        <div class="stat-row" id="sensorsDsRow" hidden><span class="k">Среднее DS18B20</span><span class="v" id="sensorsDsAvg">—</span></div>
-      </section>
+          <div class="row small" id="sensorDiagLine" hidden style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem"></div>
+          <div class="row small" id="recoveryLine" hidden style="padding:0.65rem 0.85rem;background:var(--warn-soft);border-radius:var(--radius-xs);color:var(--warn);margin-top:0.5rem">
+            Восстановление: <b id="recoverySamples" class="tabular">0</b> / 5 валидных измерений
+          </div>
+          <div class="row small" id="skipFiltersLine" hidden style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem">
+            Фильтры прогреваются: показывается сырое значение датчика
+          </div>
+          <div class="row" style="margin-top:0.5rem"><span class="pill warn" id="sensorDivergence" hidden></span></div>
+          <div class="stat-row" style="background:var(--surface-hover);padding:0.75rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin-top:0.75rem">
+            <span class="k" id="sensorsAvgLabel" style="font-weight:600">Средняя (регулятор)</span>
+            <span class="v tabular" id="sensorsAvg" style="font-weight:700;font-size:1.15rem;color:var(--fg)">—</span>
+          </div>
+          <div class="stat-row" id="sensorsDsRow" hidden style="background:var(--surface-hover);padding:0.65rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin-top:0.35rem">
+            <span class="k">Среднее DS18B20</span>
+            <span class="v tabular" id="sensorsDsAvg" style="font-weight:600">—</span>
+          </div>
+        </section>
 
-
-      <section class="card backup span2" id="backupCard" hidden>
-        <h2>Sensor backup</h2>
-        <div class="banner warn" style="margin:0 0 12px" id="backupBanner"></div>
-        <div class="grid2">
-          <div>
-            <div class="label">Текущая фаза</div>
-            <div class="value sm" id="backupPhase">—</div>
-            <div class="sub" id="backupElapsed">прошло 00:00:00</div>
+  
+        <section class="card backup span2" id="backupCard" hidden>
+          <div class="card-header">
+            <h2 class="card-title" style="color:var(--warn)">${T.icon('alert')}<span>Аварийный режим управления (Sensor backup)</span></h2>
           </div>
-          <div>
-            <div class="label">Осталось</div>
-            <div class="value sm" id="backupRemaining">—</div>
-            <div class="sub" id="backupDuration">из 00:00:00</div>
+          <div class="banner warn" style="margin:0.25rem 0 0.75rem" id="backupBanner"></div>
+          <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:1rem">
+            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
+              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Текущая фаза</div>
+              <div class="value tabular" id="backupPhase" style="font-size:1.35rem;font-weight:700;color:var(--fg);margin:0.25rem 0">—</div>
+              <div class="sub tabular" id="backupElapsed" style="font-size:0.82rem;color:var(--muted)">прошло 00:00:00</div>
+            </div>
+            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
+              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Осталось в фазе</div>
+              <div class="value tabular" id="backupRemaining" style="font-size:1.35rem;font-weight:700;color:var(--warn);margin:0.25rem 0">—</div>
+              <div class="sub tabular" id="backupDuration" style="font-size:0.82rem;color:var(--muted)">из 00:00:00</div>
+            </div>
           </div>
-        </div>
-        <div class="row small" id="backupReason">—</div>
-        <div class="row small" id="backupCycles"></div>
-      </section>`;
+          <div class="row small" id="backupReason" style="margin-top:0.75rem;color:var(--muted);line-height:1.45">—</div>
+          <div class="row small" id="backupCycles" style="color:var(--faint);line-height:1.45;margin-top:0.25rem"></div>
+        </section>
+      </div>`;
 
     if (T.state.last) live(T.state.last);
     timer = setInterval(() => { if (T.state.last) live(T.state.last); }, 10000);
@@ -1383,6 +1457,17 @@
       ? `${sy.nvsWrites} записей / ${sy.nvsErases} стираний`
       : 'NVS недоступна');
     T.setText(q('buildTime'), sy.buildTime || '—');
+
+    const db = q('diagBadge');
+    if (db) {
+      if (!sy.nvsHealthy) {
+        db.className = 'badge safe';
+        T.setText(db, 'NVS СБОЙ');
+      } else {
+        db.className = 'badge normal';
+        T.setText(db, 'НОРМА');
+      }
+    }
 
     // [UI 3.3.4] Ссылка .local — ТОЛЬКО при реально включённом mDNS:
     // mdnsUrl пуст при TH_MDNS_USE=0 (ESP8266), и строка не должна
@@ -1608,7 +1693,13 @@
            form= у самих полей. -->
       <form id="pwForm" onsubmit="return false" hidden></form>
       <section class="card span2">
-        <h2>Прошивка</h2>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-system"></use></svg>
+            <span>Прошивка и диагностика</span>
+          </div>
+          <span class="badge normal" id="diagBadge">НОРМА</span>
+        </div>
         <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
         <div class="kv"><span>Web UI</span><b id="uiVersion">—</b></div>
         <div class="kv"><span>Сборка прошивки</span><b id="buildTime">—</b></div>
@@ -1618,14 +1709,19 @@
       </section>
 
       <section class="card span2">
-        <h2>Сеть Wi-Fi</h2>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-wifi"></use></svg>
+            <span>Сеть Wi-Fi</span>
+          </div>
+        </div>
         <div class="netstatus" id="netStatus" data-state="idle">
           <span class="dot"></span><span id="netStatusText">состояние неизвестно</span>
         </div>
         <div class="kv"><span>IP / mDNS</span><b id="wifiNet">—</b></div>
         <div class="kv" id="apRow" hidden><span>Резервная точка</span><b id="apInfo">—</b></div>
 
-        <div id="wifiCard" hidden>
+        <div id="wifiCard" class="wifi-card-box" hidden>
           <div class="banner warn">Настройка сети доступна через точку доступа.
             Подключитесь к сети устройства и откройте её адрес.</div>
           <div class="ctrl">
@@ -1652,7 +1748,7 @@
             <label for="wifiHost">Имя устройства (mDNS)</label>
             <input type="text" id="wifiHost" class="netinput" autocomplete="off" placeholder="thermostat">
           </div>
-          <div class="btnrow"><button id="btnWifiSave" class="btn primary">Сохранить и подключиться</button></div>
+          <div class="btnrow" style="margin-top:0.75rem"><button id="btnWifiSave" class="btn primary">Сохранить и подключиться</button></div>
           <div class="row small" id="wifiSaveState">Настройки сети сохраняются в NVS. Устройство продолжит работать автономно, пока подключается.</div>
         </div>
 
@@ -1662,8 +1758,13 @@
 
 
       <section class="card span2">
-        <h2>Время</h2>
-        <div class="value sm" id="clockNow">—</div>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-clock"></use></svg>
+            <span>Системное время</span>
+          </div>
+        </div>
+        <div class="value sm" id="clockNow" style="font-size: 1.5rem; margin: 0.25rem 0 0.75rem; color: var(--accent); font-family: monospace;">—</div>
         <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
         <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
         <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
@@ -1672,7 +1773,12 @@
       </section>
 
       <section class="card span2">
-        <h2>Обновление и сервис</h2>
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-download"></use></svg>
+            <span>Обновление и сервис</span>
+          </div>
+        </div>
         <div class="btnrow">
           <button id="btnUpdate" class="btn" type="button">Обновить прошивку (OTA)</button>
           <button id="btnExport" class="btn">Скачать данные (JSON)</button>
@@ -1683,7 +1789,12 @@
       </section>
 
       <section class="card danger span2">
-        <h2>Опасная зона</h2>
+        <div class="card-header">
+          <div class="card-title" style="color: var(--bad);">
+            <svg class="card-icon"><use href="#ic-alert"></use></svg>
+            <span>Опасная зона</span>
+          </div>
+        </div>
         <div class="btnrow">
           <button id="btnReboot" class="btn warn">Перезагрузить ESP</button>
           <button id="btnFactory" class="btn bad">Заводские настройки</button>

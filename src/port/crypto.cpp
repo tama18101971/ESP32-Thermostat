@@ -19,6 +19,7 @@
 #  include <osapi.h>
 #else
 #  include <esp_system.h>
+#  include <esp_random.h>
 #endif
 
 namespace port {
