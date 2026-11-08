@@ -1304,7 +1304,7 @@
               <div class="sval tabular" id="sensor0Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
               <div class="srom tabular" id="sensor0Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
               <details class="ble-details" style="margin-top:0.5rem">
-                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <summary>Подробно</summary>
                 <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD" class="tabular">—</b></div>
                 <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
                 <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD" class="tabular">—</b></div>
@@ -1321,7 +1321,7 @@
               <div class="sval tabular" id="sensor1Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
               <div class="srom tabular" id="sensor1Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
               <details class="ble-details" style="margin-top:0.5rem">
-                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <summary>Подробно</summary>
                 <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD" class="tabular">—</b></div>
                 <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
                 <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD" class="tabular">—</b></div>
@@ -1570,6 +1570,10 @@
         T.setText(box, 'Сканирование…');
       } catch (e) {
         lastErr = e.message;
+        if (e.authCancelled || (e.message && e.message.includes('401'))) {
+          T.setText(box, 'Сканирование отменено: требуется ключ доступа');
+          return;
+        }
         T.setText(box, 'Сканирование… (ожидание, сеть временно недоступна)');
       }
       await new Promise((res) => setTimeout(res, 1500));

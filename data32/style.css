@@ -1763,21 +1763,41 @@ input[type="text"]:focus, input[type="number"]:focus, input[type="password"]:foc
 
 .ble-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.65rem;
   align-items: center;
+  gap: 0.5rem;
   margin-top: 0.25rem;
+  flex-wrap: nowrap;
+}
+
+.ble-actions .ble-select,
+.ble-actions .ble-current {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: center;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.8rem;
+}
+
+.ble-actions .ble-rename {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.8rem;
 }
 
 .ble-current {
   display: flex;
   align-items: center;
   gap: 0.45rem;
-  padding: 0.3rem 0.65rem;
+  padding: 0.4rem 0.65rem;
   background: var(--accent-soft);
   border: 1px solid var(--accent);
   border-radius: var(--radius-full);
-  font-size: 0.75rem;
+  font-size: 0.8rem;
   font-weight: 650;
   color: var(--accent);
 }
@@ -1789,10 +1809,16 @@ input[type="text"]:focus, input[type="number"]:focus, input[type="password"]:foc
 }
 
 .ble-details summary {
-  color: var(--muted);
+  color: var(--cold);
   cursor: pointer;
   font-weight: 600;
+  font-size: 0.82rem;
   user-select: none;
+  transition: color 0.15s ease;
+}
+
+.ble-details summary:hover {
+  color: var(--fg);
 }
 
 .ble-detail-row {

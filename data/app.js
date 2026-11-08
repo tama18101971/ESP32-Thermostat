@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.7.13';
+const UI_VERSION = '3.7.14';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -321,7 +321,11 @@ function makeTokenField() {
 async function authError(r, url) {
   if (r.status !== 401) return null;
   const v = await askToken();
-  if (v === null) return new Error(`${url} — HTTP 401, токен не введён`);
+  if (v === null) {
+    const err = new Error(`${url} — HTTP 401, токен не введён`);
+    err.authCancelled = true;
+    return err;
+  }
   if (!v) return new Error(`${url} — HTTP 401, токен пуст`);
   setToken(v);
   return 'retry';

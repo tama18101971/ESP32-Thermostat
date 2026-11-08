@@ -346,12 +346,11 @@
     T.setText(rec.state, bleStateText(x.state));
     rec.state.className = bleStateClass(x.state) + ' ble-state';
 
-    T.setText(rec.temp, live ? fmtBleTemp(x.t) : '—');
+    T.setText(rec.temp, live ? fmtBleTemp(x.t) : (x.hasValue ? fmtBleTemp(x.t) : '—'));
     rec.temp.classList.toggle('muted', !live);
 
     const showLast = !live && !!x.hasValue;
-    rec.last.hidden = !showLast;
-    if (showLast) T.setText(rec.last, 'Последнее значение: ' + fmtBleTemp(x.t));
+    rec.last.hidden = true;
 
     T.setText(rec.h, live ? fmtBleHum(x.h) : '—');
     T.setText(rec.b, live ? fmtBleBatt(x.b) : '—');
@@ -393,8 +392,8 @@
       const dot = rec.current.querySelector('.dot');
       if (dot) dot.className = 'dot ' + (act ? 'on' : 'hb');
       T.setText(rec.currentText, act
-        ? 'Используется регулятором'
-        : (waiting ? 'Выбран · ожидает восстановления' : 'Выбран'));
+        ? 'Используется'
+        : (waiting ? 'Выбран (ждём)' : 'Выбран'));
     } else if (!canSelect && !rec.select.hidden) {
       rec.select.title = 'Нет связи — выбрать источником нельзя';
     } else {
@@ -666,7 +665,7 @@
               <div class="sval tabular" id="sensor0Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
               <div class="srom tabular" id="sensor0Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
               <details class="ble-details" style="margin-top:0.5rem">
-                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <summary>Подробно</summary>
                 <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD" class="tabular">—</b></div>
                 <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
                 <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD" class="tabular">—</b></div>
@@ -683,7 +682,7 @@
               <div class="sval tabular" id="sensor1Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
               <div class="srom tabular" id="sensor1Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
               <details class="ble-details" style="margin-top:0.5rem">
-                <summary style="cursor:pointer;color:var(--cold);font-weight:600;font-size:0.82rem">Подробно</summary>
+                <summary>Подробно</summary>
                 <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD" class="tabular">—</b></div>
                 <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
                 <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD" class="tabular">—</b></div>

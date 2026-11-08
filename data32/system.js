@@ -182,6 +182,10 @@
         T.setText(box, 'Сканирование…');
       } catch (e) {
         lastErr = e.message;
+        if (e.authCancelled || (e.message && e.message.includes('401'))) {
+          T.setText(box, 'Сканирование отменено: требуется ключ доступа');
+          return;
+        }
         T.setText(box, 'Сканирование… (ожидание, сеть временно недоступна)');
       }
       await new Promise((res) => setTimeout(res, 1500));
