@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.8.0';
+const UI_VERSION = '3.8.1';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -1317,27 +1317,32 @@ function buildDial(svg) {
   st.textContent = '.ga-cold{stop-color:var(--cold)}.ga-mid{stop-color:var(--setp)}.ga-heat{stop-color:var(--heat)}';
   svg.appendChild(st);
 
+  // Аура нагрева: широкая размытая дуга ПОД треком, видна только при .heating.
+  const aura = mk('path', { 'class': 'dial-aura', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
+
+  // Тонкое свечение-кольцо за треком (постоянное, тонирует при нагреве).
+  mk('path', { 'class': 'dial-glow-ring', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
+
   // Неподвижная шкала: трек + штрихи.
   mk('path', { 'class': 'dial-track', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
   const ticks = mk('g', { 'class': 'dial-ticks' });
   for (let v = DIAL.vmin; v <= DIAL.vmax; v += 1) {
     const a = dialAngle(v);
     const major = (v % 5 === 0);
-    const [x0, y0] = dialPolar(major ? 82 : 88, a);
+    const [x0, y0] = dialPolar(major ? 79 : 87, a);
     const [x1, y1] = dialPolar(96, a);
     mk('line', { x1: x0, y1: y0, x2: x1, y2: y1, 'class': major ? 'major' : '' }, ticks);
   }
 
-  // Подписи 10/20/30 — снаружи шкалы: внутри внизу они налезают на строку
-  // уставки в центре циферблата.
+  // Подписи каждые 5° — снаружи шкалы.
   const labels = mk('g', { 'class': 'dial-nums' });
   const stl = document.createElement('style');
-  stl.textContent = '.dial-nums text{fill:var(--faint);font:600 10px var(--font);text-anchor:middle}';
+  stl.textContent = '.dial-nums text{fill:var(--muted);font:600 11px var(--font);text-anchor:middle}';
   svg.appendChild(stl);
-  for (const v of [10, 20, 30]) {
-    const [x, y] = dialPolar(117, dialAngle(v));
-    const t = mk('text', { x: x, y: y + 3.5 }, labels);
-    t.textContent = String(v);
+  for (const v of [10, 15, 20, 25, 30]) {
+    const [x, y] = dialPolar(120, dialAngle(v));
+    const t = mk('text', { x: x, y: y + 4 }, labels);
+    t.textContent = String(v) + '°';
   }
 
   return {
@@ -1365,7 +1370,7 @@ const dashboard = {
             <div class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></div>
           </div>
           <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
-            <svg class="dial" viewBox="-16 -16 292 292" data-role="dial" role="img"
+            <svg class="dial" viewBox="-30 -30 320 320" data-role="dial" role="img"
                  aria-label="Шкала температуры"></svg>
             <div class="dial-center">
               <div class="dial-flame" data-role="flame">${icon('flame')}</div>
@@ -1440,7 +1445,7 @@ const dashboard = {
     this.rootEl = root;
     this.dialRefs = buildDial(this.q('dial'));
     // Маркер уставки: точка на шкале, движется за значением.
-    this.dialRefs.mk('circle', { r: 7 }, this.dialRefs.sp);
+    this.dialRefs.mk('circle', { r: 8 }, this.dialRefs.sp);
 
     this.spEdit = null;        // локальное (оптимистичное) значение при шагах
     this.spTimer = null;
@@ -1526,7 +1531,7 @@ const dashboard = {
         // «Скобка окна» СНАРУЖИ дуги: при малом гистерезисе (0.5°) дуга на
         // самой шкале целиком пряталась бы под маркером уставки.
         R.hyst.style.display = '';
-        R.hyst.setAttribute('d', dialArc(DIAL.r + 9, dialAngle(sp - hy / 2), dialAngle(sp + hy / 2)));
+        R.hyst.setAttribute('d', dialArc(DIAL.r + 11, dialAngle(sp - hy / 2), dialAngle(sp + hy / 2)));
       } else {
         R.hyst.style.display = 'none';
       }
