@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.8.1';
+const UI_VERSION = '3.8.2';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -631,6 +631,9 @@ function applyTheme() {
     btn.dataset.theme = t;
     btn.setAttribute('aria-label', `Тема: ${THEME_LABEL[t]}. Нажмите, чтобы сменить`);
     btn.title = `Тема: ${THEME_LABEL[t]}`;
+  }
+  if (currentPage && typeof currentPage.themeChanged === 'function') {
+    try { currentPage.themeChanged(); } catch (e) { }
   }
 }
 function cycleTheme() {

@@ -408,11 +408,16 @@
     if (now - lastDraw > 5000) { lastDraw = now; draw(); }
   }
 
+  function themeChanged() {
+    lastDraw = Date.now();
+    draw();
+  }
+
   function unmount() {
     clearInterval(timer); timer = null;
     if (resizeHandler) window.removeEventListener('resize', resizeHandler);
     root = null;
   }
 
-  T.register('graph', { mount, unmount, live });
+  T.register('graph', { mount, unmount, live, themeChanged });
 })();

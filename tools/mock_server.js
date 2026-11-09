@@ -240,6 +240,21 @@ const ROUTES = {
     recovering: false, skipFilters: false, crcErrors: 0,
   },
   '/api/ping': { pong: true, uptime: 86400, mode: 3, ip: '192.168.1.50' },
+  '/api/ble': {
+    supported: true, bleAvailable: true, dropped: 0,
+    preferred: { kind: 'ds18b20', mac: '' },
+    active: { kind: 'ds18b20', mac: '', reason: 'ds_preferred' },
+    devices: [
+      { mac: 'A4:C1:38:12:34:56', name: 'Спальня', rssi: -65, tempC: 22.8, humidity: 45, batteryPct: 88, stale: false, ageSec: 4 },
+      { mac: 'A4:C1:38:78:9A:BC', name: 'Кухня', rssi: -72, tempC: 24.1, humidity: 50, batteryPct: 92, stale: false, ageSec: 12 },
+    ],
+  },
+  '/api/mqtt': {
+    supported: true, enabled: false, host: '192.168.1.100', port: 1883,
+    user: 'homeassistant', prefix: 'homeassistant', hasPassword: true,
+    deviceId: 'thermostat-60e31a', state: 'DISCONNECTED', connected: false,
+    published: 0, reconnects: 0, dropped: 0,
+  },
 };
 
 const MIME = {

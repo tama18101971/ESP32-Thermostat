@@ -649,13 +649,18 @@
     if (now - lastDraw > 5000) { lastDraw = now; draw(); }
   }
 
+  function themeChanged() {
+    lastDraw = Date.now();
+    draw();
+  }
+
   function unmount() {
     clearInterval(timer); timer = null;
     if (resizeHandler) window.removeEventListener('resize', resizeHandler);
     root = null;
   }
 
-  T.register('graph', { mount, unmount, live });
+  T.register('graph', { mount, unmount, live, themeChanged });
 })();
 
 // ---- history.js ----
@@ -1295,14 +1300,14 @@
           <div class="card-header">
             <h2 class="card-title">${T.icon('sensors')}<span>Датчики температуры DS18B20</span></h2>
           </div>
-          <div class="sensor-grid" style="display:grid;grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; align-items: start;">
-            <div class="sensor" id="sensor0Box" style="background:var(--surface-hover);padding:1.15rem;border-radius:var(--radius-sm);border:1px solid var(--line);display:flex;flex-direction:column;gap:0.5rem">
+          <div class="sensor-grid">
+            <div class="sensor" id="sensor0Box">
               <div style="display:flex;justify-content:space-between;align-items:center">
-                <div class="sname" style="font-weight:700;font-size:1.05rem">Датчик 1</div>
+                <div class="sname">Датчик 1</div>
                 <span class="pill" id="sensor0State">unknown</span>
               </div>
-              <div class="sval tabular" id="sensor0Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
-              <div class="srom tabular" id="sensor0Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
+              <div class="sval tabular" id="sensor0Temp">--.-- °C</div>
+              <div class="srom tabular" id="sensor0Rom">—</div>
               <details class="ble-details" style="margin-top:0.5rem">
                 <summary>Подробно</summary>
                 <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD" class="tabular">—</b></div>
@@ -1313,13 +1318,13 @@
                 <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD" class="tabular">—</b></div>
               </details>
             </div>
-            <div class="sensor" id="sensor1Box" style="background:var(--surface-hover);padding:1.15rem;border-radius:var(--radius-sm);border:1px solid var(--line);display:flex;flex-direction:column;gap:0.5rem">
+            <div class="sensor" id="sensor1Box">
               <div style="display:flex;justify-content:space-between;align-items:center">
-                <div class="sname" style="font-weight:700;font-size:1.05rem">Датчик 2</div>
+                <div class="sname">Датчик 2</div>
                 <span class="pill" id="sensor1State">unknown</span>
               </div>
-              <div class="sval tabular" id="sensor1Temp" style="font-size:2rem;font-weight:700;color:var(--fg);margin:0.25rem 0">--.-- °C</div>
-              <div class="srom tabular" id="sensor1Rom" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--faint)">—</div>
+              <div class="sval tabular" id="sensor1Temp">--.-- °C</div>
+              <div class="srom tabular" id="sensor1Rom">—</div>
               <details class="ble-details" style="margin-top:0.5rem">
                 <summary>Подробно</summary>
                 <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD" class="tabular">—</b></div>
