@@ -182,7 +182,7 @@
 
           <div class="ctrl" style="margin-top:0.75rem">
             <label for="k">
-              <span>K — сглаживание измерений</span>
+              <span>K — коэффициент предсказания</span>
               <span class="hint" id="kHint">0.00 … 1.00</span>
             </label>
             <div class="ctrl-row">
