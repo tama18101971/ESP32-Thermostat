@@ -41,3 +41,4 @@ data/*.gz
 
 # Скриншоты и логи проверок Playwright
 .playwright-mcp/
+screenshots/

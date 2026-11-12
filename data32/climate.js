@@ -109,6 +109,8 @@
     const r = q('setpoint'), n = q('setpointNum');
     if (r) r.disabled = off;
     if (n) n.disabled = off;
+    const ctrl = r ? r.closest('.ctrl') : null;
+    if (ctrl) ctrl.classList.toggle('is-disabled', off);
     const act = q('activeSp');
     if (act) T.setText(act, (active === null ? '—' : active.toFixed(2) + ' °C'));
   }

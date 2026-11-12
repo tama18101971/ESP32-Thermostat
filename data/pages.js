@@ -127,6 +127,8 @@
     const r = q('setpoint'), n = q('setpointNum');
     if (r) r.disabled = off;
     if (n) n.disabled = off;
+    const ctrl = r ? r.closest('.ctrl') : null;
+    if (ctrl) ctrl.classList.toggle('is-disabled', off);
     const act = q('activeSp');
     if (act) T.setText(act, (active === null ? '—' : active.toFixed(2) + ' °C'));
   }
@@ -257,6 +259,7 @@
   let timer = null;
   let lastDraw = 0;
   let resizeHandler = null;
+  let resizeObserver = null;
 
   const q = (id) => root && root.querySelector('#' + id);
 
@@ -637,8 +640,20 @@
     q('range24').addEventListener('click', () => setRange('24h'));
     q('range6d').addEventListener('click', () => setRange('6d'));
     syncRangeUI();
-    resizeHandler = () => { clearTimeout(root._rt); root._rt = setTimeout(draw, 120); };
+    resizeHandler = () => {
+      if (!root) return;
+      clearTimeout(root._rt);
+      root._rt = setTimeout(draw, 80);
+    };
     window.addEventListener('resize', resizeHandler);
+    window.addEventListener('orientationchange', resizeHandler);
+    if (window.ResizeObserver) {
+      const cv = q('chart');
+      if (cv && cv.parentElement) {
+        resizeObserver = new ResizeObserver(resizeHandler);
+        resizeObserver.observe(cv.parentElement);
+      }
+    }
     updateHint();
     loadGraph();
     timer = setInterval(loadGraph, 30000);
@@ -656,7 +671,11 @@
 
   function unmount() {
     clearInterval(timer); timer = null;
-    if (resizeHandler) window.removeEventListener('resize', resizeHandler);
+    if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+    if (resizeHandler) {
+      window.removeEventListener('resize', resizeHandler);
+      window.removeEventListener('orientationchange', resizeHandler);
+    }
     root = null;
   }
 
@@ -1722,7 +1741,8 @@
            ничего не отправляет: onsubmit всегда false, ассоциация — атрибутом
            form= у самих полей. -->
       <form id="pwForm" onsubmit="return false" hidden></form>
-      <section class="card span2">
+      <div class="grid">
+      <section class="card span6">
         <div class="card-header">
           <div class="card-title">
             <svg class="card-icon"><use href="#ic-system"></use></svg>
@@ -1738,7 +1758,22 @@
         <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
       </section>
 
-      <section class="card span2">
+      <section class="card span6">
+        <div class="card-header">
+          <div class="card-title">
+            <svg class="card-icon"><use href="#ic-clock"></use></svg>
+            <span>Системное время</span>
+          </div>
+        </div>
+        <div class="value sm" id="clockNow" style="font-size: 1.5rem; margin: 0.25rem 0 0.75rem; color: var(--accent); font-family: monospace;">—</div>
+        <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
+        <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
+        <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
+        <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
+        <div class="banner warn" id="clockWarn" hidden></div>
+      </section>
+
+      <section class="card span12">
         <div class="card-header">
           <div class="card-title">
             <svg class="card-icon"><use href="#ic-wifi"></use></svg>
@@ -1785,22 +1820,7 @@
       </section>
 
 
-      <section class="card span2">
-        <div class="card-header">
-          <div class="card-title">
-            <svg class="card-icon"><use href="#ic-clock"></use></svg>
-            <span>Системное время</span>
-          </div>
-        </div>
-        <div class="value sm" id="clockNow" style="font-size: 1.5rem; margin: 0.25rem 0 0.75rem; color: var(--accent); font-family: monospace;">—</div>
-        <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
-        <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
-        <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
-        <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
-        <div class="banner warn" id="clockWarn" hidden></div>
-      </section>
-
-      <section class="card span2">
+      <section class="card span6">
         <div class="card-header">
           <div class="card-title">
             <svg class="card-icon"><use href="#ic-download"></use></svg>
@@ -1816,7 +1836,7 @@
           перезагрузится и вернётся к работе само.</div>
       </section>
 
-      <section class="card danger span2">
+      <section class="card danger span6">
         <div class="card-header">
           <div class="card-title" style="color: var(--bad);">
             <svg class="card-icon"><use href="#ic-alert"></use></svg>
@@ -1828,7 +1848,8 @@
           <button id="btnFactory" class="btn bad">Заводские настройки</button>
         </div>
         <div class="row small">Reboot и factory reset выполняются ядром в следующем проходе цикла, а не обработчиком HTTP.</div>
-      </section>`;
+      </section>
+      </div>`;
 
     T.setText(q('uiVersion'), 'v' + T.UI_VERSION);
 

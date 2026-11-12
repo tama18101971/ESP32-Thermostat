@@ -16,6 +16,7 @@
   let timer = null;
   let lastDraw = 0;
   let resizeHandler = null;
+  let resizeObserver = null;
 
   const q = (id) => root && root.querySelector('#' + id);
 
@@ -396,8 +397,20 @@
     q('range24').addEventListener('click', () => setRange('24h'));
     q('range6d').addEventListener('click', () => setRange('6d'));
     syncRangeUI();
-    resizeHandler = () => { clearTimeout(root._rt); root._rt = setTimeout(draw, 120); };
+    resizeHandler = () => {
+      if (!root) return;
+      clearTimeout(root._rt);
+      root._rt = setTimeout(draw, 80);
+    };
     window.addEventListener('resize', resizeHandler);
+    window.addEventListener('orientationchange', resizeHandler);
+    if (window.ResizeObserver) {
+      const cv = q('chart');
+      if (cv && cv.parentElement) {
+        resizeObserver = new ResizeObserver(resizeHandler);
+        resizeObserver.observe(cv.parentElement);
+      }
+    }
     updateHint();
     loadGraph();
     timer = setInterval(loadGraph, 30000);
@@ -415,7 +428,11 @@
 
   function unmount() {
     clearInterval(timer); timer = null;
-    if (resizeHandler) window.removeEventListener('resize', resizeHandler);
+    if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+    if (resizeHandler) {
+      window.removeEventListener('resize', resizeHandler);
+      window.removeEventListener('orientationchange', resizeHandler);
+    }
     root = null;
   }
 
