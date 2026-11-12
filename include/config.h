@@ -686,8 +686,10 @@ static const uint8_t TH_BACKUP_WEIGHTS[CYCLE_HISTORY_SIZE] = { 1, 2, 3, 4, 5 };
 
 // Таймаут подключения к точке доступа, мс.
 #define TH_WIFI_CONNECT_TIMEOUT  20000UL
-// Интервал повторной попытки подключения, мс.
+// Начальный интервал повторной попытки подключения, мс.
 #define TH_WIFI_RETRY_MS          10000UL
+// Максимальный интервал повторных попыток подключения (backoff), мс (5 минут).
+#define TH_WIFI_RETRY_MAX_MS     300000UL
 // Интервал push-обновлений WebSocket, мс.
 #define TH_WS_PUSH_INTERVAL_MS    1000UL
 // Максимальный размер тела PUT /api/settings.

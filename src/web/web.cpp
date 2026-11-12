@@ -126,8 +126,13 @@ static char      g_apSsid[36] = {0};
 static char      g_apPassword[16] = {0};
 static uint32_t  g_staFirstFailMs = 0;   // когда начались неудачные попытки
 static uint32_t  g_staFailCount   = 0;   // счётчик неудачных попыток
+static uint32_t  g_staLastConnectedMs = 0; // время последнего успешного подключения
+static uint32_t  g_staLastDisconnectMs = 0; // время последней потери связи
+static uint32_t  g_wifiCurrentBackoffMs = TH_WIFI_RETRY_MS; // адаптивный интервал повтора
 
 // Гистерезис точки доступа. Без него при слабом сигнале роутера устройство
+static uint32_t  g_apStartedMs    = 0;   // когда точка доступа поднялась (для диагностики)
+static uint32_t  g_apStoppedMs    = 0;   // когда точка доступа погашена (для диагностики)
 // дёргалось бы между режимами, а каждое переключение пересоздаёт серверы.
 static uint32_t  g_apOnSinceMs    = 0;   // когда точка доступа поднялась
 static uint32_t  g_connectedSinceMs = 0; // когда подключились к роутеру
@@ -2345,6 +2350,8 @@ static void startApFallback(const __FlashStringHelper* reason);
 
 static void onWifiConnected() {
     g_wifiState = WST_CONNECTED;
+    g_staLastConnectedMs = millis();
+    g_wifiCurrentBackoffMs = TH_WIFI_RETRY_MS;
     WiFi.localIP().toString().c_str();
     strncpy(g_ip, WiFi.localIP().toString().c_str(), sizeof(g_ip) - 1);
 
@@ -2416,6 +2423,7 @@ static void onWifiConnected() {
 
 static void onWifiDisconnected() {
     g_wifiState = WST_IDLE;
+    g_staLastDisconnectMs = millis();
     // [BUG-024] Останавливаем mDNS при обрыве, чтобы состояние флага
     // g_mdnsStarted соответствовало реальности и следующий onWifiConnected()
     // корректно перерегистрировал имя (thermostat.local) заново.
@@ -2603,6 +2611,7 @@ static void startApFallback(const __FlashStringHelper* reason) {
 
     g_apActive = true;
     g_apOnSinceMs = millis();
+    g_apStartedMs = g_apOnSinceMs;
     LOG_W("WIFI", "AP fallback ON: ssid=\"%s\" ip=192.168.4.1 (%s)",
           g_apSsid, reason ? reason : F(""));
     // [BUG-004] Пароль печатается в Serial: он уникален для
@@ -2872,6 +2881,7 @@ static void serviceServerRestart() {
 static void stopApFallback() {
     if (!g_apActive) return;
     g_apActive = false;
+    g_apStoppedMs = millis();
 
     // Сначала снимаем прослушивание, потом сносим точку доступа — порядок
     // обязателен, см. подробный разбор в stopServers().
@@ -2932,13 +2942,10 @@ static void wifiTick(uint32_t nowMs) {
     // аварийного входа: если SSID не задан или роутер недоступен, устройство
     // обязано оставаться настраиваемым.
     //
-    // Задержки на подъёме нет намеренно: TH_WIFI_AP_FAIL_AFTER_MS (200 с) уже
-    // удаляли, потому что устройство на это время «пропадало».
-    // Если точки ещё нет, поднимаем её немедленно — пауза на подъёме и есть
-    // то «пропадание», которое уже удаляли. Задержка действует только на
-    // ПЕРЕподъём: точка остаётся живой через кратковременный обрыв сети.
-    if (g_apForced || !g_apActive ||
-        (uint32_t)(nowMs - g_apOnSinceMs) >= TH_WIFI_AP_ON_GRACE_MS) {
+    // Если AP еще не запущена (или запрошена пользователем), запускаем её немедленно.
+    // Если AP уже активна, повторный запуск НЕ выполняется, чтобы не срывать
+    // радиомодуль и не разрывать существующие соединения с клиентами AP.
+    if (g_apForced || !g_apActive) {
         startApFallback(F("not connected to STA network"));
     }
 
@@ -2954,17 +2961,29 @@ static void wifiTick(uint32_t nowMs) {
             // Сообщаем ПРИЧИНУ: без неё пользователь видит только молчание.
             g_lastStatus = WiFi.status();
             g_staFailCount++;
-            LOG_W("WIFI", "connect timeout #%u to \"%s\": %s (code %d)",
+            LOG_W("WIFI", "connect timeout #%u to \"%s\": %s (code %d), next retry in %u s",
                   (unsigned)g_staFailCount, g_ssid,
-                  wlStatusName(g_lastStatus), (int)g_lastStatus);
+                  wlStatusName(g_lastStatus), (int)g_lastStatus,
+                  (unsigned)(g_wifiCurrentBackoffMs / 1000UL));
             WiFi.disconnect();
             g_wifiState = WST_IDLE;
+
+            // Экспоненциальный откат (backoff): удваиваем интервал до TH_WIFI_RETRY_MAX_MS (300 с),
+            // чтобы при длительном отсутствии роутера радиомодуль не зависал в бесконечных
+            // сканированиях эфира и не глушил собственную точку доступа AP.
+            if (g_wifiCurrentBackoffMs < TH_WIFI_RETRY_MAX_MS) {
+                uint32_t nextMs = g_wifiCurrentBackoffMs * 2UL;
+                if (nextMs > TH_WIFI_RETRY_MAX_MS || nextMs < g_wifiCurrentBackoffMs) {
+                    nextMs = TH_WIFI_RETRY_MAX_MS;
+                }
+                g_wifiCurrentBackoffMs = nextMs;
+            }
         }
         ledTick(nowMs);
         return;
     }
 
-    if ((uint32_t)(nowMs - g_wifiAttemptMs) < TH_WIFI_RETRY_MS) { ledTick(nowMs); return; }
+    if ((uint32_t)(nowMs - g_wifiAttemptMs) < g_wifiCurrentBackoffMs) { ledTick(nowMs); return; }
 
     g_wifiAttemptMs     = nowMs;
     g_wifiConnectStartMs = nowMs;   // ОБЯЗАТЕЛЬНО: отсчёт таймаута идёт отсюда
@@ -4529,6 +4548,8 @@ static void handleWifi() {
     j.kv("wlStatusCode", (int)g_lastStatus);
     j.kvB("hasPassword", settings().networkHasPassword());
     j.kvU("fails", g_staFailCount);
+    j.kvU("backoffSec", (unsigned)(g_wifiCurrentBackoffMs / 1000UL));
+    j.kvU("apClients", (unsigned)WiFi.softAPgetStationNum());
     j.kv("staChannel", (int)g_staChannel);
     j.kv("apChannel", (int)g_apChannel);
     j.add("}");
@@ -5967,7 +5988,11 @@ bool begin() {
 
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
+    // [STA-RECONNECT] setAutoReconnect(false): переподключением управляет наш автомат wifiTick()
+    // с экспоненциальным откатом (backoff). Включение системного autoReconnect в SDK параллельно
+    // с нашим автоматом вызывало бесконечные фоновые сканирования эфира драйвером, конфликт
+    // каналов радиомодуля и зависание SoftAP при долгом отсутствии роутера.
+    WiFi.setAutoReconnect(false);
     WiFi.hostname(g_host);
 #if TH_BLE_USE
     // BLE и Wi-Fi делят одно радио. Software coexistence ESP-IDF требует
