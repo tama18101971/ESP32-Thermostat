@@ -584,6 +584,12 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         }
     }
 
+    if (!measuredFresh_ && recovering_) {
+        recovering_ = false;
+        recoverySamples_ = 0;
+        recoveryHasFirst_ = false;
+    }
+
     // --- автоматика резервного режима ---
     if (mode_ == THERMOSTAT_MODE_SENSOR_BACKUP) {
         handleBackupTick(nowMs);
@@ -679,13 +685,11 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
     // (getResultAt не вызывается), поэтому при возврате измерений dt будет
     // настоящим, а не накопившимся. Это лучше, чем сбрасывать память
     // производной на каждом пропуске.
-    if (!measuredFresh_) return;
-
-    // Ручной режим: реле выключено, регулятор не считается.
     if (!settings().autoMode()) {
         setRelay(false, nowMs);
         return;
     }
+    if (!measuredFresh_) return;
 
     const Settings s = settings().get();
     // [v3] Единственное место, где ядро получает уставку. Раньше здесь стояло
@@ -780,11 +784,18 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     // [SAFETY] Пока стоит блокировка (watchdog или OTA), реле включать нельзя
     // НИКАК. Проверка идёт до сравнения relay_ == on, иначе блокировка не
     // имела бы смысла: состояние «уже включено» пропустило бы запрос.
-    if (on && safety::locked()) return;
+    if (on && (safety::locked() || !settings().autoMode() || recovering_)) return;
 
     if (relay_ == on) return;
 
+    if (on && !la::regSwitchAllowed(relayEverOff_, nowMs, relayOffMs_,
+                                   TH_MIN_RELAY_INTERVAL_S)) return;
+
     const bool wasOn = relay_;
+    if (!on) {
+        relayOffMs_ = nowMs;
+        relayEverOff_ = true;
+    }
     relay_ = on;
     port::boardSetRelay(on);
     relayChanges_++;
@@ -815,7 +826,7 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     // история постепенно засорилась бы оценками вместо измерений.
     // Цикл, прерванный блокировкой, тоже не идёт в статистику: это не
     // завершённый нагрев, а его аварийное прерывание.
-    if (cycleTrackingArmed_ && mode_ == THERMOSTAT_MODE_NORMAL && !safety::locked()) {
+    if (cycleTrackingArmed_ && settings().autoMode() && mode_ == THERMOSTAT_MODE_NORMAL && !safety::locked()) {
         // [v3] Момент окончания цикла — тот же переход реле, что и выше:
         // одно чтение часов на оба события (закрытие фазы и начало новой),
         // иначе длительность и метки описывали бы разные моменты.
@@ -1054,6 +1065,7 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // новой фазы начинается с нуля.
             phaseDuration_ = backupHeating_ ? backupHeatSeconds_ : backupCoolSeconds_;
             phaseElapsed_  = 0;
+            phaseRunning_  = false;
             backupCycles_  = 0;
             cycleTrackingArmed_ = true;
             break;
@@ -1096,100 +1108,28 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
 //
 // ---------------------------------------------------------------------------
 //  [C-02] Нагрев не отменяется по устаревшему показанию
-// ---------------------------------------------------------------------------
-// Раньше здесь действовало правило [AUD-09c]: «последнее известное значение не
-// ниже уставки -> нагрев запрещён», и в уставку при этом попадало `uint32_t`
-// [C-01]. Обе половины опирались на величины, которые в резерве не
-// обновляются, из-за чего нагрев блокировался на весь эпизод отказа. Теперь
-// фаза выбирается по состоянию реле при входе, см. mode_rule.h и enterMode().
 void Thermostat::handleBackupTick(uint32_t nowMs) {
-    // [BUG-044] Ручной режим — реле выключено и фаза ЗАМОРОЖЕНА.
-    //
-    // Раньше autoMode читался только в handleRegulatorTick(), а тот выходит по
-    // «mode_ != NORMAL» на первой строке: в SENSOR_BACKUP до проверки дело не
-    // доходило, и резервный автомат продолжал включать нагрев по таймеру
-    // истории циклов, пока владелец считал регулирование выключенным.
-    //
-    // Фаза не тикает намеренно: переключатель это пауза, а не сброс цикла.
-    // Иначе при возврате в автоматический режим устройство продолжило бы
-    // нагрев с середины фазы, рассчитанной вслепую.
-    if (mrl::manualModeHoldsRelayOff(settings().autoMode())) {
-        if (relay_ || backupHeating_) {
-            backupHeating_ = false;
-            setRelay(false, nowMs);
-            // Фаза обязана совпадать с фактическим реле [AUD-02]: иначе
-            // интерфейс показывал бы нагрев при выключенном реле.
-            syncBackupPhase(nowMs);
-        }
-        // Признак ставится ВСЕГДА, а не только в ветке выше. Иначе состояние
-        // «регулирование выключено, фаза стоит» было бы неотличимо от
-        // «регулирование выключено, фаза и так не идёт», а интерфейс показывал
-        // бы замершие часы без единого признака причины.
-        if (!backupSuspended_) {
-            backupSuspended_ = true;
-            LOG_W("CORE",
-                  "manual mode: SENSOR_BACKUP heating suspended (autoMode=off),"
-                  " relay held OFF, phase frozen");
-        }
-        return;
-    }
-    // Ветка ниже в этой же функции снимет признак.
-    backupSuspended_ = false;
-
-    // [C-02] Здесь больше нет НИ ОДНОЙ проверки по lastTempC_.
-    //
-    // Раньше здесь стояло правило [AUD-09c] «последнее измерение не ниже
-    // уставки -> нагрев запрещён», и именно оно было причиной C-02: значение
-    // в резерве не обновляется никогда, поэтому проверка была истинна всегда,
-    // нагрев отменялся на каждом тике, а следующая фаза переключалась обратно
-    // ДО КОНЦА (см. разбор в mode_rule.h). Правило снято, фаза выбирается по
-    // состоянию реле, и единственное, что осталось, — сверка замысла с
-    // фактом после setRelay(), то есть syncBackupPhase().
-
-    if (phaseElapsed_ < 0xFFFFFFFFUL) phaseElapsed_++;
-
-    if (phaseElapsed_ < phaseDuration_) {
-        // Фаза ещё идёт — удерживаем реле в текущем состоянии.
-        setRelay(backupHeating_, nowMs);
-        syncBackupPhase(nowMs);
+    if (!settings().autoMode() || safety::locked()) {
+        setRelay(false, nowMs);
+        phaseRunning_ = false;
+        backupSuspended_ = true;
         return;
     }
 
-    // Фаза завершена -> переключение. Длительность берётся из расписания,
-    // выбранного при входе: потолок [BUG-008] уже применён там, поэтому
-    // пересчитывать его здесь не нужно, а пересчёт был бы вторым местом,
-    // где живёт решение о том, сколько греть.
-    backupHeating_ = !backupHeating_;
-    phaseDuration_ = backupHeating_ ? backupHeatSeconds_ : backupCoolSeconds_;
-    phaseElapsed_  = 0;
-    backupCycles_++;
-
-LOG_I("SENSOR", "phase switch -> %s, duration %u min %u s",
-          backupHeating_ ? "HEATING" : "COOLING",
-          (unsigned)(phaseDuration_ / 60), (unsigned)(phaseDuration_ % 60));
+    if (phaseRunning_ && relay_ == backupHeating_) {
+        phaseElapsed_ = (uint32_t)(nowMs - phaseStartMs_) / 1000UL;
+        if (phaseElapsed_ < phaseDuration_) return;
+        backupHeating_ = !backupHeating_;
+        phaseDuration_ = backupHeating_ ? backupHeatSeconds_ : backupCoolSeconds_;
+        backupCycles_++;
+    }
 
     setRelay(backupHeating_, nowMs);
-    syncBackupPhase(nowMs);
-}
-
-// [AUD-02] Сверка замысла автомата с фактическим состоянием реле.
-//
-// Вызывается после каждого setRelay() в резервном режиме. Если реле не
-// подчинилось (защёлка), фаза приводится к факту: иначе автомат продолжал бы
-// считать нагрев, которого нет. Заодно откатывается отсчёт времени текущего
-// тика — фаза, которая не идёт, не должна доходить до конца.
-void Thermostat::syncBackupPhase(uint32_t nowMs) {
-    if (backupHeating_ == relay_) return;
-
-    const bool wasHeating = backupHeating_;
-    backupHeating_ = relay_;
-
-    // Тик, на котором реле не выполнило команду, фазой не засчитывается.
-    if (phaseElapsed_ > 0) phaseElapsed_--;
-
-LOG_W("SENSOR",
-          "relay held OFF by safety latch, %s phase suppressed",
-          wasHeating ? F("HEATING") : F("COOLING"));
+    // Start timing only after the requested phase has actually begun.
+    phaseRunning_ = relay_ == backupHeating_;
+    backupSuspended_ = !phaseRunning_;
+    phaseElapsed_ = 0;
+    phaseStartMs_ = nowMs;
 }
 
 // ===========================================================================
@@ -1457,6 +1397,8 @@ uint8_t Thermostat::checkDivergence(uint32_t nowMs, bool ok0, float t0,
 //  Восстановление после возврата датчиков [SPEC §6]
 // ===========================================================================
 void Thermostat::handleRecovery(uint32_t nowMs) {
+    setRelay(false, nowMs);
+    phaseRunning_ = false;
 #if TH_BLE_USE
     // При активном BLE «выборка» — это новое измерение датчика, а не тик
     // петли: при периоде 10–60 с пять тиков прошли бы за пять секунд и
@@ -1466,10 +1408,6 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
             recovering_       = true;
             recoverySamples_  = 0;
             recoveryHasFirst_ = false;
-            if (relay_) {
-                LOG_W("SENSOR", "BLE recovery started: relay forced OFF until readings are stable");
-                setRelay(false, nowMs);
-            }
             LOG_W("SENSOR", "BLE source detected again, waiting for stable readings");
             return;
         }
@@ -1485,6 +1423,7 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
         }
         if (fabsf(f - recoveryFirst_) > SENSOR_RECOVERY_STABLE_DT) {
             recoveryFirst_ = f;
+            recoverySamples_ = 1;
             return;
         }
         if (recoverySamples_ < SENSOR_RECOVERY_SAMPLES) return;
@@ -1514,10 +1453,6 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
         //
         // Через SENSOR_RECOVERY_SAMPLES (3 тика) реле снимет
         // enterMode(NORMAL) и регулятор продолжит работу по живым данным.
-        if (relay_) {
-            LOG_W("SENSOR", "sensor recovery started: relay forced OFF until readings are stable");
-            setRelay(false, nowMs);
-        }
 
         // Сбрасываем фильтры вернувшихся каналов, чтобы Median3/Kalman
         // начали с нуля и не выдали переходный выброс.

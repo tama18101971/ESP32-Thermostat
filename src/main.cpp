@@ -195,6 +195,7 @@ static void printAuthToken() {
 // ---------------------------------------------------------------------------
 void setup() {
     // --- Диагностика (ограниченное ожидание, не блокирует термостат) ---
+    port::boardInit();
     tlog::begin();
     tlog::setTimeSource(&logTimeSource);
     printBanner();
@@ -284,6 +285,7 @@ void setup() {
     }
 
     s_heartbeatMs = millis();
+    port::boardArmRelayWatchdog(TH_SAFETY_LOOP_TIMEOUT_MS);
 }
 
 // ---------------------------------------------------------------------------
@@ -346,20 +348,6 @@ void loop() {
     s_loopStage = "команды сети";
     th::web::serviceCommands();
 
-    // 0.3) [Шаг 7 плана порта] Подтвердить OTA-образ после самопроверки.
-    // Первый дошедший сюда проход доказывает, что setup() завершился и ядро
-    // живо: только теперь образ перестаёт быть PENDING_VERIFY, и только
-    // теперь перезапуск его не откатит. Один раз за загрузку; на ESP8266
-    // вызов пустой (отката там нет).
-    {
-        static bool s_otaConfirmed = false;
-        if (!s_otaConfirmed) {
-            s_otaConfirmed = true;
-            s_loopStage = "подтверждение OTA";
-            port::otaMarkValid();
-        }
-    }
-
     // 1) LEVEL 1 — ЯДРО. Всегда первым, всегда без блокировок.
     s_loopStage = "ядро регулятора";
 #if TH_BLE_USE
@@ -369,6 +357,12 @@ void loop() {
     th::ble::service().pump(now);
 #endif
     th::thermostat().update(now);
+    // Leave a pending OTA image unconfirmed until its core and storage are usable.
+    static bool otaChecked = !port::otaPendingVerify();
+    if (!otaChecked && th::thermostat().mode() != th::THERMOSTAT_MODE_BOOT &&
+        th::storage().ready() && th::web::fsMounted()) {
+        otaChecked = port::otaMarkValid();
+    }
 
     // 2) Часы: сверка RTC (раз в минуту) и запуск синхронизации SNTP.
     //    Идёт ДО записи Flash и ДО graphHistory().tick(), потому что от

@@ -282,6 +282,7 @@ struct ParsedSettings {
     uint8_t staChannel  = 0;          // канал выбранной сети (1..13), 0 = неизвестен
 
     bool  hasWifi       = false;
+    bool  hasSsid       = false;
     char  ssid[33]      = {0};
     char  password[65]  = {0};
     bool  hasPassword   = false;   // ключ "password" присутствует в теле
@@ -319,7 +320,7 @@ public:
     void setScheduleEnabled(bool on);
     /** @return false с текстом в err, если набор недопустим. */
     bool setSchedule(const ParsedSchedule& p, char* err, size_t errLen);
-    void setWifi(const char* ssid, const char* pass, const char* hostname,
+    bool setWifi(const char* ssid, const char* pass, const char* hostname,
                  uint8_t staChannel = 0);
 
     // --- сервисные операции (выполняются в основном цикле!) ---

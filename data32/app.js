@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.8.8';
+const UI_VERSION = '3.8.9';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -638,6 +638,7 @@ const state = {
   ws: null, wsRetry: 1000, wsPending: false, wsRetryTimer: null, wsFails: 0,
   // [BUG-063] Момент последнего кадра WS — для сторожа молчания.
   wsLastMsg: 0,
+  lastStateMs: 0,
   pollTimer: null,
   httpAlive: false,
   warnedOtaLock: false, warnedLatched: false, warnedForcedOff: false,
@@ -887,6 +888,21 @@ function register(name, page) { pages[name] = page; }
 // на onopen) — индикатор врал «live» вечно. Сторож рвёт такой сокет сам
 // и запускает обычный путь обрыва: опрос, offline, переподключение.
 const WS_SILENCE_LIMIT_MS = 10000;
+function hasFreshState() {
+  return state.lastStateMs > 0 && Date.now() - state.lastStateMs <= WS_SILENCE_LIMIT_MS
+    && (state.httpAlive || state.ws?.readyState === WebSocket.OPEN);
+}
+function updateRelayDisplay() {
+  const relay = document.querySelector('[data-role="relay"]');
+  const dial = document.querySelector('[data-role="dialwrap"]');
+  const fresh = hasFreshState() && typeof state.last?.relay === 'boolean';
+  const on = fresh && state.last.relay;
+  if (dial) dial.classList.toggle('heating', on);
+  if (relay) {
+    setText(relay, !fresh ? 'Состояние реле неизвестно' : (on ? 'Нагрев' : 'Ожидание'));
+    relay.className = 'relay-state' + (on ? ' on' : '');
+  }
+}
 function applyLink() {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) setLink('ws');
   else if (state.httpAlive) setLink('poll');
@@ -907,6 +923,7 @@ function setLink(name) {
   const ht = document.querySelector('[data-role="hconn"]');
   if (hd) hd.className = m.dot;
   if (ht) setText(ht, m.text);
+  updateRelayDisplay();
 }
 function connectWS() {
   if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
@@ -927,14 +944,17 @@ function connectWS() {
     refreshStatus();
   };
   ws.onmessage = (ev) => {
-    state.wsLastMsg = Date.now();
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
-    if (d.snap) { state.httpAlive = true; refreshStatus(); return; }
+    if (!d) return;
+    if (d.snap) { refreshStatus(); return; }
+    if (typeof d?.seq !== 'number' || typeof d.r !== 'boolean') return;
+    state.wsLastMsg = state.lastStateMs = Date.now();
     mergeLive(d);
   };
   ws.onclose = () => {
     if (ws !== state.ws) return;
+    state.httpAlive = false;
     applyLink();
     state.wsFails = (state.wsFails || 0) + 1;
     // [BUG-064] Во время сессии OTA устройство ЗАКРЫВАЕТ WS-клиентов
@@ -989,7 +1009,7 @@ function mergeLive(d) {
     // D2: t — активный источник. При BLE достоверность определяется его
     // свежестью (sl), а не DS18B20 (s0/s1): иначе живой BLE при мёртвом
     // DS18B20 показывался бы как «--.--».
-    temperatureValid: d.sa ? !!d.sl : (d.s0 || d.s1),
+    temperatureValid: d.tv ?? (d.sa ? !!d.sl : (d.s0 || d.s1)),
     filteredTemperature: d.tf,
     setpoint: d.sp,
     hysteresis: d.hy,
@@ -1212,6 +1232,7 @@ function startPolling() {
 }
 function stopPolling() { if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; } }
 function applySnapshot(s) {
+  state.lastStateMs = Date.now();
   state.httpAlive = true;
   // /api/status отдаёт источник блоком source, а живой кадр — полями
   // sa/sb/sl. Без переноса 30-секундный снимок заменяет state.last и на один
@@ -1500,7 +1521,7 @@ const dashboard = {
     }
 
     const wrap = this.q('dialwrap');
-    if (wrap) wrap.classList.toggle('heating', !!s.relay);
+    if (wrap) wrap.classList.toggle('heating', hasFreshState() && !!s.relay);
 
     const svg = this.q('dial');
     if (svg) {
@@ -1551,10 +1572,7 @@ const dashboard = {
 
     this.paintDial(s, this.spEdit);
 
-    const on = !!s.relay;
-    const rs = q('relay');
-    setText(rs, on ? 'Нагрев' : 'Ожидание');
-    rs.className = 'relay-state' + (on ? ' on' : '');
+    updateRelayDisplay();
     setText(q('cycle'), s.currentCycle || '00:00:00');
 
     // [находка владельца 19.10.2026 + аудит RA-005] Подпись была английской

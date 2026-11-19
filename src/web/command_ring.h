@@ -93,6 +93,8 @@ struct NetworkPayload {
     char    pass[65];
     char    host[33];
     uint8_t staChannel;
+    bool hasPassword;
+    bool hasSsid;
 };
 
 /** Нормализованные реквизиты брокера MQTT (PUT /api/mqtt).

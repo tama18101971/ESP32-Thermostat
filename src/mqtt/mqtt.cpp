@@ -118,7 +118,7 @@ void MqttManager::tick(uint32_t nowMs) {
             link_ = Link::kIdle;
             discoveryDone_ = false;
         }
-        if ((int32_t)(nowMs - nextAttemptMs_) >= 0) {
+        if (nextAttemptMs_ == 0 || (int32_t)(nowMs - nextAttemptMs_) >= 0) {
             tryConnect(nowMs);
         }
     }
@@ -197,12 +197,8 @@ bool MqttManager::tryConnect(uint32_t nowMs) {
 
     const MqttSettings& m = settings().mqtt();
     s_client->setOptions(TH_MQTT_KEEPALIVE_S, true, TH_MQTT_OP_TIMEOUT_MS);
-    // Ограничиваем и TCP-соединение (DNS+connect): таймаут lwmqtt покрывает
-    // только рукопожатие MQTT, а не установку сокета. ВНИМАНИЕ: connect() —
-    // блокирующий вызов, и при недоступном брокере ТОЛЬКО ЭТОТ проход петли
-    // стоит до TH_MQTT_OP_TIMEOUT_MS (1 с). Полной скорости петли в проходах
-    // между попытками это не мешает: попытки разведены backoff (1→60 с).
-    s_net->setTimeout(TH_MQTT_OP_TIMEOUT_MS);
+    // Arduino-ESP32 WiFiClient uses seconds; the MQTT protocol uses ms.
+    s_net->setTimeout((TH_MQTT_OP_TIMEOUT_MS + 999) / 1000);
 
     bool ok;
     if (m.user[0]) ok = s_client->connect(deviceId_, m.user, m.password);
@@ -236,16 +232,21 @@ void MqttManager::onConnected(uint32_t nowMs) {
     // discovery-конфиг (ha::buildCommandTopicKey), поэтому подписка не может
     // разъехаться с cmd_t, обещанным HA. Список ровно тот, что обслуживает
     // handleIncoming(): лишние подписки — трафик и мусор в dropOverflow.
+    // Discard early retained commands, including callbacks during subscribe.
+    acceptingCommands_ = false;
+    constexpr const char* commands[] = {"setpoint", "auto_mode", "schedule_enabled"};
     char t[TH_MQTT_TOPIC_LEN];
-    if (ha::buildCommandTopicKey(t, sizeof(t), root_, "setpoint"))         s_client->subscribe(t);
-    if (ha::buildCommandTopicKey(t, sizeof(t), root_, "auto_mode"))        s_client->subscribe(t);
-    if (ha::buildCommandTopicKey(t, sizeof(t), root_, "schedule_enabled")) s_client->subscribe(t);
-
-    // Окно отбрасывания stale retained-команд: сразу после подписки брокер
-    // отдаёт последнее retained-значение командного топика, и оно НЕ должно
-    // примениться как новая команда (уставка/включатели идемпотентны, но
-    // применять чужую старую команду нельзя).
-    subGraceUntilMs_ = nowMs + TH_MQTT_SUB_GRACE_MS;
+    for (const char* command : commands) {
+        if (!ha::buildCommandTopicKey(t, sizeof(t), root_, command) || !s_client->subscribe(t)) {
+            LOG_W("MQTT", "command subscription failed");
+            s_client->disconnect();
+            link_ = Link::kIdle;
+            nextAttemptMs_ = millis() + TH_MQTT_BACKOFF_MAX_MS;
+            return;
+        }
+    }
+    subGraceUntilMs_ = millis() + TH_MQTT_SUB_GRACE_MS;
+    acceptingCommands_ = true;
 
     discoveryDone_ = false;
     // Availability — ПЕРВОЙ, до тяжёлого залпа discovery. На ESP8266 залп
@@ -366,14 +367,7 @@ void MqttManager::publishAllStates() {
         }
     };
 
-#if TH_BLE_USE
-    // D2: при активном BLE «температура регулятора» — значение активного
-    // источника (s.temperature). Иначе прежнее поведение: filteredTemperature.
-    pubTemp("temp", s.temperatureValid,
-            s.sourceActive == 2 ? s.temperature : s.filteredTemperature);
-#else
-    pubTemp("temp", s.temperatureValid, s.filteredTemperature);
-#endif
+    pubTemp("temp", s.temperatureValid, s.temperature);
     pubTemp("sensor0", s.sensor0Valid, s.sensor0Temperature);
     pubTemp("sensor1", s.sensor1Valid, s.sensor1Temperature);
 
@@ -388,7 +382,7 @@ void MqttManager::publishAllStates() {
     stateTopic("auto_mode");     pubGuarded(topic, onOff(s.autoMode), false);
     stateTopic("schedule_enabled"); pubGuarded(topic, onOff(s.scheduleEnabled), false);
     // Ворота ручной уставки — часть полного залпа (retained).
-    publishSetpointGate(s.scheduleEnabled);
+    publishSetpointGate(s.scheduleState == SCHED_ACTIVE);
     stateTopic("relay");         pubGuarded(topic, onOff(s.relay), false);
     stateTopic("mode");          pubGuarded(topic, s.modeName, false);
     stateTopic("schedule_state");
@@ -487,7 +481,7 @@ void MqttManager::publishDiff(uint32_t nowMs) {
             }
         }
     };
-    diffTemp("temp", s.temperatureValid, s.filteredTemperature, prev_.tempValid, prev_.temp);
+    diffTemp("temp", s.temperatureValid, s.temperature, prev_.tempValid, prev_.temp);
     diffTemp("sensor0", s.sensor0Valid, s.sensor0Temperature, prev_.s0Valid, prev_.s0);
     diffTemp("sensor1", s.sensor1Valid, s.sensor1Temperature, prev_.s1Valid, prev_.s1);
     if (!prev_.valid || changed(settings().setpoint(), prev_.setpoint)) pubF("setpoint", settings().setpoint());
@@ -498,8 +492,9 @@ void MqttManager::publishDiff(uint32_t nowMs) {
         pubB("schedule_enabled", s.scheduleEnabled);
         // Ворота уставки ходят ВМЕСТЕ с расписанием: включили расписание —
         // number.setpoint в HA гаснет, выключили — оживает.
-        publishSetpointGate(s.scheduleEnabled);
     }
+    if (!prev_.valid || s.scheduleState != prev_.scheduleState)
+        publishSetpointGate(s.scheduleState == SCHED_ACTIVE);
     if (!prev_.valid || s.relay != prev_.relay)                     pubB("relay", s.relay);
     if (!prev_.valid || s.sensor0Online != prev_.s0Online)          pubB("sensor0_ok", s.sensor0Online);
     if (!prev_.valid || s.sensor1Online != prev_.s1Online)          pubB("sensor1_ok", s.sensor1Online);
@@ -531,7 +526,7 @@ void MqttManager::publishDiff(uint32_t nowMs) {
 
     // --- запомнить состояние ---
     prev_.valid          = true;
-    prev_.temp           = s.filteredTemperature;
+    prev_.temp           = s.temperature;
     prev_.s0             = s.sensor0Temperature;
     prev_.s1             = s.sensor1Temperature;
     prev_.tempValid      = s.temperatureValid;
@@ -610,7 +605,7 @@ void MqttManager::handleIncoming(const char* topic, const char* payload, int len
     if (!topic || !payload) return;
 
     // Grace-окно после (пере)подписки: stale retained-команду не применяем.
-    if ((int32_t)(millis() - subGraceUntilMs_) < 0) {
+    if (!acceptingCommands_ || (int32_t)(millis() - subGraceUntilMs_) < 0) {
         LOG_I("MQTT", "command dropped in subscribe grace window: %s", topic);
         return;
     }

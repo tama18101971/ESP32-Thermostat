@@ -16,6 +16,8 @@
 #include "target.h"
 
 #include <Arduino.h>
+#include <Ticker.h>
+#include <atomic>
 
 #if defined(TH_PLATFORM_ESP8266)
 #  include <ESP8266WiFi.h>
@@ -67,12 +69,43 @@ void boardInit() {
 #endif
 }
 
-void boardSetRelay(bool on) {
+namespace {
+Ticker relayWatchdog;
+std::atomic<uint32_t> relayHeartbeatMs{0};
+std::atomic<bool> relayWatchdogTripped{false};
+}
+
+bool boardRelayWatchdogTripped() {
+    return relayWatchdogTripped.load();
+}
+
+void boardFeedRelayWatchdog() {
+    relayHeartbeatMs.store(millis());
+}
+
+static void writeRelay(bool on) {
     digitalWrite(TH_RELAY_PIN, on ? TH_RELAY_ON_LEVEL : TH_RELAY_OFF_LEVEL);
 #if defined(TH_RELAY2_PIN) && TH_RELAY2_PIN >= 0
     // Зеркало реле (второй котёл): тот же уровень, что и основной пин.
     digitalWrite(TH_RELAY2_PIN, on ? TH_RELAY_ON_LEVEL : TH_RELAY_OFF_LEVEL);
 #endif
+}
+
+void boardSetRelay(bool on) {
+    writeRelay(on && !boardRelayWatchdogTripped());
+    // A timer callback on the other core may have tripped during the write.
+    if (on && boardRelayWatchdogTripped()) writeRelay(false);
+}
+
+void boardArmRelayWatchdog(uint32_t timeoutMs) {
+    boardFeedRelayWatchdog();
+    relayWatchdog.attach_ms(100, +[](uint32_t timeout) {
+        const uint32_t last = relayHeartbeatMs.load();
+        if ((uint32_t)(millis() - last) < timeout) return;
+        relayWatchdogTripped.store(true);
+        writeRelay(false);
+        ESP.restart();
+    }, timeoutMs);
 }
 
 void boardSetLed(bool on) {

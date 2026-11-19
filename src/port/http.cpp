@@ -288,18 +288,22 @@ bool otaPendingVerify() {
 #endif
 }
 
-void otaMarkValid() {
+bool otaMarkValid() {
 #if !defined(TH_PLATFORM_ESP8266)
-    if (!otaPendingVerify()) return;
+    if (!otaPendingVerify()) return true;
     // [Шаг 7 плана порта, причина 2] Подтверждение ПОСЛЕ самопроверки.
     // Ядро Arduino делало бы это само в initArduino() (esp32-hal-misc.c:
     // verifyOta() по умолчанию true), но тогда образ, падающий в setup(),
     // уже помечен валидным и не откатится никогда. Переопределение
     // verifyRollbackLater() (в разделе ESP32 ниже) откладывает подтверждение
     // до этого вызова — см. otaPendingVerify().
-    esp_ota_mark_app_valid_cancel_rollback();
+    if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+        LOG_E("OTA", "could not confirm the running image");
+        return false;
+    }
     LOG_I("OTA", "image confirmed valid, rollback window closed");
 #endif
+    return true;
 }
 
 void mdnsPoll() {

@@ -282,6 +282,10 @@ void Clock::tick(uint32_t nowMs) {
                 epochUtc_     = (uint32_t)sys;
             }
         }
+    } else {
+        valid_ = false;
+        lastSysValid_ = false;
+        source_ = ClockSource::kNone;
     }
     lastCheckMs_ = nowMs;
 
@@ -413,7 +417,6 @@ void Clock::rtcService(uint32_t nowMs) {
     // ответа. Ранний выход ДО обращения к шине — на этом борту главное:
     // каждая попытка печатала ошибку Wire, и журнальный шум был целью
     // отключения, а не побочным эффектом.
-    if (rtcPollOff_) return;
     if (nextRtcMs_ != 0 && (int32_t)(nowMs - nextRtcMs_) < 0) return;
     nextRtcMs_ = nowMs + TH_RTC_POLL_MS;
 
@@ -428,21 +431,9 @@ void Clock::rtcService(uint32_t nowMs) {
                 rtcPresent_ = false;
                 LOG_W("TIME", "DS3231 stopped answering (check I2C wiring)");
             }
-            // Модуль мог быть воткнут позже: следующая попытка через
-            // TH_RTC_RETRY_MS, а не через полный период опроса. Но не
-            // бесконечно: TH_RTC_MAX_BUS_ATTEMPTS неудач подряд (счётчик
-            // начался чтением в begin()) — опрос выключается до перезагрузки,
-            // иначе плата без модуля каждые TH_RTC_RETRY_MS сыпала бы в
-            // журнал ошибку Wire весь сеанс.
-            if (++rtcBusAttempts_ >= TH_RTC_MAX_BUS_ATTEMPTS) {
-                rtcPollOff_ = true;
-                LOG_W("TIME",
-                      "DS3231 not answering after %u attempts,"
-                      " I2C polling OFF until reboot",
-                      (unsigned)rtcBusAttempts_);
-                return;
-            }
-            nextRtcMs_ = nowMs + TH_RTC_RETRY_MS;
+            if (rtcBusAttempts_ < TH_RTC_MAX_BUS_ATTEMPTS) ++rtcBusAttempts_;
+            nextRtcMs_ = nowMs + (rtcBusAttempts_ == TH_RTC_MAX_BUS_ATTEMPTS
+                                  ? TH_RTC_POLL_MS * 10UL : TH_RTC_RETRY_MS);
         } else {
             // Модуль отвечает — шина исправна, счётчик неудач не его дело.
             rtcBusAttempts_ = 0;
@@ -542,7 +533,17 @@ void Clock::rtcService(uint32_t nowMs) {
         }
         return;
     }
-    if (!valid_) return;                 // сверять не с чем: время ещё неизвестно
+    if (!valid_) {
+        uint8_t status = 0;
+        if (!i2cReadRegs(ds3231::REG_STATUS, &status, 1)) return;
+        rtcOscStopped_ = (status & ds3231::STATUS_OSF) != 0;
+        if (rtcOscStopped_) return;
+        port::timeSetSystem(rtcEpoch);
+        source_ = ClockSource::kRtc;
+        epochUtc_ = lastSysEpoch_ = (uint32_t)rtcEpoch;
+        valid_ = lastSysValid_ = true;
+        return;
+    }
 
     const int64_t sys = (int64_t)epochUtc_;
     const int32_t drift = (int32_t)(rtcEpoch - sys);

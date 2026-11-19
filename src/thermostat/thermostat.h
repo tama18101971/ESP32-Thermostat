@@ -375,10 +375,6 @@ private:
     /** Сохранить состояние незавершённого цикла в NVS [BUG-023]. */
     void saveRuntimeState(uint32_t nowMs);
 
-    /** [AUD-02] Сверка фазы резервного режима с фактическим состоянием реле.
-     *  Вызывается после каждого setRelay() в SENSOR_BACKUP. */
-    void syncBackupPhase(uint32_t nowMs);
-
     /** Детекция зависшего датчика  [BUG-009] + [8.3 п.7]. */
     void checkStuckSensor(uint32_t nowMs, bool measuredValid);
 
@@ -458,6 +454,10 @@ private:
     bool     backupHeating_   = false;
     uint32_t phaseDuration_   = 0;
     uint32_t phaseElapsed_    = 0;
+    uint32_t phaseStartMs_    = 0;
+    bool phaseRunning_        = false;
+    uint32_t relayOffMs_      = 0;
+    bool relayEverOff_        = false;
     uint32_t backupCycles_    = 0;
     // [C-02] Расписание фаз, выбранное ОДИН раз при входе в резерв: сколько
     // длится нагрев и сколько охлаждение. Оба числа уже с потолком [BUG-008].

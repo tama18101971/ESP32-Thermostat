@@ -82,6 +82,11 @@ void boardInit();
  *  выключения» — этим занимается Thermostat::applyLatch(). */
 void boardSetRelay(bool on);
 
+// Timer runs in the platform system task, outside the thermostat loop.
+void boardArmRelayWatchdog(uint32_t timeoutMs);
+void boardFeedRelayWatchdog();
+bool boardRelayWatchdogTripped();
+
 /** Управление индикаторным светодиодом. on = true означает «светодиод горит». */
 void boardSetLed(bool on);
 

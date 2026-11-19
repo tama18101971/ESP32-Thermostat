@@ -307,26 +307,25 @@ void SettingsStore::factoryReset() {
 // ---------------------------------------------------------------------------
 //  Сеть
 // ---------------------------------------------------------------------------
-void SettingsStore::setNetwork(const char* ssid, const char* pass, const char* hostname,
+bool SettingsStore::setNetwork(const char* ssid, const char* pass, const char* hostname,
                                uint8_t staChannel) {
-    // pass == nullptr -> прежний пароль сохраняем. memset ниже обнуляет всю
-    // структуру, поэтому прежнее значение нужно снять заранее. Так пустое
-    // поле пароля в UI не затирает рабочий пароль, сохранённый в NVS.
-    char keepPass[sizeof(net_.password)];
-    const bool keepPassword = (pass == nullptr);
-    if (keepPassword) memcpy(keepPass, net_.password, sizeof(keepPass));
-
-    memset(&net_, 0, sizeof(net_));
-    if (ssid)     strncpy(net_.ssid,     ssid,     sizeof(net_.ssid) - 1);
-    if (keepPassword) memcpy(net_.password, keepPass, sizeof(net_.password));
-    else if (pass) strncpy(net_.password, pass,     sizeof(net_.password) - 1);
-    if (hostname) strncpy(net_.hostname, hostname, sizeof(net_.hostname) - 1);
-    if (net_.hostname[0] == '\0') strncpy(net_.hostname, TH_MDNS_HOSTNAME, sizeof(net_.hostname) - 1);
-    net_.staChannel = (staChannel >= 1 && staChannel <= 13) ? staChannel : 0;
-    net_.structureVersion = 1;          // [BUG-018]
-    storage().write(REC_NETWORK, &net_, sizeof(net_));
-    LOG_I("CFG", "network updated, channel=%u, pass=%s",
-          (unsigned)net_.staChannel, keepPassword ? "kept" : "set");
+    NetworkPayload candidate{};
+    if (ssid) strncpy(candidate.ssid, ssid, sizeof(candidate.ssid) - 1);
+    const char* password = pass ? pass : net_.password;
+    strncpy(candidate.password, password, sizeof(candidate.password) - 1);
+    const char* host = hostname ? hostname : net_.hostname;
+    if (!host[0]) host = TH_MDNS_HOSTNAME;
+    strncpy(candidate.hostname, host, sizeof(candidate.hostname) - 1);
+    candidate.staChannel = (staChannel >= 1 && staChannel <= 13) ? staChannel : 0;
+    candidate.structureVersion = 1;
+    if (memcmp(&candidate, &net_, sizeof(candidate)) == 0) return true;
+    if (!storage().write(REC_NETWORK, &candidate, sizeof(candidate))) {
+        LOG_E("CFG", "network settings write failed");
+        return false;
+    }
+    net_ = candidate;
+    LOG_I("CFG", "network updated, channel=%u", (unsigned)net_.staChannel);
+    return true;
 }
 
 bool SettingsStore::getNetwork(char* ssid, size_t ssidLen, char* pass, size_t passLen,

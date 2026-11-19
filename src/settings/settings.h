@@ -91,7 +91,7 @@ public:
     // не показывает сохранённый пароль, поэтому пустое поле ввода не должно
     // затирать рабочий пароль в NVS. Явную открытую сеть задают, передав
     // пустую строку "".
-    void setNetwork(const char* ssid, const char* pass, const char* hostname,
+    bool setNetwork(const char* ssid, const char* pass, const char* hostname,
                     uint8_t staChannel = 0);
     bool getNetwork(char* ssid, size_t ssidLen, char* pass, size_t passLen,
                     char* host, size_t hostLen) const;

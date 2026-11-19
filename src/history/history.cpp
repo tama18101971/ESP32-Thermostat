@@ -617,6 +617,9 @@ bool GraphHistory::persistedGet(uint16_t idx, GraphHour& out) const {
 void GraphHistory::tick(uint32_t nowMs) {
     if (!isHourDue(nowMs)) return;
 
+    // A previously full page can remain buffered after an I/O failure.
+    if (pageFill_ >= TH_GRAPH_PAGE_HOURS) flushPage();
+
     GraphHour h;
     // Часовой индекс агрегата — через общую функцию gagg::hourIndex(),
     // которую нативно проверяет тест (см. graph_agg.h).

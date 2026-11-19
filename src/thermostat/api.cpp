@@ -96,7 +96,7 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     // мёртвом DS18B20 интерфейс показал бы число с пометкой «недостоверно».
     o.temperatureValid    = t.measuredFresh();
 #else
-    o.temperatureValid    = (i0.online && i0.lastReadValid) || (i1.online && i1.lastReadValid);
+    o.temperatureValid    = t.measuredFresh();
 #endif
     o.temperature         = t.measured();
     o.filteredTemperature = t.filtered();
@@ -224,7 +224,10 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
 void ThermostatApi::setSetpoint(float v)   { settings().setSetpoint(v); }
 void ThermostatApi::setHysteresis(float v) { settings().setHysteresis(v); }
 void ThermostatApi::setK(float v)          { settings().setK(v); }
-void ThermostatApi::setAutoMode(bool on)   { settings().setAutoMode(on); }
+void ThermostatApi::setAutoMode(bool on) {
+    settings().setAutoMode(on);
+    if (!on) thermostat().setRelay(false, millis());
+}
 void ThermostatApi::setUtcOffsetMin(int32_t minutes) { settings().setUtcOffsetMin(minutes); }
 
 void ThermostatApi::setScheduleEnabled(bool on) { schedule().setEnabled(on); }
@@ -245,9 +248,9 @@ bool ThermostatApi::setSchedule(const ParsedSchedule& p, char* err, size_t errLe
     return true;
 }
 
-void ThermostatApi::setWifi(const char* ssid, const char* pass, const char* hostname,
+bool ThermostatApi::setWifi(const char* ssid, const char* pass, const char* hostname,
                            uint8_t staChannel) {
-    settings().setNetwork(ssid, pass, hostname, staChannel);
+    return settings().setNetwork(ssid, pass, hostname, staChannel);
 }
 
 void ThermostatApi::setNetworkInfo(bool connected, int8_t rssi, const char* ip, const char* mac) {
@@ -271,7 +274,10 @@ void ThermostatApi::service() {
         // storage().eraseAll() стирал все сектора — то есть только что
         // записанное затиралось, а счётчики износа (statErases_) и лимит
         // циклов стирания Flash расходовались впустую.
-        storage().eraseAll();
+        if (!storage().eraseAll()) {
+            LOG_E("API", "factory reset interrupted by a flash error");
+            return;
+        }
         settings().factoryReset();
         cycleHistory().factoryReset();
         // [v3] Расписание тоже. Без этого после сброса в NVS осталась бы
@@ -381,6 +387,7 @@ bool ThermostatApi::parseSettingsJson(const char* body, size_t len,
     v = findKey(body, len, "ssid");
     if (v && parseString(v, len - (size_t)(v - body), out.ssid, sizeof(out.ssid))) {
         out.hasWifi = true;
+        out.hasSsid = true;
     }
     v = findKey(body, len, "password");
     if (v) {

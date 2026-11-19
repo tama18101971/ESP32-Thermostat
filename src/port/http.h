@@ -199,7 +199,7 @@ bool otaPendingVerify();
  *  то есть ДО setup(), и прошивка, падающая при инициализации, не откатилась
  *  бы никогда. Переопределение verifyRollbackLater() возвращает true и
  *  откладывает подтверждение сюда. На ESP8266 — пустой вызов. */
-void otaMarkValid();
+bool otaMarkValid();
 
 /** Принимает ли платформа образ «голым» телом (raw body), без multipart.
  *

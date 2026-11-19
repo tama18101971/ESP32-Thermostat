@@ -294,7 +294,8 @@ check('ws keepalive frame at low heap (L-02)',
   cfg.includes('TH_WS_KEEPALIVE_MS') && /\{"ka":1\}|"ka":1|\\"ka\\":1|ka.:1/.test(read('src/port/ws.cpp')));
 check('upload buffer is shrunk for ESP8266 (BUG-064)',
   /HTTP_UPLOAD_BUFLEN=512/.test(read('platformio.ini')));
-check('OTA reject tears the connection down (BUG-064)', /rejectUpload/.test(web));
+check('HTTP OTA closes upload without starting flash writes',
+  /otaUnavailable/.test(web) && /clientStop\(\)/.test(web) && !/port\.otaBegin(?:Fs)?\(/.test(web));
 
 // --- 15. Контракт расписания и хранилища (прошивка) ---------------------------------
 const apiCpp = read('src/thermostat/api.cpp');

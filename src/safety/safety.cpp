@@ -28,7 +28,7 @@ bool nvsHealthy()       { return s_nvsHealthy; }
  * включением реле — это единственный барьер между аварийным состоянием и
  * нагревом.
  */
-bool locked() { return s_forcedOff || s_otaLock; }
+bool locked() { return s_forcedOff || s_otaLock || port::boardRelayWatchdogTripped(); }
 
 bool begin() {
     // ---- ШАГ 0 БЕЗОПАСНОСТИ: реле выключено, ДО всего остального ----
@@ -102,6 +102,7 @@ void otaTouch() {
 
 void feed() {
     s_lastFeedMs = millis();
+    port::boardFeedRelayWatchdog();
 }
 
 void setNvsHealthy(bool v) { s_nvsHealthy = v; }

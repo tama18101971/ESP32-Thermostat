@@ -106,6 +106,7 @@ private:
     uint32_t backoffMs_       = 0;
     uint32_t lastTelemetryMs_ = 0;
     uint32_t lastDiffMs_      = 0;
+    bool acceptingCommands_ = false;
     uint32_t subGraceUntilMs_ = 0;
     uint32_t reconnectCount_  = 0;
 

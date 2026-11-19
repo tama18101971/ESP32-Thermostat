@@ -270,7 +270,11 @@ bool Storage::appendRecord(uint16_t type, const void* data, size_t len) {
             memcpy(tmp, data, len);
             ok = flashWrite(base + sizeof(RecordHeader), tmp, padded);
         }
-        if (!ok) { lastError_ = ERR_FLASH_WRITE; return false; }
+        if (!ok) {
+            slots_[active_].appendable = false;
+            lastError_ = ERR_FLASH_WRITE;
+            return false;
+        }
     }
 
     // 2) header (содержит CRC и commit marker)
@@ -287,7 +291,11 @@ bool Storage::appendRecord(uint16_t type, const void* data, size_t len) {
     rh.crc    = crcEnd(c);
     rh.commit = COMMIT_MARK ^ rh.sequence;
 
-    if (!flashWrite(base, &rh, sizeof(rh))) { lastError_ = ERR_FLASH_WRITE; return false; }
+    if (!flashWrite(base, &rh, sizeof(rh))) {
+        slots_[active_].appendable = false;
+        lastError_ = ERR_FLASH_WRITE;
+        return false;
+    }
 
     // 3) обновляем состояние только после успешной записи в Flash
     slots_[active_].endOffset = off + recLen;

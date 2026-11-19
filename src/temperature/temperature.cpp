@@ -557,9 +557,19 @@ void TemperatureSensors::rescan(uint32_t nowMs) {
 //  Основной тик
 // ---------------------------------------------------------------------------
 void TemperatureSensors::tick(uint32_t nowMs) {
-    // 1) Чтение накопленных результатов (как в оригинале — чтение идёт первым).
+    const bool conversionReady = conversionPending_ && sensors_.isConversionComplete();
+    const bool conversionTimedOut = conversionPending_ &&
+        (uint32_t)(nowMs - conversionStartMs_) > TH_DS18B20_CONVERSION_MS * 3;
     for (uint8_t i = 0; i < 2; i++) {
-        readChannel(i, nowMs);
+        if (conversionReady) {
+            readChannel(i, nowMs);
+        } else if (conversionTimedOut && ch_[i].info.hasAddress) {
+            handleFailure(i, nowMs);
+        } else {
+            ch_[i].info.lastReadValid = false;
+            ch_[i].hasValue_ = false;
+            ch_[i].successStreak_ = 0;
+        }
     }
 
     // 2) [ORIGINAL] skip_filters: пока фильтры не «догнали», используются
@@ -604,15 +614,13 @@ void TemperatureSensors::tick(uint32_t nowMs) {
     //    [ORIGINAL] sensors.setWaitForConversion(false);
     //            sensors.requestTemperatures();
     //            sensors.setWaitForConversion(true);
-    if (!conversionPending_ || sensors_.isConversionComplete()) {
+    if (!conversionPending_ || conversionReady || conversionTimedOut) {
         sensors_.setWaitForConversion(false);
         sensors_.requestTemperatures();
         sensors_.setWaitForConversion(true);
         conversionPending_ = true;
         conversionStartMs_  = nowMs;
-    } else if ((uint32_t)(nowMs - conversionStartMs_) > (TH_DS18B20_CONVERSION_MS * 3)) {
-        // Преобразование «зависло» — перезапускаем без опасений.
-        conversionPending_ = false;
+
     }
 
     // 4) Периодический перескан шины (только если есть проблемы с датчиками).
