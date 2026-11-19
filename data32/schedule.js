@@ -1,50 +1,77 @@
 'use strict';
-// Страница «Расписание» (UI 3.x). Точки правятся локально и уходят на
-// устройство только по кнопке «Сохранить». Расписание меняет ТОЛЬКО уставку;
-// реле не трогает.
-//
-// ЛОВУШКА КОНТРАКТА (оплачена дефектом 05.10.2026): GET /api/schedule отдаёт
-// уставки в СОТЫХ градуса, а PUT /api/schedule принимает setpoints в ГРАДУСАХ.
-// Храним сотые, перед отправкой делим на 100. Пустой массив точек — законная
-// команда «очистить расписание», а не ошибка.
+// Страница «Расписание» (UI 4.0).
+// Тепловая суточная шкала с цветовым кодированием температуры и маркером «СЕЙЧАС».
+// Контракт: GET /api/schedule отдаёт уставки в сотых градуса, PUT принимает в градусах.
 (function () {
   const T = window.TH;
   let root = null;
+  let clockTimer = null;
   const sched = { points: [], enabled: false, dirty: false, loaded: false };
   const q = (id) => root && root.querySelector('#' + id);
+
+  function tempColor(t) {
+    const f = Math.min(1, Math.max(0, (t - 16) / 10));
+    const r = Math.round(68 + f * 187);
+    const g = Math.round(132 - f * 28);
+    const b = Math.round(212 - f * 174);
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function syncNowMarker() {
+    const marker = q('schedNowMarker');
+    if (!marker) return;
+    if (T.hasFreshState() && T.state.clock.valid && T.state.clock.epoch) {
+      const m = T.nextPointMinute(T.state.clock.epoch);
+      marker.hidden = false;
+      const position = (m / 1440 * 100).toFixed(2) + '%';
+      marker.style.left = position;
+      q('schedNowLabel').style.setProperty('--sched-now-position', position);
+      q('schedNowLabel').hidden = false;
+    } else {
+      marker.hidden = true;
+      q('schedNowLabel').hidden = true;
+    }
+  }
 
   function renderTimeline() {
     const bar = q('schedTimeline');
     if (!bar) return;
-    if (!sched.points.length) {
-      bar.innerHTML = '<div style="padding:0.75rem;text-align:center;color:var(--faint);font-size:0.8rem">Расписание не задано — постоянная уставка 24 ч</div>';
+    const validPoints = sched.points.filter((p) => Number.isInteger(p.minute) && Number.isFinite(p.setpoint));
+    if (!validPoints.length) {
+      bar.innerHTML = '<div style="padding:0.85rem;text-align:center;color:var(--faint);font-size:0.82rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line)">Расписание не задано — постоянная уставка 24 ч</div>';
       return;
     }
-    const sorted = sched.points.slice().sort((a, b) => a.minute - b.minute);
-    let h = '<div class="sched-bar" style="display:flex;height:24px;border-radius:var(--radius-xs);overflow:hidden;border:1px solid var(--line);background:var(--surface-hover);position:relative">';
+    const sorted = validPoints.sort((a, b) => a.minute - b.minute);
+    let segs = '';
     const lastSp = sorted[sorted.length - 1].setpoint / 100;
 
     let prevMin = 0;
-    let prevSp = lastSp; // Wrap-around midnight
+    let prevSp = lastSp;
 
     for (let i = 0; i < sorted.length; i++) {
       const p = sorted[i];
       const dur = p.minute - prevMin;
       if (dur > 0) {
-        const pct = (dur / 1440 * 100).toFixed(1);
-        h += `<div style="width:${pct}%;background:var(--accent-soft);border-right:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:0.68rem;font-weight:700;color:var(--accent);overflow:hidden" title="${T.minStr(prevMin)}–${T.minStr(p.minute)}: ${prevSp.toFixed(1)}°C">${prevSp.toFixed(1)}°</div>`;
+        const pct = (dur / 1440 * 100).toFixed(2);
+        segs += `<div class="sched-seg" style="width:${pct}%;background:${tempColor(prevSp)}" title="${T.minStr(prevMin)}–${T.minStr(p.minute)}: ${prevSp.toFixed(1)}°C">${dur >= 110 ? prevSp.toFixed(1) + '°' : ''}</div>`;
       }
       prevMin = p.minute;
       prevSp = p.setpoint / 100;
     }
     const rem = 1440 - prevMin;
     if (rem > 0) {
-      const pct = (rem / 1440 * 100).toFixed(1);
-      h += `<div style="width:${pct}%;background:var(--accent-soft);display:flex;align-items:center;justify-content:center;font-size:0.68rem;font-weight:700;color:var(--accent);overflow:hidden" title="${T.minStr(prevMin)}–24:00: ${prevSp.toFixed(1)}°C">${prevSp.toFixed(1)}°</div>`;
+      const pct = (rem / 1440 * 100).toFixed(2);
+      segs += `<div class="sched-seg" style="width:${pct}%;background:${tempColor(prevSp)}" title="${T.minStr(prevMin)}–24:00: ${prevSp.toFixed(1)}°C">${rem >= 110 ? prevSp.toFixed(1) + '°' : ''}</div>`;
     }
-    h += '</div>';
-    h += '<div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--faint);margin-top:4px"><span class="tabular">00:00</span><span class="tabular">06:00</span><span class="tabular">12:00</span><span class="tabular">18:00</span><span class="tabular">24:00</span></div>';
-    bar.innerHTML = h;
+
+    bar.innerHTML = `
+      <div class="sched-ribbon-wrap">
+        <div class="sched-now" id="schedNowMarker" hidden></div>
+        <span class="sched-now-label" id="schedNowLabel" hidden>Сейчас</span>
+        <div class="sched-ribbon">${segs}</div>
+        <div class="sched-axis tabular"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+      </div>`;
+    syncNowMarker();
   }
 
   function renderEditor() {
@@ -58,13 +85,14 @@
         + 'Точек нет. Добавьте первую — расписание станет суточным: уставка между точками постоянна.</div>';
       return;
     }
+    const limits = T.state.limits || { setpointMin: 10, setpointMax: 30 };
     box.innerHTML = sched.points.map((p, i) => `
       <div class="sched-pt" data-i="${i}">
         <span class="tabular sched-pt-num">#${i + 1}</span>
         <input type="time" class="sp-min tabular" value="${T.minStr(p.minute)}" step="60"
                aria-label="Время точки ${i + 1}">
-        <input type="number" class="sp-val tabular" value="${(p.setpoint / 100).toFixed(2)}"
-               step="0.01" min="10" max="30" aria-label="Уставка точки ${i + 1}">
+        <input type="number" class="sp-val tabular" value="${Number.isFinite(p.setpoint) ? (p.setpoint / 100).toFixed(2) : ''}"
+               step="0.01" min="${limits.setpointMin}" max="${limits.setpointMax}" aria-label="Уставка точки ${i + 1}">
         <span class="unit">°C</span>
         <button type="button" class="sched-x" data-del="${i}"
                 aria-label="Удалить точку ${i + 1}" title="Удалить точку">×</button>
@@ -79,6 +107,7 @@
 
   function renderLive(s) {
     if (!root) return;
+    syncNowMarker();
     const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
     const active = T.activeSetpointOf(s);
     if (q('schedManual')) T.setText(q('schedManual'), (manual === null ? '—' : manual.toFixed(2) + ' °C'));
@@ -116,10 +145,15 @@
 
   async function save() {
     const minutes = [], setpoints = [];
+    const limits = T.state.limits || { setpointMin: 10, setpointMax: 30 };
     for (const p of sched.points) {
-      if (p.minute === null || p.minute === undefined) { T.toast('У одной из точек не задано время', 'error'); return; }
+      if (!Number.isInteger(p.minute)) { T.toast('У одной из точек не задано время', 'error'); return; }
+      if (!Number.isFinite(p.setpoint) || p.setpoint / 100 < limits.setpointMin || p.setpoint / 100 > limits.setpointMax) {
+        T.toast('Проверьте уставку каждой точки расписания.', 'error');
+        return;
+      }
       minutes.push(p.minute);
-      setpoints.push(p.setpoint / 100);   // контракт: PUT принимает ГРАДУСЫ
+      setpoints.push(p.setpoint / 100);
     }
     try {
       const res = await T.putJSON('/api/schedule', {
@@ -155,36 +189,36 @@
             <input type="checkbox" id="schedEnabled" class="toggle" role="switch">
           </div>
 
-          <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin-top: 0.5rem;">
-            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
-              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Ручная уставка</div>
-              <div class="value tabular" id="schedManual" style="font-size:1.35rem;font-weight:700;color:var(--fg);margin-top:0.25rem">—</div>
+          <div class="mini-grid">
+            <div class="mini-tile">
+              <div class="mt-k">Ручная уставка</div>
+              <div class="mt-v tabular" id="schedManual">—</div>
             </div>
-            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
-              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Действующая уставка</div>
-              <div class="value tabular" id="schedActive" style="font-size:1.35rem;font-weight:700;color:var(--setp);margin-top:0.25rem">—</div>
+            <div class="mini-tile">
+              <div class="mt-k">Действующая уставка</div>
+              <div class="mt-v tabular" id="schedActive" style="color:var(--accent)">—</div>
             </div>
           </div>
 
-          <div class="row small" id="schedState" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem">—</div>
-          <div class="row small" id="schedNext" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.35rem">—</div>
+          <div class="row small" id="schedState" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted)">—</div>
+          <div class="row small" id="schedNext" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted)">—</div>
 
-          <div style="margin-top:1rem">
-            <h3 class="label" style="margin-bottom:0.5rem;text-transform:uppercase;font-size:0.75rem;font-weight:700;color:var(--muted)">Суточный профиль</h3>
+          <div style="margin-top:0.25rem">
+            <h3 class="label" style="margin-bottom:0.45rem">Суточный профиль</h3>
             <div id="schedTimeline"></div>
           </div>
 
-          <div style="margin-top:1.25rem">
-            <h3 class="label" style="margin-bottom:0.5rem;text-transform:uppercase;font-size:0.75rem;font-weight:700;color:var(--muted)">Точки переключения</h3>
+          <div style="margin-top:0.5rem">
+            <h3 class="label" style="margin-bottom:0.45rem">Точки переключения</h3>
             <div id="schedPoints" class="sched-pts"></div>
           </div>
 
-          <div class="btnrow" style="margin-top:1.25rem">
+          <div class="btnrow">
             <button id="btnSchedAdd" class="btn" type="button">${T.icon('plus')} Добавить точку</button>
             <button id="btnSchedSave" class="btn primary" type="button">Сохранить</button>
           </div>
 
-          <div class="row small" id="schedSaveState" style="margin-top:0.85rem;padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
+          <div class="row small" id="schedSaveState" style="padding:0.72rem 0.95rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
             Изменения применяются сразу и записываются во Flash через 5 с без изменений.
           </div>
         </section>
@@ -232,9 +266,13 @@
 
     if (T.state.last) renderLive(T.state.last);
     load();
+    clockTimer = setInterval(syncNowMarker, 2000);
   }
 
-  function unmount() { root = null; }
+  function unmount() {
+    clearInterval(clockTimer);
+    root = null;
+  }
 
   T.register('schedule', { mount, unmount, live: renderLive });
 })();

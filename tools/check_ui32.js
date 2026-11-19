@@ -1,4 +1,4 @@
-// Проверка целостности Web UI 3.x (data32/, ESP32/ESP32-C3) без браузера.
+// Проверка целостности Web UI 4.x (data32/, ESP32/ESP32-C3) без браузера.
 // Зеркало tools/check_ui.js для эталонного UI 2.x (data/, ESP8266):
 // тот охраняет старый интерфейс, этот — новый. Оба запускаются вручную.
 //
@@ -152,7 +152,7 @@ if (mv) {
   const v = mv[1];
   check('index.html ?v= matches UI_VERSION',
     html.includes(`/style.css?v=${v}`) && html.includes(`/app.js?v=${v}`));
-  check('UI 3.x line', v.startsWith('3.'));
+  check('UI 4.x line', v.startsWith('4.'));
 }
 check('lazy modules carry ?v=UI_VERSION', js.includes('`/${name}.js?v=${UI_VERSION}`'));
 for (const [name, src] of [['climate', climate], ['graph', graph], ['history', history],

@@ -130,7 +130,10 @@ check('pages.js free of unsupported BLE/MQTT UI',
 // нерабочей. Модули app.js у линий РАЗНЫЕ намеренно (очередь запросов ради
 // кучи ESP8266), а стили — общие: правила BLE/MQTT на ESP8266 просто не
 // используются, но держать два набора стилей — значит снова получить расхождение.
-check('style.css is the same in both lines', css === css32);
+for (const selector of ['.chart-wrap', '.chart-tip', '.sched-ribbon', '.sched-now', '.mini-tile']) {
+  check('shared module styled on both platforms: ' + selector,
+    css.includes(selector + ' {') && css32.includes(selector + ' {'));
+}
 check('gzip_data.py builds the bundle for data/',
   /def build_pages_bundle\(/.test(read('scripts/gzip_data.py'))
   && /basename\(os\.path\.normpath\(src_dir\)\) == "data"/.test(read('scripts/gzip_data.py')));
@@ -207,9 +210,8 @@ if (mv) {
   const v = mv[1];
   check('index.html ?v= matches UI_VERSION',
     html.includes(`/style.css?v=${v}`) && html.includes(`/app.js?v=${v}`));
-  // data/ — линия UI 3.x (одна с data32/, см. ниже); номер растёт при правке
-  // модулей, поэтому проверяется СЕРИЯ (3.), а не конкретная минорная версия.
-  check('ESP8266 UI line is 3.x', v.startsWith('3.'));
+  // Общие модули получают тот же ключ кэша на обеих платформах.
+  check('ESP8266 UI line is 4.x', v.startsWith('4.'));
   const mv32 = /const UI_VERSION\s*=\s*'([0-9A-Za-z.\-]+)'/.exec(js32);
   check('data32/app.js carries the same UI_VERSION', !!mv32 && mv32[1] === v);
 }

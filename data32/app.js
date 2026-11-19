@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.8.9';
+const UI_VERSION = '4.0.0';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -590,7 +590,7 @@ function openHtmlModal(title, html) {
 
 // ------------------------------------------------------------- тема
 const THEME_KEY = 'th.theme';
-const THEME_COLORS = { dark: '#10141b', light: '#eef1f5' };
+const THEME_COLORS = { dark: '#080707', light: '#f3efe9' };
 const THEME_ORDER = ['system', 'light', 'dark'];
 const THEME_LABEL = { system: 'Системная', light: 'Светлая', dark: 'Тёмная' };
 
@@ -612,7 +612,7 @@ function applyTheme() {
   const btn = $('themeBtn');
   if (btn) {
     const eff = effectiveTheme();
-    btn.innerHTML = `<svg aria-hidden="true"><use href="#ic-${eff === 'dark' ? 'moon' : 'sun'}"></use></svg>`;
+    btn.innerHTML = `<svg aria-hidden="true"><use href="#ic-${eff === 'dark' ? 'sun' : 'moon'}"></use></svg>`;
     btn.dataset.theme = t;
     btn.setAttribute('aria-label', `Тема: ${THEME_LABEL[t]}. Нажмите, чтобы сменить`);
     btn.title = `Тема: ${THEME_LABEL[t]}`;
@@ -897,7 +897,16 @@ function updateRelayDisplay() {
   const dial = document.querySelector('[data-role="dialwrap"]');
   const fresh = hasFreshState() && typeof state.last?.relay === 'boolean';
   const on = fresh && state.last.relay;
-  if (dial) dial.classList.toggle('heating', on);
+  const mode = fresh ? state.last.mode : null;
+  document.body.classList.toggle('is-heating', on);
+  document.body.classList.toggle('is-backup', mode === 'SENSOR BACKUP');
+  document.body.classList.toggle('is-safe', mode === 'SAFE MODE');
+  if (dial) {
+    dial.classList.toggle('heating', on);
+    if (!on) dial.querySelectorAll('.lit').forEach((tick) => tick.classList.remove('lit'));
+  }
+  dashboard.updateSetpointControls();
+  setText(dashboard.q('cycle'), fresh ? (state.last.currentCycle || '—') : '—');
   if (relay) {
     setText(relay, !fresh ? 'Состояние реле неизвестно' : (on ? 'Нагрев' : 'Ожидание'));
     relay.className = 'relay-state' + (on ? ' on' : '');
@@ -982,6 +991,7 @@ function scheduleReconnect() {
 // httpAlive сбрасывается — последний успех HTTP относится к началу WS-сессии
 // и про живое устройство ничего не говорит.
 setInterval(() => {
+  updateRelayDisplay();
   const ws = state.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   // [BUG-064] Во время сессии OTA молчание WS — норма (см. ws.onclose).
@@ -1095,7 +1105,7 @@ function onState() {
   const s = state.last;
   if (!s) return;
   if (s.clock) {
-    state.clock.offsetMin = s.clock.utcOffsetMin || state.clock.offsetMin;
+    state.clock.offsetMin = s.clock.utcOffsetMin ?? state.clock.offsetMin;
     state.clock.source = s.clock.source || 'none';
   }
   // Часы обновляются в ЯДРЕ, а не только на странице «Система»: от них зависят
@@ -1292,80 +1302,81 @@ function buildDial(svg) {
     x2: dialPolar(DIAL.r, DIAL.a0 + DIAL.sweep)[0], y2: dialPolar(DIAL.r, DIAL.a0 + DIAL.sweep)[1],
   }, defs);
   mk('stop', { offset: '0%', 'class': 'ga-cold' }, grad);
-  mk('stop', { offset: '55%', 'class': 'ga-mid' }, grad);
+  mk('stop', { offset: '50%', 'class': 'ga-mid' }, grad);
   mk('stop', { offset: '100%', 'class': 'ga-heat' }, grad);
-  // Цвета остановок — из CSS-переменных, иначе тёмная/светлая темы разошлись
-  // бы с палитрой (SVG-атрибуты не читают var(), читают CSS-классы).
+
   const st = document.createElement('style');
-  st.textContent = '.ga-cold{stop-color:var(--cold)}.ga-mid{stop-color:var(--setp)}.ga-heat{stop-color:var(--heat)}';
+  st.textContent = '.ga-cold{stop-color:var(--cold)}.ga-mid{stop-color:var(--accent)}.ga-heat{stop-color:var(--heat)}';
   svg.appendChild(st);
 
-  // Аура нагрева: широкая размытая дуга ПОД треком, видна только при .heating.
-  const aura = mk('path', { 'class': 'dial-aura', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
-
-  // Тонкое свечение-кольцо за треком (постоянное, тонирует при нагреве).
+  mk('path', { 'class': 'dial-aura', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
   mk('path', { 'class': 'dial-glow-ring', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
-
-  // Неподвижная шкала: трек + штрихи.
   mk('path', { 'class': 'dial-track', d: dialArc(DIAL.r, DIAL.a0, DIAL.a0 + DIAL.sweep) });
+
   const ticks = mk('g', { 'class': 'dial-ticks' });
+  const tickList = [];
   for (let v = DIAL.vmin; v <= DIAL.vmax; v += 1) {
     const a = dialAngle(v);
     const major = (v % 5 === 0);
-    const [x0, y0] = dialPolar(major ? 79 : 87, a);
-    const [x1, y1] = dialPolar(96, a);
-    mk('line', { x1: x0, y1: y0, x2: x1, y2: y1, 'class': major ? 'major' : '' }, ticks);
+    const [x0, y0] = dialPolar(major ? 81 : 88, a);
+    const [x1, y1] = dialPolar(95, a);
+    const el = mk('line', { x1: x0, y1: y0, x2: x1, y2: y1, 'class': major ? 'major' : '' }, ticks);
+    tickList.push({ v, el });
   }
 
-  // Подписи каждые 5° — снаружи шкалы.
   const labels = mk('g', { 'class': 'dial-nums' });
   const stl = document.createElement('style');
-  stl.textContent = '.dial-nums text{fill:var(--muted);font:600 11px var(--font);text-anchor:middle}';
+  stl.textContent = '.dial-nums text{fill:var(--faint);font:600 10.5px var(--font);text-anchor:middle;pointer-events:none}';
   svg.appendChild(stl);
   for (const v of [10, 15, 20, 25, 30]) {
-    const [x, y] = dialPolar(120, dialAngle(v));
-    const t = mk('text', { x: x, y: y + 4 }, labels);
+    const [x, y] = dialPolar(121, dialAngle(v));
+    const t = mk('text', { x: x, y: y + 3.5 }, labels);
     t.textContent = String(v) + '°';
   }
 
-  return {
-    hyst: mk('path', { 'class': 'dial-hyst', d: '', style: 'display:none' }),
-    active: mk('path', { 'class': 'dial-active', d: '', style: 'display:none' }),
-    sp: mk('g', { 'class': 'dial-sp', style: 'display:none' }),
-    mk,
-  };
+  const hyst = mk('path', { 'class': 'dial-hyst', d: '', style: 'display:none' });
+  const active = mk('path', { 'class': 'dial-active', d: '', style: 'display:none' });
+  const sp = mk('g', { 'class': 'dial-sp', style: 'display:none' });
+  mk('circle', { r: 16, 'class': 'knob-halo' }, sp);
+  mk('circle', { r: 8.5, 'class': 'knob-dot' }, sp);
+
+  return { hyst, active, sp, tickList, mk };
 }
 
-// Короткая запись уставки для плашек: «21.00°». Одно место, чтобы циферблат,
-// плашка главной и заметка «Климата» не разошлись в формате числа.
 const spTxt = (v) => (typeof v === 'number' ? v.toFixed(2) + '°' : '—');
 
 const dashboard = {
   mount(root) {
     root.innerHTML = `
-      <div class="grid">
-        <section class="card hero span12" id="cardHero">
+      <div class="bento-home">
+        <section class="card hero" id="cardHero">
           <div class="hero-head">
             <div>
-              <span class="label">Климат-контроль</span>
-              <span class="hero-sub" data-role="hsub" style="font-size:0.75rem;color:var(--muted);display:block;margin-top:2px;">Автономный термостат</span>
+              <div class="card-title">${icon('flame')}<span>Климат-контроль</span></div>
+              <span class="hero-sub" data-role="hsub" style="font-size:0.82rem;color:var(--fg-secondary);display:block;margin-top:4px;">Автономный термостат</span>
             </div>
             <div class="hero-conn"><span class="dot" data-role="hdot"></span><span data-role="hconn">offline</span></div>
           </div>
+
           <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
-            <svg class="dial" viewBox="-30 -30 320 320" data-role="dial" role="img"
+            <div class="dial-bezel" aria-hidden="true"></div>
+            <svg class="dial" viewBox="-12 -12 284 284" data-role="dial" role="img"
                  aria-label="Шкала температуры"></svg>
             <div class="dial-center">
               <div class="dial-flame" data-role="flame">${icon('flame')}</div>
-              <div class="dial-temp"><span data-role="temp">--.--</span><span class="unit"> °C</span></div>
+              <div class="dial-temp">
+                <span class="temp-int" data-role="tempInt">--</span><span class="temp-frac" data-role="tempFrac">.--</span><span class="unit">°C</span>
+              </div>
               <div class="dial-target">уставка <b data-role="target">--.--°</b></div>
             </div>
           </div>
+
           <div class="dial-ctl" data-role="dialCtl">
-            <button type="button" class="stepper big" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
+            <button type="button" class="stepper" data-role="spDown" aria-label="Уменьшить уставку на полградуса">${icon('minus')}</button>
             <span class="step-label">Уставка<br>± 0.5°</span>
-            <button type="button" class="stepper big" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
+            <button type="button" class="stepper" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
           </div>
+
           <div class="hero-sched-banner" data-role="schedRow" hidden>
             <div class="hero-sched-content">
               <span class="hero-sched-ic" aria-hidden="true">${icon('schedule')}</span>
@@ -1373,122 +1384,203 @@ const dashboard = {
             </div>
             <a class="hero-sched-btn" href="#/schedule">Настроить</a>
           </div>
+
           <div class="hero-relay" data-role="relaybox">
-            <span class="relay-state" data-role="relay">Ожидание</span>
-            <span class="cycle tabular" data-role="cycle">00:00:00</span>
+            <span class="relay-state" data-role="relay">Состояние реле неизвестно</span>
+            <span class="cycle tabular" data-role="cycle">—</span>
           </div>
-          <div class="hero-meta" data-role="meta"></div>
+
+          <div class="hero-meta tabular" data-role="meta"></div>
+
           <div class="row" data-role="manualRow" hidden style="justify-content:center">
             <a class="pill lost" href="#/climate">Регулирование выключено — реле удерживается OFF</a>
           </div>
         </section>
 
-        <section class="card span6">
-          <div class="card-header">
-            <h2 class="card-title">${icon('sensors')}<span>Датчики температуры</span></h2>
-            <a href="#/sensors" class="btn sm ghost">Все датчики →</a>
-          </div>
-          <div class="stat-row"><span class="k">Датчик 1 (DS18B20)</span><span class="v tabular" data-role="s0">—</span></div>
-          <div class="stat-row"><span class="k">Датчик 2 (DS18B20)</span><span class="v tabular" data-role="s1">—</span></div>
-        </section>
+        <div class="bento-col">
+          <section class="card">
+            <div class="card-header">
+              <h2 class="card-title">${icon('sensors')}<span>Датчики температуры</span></h2>
+              <a href="#/sensors" class="btn sm ghost">Все →</a>
+            </div>
+            <div class="mini-grid">
+              <div class="mini-tile">
+                <span class="mt-k">DS18B20 · #1</span>
+                <span class="mt-v tabular" data-role="s0">—</span>
+              </div>
+              <div class="mini-tile">
+                <span class="mt-k">DS18B20 · #2</span>
+                <span class="mt-v tabular" data-role="s1">—</span>
+              </div>
+            </div>
+          </section>
 
-        <section class="card span6">
-          <div class="card-header">
-            <h2 class="card-title">${icon('schedule')}<span>Расписание</span></h2>
-            <a href="#/schedule" class="btn sm ghost">График →</a>
-          </div>
-          <div class="stat-row"><span class="k">Статус расписания</span><span class="v" data-role="sched">—</span></div>
-          <div class="stat-row"><span class="k">Следующая смена</span><span class="v tabular" data-role="next">—</span></div>
-        </section>
+          <section class="card">
+            <div class="card-header">
+              <h2 class="card-title">${icon('schedule')}<span>Расписание</span></h2>
+              <a href="#/schedule" class="btn sm ghost">График →</a>
+            </div>
+            <div class="stat-row"><span class="k">Статус</span><span class="v" data-role="sched">—</span></div>
+            <div class="stat-row"><span class="k">Следующая смена</span><span class="v tabular" data-role="next">—</span></div>
+          </section>
 
-        <section class="card span12">
-          <div class="card-header">
-            <h2 class="card-title">${icon('system')}<span>Связь и системное время</span></h2>
-            <a href="#/system" class="btn sm ghost">Система →</a>
-          </div>
-          <div class="stat-row"><span class="k">Wi-Fi сеть</span><span class="v" data-role="wifi">—</span></div>
-          <div class="stat-row"><span class="k">Системное время</span><span class="v tabular" data-role="time">—</span></div>
-        </section>
+          <section class="card">
+            <div class="card-header">
+              <h2 class="card-title">${icon('wifi')}<span>Связь и время</span></h2>
+              <a href="#/system" class="btn sm ghost">Система →</a>
+            </div>
+            <div class="stat-row"><span class="k">Wi-Fi сеть</span><span class="v" data-role="wifi">—</span></div>
+            <div class="stat-row"><span class="k">Системное время</span><span class="v tabular" data-role="time">—</span></div>
+          </section>
+        </div>
+      </div>
 
-        <section class="card backup span12" data-role="backupWarn" hidden>
-          <div class="card-header">
-            <h2 class="card-title" style="color:var(--warn)">${icon('alert')}<span>Датчики недоступны (Аварийный цикл)</span></h2>
-          </div>
-          <div class="small" data-role="backupWarnText"></div>
-          <div class="row" style="margin-top:0.5rem"><a class="btn warn sm" href="#/sensors">Подробнее о фазе аварии →</a></div>
-        </section>
+      <section class="card backup" data-role="backupWarn" hidden>
+        <div class="card-header">
+          <h2 class="card-title" style="color:var(--warn)">${icon('alert')}<span>Датчики недоступны (Аварийный цикл)</span></h2>
+        </div>
+        <div class="small" data-role="backupWarnText"></div>
+        <div class="row" style="margin-top:0.25rem"><a class="btn warn sm" href="#/sensors">Подробнее о фазе аварии →</a></div>
+      </section>
 
-        <section class="card danger span12" data-role="otaNote" hidden>
-          <div class="card-header">
-            <h2 class="card-title" style="color:var(--bad)">${icon('alert')}<span>Защитная блокировка реле</span></h2>
-          </div>
-          <div class="small">Реле принудительно выключено защитой. Перейдите в раздел <a href="#/system">«Система»</a> и проверьте журнал устройства.</div>
-        </section>
-      </div>`;
+      <section class="card danger" data-role="otaNote" hidden>
+        <div class="card-header">
+          <h2 class="card-title" style="color:var(--bad)">${icon('alert')}<span>Защитная блокировка реле</span></h2>
+        </div>
+        <div class="small">Реле принудительно выключено защитой. Перейдите в раздел <a href="#/system">«Система»</a> и проверьте журнал устройства.</div>
+      </section>`;
+
     this.rootEl = root;
     this.dialRefs = buildDial(this.q('dial'));
-    // Маркер уставки: точка на шкале, движется за значением.
-    this.dialRefs.mk('circle', { r: 8 }, this.dialRefs.sp);
-
-    this.spEdit = null;        // локальное (оптимистичное) значение при шагах
+    this.spEdit = null;
     this.spTimer = null;
+    this.dragPointer = null;
+
     this.q('spUp').addEventListener('click', () => this.stepSp(+0.5));
     this.q('spDown').addEventListener('click', () => this.stepSp(-0.5));
+    this.bindDialDrag();
+    this.updateSetpointControls();
   },
+
   unmount() {
     clearTimeout(this.spTimer);
+    this.dragPointer = null;
     this.rootEl = null;
     this.dialRefs = null;
   },
+
   q(role) { return this.rootEl ? this.rootEl.querySelector(`[data-role="${role}"]`) : null; },
 
-  // Оптимистичный шаг уставки: рисуем сразу, на устройство — через 600 мс
-  // бездействия; при ошибке — откат к подтверждённому значению и тост.
-  stepSp(delta) {
-    // Страховка: disabled-кнопка клик не шлёт, но шаг могли вызвать таймером
-    // или скриптом. Руководствуемся тем же признаком, что и disabled.
-    if (scheduleOverrides(state.last)) {
-      toast('Уставку задаёт расписание — ручная уставка не действует, пока расписание включено', 'warn');
-      return;
-    }
-    const s = state.last || {};
-    const lim = state.limits || { setpointMin: 10, setpointMax: 30 };
-    const base = (this.spEdit !== null) ? this.spEdit
-      : (typeof s.setpoint === 'number' ? s.setpoint : 25);
-    let v = Math.round((base + delta) * 100) / 100;
-    v = Math.min(lim.setpointMax, Math.max(lim.setpointMin, v));
-    this.spEdit = v;
-    this.paintDial(s, v);
-    clearTimeout(this.spTimer);
-    // val захватывается на момент планирования: гонка «тап во время PUT»
-    // больше не читает обнулённый spEdit (раньше это давало {"setpoint":null}
-    // и HTTP 400 no known fields).
-    const val = v;
-    this.spTimer = setTimeout(async () => {
-      if (this.spEdit !== val) return;  // есть более новая правка — отправит её таймер
-      try {
-        await putJSON('/api/settings', { setpoint: val });
-        if (this.spEdit === val) {
-          this.spEdit = null;  // дальше значения подтвердит живой кадр
-          toast('Уставка: ' + (Math.round(val * 10) / 10) + '°', 'ok');
-        }
-      } catch (e) {
-        if (this.spEdit === val) {
-          this.spEdit = null;
-          toast('Уставка не применена: ' + e.message, 'error');
-          if (state.last) this.live(state.last);   // откат на подтверждённое
-        }
-      }
-    }, 600);
+  canEditSetpoint() {
+    return hasFreshState() && Number.isFinite(state.last?.setpoint) && !scheduleOverrides(state.last);
   },
 
-  // Рисует дуги и маркер. editSp — локальное значение во время шагов.
+  updateSetpointControls() {
+    if (!this.rootEl) return;
+    const locked = !this.canEditSetpoint();
+    this.q('spUp').disabled = this.q('spDown').disabled = locked;
+    this.q('dialCtl').classList.toggle('off', locked);
+    this.q('dial').classList.toggle('locked', locked);
+    if (!locked || this.spEdit === null) return;
+    clearTimeout(this.spTimer);
+    this.spEdit = null;
+    const s = state.last;
+    setText(this.q('target'), spTxt(activeSetpointOf(s) ?? s?.setpoint));
+    if (s) this.paintDial(s, null);
+  },
+
+  previewSetpoint(value) {
+    const lim = state.limits || { setpointMin: 10, setpointMax: 30 };
+    this.spEdit = Math.min(lim.setpointMax, Math.max(lim.setpointMin, Math.round(value * 100) / 100));
+    setText(this.q('target'), spTxt(this.spEdit));
+    this.paintDial(state.last, this.spEdit);
+  },
+
+  saveSetpoint(delay) {
+    clearTimeout(this.spTimer);
+    const val = this.spEdit;
+    const root = this.rootEl;
+    this.spTimer = setTimeout(async () => {
+      if (this.spEdit !== val || !this.canEditSetpoint()) return;
+      try {
+        await putJSON('/api/settings', { setpoint: val });
+        toast('Уставка: ' + spTxt(val), 'ok');
+      } catch (e) {
+        toast('Уставка не применена: ' + e.message, 'error');
+        if (root === this.rootEl && this.spEdit === val && this.dragPointer === null) {
+          this.spEdit = null;
+          this.live(state.last);
+        }
+      }
+    }, delay);
+  },
+
+  stepSp(delta) {
+    if (!this.canEditSetpoint() || this.dragPointer !== null) return;
+    this.previewSetpoint((this.spEdit ?? state.last.setpoint) + delta);
+    this.saveSetpoint(600);
+  },
+
+  bindDialDrag() {
+    const svg = this.q('dial');
+    const wrap = this.q('dialwrap');
+    const position = (ev) => {
+      const p = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(svg.getScreenCTM().inverse());
+      return [p.x - DIAL.cx, p.y - DIAL.cy];
+    };
+    const valueAt = (x, y) => {
+      const deg = Math.atan2(y, x) * 180 / Math.PI;
+      let rel = (deg - DIAL.a0 + 720) % 360;
+      if (rel > DIAL.sweep) rel = rel > (DIAL.sweep + 360) / 2 ? 0 : DIAL.sweep;
+      return Math.round((DIAL.vmin + rel / DIAL.sweep * (DIAL.vmax - DIAL.vmin)) * 2) / 2;
+    };
+
+    svg.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 || this.dragPointer !== null || !this.canEditSetpoint()) return;
+      const [x, y] = position(ev);
+      if (Math.abs(Math.hypot(x, y) - DIAL.r) > 24) return;
+      clearTimeout(this.spTimer);
+      this.dragPointer = ev.pointerId;
+      svg.setPointerCapture(ev.pointerId);
+      svg.classList.add('dragging');
+      wrap.classList.add('is-dragging');
+      this.previewSetpoint(valueAt(x, y));
+    });
+    svg.addEventListener('pointermove', (ev) => {
+      if (ev.pointerId !== this.dragPointer || !this.canEditSetpoint()) return;
+      const [x, y] = position(ev);
+      if (Math.hypot(x, y) < DIAL.r / 2) return;
+      this.previewSetpoint(valueAt(x, y));
+    });
+    const endDrag = (ev) => {
+      if (ev.pointerId !== this.dragPointer) return;
+      this.dragPointer = null;
+      svg.classList.remove('dragging');
+      wrap.classList.remove('is-dragging');
+      if (ev.type === 'pointerup' && this.spEdit !== null && this.canEditSetpoint()) {
+        this.saveSetpoint(0);
+      } else {
+        this.spEdit = null;
+        if (state.last) this.live(state.last);
+      }
+    };
+    for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      svg.addEventListener(event, endDrag);
+    }
+
+    // Обычная прокрутка над шкалой не должна менять уставку.
+    svg.addEventListener('wheel', (ev) => {
+      const delta = ev.deltaY || ev.deltaX;
+      if (!ev.shiftKey || ev.ctrlKey || !delta || !this.canEditSetpoint()) return;
+      ev.preventDefault();
+      this.stepSp(delta < 0 ? 0.5 : -0.5);
+    }, { passive: false });
+  },
+
   paintDial(s, editSp) {
     const R = this.dialRefs;
     if (!R) return;
     const t = (s.temperatureValid && typeof s.temperature === 'number') ? s.temperature : null;
-    // Маркер — на ДЕЙСТВУЮЩЕЙ уставке: когда расписание ведёт уставку, ручная
-    // на шкале показывала бы значение, которым прибор не пользуется.
     const active = activeSetpointOf(s);
     const sp = (editSp !== null && editSp !== undefined) ? editSp
       : (active === null
@@ -1499,7 +1591,13 @@ const dashboard = {
       R.active.style.display = 'none';
     } else {
       R.active.style.display = '';
-      R.active.setAttribute('d', dialArc(DIAL.r, DIAL.a0, dialAngle(t)));
+      R.active.setAttribute('d', dialArc(DIAL.r, DIAL.a0, Math.max(DIAL.a0 + 1.5, dialAngle(t))));
+    }
+
+    if (R.tickList) {
+      for (const tk of R.tickList) {
+        tk.el.classList.toggle('lit', hasFreshState() && s.relay === true && t !== null && tk.v <= t);
+      }
     }
 
     const hy = (typeof s.hysteresis === 'number') ? s.hysteresis : 0;
@@ -1511,50 +1609,46 @@ const dashboard = {
       R.sp.style.display = '';
       R.sp.setAttribute('transform', `translate(${x.toFixed(2)} ${y.toFixed(2)})`);
       if (hy > 0.01) {
-        // «Скобка окна» СНАРУЖИ дуги: при малом гистерезисе (0.5°) дуга на
-        // самой шкале целиком пряталась бы под маркером уставки.
         R.hyst.style.display = '';
-        R.hyst.setAttribute('d', dialArc(DIAL.r + 11, dialAngle(sp - hy / 2), dialAngle(sp + hy / 2)));
+        R.hyst.setAttribute('d', dialArc(DIAL.r + 10, dialAngle(sp - hy / 2), dialAngle(sp + hy / 2)));
       } else {
         R.hyst.style.display = 'none';
       }
     }
 
-    const wrap = this.q('dialwrap');
-    if (wrap) wrap.classList.toggle('heating', hasFreshState() && !!s.relay);
-
     const svg = this.q('dial');
     if (svg) {
       const tTxt = t === null ? 'нет данных' : t.toFixed(2) + ' градусов';
-      const spTxt = sp === null ? '' : `, уставка ${sp.toFixed(2)} градусов`;
-      svg.setAttribute('aria-label', `Температура ${tTxt}${spTxt}`);
+      const sTxt = sp === null ? '' : `, уставка ${sp.toFixed(2)} градусов`;
+      svg.setAttribute('aria-label', `Температура ${tTxt}${sTxt}`);
     }
   },
 
   live(s) {
     if (!this.rootEl) return;
     const q = (r) => this.q(r);
-    setText(q('temp'), s.temperatureValid ? s.temperature.toFixed(2) : '--.--');
+
+    if (s.temperatureValid && typeof s.temperature === 'number') {
+      const parts = s.temperature.toFixed(2).split('.');
+      setText(q('tempInt'), parts[0]);
+      setText(q('tempFrac'), '.' + parts[1]);
+    } else {
+      setText(q('tempInt'), '--');
+      setText(q('tempFrac'), '.--');
+    }
+
+    if (this.dragPointer === null && this.spEdit === s.setpoint) this.spEdit = null;
     const active = activeSetpointOf(s);
     const shownSp = (this.spEdit !== null) ? this.spEdit
       : (active === null ? s.setpoint : active);
     setText(q('target'), (typeof shownSp === 'number' ? shownSp.toFixed(2) : '--.--') + '°');
 
-    // Расписание ведёт уставку — ручная не действует. Кнопки «±» выключаются,
-    // а причина объясняется плашкой прямо под ними: иначе владелец жмёт «+»,
-    // циферблат не меняется, и это выглядит как поломка прибора.
     const overrides = scheduleOverrides(s);
-    const up = q('spUp'), dn = q('spDown');
-    if (up) up.disabled = overrides;
-    if (dn) dn.disabled = overrides;
-    const ctl = q('dialCtl');
-    if (ctl) ctl.classList.toggle('off', overrides);
     const schedRow = q('schedRow');
     if (schedRow) {
       schedRow.hidden = !overrides;
       if (overrides) {
-        setText(q('schedSp'),
-          `Расписание: действует ${spTxt(active)}, ручная выключена`);
+        setText(q('schedSp'), `Расписание: действует ${spTxt(active)}, ручная выключена`);
       }
     }
 
@@ -1563,7 +1657,7 @@ const dashboard = {
 
     const hsub = q('hsub');
     if (hsub) {
-      let sub = 'Автоматический климат-контроль';
+      let sub = bleActiveOf(s) ? 'Источник: BLE · Автоматический режим' : 'Автоматический климат-контроль';
       if (s.autoMode === false) sub = 'Ручной режим — нагрев выключен';
       else if (s.mode === 'SENSOR BACKUP') sub = 'Аварийный цикл по таймеру';
       else if (s.mode === 'SAFE MODE') sub = 'Аварийная остановка (SAFE MODE)';
@@ -1573,16 +1667,10 @@ const dashboard = {
     this.paintDial(s, this.spEdit);
 
     updateRelayDisplay();
-    setText(q('cycle'), s.currentCycle || '00:00:00');
 
-    // [находка владельца 19.10.2026 + аудит RA-005] Подпись была английской
-    // («filtered»), а при активном BLE-источнике и при прогреве фильтров
-    // filteredTemperature равен 0 — строка показывала «filtered 0.00°» при
-    // реальных 24 °C (проверено на стенде с BLE). Число показывается, только
-    // когда фильтр действительно его даёт.
     const filtOk = s.temperatureValid && !bleActiveOf(s) && !s.skipFilters;
     setText(q('meta'),
-      `сглаженная ${filtOk ? s.filteredTemperature.toFixed(2) : '--.--'}°`
+      `сглаженная ${filtOk && Number.isFinite(s.filteredTemperature) ? s.filteredTemperature.toFixed(2) : '--.--'}°`
       + ` · гистерезис ${(s.hysteresis || 0).toFixed(2)}° · k ${(s.k || 0).toFixed(2)}`);
 
     const sen = s.sensors || {};
@@ -1595,8 +1683,8 @@ const dashboard = {
       const el = q('s' + i);
       if (!el) return;
       const t = valid ? Number(raw).toFixed(2) + '°' : '--.--°';
-      setText(el, t + (online ? '  ✓' : '  ✕'));
-      el.className = 'v ' + (valid ? 'ok' : (online ? '' : 'bad'));
+      setText(el, t + (online ? ' ✓' : ' ✕'));
+      el.className = 'mt-v tabular ' + (valid ? 'ok' : (online ? '' : 'bad'));
     };
     paintS(0); paintS(1);
 
@@ -1693,7 +1781,7 @@ function init() {
 const TH = {
   UI_VERSION, state, pages, register, toast, askConfirm, askToken,
   getToken, setToken, authHeaders, getJSON, putJSON, post, fetchAuth, openHtmlModal,
-  refreshStatus, bleActiveOf,
+  refreshStatus, bleActiveOf, hasFreshState,
   activeSetpointOf, nextPointMinute, scheduleOverrides, minStr, parseMinStr, offsetStr,
   fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
   // Оболочка пишет th.theme через evaluateJavascript и зовёт applyTheme(),

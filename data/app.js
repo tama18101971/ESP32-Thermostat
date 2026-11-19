@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '3.8.9';
+const UI_VERSION = '4.0.0';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -1733,7 +1733,7 @@ function init() {
 const TH = {
   UI_VERSION, state, pages, register, toast, askConfirm, askToken,
   getToken, setToken, authHeaders, getJSON, putJSON, post, fetchAuth, openHtmlModal,
-  refreshStatus, bleActiveOf,
+  refreshStatus, bleActiveOf, hasFreshState,
   activeSetpointOf, nextPointMinute, scheduleOverrides, minStr, parseMinStr, offsetStr,
   fmtDur, fmtMin, fmtUptime, dateStr, timeStr, dateTimeStr, esc, icon, setText,
   // Оболочка пишет th.theme через evaluateJavascript и зовёт applyTheme(),
