@@ -35,6 +35,9 @@
 #if TH_BLE_USE
 #include "ble/ble_service.h"
 #endif
+#if TH_FREEZE_PROTECT
+#include "port/sys.h"   // sysChipTempC: кристалл как последний источник комнатной
+#endif
 
 namespace th {
 
@@ -48,6 +51,9 @@ const char* thermostatModeName(uint8_t mode) {
         case THERMOSTAT_MODE_NORMAL:        return "NORMAL";
         case THERMOSTAT_MODE_SENSOR_BACKUP: return "SENSOR BACKUP";
         case THERMOSTAT_MODE_SAFE:          return "SAFE MODE";
+#if TH_FREEZE_PROTECT
+        case THERMOSTAT_MODE_FREEZE:        return "FREEZE";
+#endif
         default:                            return "BOOT";
     }
 }
@@ -590,13 +596,40 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         recoveryHasFirst_ = false;
     }
 
+#if TH_FREEZE_PROTECT
+    // --- [FREEZE] Калибровка дельты «кристалл − комната» ---
+    // Пока датчики живы, оба значения приходят на одном тике: die из
+    // внутреннего сенсора, комнатная — от активного источника (meassured_).
+    // Копилка дельт (freeze_guard.h) даст медиану K, по которой die потом
+    // пересчитывается в комнатную после потери всех датчиков. Выборки копятся
+    // ТОЛЬКО в NORMAL: в резерве/SAFE комнатной нет, а die после включения
+    // нагрева сместился бы на собственный обогрев и соврал бы в оценке.
+    if (mode_ == THERMOSTAT_MODE_NORMAL && measuredFresh_) {
+        float dieC = 0.0f;
+        if (port::sysChipTempC(dieC)) {
+            freezeK_.add((int16_t)((dieC - meassured_) * 100.0f));
+        }
+    }
+#endif
+
     // --- автоматика резервного режима ---
     if (mode_ == THERMOSTAT_MODE_SENSOR_BACKUP) {
         handleBackupTick(nowMs);
     } else if (mode_ == THERMOSTAT_MODE_SAFE) {
         // SAFE MODE: реле всегда выключено.
         setRelay(false, nowMs);
+#if TH_FREEZE_PROTECT
+        // [FREEZE] SAFE не обязан быть пассивным до бесконечности: если
+        // кристалл говорит «расчётная комната ниже порога», уходим в
+        // ограниченные импульсы нагрева вместо размороженной системы.
+        handleFreezeWatch(nowMs);
+#endif
     }
+#if TH_FREEZE_PROTECT
+    else if (mode_ == THERMOSTAT_MODE_FREEZE) {
+        handleFreezeTick(nowMs);
+    }
+#endif
 }
 
 // ===========================================================================
@@ -1071,6 +1104,28 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             break;
         }
 
+#if TH_FREEZE_PROTECT
+        case THERMOSTAT_MODE_FREEZE: {
+            // [FREEZE] Вход из SAFE: расчётная по кристаллу комната ниже
+            // порога. Нагрев идёт ОГРАНИЧЕННЫМИ импульсами (импульс/пауза,
+            // оба потолка в config.h) — это не регулирование, а защита
+            // системы от размораживания, поэтому в историю циклов не пишем
+            // и уставку не читаем (её источники мертвы, что и привело сюда).
+            LOG_E("FREEZE", "room estimate below %u.%02u C - freeze protect",
+                  (unsigned)(TH_FREEZE_TRIGGER_CENTI_C / 100),
+                  (unsigned)(TH_FREEZE_TRIGGER_CENTI_C % 100));
+            LOG_W("FREEZE", "pulses: %u s heat / %u s pause, K %s",
+                  (unsigned)TH_FREEZE_HEAT_PULSE_S, (unsigned)TH_FREEZE_PAUSE_S,
+                  freezeK_.valid() ? "calibrated" : "DEFAULT (uncalibrated)");
+            freezeRunning_    = false;
+            freezeSuspended_  = false;
+            freezeFirstPulse_ = true;    // первый импульс — немедленно
+            freezeEntryTicks_ = 0;
+            cycleTrackingArmed_ = false;
+            break;
+        }
+#endif
+
         case THERMOSTAT_MODE_SAFE: {
 
             LOG_E("SAFE", "SAFE MODE entered, relay forced OFF");
@@ -1131,6 +1186,127 @@ void Thermostat::handleBackupTick(uint32_t nowMs) {
     phaseElapsed_ = 0;
     phaseStartMs_ = nowMs;
 }
+
+// ===========================================================================
+//  [FREEZE] Антизаморозка (только TH_FREEZE_PROTECT=1, env:esp32-c3)
+// ===========================================================================
+//
+// SAFE пассивен: без датчиков и истории реле OFF неограниченно долго, и
+// зимой это сценарий разморозки системы. FREEZE — последний рубеж: комнатная
+// оценивается по кристаллу (die − K, K калибруется сама в NORMAL — см.
+// freeze_guard.h), и при «комнатной» ниже порога SAFE превращается в
+// ограниченные импульсы нагрева. Это НЕ регулирование: уставки нет, фазы
+// фиксированы потолками config.h, история циклов не пишется, реле не имеет
+// права обойти ни один существующий гард (locked/manual/watchdog).
+#if TH_FREEZE_PROTECT
+
+void Thermostat::handleFreezeWatch(uint32_t nowMs) {
+    float dieC = 0.0f;
+    if (!port::sysChipTempC(dieC)) {
+        freezeEntryTicks_ = 0;
+        return;
+    }
+
+    // Калибровка важнее константы. Без калибровки работает fallback
+    // TH_FREEZE_K_DEFAULT_CENTI_C: при ЗАВЫШЕННОЙ реальной дельте сработает
+    // позже (комната уже ниже нуля — импульсы всё равно ограничены), при
+    // ЗАНИЖЕННОЙ — раньше (безвредный лишний нагрев). Предупреждение —
+    // один раз, не каждый тик.
+    if (!freezeK_.valid() && !freezeKFallbackWarned_) {
+        freezeKFallbackWarned_ = true;
+        LOG_W("FREEZE",
+              "no calibration this session, using default offset %d.%02u C",
+              (int)(TH_FREEZE_K_DEFAULT_CENTI_C / 100),
+              (unsigned)(TH_FREEZE_K_DEFAULT_CENTI_C % 100));
+    }
+    const int32_t k = freezeK_.valid() ? freezeK_.median()
+                                       : TH_FREEZE_K_DEFAULT_CENTI_C;
+    const int32_t dieCenti = (int32_t)(dieC * 100.0f);
+
+    // Дебаунс: порог должен держаться TH_FREEZE_ENTRY_TICKS подряд —
+    // одиночный Wi-Fi-бёрст или скачок чтения сенсора не переключает режим.
+    if (!fz::triggered(dieCenti, k, TH_FREEZE_TRIGGER_CENTI_C)) {
+        freezeEntryTicks_ = 0;
+        return;
+    }
+    if (freezeEntryTicks_ < TH_FREEZE_ENTRY_TICKS) {
+        freezeEntryTicks_++;
+        return;
+    }
+    freezeEntryTicks_ = 0;
+    enterMode(THERMOSTAT_MODE_FREEZE, nowMs,
+              F("room estimate below freeze threshold"), MODE_REASON_FREEZE);
+}
+
+void Thermostat::handleFreezeTick(uint32_t nowMs) {
+    // Ручной режим или любая блокировка — импульс невозможен. Реле OFF,
+    // пауза с сохранением состояния: при снятии причины счёт начнётся заново
+    // с паузы (как в SENSOR_BACKUP [BUG-044]).
+    if (!settings().autoMode() || safety::locked()) {
+        setRelay(false, nowMs);
+        freezeRunning_ = false;
+        freezeSuspended_ = true;
+        return;
+    }
+    freezeSuspended_ = false;
+
+    // Выход по гистерезису: расчётная комната поднялась выше порога + margin.
+    // Дифференциал die — единственный доступный признак «тепло дошло»:
+    // после включения нагрева die растёт быстрее комнаты, поэтому порог
+    // выхода проверяется по ТОЙ ЖЕ оценке die − K, что и вход.
+    float dieC = 0.0f;
+    if (port::sysChipTempC(dieC)) {
+        const int32_t k = freezeK_.valid() ? freezeK_.median()
+                                           : TH_FREEZE_K_DEFAULT_CENTI_C;
+        if (fz::released((int32_t)(dieC * 100.0f), k,
+                         TH_FREEZE_TRIGGER_CENTI_C, TH_FREEZE_EXIT_MARGIN_CENTI_C)) {
+            if (relay_) setRelay(false, nowMs);
+            freezeRunning_ = false;
+            freezePauseStartMs_ = nowMs;
+            return;
+        }
+    }
+    // die не читается — импульс всё равно безопасен: длительность ограничена.
+
+    if (freezeRunning_) {
+        if (relay_) {
+            if ((uint32_t)(nowMs - freezeStartMs_) / 1000UL >= TH_FREEZE_HEAT_PULSE_S) {
+                setRelay(false, nowMs);
+                freezeRunning_ = false;
+                freezePauseStartMs_ = nowMs;
+                LOG_I("FREEZE", "heat pulse done, pausing %u s",
+                      (unsigned)TH_FREEZE_PAUSE_S);
+            }
+            return;
+        }
+        // Импульс «назначен», но реле так и не включилось (минимальный
+        // интервал реле и т.п.) — импульс не начался, ждём в паузе.
+        freezeRunning_ = false;
+        freezePauseStartMs_ = nowMs;
+        return;
+    }
+
+    // Пауза. Первый импульс после входа в режим — без ожидания: система
+    // уже холодная, пауза только оттянула бы защиту.
+    if (!freezeFirstPulse_ &&
+        (uint32_t)(nowMs - freezePauseStartMs_) < TH_FREEZE_PAUSE_S * 1000UL) {
+        return;
+    }
+    freezeFirstPulse_ = false;
+
+    setRelay(true, nowMs);
+    if (relay_) {
+        freezeRunning_ = true;
+        freezeStartMs_ = nowMs;
+        LOG_W("FREEZE", "heat pulse started (%u s max)",
+              (unsigned)TH_FREEZE_HEAT_PULSE_S);
+    } else {
+        // Включить не дали (гард, интервал реле) — попробуем на следующем тике.
+        freezePauseStartMs_ = nowMs;
+    }
+}
+
+#endif // TH_FREEZE_PROTECT
 
 // ===========================================================================
 //  Детекция зависшего датчика  [BUG-009]

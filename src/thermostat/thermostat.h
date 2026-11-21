@@ -58,6 +58,11 @@
 #include "temperature/temp_source.h"
 #include "temperature/source_transfer.h"
 #endif
+#if TH_FREEZE_PROTECT
+// Антизаморозка [FREEZE] — чистая арифметика копилки дельты и триггера,
+// нативный тест проверяет тот же код (см. freeze_guard.h).
+#include "thermostat/freeze_guard.h"
+#endif
 
 namespace th {
 
@@ -142,7 +147,12 @@ enum ThermostatMode : uint8_t {
     THERMOSTAT_MODE_BOOT          = 0,  // инициализация
     THERMOSTAT_MODE_NORMAL        = 1,  // штатная работа по датчикам
     THERMOSTAT_MODE_SENSOR_BACKUP = 2,  // оба датчика потеряны, работа по истории циклов
-    THERMOSTAT_MODE_SAFE          = 3   // нет датчиков и нет достоверной истории: реле OFF
+    THERMOSTAT_MODE_SAFE          = 3,  // нет датчиков и нет достоверной истории: реле OFF
+    // Антизаморозка [FREEZE]: только при TH_FREEZE_PROTECT=1 (env:esp32-c3).
+    // Значение 4 зафиксировано НАВСЕГДА, чтобы modeCode в /api/status не
+    // съезжал между сборками с включённой и выключенной опцией: на выключенных
+    // сборках значение просто недостижимо.
+    THERMOSTAT_MODE_FREEZE        = 4   // SAFE + расчётная комната ниже порога: ограниченные импульсы нагрева
 };
 
 /**
@@ -196,6 +206,9 @@ enum ModeReason : uint8_t {
     MODE_REASON_READINGS_LOST  = 3,  // потеряны датчики, есть работа по истории
     MODE_REASON_SENSOR_STUCK   = 4,  // датчик не реагирует ни на нагрев, ни на охлаждение
     MODE_REASON_RECOVERY_DONE  = 5,  // восстановление завершено
+    // [FREEZE] Только при TH_FREEZE_PROTECT=1; значение зафиксировано, чтобы
+    // lastReason в /api/status не съезжал между сборками с разной опцией.
+    MODE_REASON_FREEZE         = 6,  // расчётная по кристаллу комната ниже порога
 };
 
 // ===========================================================================
@@ -371,6 +384,12 @@ private:
     void handleRegulatorTick(uint32_t nowMs);
     void handleBackupTick(uint32_t nowMs);
     void handleRecovery(uint32_t nowMs);
+#if TH_FREEZE_PROTECT
+    /** [FREEZE] Наблюдение из SAFE: кристалл ниже порога N тиков подряд -> FREEZE. */
+    void handleFreezeWatch(uint32_t nowMs);
+    /** [FREEZE] Автомат ограниченных импульсов нагрева. */
+    void handleFreezeTick(uint32_t nowMs);
+#endif
     void loadRuntimeState();
     /** Сохранить состояние незавершённого цикла в NVS [BUG-023]. */
     void saveRuntimeState(uint32_t nowMs);
@@ -478,6 +497,20 @@ private:
     // вычисление по autoMode(), потому что интерфейсу нужен признак текущего
     // состояния, а не перечитывание настройки.
     bool     backupSuspended_ = false;
+
+#if TH_FREEZE_PROTECT
+    // --- антизаморозка [FREEZE] (только ESP32-C3) ---
+    // Копилка дельты «кристалл − комната»: наполняется в NORMAL, пока
+    // датчики живы; медиана даёт K для пересчёта die в комнатную.
+    fz::Offset freezeK_;
+    bool     freezeRunning_         = false;  // идёт импульс нагрева
+    bool     freezeSuspended_       = false;  // ручной режим/блокировка поставили на паузу
+    bool     freezeFirstPulse_      = false;  // первый импульс после входа — без паузы
+    bool     freezeKFallbackWarned_ = false;  // «калибровки нет, работаю по умолчанию» — один раз
+    uint32_t freezeStartMs_         = 0;      // начало текущего импульса (wall clock)
+    uint32_t freezePauseStartMs_    = 0;      // начало текущей паузы
+    uint8_t  freezeEntryTicks_      = 0;      // дебаунс входа из SAFE
+#endif
 
     // --- восстановление ---
     bool     recovering_      = false;
