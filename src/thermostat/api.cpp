@@ -148,6 +148,7 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     // --- система ---
     o.uptimeSeconds  = t.uptimeSeconds();
     o.freeHeap       = port::sysFreeHeap();
+    o.chipTempValid  = port::sysChipTempC(o.chipTempC);
     o.nvsHealthy     = storage().ready();
     o.nvsDropped     = settings().dropped();
     o.nvsWrites      = storage().writes();

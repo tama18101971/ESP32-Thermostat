@@ -15,7 +15,9 @@
 #  include <ESP8266WiFi.h>
 #else
 #  include <esp_system.h>
+#  include <esp32-hal.h>
 #  include <mutex>
+#  include <math.h>
 #endif
 
 namespace port {
@@ -24,6 +26,13 @@ namespace port {
 
 uint32_t sysFreeHeap() { return ESP.getFreeHeap(); }
 uint32_t sysMaxFreeBlock() { return ESP.getMaxFreeBlockSize(); }
+
+bool sysChipTempC(float& /*outC*/) {
+    // У ESP8266 внутреннего температурного сенсора нет: поле честно
+    // отсутствует в /api/status, симулировать его нечем.
+    return false;
+}
+
 void     sysRestart()  { ESP.restart(); }
 
 bool sysRestartSafeFromHandler() {
@@ -146,6 +155,17 @@ void heapGuardTick() {
 
 uint32_t sysFreeHeap() { return (uint32_t)esp_get_free_heap_size(); }
 uint32_t sysMaxFreeBlock() { return UINT32_MAX; }   // см. sys.h: ESP32 порог не применяется
+
+bool sysChipTempC(float& outC) {
+    // temperatureRead() — Arduino-обёртка над TSEN: на ESP32-C3 калиброванный
+    // сенсор (±~1 °C), на классическом ESP32 — сырой, годится для трендов.
+    // NaN означает «драйвер сенсора недоступен» — тогда и поле не отдаём.
+    const float t = temperatureRead();
+    if (isnan(t)) return false;
+    outC = t;
+    return true;
+}
+
 void     sysRestart()  { esp_restart(); }
 
 bool sysRestartSafeFromHandler() {

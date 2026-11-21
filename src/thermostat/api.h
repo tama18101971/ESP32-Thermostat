@@ -152,6 +152,11 @@ struct StatusSnapshot {
     // --- система ---
     uint32_t    uptimeSeconds    = 0;
     uint32_t    freeHeap         = 0;
+    // Температура кристалла, °C (ESP32/C3, port::sysChipTempC). На ESP8266
+    // встроенного сенсора нет — chipTempValid false, поле в /api/status
+    // не пишется вовсе, чтобы интерфейс не показывал мнимое значение.
+    float       chipTempC        = 0.0f;
+    bool        chipTempValid    = false;
     bool        nvsHealthy       = true;
     // [BUG-003] Сколько записей NVS отвергнуто как устаревшие. Ненулевое
     // значение означает, что настройки или сеть были потеряны из-за смены

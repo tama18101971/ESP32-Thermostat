@@ -397,7 +397,8 @@ enum StatusStep : uint8_t {
     ST_BACKUP_A,   // backup{ available..suspended
     ST_BACKUP_B,   //         coldStart..lastTempAgeSeconds }
     ST_SYS_A,      // system{ firmware..mdns
-    ST_SYS_B,      //         uptimeSeconds..cycleSaves
+    ST_SYS_B,      //         uptimeSeconds..nvsEraseMsMax (+chipTemp на ESP32/C3)
+    ST_SYS_C,      //         settingsDirty..cycleSaves
     ST_DIAG,       // diagnostics{ crcErrors..stuckFalseAlarms
 #if TH_HTTP_STREAM_DIAG
     // [AUD-07 14.10] Член enum ЗДЕСЬ обязан быть под тем же #if, что и case
@@ -2076,11 +2077,20 @@ static void streamStatusStep() {
             break;
 
         case ST_SYS_B:
-            // ~250 байт; худший случай с 10-значными %u и двумя новыми
-            // nvsEraseMs* — 358 байт, см. STREAM_ITEM_MAX в config.h.
+            // ~250 байт; худший случай с 10-значными %u, двумя nvsEraseMs*
+            // и chipTemp — ~330 байт, см. STREAM_ITEM_MAX в config.h.
             if (!streamRoomFor(STREAM_ITEM_MAX)) return;
-            txAdd(",\"uptimeSeconds\":%u,\"freeHeap\":%u,\"wsClients\":%u,\"wsSlots\":%u",
-                  (unsigned)s.uptimeSeconds, (unsigned)s.freeHeap,
+            txAdd(",\"uptimeSeconds\":%u,\"freeHeap\":%u",
+                  (unsigned)s.uptimeSeconds, (unsigned)s.freeHeap);
+            // [CHIPTEMP] Температура кристалла — только на ESP32/C3 (на
+            // ESP8266 сенсора нет, snapshot отдал chipTempValid=false, и
+            // поле не пишется вовсе: интерфейс не должен показывать мнимое
+            // значение). Рядом с freeHeap: оба — «здоровье устройства».
+            if (s.chipTempValid) {
+                txAdd(",\"chipTemp\":");
+                txAddF(s.chipTempC, 2);
+            }
+            txAdd(",\"wsClients\":%u,\"wsSlots\":%u",
                   (unsigned)g_ws.clientCount(), (unsigned)port::WsServer::MAX_CLIENTS);
             txAdd(",\"relayChanges\":%u", (unsigned)s.relayChanges);
             txAdd(s.nvsHealthy ? ",\"nvsHealthy\":true" : ",\"nvsHealthy\":false");
@@ -2094,6 +2104,12 @@ static void streamStatusStep() {
             txAdd(",\"nvsLayout\":%u", (unsigned)TH_FLASH_LAYOUT_ID);
             txAdd(",\"nvsEraseMsLast\":%u,\"nvsEraseMsMax\":%u",
                   (unsigned)s.nvsEraseMsLast, (unsigned)s.nvsEraseMsMax);
+            break;
+
+        case ST_SYS_C:
+            // ~75 байт; хвост ST_SYS_B вынесен отдельным шагом, чтобы
+            // chipTemp не загнал худший случай за STREAM_ITEM_MAX (384).
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
             txAdd(s.settingsDirty ? ",\"settingsDirty\":true" : ",\"settingsDirty\":false");
             txAdd(",\"settingsSaves\":%u,\"cycleSaves\":%u",
                   (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount);
