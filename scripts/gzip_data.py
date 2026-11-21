@@ -225,6 +225,16 @@ def gzip_data():
         # модулей в data32/; собирается ДО gzip, чтобы сжалась свежая копия.
         build_pages_bundle(env.subst("$PROJECT_DIR"))  # noqa: F821
     sync_ui_version(src_dir)
+    # [STALE-GZ] .gz без исходника — мёртвый груз. До [L-03] в data/ жили
+    # отдельные модули climate.js и т.п.; после перехода на бандл pages.js их
+    # исходники удалены, а .gz остались в старых чекаутах: они уезжают в образ
+    # LittleFS, но не отдаются никогда — app.js запрашивает только pages.js.
+    # Считаем инвариантом «.gz существует, только если есть исходник» (верно
+    # и для data32/ — там исходники на все файлы) и выметаем нарушителей.
+    for entry in os.listdir(src_dir):
+        if entry.endswith(".gz") and not os.path.exists(os.path.join(src_dir, entry[:-3])):
+            os.remove(os.path.join(src_dir, entry))
+            print("gzip_data: %s: исходника нет, устаревший .gz удалён" % entry)
     for name in GZIP_TARGETS:
         src = os.path.join(src_dir, name)
         dst = src + ".gz"
