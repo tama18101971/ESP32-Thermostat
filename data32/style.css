@@ -1507,3 +1507,83 @@ input[type="time"]:disabled {
     animation-iteration-count: 1 !important; transition-duration: 0s !important;
   }
 }
+
+/* ===========================================================================
+   UI 4.1 — «живой прибор»
+   Тёплая/холодная атмосфера, цифры-барабаны, искры и зажигание на циферблате,
+   прогноз до уставки, тепловая лента. Все эффекты — transform/opacity.
+   =========================================================================== */
+
+/* Третий огонь: проявляется по реальной температуре (--tmix задаёт app.js) */
+.ambient-bg .ambient-orb.orb-3 {
+  width: min(640px, 115vw);
+  height: min(640px, 115vw);
+  top: 4%;
+  left: 50%;
+  transform: translateX(-50%);
+  background: radial-gradient(circle, rgba(255, 100, 38, 0.5) 0%, rgba(255, 179, 71, 0.12) 45%, transparent 72%);
+  opacity: calc(var(--tmix, 0.35) * 0.34);
+}
+
+/* Цифры-барабаны */
+.dial-temp .temp-int, .dial-temp .temp-frac { display: inline-flex; }
+.dg {
+  display: inline-block;
+  width: 0.6em; height: 1em;
+  line-height: 1; letter-spacing: 0; text-align: center;
+  overflow: hidden; overflow: clip;
+}
+.st { display: flex; flex-direction: column; transition: transform 0.45s cubic-bezier(0.16, 0.9, 0.2, 1); }
+.st s { display: block; height: 1em; line-height: 1; text-decoration: none; }
+
+/* Искры и «зажигание» */
+.dial-fx {
+  position: absolute; left: -15%; top: -15%;
+  width: 130%; height: 130%;
+  pointer-events: none; z-index: 2;
+}
+.dial-ripple {
+  position: absolute; inset: 14%;
+  border-radius: 50%; border: 2px solid var(--heat);
+  opacity: 0; pointer-events: none; z-index: 1;
+}
+.dial-ripple.go { animation: dial-rip 1.3s cubic-bezier(0.1, 0.7, 0.2, 1); }
+@keyframes dial-rip {
+  0% { opacity: 0.7; transform: scale(0.8); }
+  100% { opacity: 0; transform: scale(1.4); }
+}
+
+/* Наклон и блик, следующий за курсором */
+.dialwrap { transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.dial-bezel {
+  background: radial-gradient(circle at var(--mx, 35%) var(--my, 25%), rgba(255, 255, 255, 0.075), rgba(0, 0, 0, 0.32) 72%);
+}
+
+/* Прогноз до уставки */
+.hero-eta { min-height: 1.25em; margin-top: 0.15rem; font-size: 0.8rem; color: var(--fg-secondary); }
+.hero-eta b { color: var(--heat-2); font-weight: 650; }
+
+/* Тепловая лента за 24 часа */
+.heatstrip {
+  display: grid; grid-template-columns: repeat(96, 1fr);
+  gap: 2px; height: 52px; align-items: end; margin-top: 0.35rem;
+}
+.heatstrip i {
+  display: block;
+  height: calc(14% + 86% * var(--d, 0));
+  border-radius: 2px;
+  background: var(--surface-active);
+  transition: height 0.8s cubic-bezier(0.16, 0.9, 0.2, 1), background 0.5s ease;
+}
+.heatstrip i.nd { opacity: 0.35; }
+.heatstrip i.on { background: linear-gradient(180deg, var(--heat-2), var(--heat)); box-shadow: 0 0 9px var(--heat-glow); }
+.heatstrip i.now { animation: heat-now 1.4s ease-in-out infinite; }
+@keyframes heat-now { 50% { opacity: 0.45; } }
+.heat-axis { display: flex; justify-content: space-between; margin-top: 0.55rem; font-size: 0.68rem; color: var(--faint); }
+
+@media (prefers-reduced-motion: reduce) {
+  .st { transition: none; }
+  .dialwrap { transition: none; }
+  .dial-ripple.go, .heatstrip i.now { animation: none; }
+}
+

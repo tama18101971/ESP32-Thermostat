@@ -23,7 +23,7 @@
 //  в src/web/web.cpp.
 // ===========================================================================
 
-const UI_VERSION = '4.0.0';
+const UI_VERSION = '4.1.0';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -1117,6 +1117,7 @@ function onState() {
   state.clock.valid = !!cvalid;
   state.clock.epoch = cvalid ? (cepoch || 0) : 0;
   renderGlobals(s);
+  paintAtmosphere(s);
   if (pages.home && currentPageName === 'home') { try { pages.home.live(s); } catch (e) { } }
   if (currentPage && currentPageName !== 'home' && currentPage.live) {
     try { currentPage.live(s); } catch (e) { }
@@ -1343,6 +1344,58 @@ function buildDial(svg) {
   return { hyst, active, sp, tickList, mk };
 }
 
+// ===========================================================================
+//  UI 4.1 — «живой прибор»: цифры-барабаны и тёплая/холодная атмосфера.
+// ===========================================================================
+// Цифры не «прыгают», а прокручиваются как в одометре. Не-цифры (точка, «--»)
+// остаются обычным текстом; колонки пересобираются только при смене шаблона.
+function odoSet(el, text) {
+  if (!el) return;
+  const key = text.replace(/\d/g, '#');
+  if (el._odoKey !== key) {
+    el._odoKey = key;
+    el.textContent = '';
+    el._odoCols = [];
+    if (/\d/.test(text)) {
+      for (const ch of text) {
+        if (/\d/.test(ch)) {
+          const dg = document.createElement('span');
+          dg.className = 'dg';
+          const st = document.createElement('span');
+          st.className = 'st';
+          st.innerHTML = '<s>0</s><s>1</s><s>2</s><s>3</s><s>4</s><s>5</s><s>6</s><s>7</s><s>8</s><s>9</s>';
+          dg.appendChild(st);
+          el.appendChild(dg);
+          el._odoCols.push(st);
+        } else {
+          el.appendChild(document.createTextNode(ch));
+          el._odoCols.push(null);
+        }
+      }
+      void el.offsetHeight; // зафиксировать нулевое положение: первый показ прокручивается
+    } else {
+      el.textContent = text;
+    }
+  }
+  if (!el._odoCols) return;
+  let i = 0;
+  for (const ch of text) {
+    const st = el._odoCols[i++];
+    if (st) st.style.transform = `translateY(${-Number(ch)}em)`;
+  }
+}
+
+// Фон плавно переходит от холодного к тёплому по реальной температуре
+// (CSS читает --tmix: 0 = ≤14°, 1 = ≥26°).
+let atmoMix = -1;
+function paintAtmosphere(s) {
+  const ok = s && s.temperatureValid && typeof s.temperature === 'number';
+  const mix = ok ? Math.min(1, Math.max(0, (s.temperature - 14) / 12)) : 0.35;
+  if (Math.abs(mix - atmoMix) < 0.01) return;
+  atmoMix = mix;
+  document.body.style.setProperty('--tmix', mix.toFixed(2));
+}
+
 const spTxt = (v) => (typeof v === 'number' ? v.toFixed(2) + '°' : '—');
 
 const dashboard = {
@@ -1360,11 +1413,13 @@ const dashboard = {
 
           <div class="dialwrap" data-role="dialwrap" role="group" aria-label="Температура и уставка">
             <div class="dial-bezel" aria-hidden="true"></div>
+            <div class="dial-ripple" data-role="ripple" aria-hidden="true"></div>
             <svg class="dial" viewBox="-12 -12 284 284" data-role="dial" role="img"
                  aria-label="Шкала температуры"></svg>
+            <canvas class="dial-fx" data-role="fx" aria-hidden="true"></canvas>
             <div class="dial-center">
               <div class="dial-flame" data-role="flame">${icon('flame')}</div>
-              <div class="dial-temp">
+              <div class="dial-temp" aria-hidden="true">
                 <span class="temp-int" data-role="tempInt">--</span><span class="temp-frac" data-role="tempFrac">.--</span><span class="unit">°C</span>
               </div>
               <div class="dial-target">уставка <b data-role="target">--.--°</b></div>
@@ -1376,6 +1431,8 @@ const dashboard = {
             <span class="step-label">Уставка<br>± 0.5°</span>
             <button type="button" class="stepper" data-role="spUp" aria-label="Увеличить уставку на полградуса">${icon('plus')}</button>
           </div>
+
+          <div class="hero-eta tabular" data-role="eta"></div>
 
           <div class="hero-sched-banner" data-role="schedRow" hidden>
             <div class="hero-sched-content">
@@ -1435,6 +1492,15 @@ const dashboard = {
         </div>
       </div>
 
+      <section class="card heat24" data-role="heatCard" hidden>
+        <div class="card-header">
+          <h2 class="card-title">${icon('flame')}<span>Нагрев за 24 часа</span></h2>
+          <span class="small tabular" data-role="heatSum"></span>
+        </div>
+        <div class="heatstrip" data-role="heatStrip" aria-hidden="true"></div>
+        <div class="heat-axis" aria-hidden="true"><span>−24 ч</span><span>−12 ч</span><span>сейчас</span></div>
+      </section>
+
       <section class="card backup" data-role="backupWarn" hidden>
         <div class="card-header">
           <h2 class="card-title" style="color:var(--warn)">${icon('alert')}<span>Датчики недоступны (Аварийный цикл)</span></h2>
@@ -1459,10 +1525,15 @@ const dashboard = {
     this.q('spUp').addEventListener('click', () => this.stepSp(+0.5));
     this.q('spDown').addEventListener('click', () => this.stepSp(-0.5));
     this.bindDialDrag();
+    this.fxInit();
+    this.bindTilt();
+    this.heatInit();
     this.updateSetpointControls();
   },
 
   unmount() {
+    this.fxDestroy();
+    this.heatDestroy();
     clearTimeout(this.spTimer);
     this.dragPointer = null;
     this.rootEl = null;
@@ -1491,7 +1562,10 @@ const dashboard = {
 
   previewSetpoint(value) {
     const lim = state.limits || { setpointMin: 10, setpointMax: 30 };
+    const prevEdit = this.spEdit;
     this.spEdit = Math.min(lim.setpointMax, Math.max(lim.setpointMin, Math.round(value * 100) / 100));
+    // Тактильный «щелчок» на каждом новом шаге (Android; iOS Safari игнорирует).
+    if (prevEdit !== this.spEdit && navigator.vibrate) { try { navigator.vibrate(6); } catch (e) { } }
     setText(this.q('target'), spTxt(this.spEdit));
     this.paintDial(state.last, this.spEdit);
   },
@@ -1540,6 +1614,7 @@ const dashboard = {
       const [x, y] = position(ev);
       if (Math.abs(Math.hypot(x, y) - DIAL.r) > 24) return;
       clearTimeout(this.spTimer);
+      this.tiltReset();
       this.dragPointer = ev.pointerId;
       svg.setPointerCapture(ev.pointerId);
       svg.classList.add('dragging');
@@ -1624,17 +1699,220 @@ const dashboard = {
     }
   },
 
+  // ------------------------------------------------------------------------
+  //  UI 4.1: искры вдоль дуги, «зажигание», прогноз, тепловая лента, наклон.
+  //  Всё необязательное: при ошибке canvas/сети остальной интерфейс работает.
+  // ------------------------------------------------------------------------
+  fxInit() {
+    const cv = this.q('fx');
+    const g = cv && cv.getContext ? cv.getContext('2d') : null;
+    this.fxS = {
+      cv, g, P: [], raf: 0, last: 0, S: 0, dpr: 1, prevRelay: undefined,
+      rm: !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches),
+    };
+    if (!g) return;
+    this.fxResize = () => this.fxSize();
+    window.addEventListener('resize', this.fxResize);
+    this.fxSize();
+  },
+  fxDestroy() {
+    const F = this.fxS;
+    if (F && F.raf) cancelAnimationFrame(F.raf);
+    if (this.fxResize) window.removeEventListener('resize', this.fxResize);
+    this.fxS = null; this.fxResize = null; this.etaBuf = null;
+  },
+  fxSize() {
+    const F = this.fxS, w = this.q('dialwrap');
+    if (!F || !F.g || !w) return;
+    F.S = w.clientWidth;
+    F.dpr = Math.min(2, window.devicePixelRatio || 1);
+    const px = Math.max(1, Math.round(F.S * 1.3 * F.dpr));
+    F.cv.width = px; F.cv.height = px;
+  },
+  fxSpawn(n) {
+    const F = this.fxS, s = state.last;
+    if (!F || !F.g || F.rm || !F.S || !s || !s.temperatureValid || typeof s.temperature !== 'number') return;
+    const a1 = dialAngle(s.temperature), k = F.S / 284, o = F.S * 0.15, sc = F.S / 310;
+    for (let i = 0; i < n && F.P.length < 80; i++) {
+      const a = DIAL.a0 + Math.random() * Math.max(1, a1 - DIAL.a0);
+      const [x, y] = dialPolar(DIAL.r + (Math.random() - 0.5) * 6, a);
+      const rad = a * Math.PI / 180;
+      F.P.push({
+        x: o + (x + 12) * k, y: o + (y + 12) * k,
+        vx: (Math.cos(rad) * (0.15 + Math.random() * 0.5) + (Math.random() - 0.5) * 0.3) * sc,
+        vy: (Math.sin(rad) * (0.1 + Math.random() * 0.3) - (0.35 + Math.random() * 0.9)) * sc,
+        l: 1, d: 0.01 + Math.random() * 0.018, r: (0.6 + Math.random() * 1.3) * 3.2 * sc,
+        h: 14 + Math.random() * 30,
+      });
+    }
+    this.fxKick();
+  },
+  fxKick() {
+    const F = this.fxS;
+    if (F && F.g && !F.raf) { F.last = 0; F.raf = requestAnimationFrame((t) => this.fxFrame(t)); }
+  },
+  fxFrame(now) {
+    const F = this.fxS;
+    if (!F) return;
+    F.raf = 0;
+    const dt = Math.min(2.5, F.last ? (now - F.last) / 16.7 : 1);
+    F.last = now;
+    const s = state.last;
+    const heating = hasFreshState() && !!s && s.relay === true;
+    if (heating && !F.rm && Math.random() < 0.9 * dt) this.fxSpawn(1);
+    const g = F.g, W = F.S * 1.3, light = effectiveTheme() === 'light';
+    g.setTransform(F.dpr, 0, 0, F.dpr, 0, 0);
+    g.clearRect(0, 0, W, W);
+    g.globalCompositeOperation = light ? 'source-over' : 'lighter';
+    for (let i = F.P.length - 1; i >= 0; i--) {
+      const p = F.P[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy -= 0.004 * dt; p.l -= p.d * dt;
+      if (p.l <= 0) { F.P.splice(i, 1); continue; }
+      const gr = g.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r);
+      gr.addColorStop(0, `hsla(${p.h | 0},100%,${light ? 50 : 62}%,${(p.l * (light ? 0.55 : 0.8)).toFixed(2)})`);
+      gr.addColorStop(1, `hsla(${p.h | 0},100%,50%,0)`);
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(p.x, p.y, p.r, 0, 6.283); g.fill();
+    }
+    // Цикл живёт, только пока есть что рисовать: в простое CPU и батарея не тратятся.
+    if ((F.P.length || heating) && !F.raf) F.raf = requestAnimationFrame((t) => this.fxFrame(t));
+  },
+  fxSync(s) {
+    const F = this.fxS;
+    if (!F) return;
+    const cur = (hasFreshState() && typeof s.relay === 'boolean') ? s.relay : undefined;
+    // «Зажигание» — только на реальном переходе OFF → ON, не при открытии страницы.
+    if (F.prevRelay === false && cur === true) this.ignite();
+    F.prevRelay = cur;
+    if (cur === true) this.fxKick();
+    this.etaSync(s, cur);
+    const strip = this.q('heatStrip');
+    if (strip && strip.lastElementChild) strip.lastElementChild.classList.toggle('now', cur === true);
+  },
+  ignite() {
+    const r = this.q('ripple');
+    if (r) { r.classList.remove('go'); void r.offsetWidth; r.classList.add('go'); }
+    this.fxSpawn(46);
+  },
+
+  // Прогноз «до уставки»: наклон температуры за последние минуты нагрева
+  // (линейная регрессия). Считается на клиенте, прошивка не меняется.
+  etaSync(s, on) {
+    const el = this.q('eta');
+    if (!el) return;
+    const tOk = s.temperatureValid && typeof s.temperature === 'number';
+    let html = '';
+    if (on === true && tOk) {
+      const now = Date.now();
+      const b = this.etaBuf || (this.etaBuf = []);
+      if (!b.length || now - b[b.length - 1][0] >= 5000) b.push([now, s.temperature]);
+      while (b.length && now - b[0][0] > 360000) b.shift();
+      const sp = activeSetpointOf(s) ?? s.setpoint;
+      if (b.length >= 4 && b[b.length - 1][0] - b[0][0] >= 90000
+          && typeof sp === 'number' && sp - s.temperature > 0.05) {
+        const n = b.length, x0 = b[0][0];
+        let sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (const [x, y] of b) { const xs = (x - x0) / 1000; sx += xs; sy += y; sxx += xs * xs; sxy += xs * y; }
+        const den = n * sxx - sx * sx;
+        const slope = den > 0 ? (n * sxy - sx * sy) / den : 0; // °C/с
+        if (slope > 0.0004) {
+          const m = Math.round((sp - s.temperature) / slope / 60);
+          if (m >= 1 && m <= 600) {
+            html = 'до уставки ≈ <b>' + (m < 60 ? m + ' мин' : Math.floor(m / 60) + ' ч ' + (m % 60) + ' мин') + '</b>';
+          }
+        }
+      }
+    } else {
+      this.etaBuf = [];
+    }
+    if (el._v !== html) { el._v = html; el.innerHTML = html; }
+  },
+
+  // Тепловая лента: 96 столбиков по 15 минут, высота = доля времени с включённым
+  // реле. Источник — тот же /api/graph, что и у страницы «График».
+  heatInit() {
+    const strip = this.q('heatStrip');
+    if (!strip) return;
+    const f = document.createDocumentFragment();
+    for (let i = 0; i < 96; i++) f.appendChild(document.createElement('i'));
+    strip.appendChild(f);
+    this.heatTO = setTimeout(() => this.heatLoad(), 900);
+  },
+  heatDestroy() { clearTimeout(this.heatTO); this.heatTO = null; },
+  async heatLoad() {
+    const root = this.rootEl;
+    try {
+      const g = await getJSON('/api/graph');
+      if (root !== this.rootEl) return;
+      this.heatPaint(g.points || [], g.intervalSec || 300);
+    } catch (e) { /* лента необязательна */ }
+    if (root === this.rootEl) this.heatTO = setTimeout(() => this.heatLoad(), 300000);
+  },
+  heatPaint(pts, interval) {
+    let i0 = 0; // после переполнения uptime берём только последний монотонный отрезок
+    for (let i = 1; i < pts.length; i++) if (pts[i][0] < pts[i - 1][0]) i0 = i;
+    pts = pts.slice(i0);
+    const card = this.q('heatCard'), strip = this.q('heatStrip');
+    if (!card || !strip || pts.length < 2) return;
+    const N = 96, B = 900, tEnd = pts[pts.length - 1][0];
+    const on = new Array(N).fill(0), cnt = new Array(N).fill(0);
+    let onPts = 0;
+    for (const p of pts) {
+      const k = N - 1 - Math.floor((tEnd - p[0]) / B);
+      if (k < 0 || k >= N) continue;
+      cnt[k]++;
+      if (p[4]) { on[k]++; onPts++; }
+    }
+    const cells = strip.children;
+    for (let k = 0; k < N && k < cells.length; k++) {
+      const duty = cnt[k] ? on[k] / cnt[k] : -1;
+      cells[k].style.setProperty('--d', duty < 0 ? 0 : duty.toFixed(2));
+      cells[k].className = duty < 0 ? 'nd' : (duty > 0 ? 'on' : '');
+    }
+    const cov = Math.min(24, (tEnd - pts[0][0]) / 3600);
+    const hrs = (onPts * interval / 3600).toFixed(1).replace('.', ',');
+    setText(this.q('heatSum'), `${hrs} ч в работе` + (cov < 23.5 ? ` · данные за ${Math.max(1, Math.round(cov))} ч` : ''));
+    card.hidden = false;
+    const last = strip.lastElementChild;
+    if (last) last.classList.toggle('now', hasFreshState() && state.last?.relay === true);
+  },
+
+  // Лёгкий 3D-наклон и блик под курсором (только мышь; на тач не включается).
+  bindTilt() {
+    const w = this.q('dialwrap');
+    if (!w || (this.fxS && this.fxS.rm)) return;
+    const bz = w.querySelector('.dial-bezel');
+    let rect = null;
+    w.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') rect = w.getBoundingClientRect(); });
+    w.addEventListener('pointermove', (e) => {
+      if (e.pointerType !== 'mouse' || this.dragPointer !== null || !rect) return;
+      const x = (e.clientX - rect.left) / rect.width * 2 - 1;
+      const y = (e.clientY - rect.top) / rect.height * 2 - 1;
+      w.style.transform = `perspective(900px) rotateX(${(-y * 5).toFixed(2)}deg) rotateY(${(x * 5).toFixed(2)}deg)`;
+      if (bz) { bz.style.setProperty('--mx', (50 + x * 38).toFixed(0) + '%'); bz.style.setProperty('--my', (50 + y * 38).toFixed(0) + '%'); }
+    });
+    w.addEventListener('pointerleave', () => { rect = null; if (this.dragPointer === null) w.style.transform = ''; });
+  },
+  // Перед перетаскиванием ручки наклон снимается мгновенно: координаты считаются по плоскому SVG.
+  tiltReset() {
+    const w = this.q('dialwrap');
+    if (!w) return;
+    w.style.transition = 'none';
+    w.style.transform = '';
+    requestAnimationFrame(() => { w.style.transition = ''; });
+  },
+
   live(s) {
     if (!this.rootEl) return;
     const q = (r) => this.q(r);
 
     if (s.temperatureValid && typeof s.temperature === 'number') {
       const parts = s.temperature.toFixed(2).split('.');
-      setText(q('tempInt'), parts[0]);
-      setText(q('tempFrac'), '.' + parts[1]);
+      odoSet(q('tempInt'), parts[0]);
+      odoSet(q('tempFrac'), '.' + parts[1]);
     } else {
-      setText(q('tempInt'), '--');
-      setText(q('tempFrac'), '.--');
+      odoSet(q('tempInt'), '--');
+      odoSet(q('tempFrac'), '.--');
     }
 
     if (this.dragPointer === null && this.spEdit === s.setpoint) this.spEdit = null;
@@ -1667,6 +1945,7 @@ const dashboard = {
     this.paintDial(s, this.spEdit);
 
     updateRelayDisplay();
+    this.fxSync(s);
 
     const filtOk = s.temperatureValid && !bleActiveOf(s) && !s.skipFilters;
     setText(q('meta'),
