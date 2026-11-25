@@ -8,13 +8,23 @@ import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { checkFocus } from './aura-orbit-focus-browser.mjs';
 import { checkGraphScale } from './aura-orbit-graph-scale-browser.mjs';
+import { checkGraphModes } from './aura-orbit-graph-modes-browser.mjs';
+import { checkFavicon } from './aura-orbit-favicon-browser.mjs';
+import { checkDetailsSchedule } from './aura-orbit-details-schedule-browser.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const handoff = join(root, 'docs/aura-orbit-handoff');
 const demo = process.argv.includes('--demo');
 const graphScale = process.argv.includes('--graph-scale');
+const graphModes = process.argv.includes('--graph-modes');
+const favicon = process.argv.includes('--favicon');
+const detailsSchedule = process.argv.includes('--details-schedule');
 const graphWork = join(root, 'work/aura-orbit-y-scale');
-const out = process.env.AURA_BROWSER_OUT || (graphScale ? join(graphWork, 'screens') : join(root, 'work/aura-orbit-focus-screens'));
+const modesWork = join(root, 'work/aura-orbit-graph-modes');
+const out = process.env.AURA_BROWSER_OUT || (favicon ? join(root, 'work/aura-orbit-favicon') :
+  detailsSchedule ? join(root, 'work/aura-orbit-details-schedule') :
+  graphModes ? join(modesWork, 'screens') :
+  graphScale ? join(graphWork, 'screens') : join(root, 'work/aura-orbit-focus-screens'));
 const currentAssets = join(root, 'data32');
 let assetDir = currentAssets;
 const readJSON = async path => JSON.parse(await readFile(path, 'utf8'));
@@ -29,9 +39,10 @@ const ds = await archived('sensors'), ble = await archived('ble');
 const graphs = { '/api/graph': await archived('graph'), '/api/graph/history': await archived('graph-history') };
 const graphArchives = structuredClone(graphs);
 const poison = '<img src=x onerror=window.injection=1>';
-let lock = false, reject = false, down = false;
+let lock = false, reject = false, down = false, blockStatus = false;
 const sideEffects = [];
 const calls = [];
+const iconRequests = [];
 const key = '0123456789abcdef';
 const assets = /^\/(?:index\.html|style\.css|app\.js|climate\.js|schedule\.js|graph\.js|history\.js|sensors\.js|system\.js)$/;
 const fixture = {
@@ -46,7 +57,12 @@ const server = createServer(async (request, response) => {
     response.end(type === 'application/json' ? JSON.stringify(body) : body);
   };
   try {
-    if (path === '/favicon.ico') return send('', 204, 'text/plain');
+    if (path === '/favicon.ico' || path === '/favicon.svg') {
+      if (!favicon && assetDir !== currentAssets) return send('', 204, 'text/plain');
+      const type = path.endsWith('.ico') ? 'image/x-icon' : 'image/svg+xml';
+      iconRequests.push(path);
+      return send(await readFile(join(currentAssets, path)), 200, type);
+    }
     if (demo && (request.method !== 'GET' || path === '/update')) return send({ error: 'read-only demo' }, 405);
     if (path === '/focus-demo') return send(await readFile(join(root, 'tools/aura-orbit-focus-demo.html')), 200, 'text/html');
     if (path === '/focus-preview') {
@@ -54,7 +70,13 @@ const server = createServer(async (request, response) => {
       return send(html.replace('</head>', '<script>window.WebSocket=undefined;parent.attachFocusDemo?.(window)</script>\n</head>'), 200, 'text/html');
     }
     if (path === '/reference') return send(await readFile(join(handoff, 'design/Aura-Orbit-5.3.html')), 200, 'text/html');
-    if (path === '/' || (graphScale && path.startsWith('/graph-scale-')) || assets.test(path)) {
+    if (favicon && path === '/favicon-fallback') {
+      const html = await readFile(join(currentAssets, 'index.html'), 'utf8');
+      return send(html.replace(/data:image\/svg\+xml,[^"]+/, 'data:image/svg+xml,invalid'), 200, 'text/html');
+    }
+    if (path === '/' || (favicon && /^\/favicon-(live|static)$/.test(path)) ||
+        (graphScale && path.startsWith('/graph-scale-')) ||
+        (graphModes && path.startsWith('/graph-modes-')) || assets.test(path)) {
       const asset = assets.test(path) ? path : '/index.html';
       const type = ({ html: 'text/html', js: 'application/javascript', css: 'text/css' })[asset.split('.').at(-1)];
       return send(await readFile(join(assetDir, asset + '.gz')), 200, type, { 'Content-Encoding': 'gzip' });
@@ -112,7 +134,7 @@ const server = createServer(async (request, response) => {
       if (path === '/api/wifi/scan') return send(await sample('wifi-scan-started'), 202);
       return send({ accepted: true });
     }
-    if (path === '/api/status') return send({ ...status, otaLocked: lock });
+    if (path === '/api/status') return blockStatus ? send({}, 503) : send({ ...status, otaLocked: lock });
     if (path in fixture) return send(fixture[path]);
     if (path in graphs) return send(graphs[path]);
     return send({}, 404);
@@ -130,10 +152,12 @@ if (demo) {
 }
 const profile = await mkdtemp(join(tmpdir(), 'aura-edge-'));
 const edge = process.env.AURA_EDGE || join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe');
-const browser = spawn(edge, [
+const edgeFlags = /msedge\.exe$/i.test(edge) ? ['--edge-skip-compat-layer-relaunch'] : [];
+const launchBrowser = () => spawn(edge, [
   '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
-  '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
+  ...edgeFlags, '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
 ], { stdio: 'ignore', windowsHide: true });
+let browser = launchBrowser();
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const poll = async (action, label, rounds = 160) => {
   let last;
@@ -146,18 +170,20 @@ const poll = async (action, label, rounds = 160) => {
 
 let ws;
 try {
-  let port;
-  await poll(async () => {
-    port = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split(/\s+/)[0];
-    return port;
-  }, 'Edge DevTools endpoint');
-  const debug = 'http://127.0.0.1:' + port;
-  const targets = await (await fetch(debug + '/json/list')).json();
-  ws = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl);
-  await once(ws, 'open');
+  let debug;
+  async function findDebugger() {
+    await poll(async () => {
+      const port = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split(/\s+/)[0];
+      const endpoint = 'http://127.0.0.1:' + port;
+      if (!(await fetch(endpoint + '/json/version')).ok) return false;
+      debug = endpoint;
+      return true;
+    }, 'browser DevTools endpoint');
+  }
+  await findDebugger();
   const pending = new Map(), errors = [];
   let lastId = 0;
-  ws.addEventListener('message', event => {
+  function onMessage(event) {
     const message = JSON.parse(event.data);
     if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text);
     const command = pending.get(message.id);
@@ -166,7 +192,14 @@ try {
       if (message.error) command.reject(new Error(message.error.message));
       else command.resolve(message.result);
     }
-  });
+  }
+  async function connectTab(id) {
+    const targets = await (await fetch(debug + '/json/list')).json();
+    ws = new WebSocket(targets.find(target => id ? target.id === id : target.type === 'page').webSocketDebuggerUrl);
+    await once(ws, 'open');
+    ws.addEventListener('message', onMessage);
+  }
+  await connectTab();
   function cdp(method, params = {}) {
     return new Promise((resolve, reject) => {
       const id = ++lastId;
@@ -213,10 +246,11 @@ try {
   };
   const layouts = [[1440, 900], [715, 1253], [390, 844], [320, 844]];
   await mkdir(out, { recursive: true });
-  await cdp('Runtime.enable');
-  await cdp('Page.enable');
-  await cdp('Page.addScriptToEvaluateOnNewDocument', {
-    source: `window.mockSockets = [];
+  async function instrumentTab() {
+    await cdp('Runtime.enable');
+    await cdp('Page.enable');
+    await cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `window.mockSockets = [];
       const focusRequests = window.focusRequests = { active: new Set(), peak: 0, frames: 0 };
       const requestFrame = window.requestAnimationFrame.bind(window), cancelFrame = window.cancelAnimationFrame.bind(window);
       window.requestAnimationFrame = callback => {
@@ -238,9 +272,80 @@ try {
         emit(data) { this.onmessage?.({data:JSON.stringify(data)}); }
         close() { this.onclose?.(); }
       };`,
-  });
+    });
+  }
+  await instrumentTab();
 
-  if (graphScale) {
+  async function reopenTab() {
+    const { targetInfos } = await cdp('Target.getTargets');
+    const old = targetInfos.find(target => target.type === 'page').targetId;
+    const next = await cdp('Target.createTarget', { url: 'about:blank' });
+    await cdp('Target.closeTarget', { targetId: old });
+    ws.close();
+    await connectTab(next.targetId);
+    await instrumentTab();
+    await visit('/');
+  }
+
+  async function closeBrowser() {
+    const { webSocketDebuggerUrl } = await (await fetch(debug + '/json/version')).json();
+    const browserSocket = new WebSocket(webSocketDebuggerUrl);
+    await once(browserSocket, 'open');
+    const exited = once(browser, 'exit');
+    browserSocket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+    const result = await Promise.race([exited, pause(4000)]);
+    browserSocket.close();
+    assert.ok(result, 'browser should close and flush the profile');
+  }
+
+  async function restartBrowser() {
+    await closeBrowser();
+    browser = launchBrowser();
+    await findDebugger();
+    await connectTab();
+    await instrumentTab();
+    await visit('/');
+  }
+
+  if (detailsSchedule) {
+    await checkDetailsSchedule({ js, cdp, click, waitFor, visit, viewport, shot, openPage, calls, enter,
+      reopenTab, restartBrowser, confirmedSave, ds, ble, schedule: fixture['/api/schedule'], key,
+      frame: { ...await sample('ws-normal'), bt: clean.system.uptimeSeconds },
+    });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sideEffects, ['/api/schedule']);
+  } else if (favicon) {
+    const selectedIcons = await checkFavicon({
+      js, cdp, click, waitFor, poll, visit, viewport, shot, openPage, calls, iconRequests, clean,
+      frame: { ...await sample('ws-normal'), bt: clean.system.uptimeSeconds },
+      setDown(value) { down = value; },
+      setBlockStatus(value) { blockStatus = value; },
+      setStatus(value) { status = value; },
+    });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sideEffects, []);
+    await closeBrowser();
+    const { DatabaseSync } = await import('node:sqlite');
+    await poll(() => {
+      const db = new DatabaseSync(join(profile, 'Default', 'Favicons'), { readOnly: true });
+      try {
+        const selectedIcon = db.prepare('SELECT url FROM icon_mapping JOIN favicons ON icon_id = favicons.id WHERE page_url = ?');
+        for (const [path, url] of selectedIcons) assert.equal(selectedIcon.get(base + path)?.url, url, path);
+        return true;
+      } finally {
+        db.close();
+      }
+    }, 'browser tab favicon database');
+    console.log('PASS browser tab selected the dynamic SVG, static boot SVG and ICO fallback');
+  } else if (graphModes) {
+    await checkGraphModes({ js, cdp, click, waitFor, visit, viewport, shot, openPage, calls, graphs,
+      useBaseline(value) { assetDir = value ? join(modesWork, 'before-assets') : currentAssets; },
+      setDown(value) { down = value; },
+      frame: { ...await sample('ws-normal'), bt: clean.system.uptimeSeconds },
+    });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sideEffects, []);
+  } else if (graphScale) {
     await checkGraphScale({ js, cdp, click, waitFor, visit, viewport, shot, openPage, calls, graphs,
       useBaseline(value) { assetDir = value ? join(graphWork, 'before-assets') : currentAssets; },
       setDown(value) { down = value; },
@@ -250,6 +355,7 @@ try {
   } else {
 
   for (const [width, height] of layouts) {
+    await js("if (location.origin !== 'null') localStorage.removeItem('aura.details.v1')");
     await viewport(width, height);
     await visit('/');
     for (const [name, selector] of Object.entries(pageChecks)) {
@@ -299,6 +405,7 @@ try {
   }
 
   await viewport(390, 844);
+  await js("localStorage.removeItem('aura.details.v1')");
   await visit('/');
   await waitFor('!!document.querySelector("#reading .unit")');
   await click('#morebtn5');

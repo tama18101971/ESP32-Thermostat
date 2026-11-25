@@ -176,8 +176,8 @@ console.log('PASS OTA confirmation, inert metadata, chip/header/size, raw and mu
 
 const sample = (time, value, mode = 1) => [time, value, 2558, 2150, 0, mode];
 const samples = [sample(0, 2000), sample(300, 2000), sample(600, 2200), sample(900, 2000),
-  sample(1800, 2200), sample(2100, 2200), sample(2400, 2200), sample(2700, 0, 2),
-  sample(3000, 0, 0), sample(3300, 0, 3), sample(3600, -32768)];
+  sample(1800, 2200), sample(2100, 2200), sample(2400, 2200), sample(2700, -12700, 2),
+  sample(3000, -12700, 0), sample(3300, -12700, 3), sample(3600, -32768)];
 const { raw, display } = graphValues(samples, false, 300);
 assert.equal(raw[2], 22);
 assert.equal(display[2], 20);
@@ -197,10 +197,20 @@ const edits = series.display.map((x, i) => Number.isFinite(x) ? Math.abs(x - ser
 console.log('PASS graph modes, gaps, isolated spike, multi-point shift, steps, raw preserved, rollover, singleton, empty, hourly');
 console.log('Archive:', archiveRows.length, 'points;', edits.filter(x => x > .0001).length, 'adjusted for display; max Δ', Math.max(...edits).toFixed(3), '°C');
 
-const names = readdirSync(new URL('../data32/', import.meta.url)).filter(name => !name.endsWith('.gz'));
+const names = readdirSync(new URL('../data32/', import.meta.url)).filter(name => /\.(?:html|css|js)$/.test(name));
 for (const name of names) {
   const source = read('data32/' + name);
   assert.deepEqual(gunzipSync(read('data32/' + name + '.gz')), source, name);
   assert.doesNotMatch(source.toString(), /Mock5|FIXTURES|LIVE5|0{16}|\b(?:[0-9A-F]{2}:){5}[0-9A-F]{2}\b|https?:\/\/(?!www\.w3\.org)/);
 }
 console.log('PASS gzip byte equality and production fixture/secret/dependency scan');
+
+const faviconLink = read('data32/index.html').toString().match(/id="orbit-favicon"[^>]+href="data:image\/svg\+xml,([^"]+)"/);
+assert.ok(faviconLink);
+assert.equal(decodeURIComponent(faviconLink[1]), read('data32/favicon.svg').toString().trimEnd());
+const ico = read('data32/favicon.ico');
+assert.equal(ico.readUInt32LE(0), 0x00010000);
+assert.equal(ico.readUInt16LE(4), 4);
+assert.deepEqual([6, 22, 38, 54].map(offset => [ico[offset], ico[offset + 1]]),
+  [[16, 16], [24, 24], [32, 32], [48, 48]]);
+console.log('PASS inline boot SVG matches static SVG, ICO contains 16/24/32/48 px');

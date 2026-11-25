@@ -82,8 +82,7 @@ function scheduleView() {
       <div id="pointRows"></div><div class="actions5">
       <button type="button" class="btn5" id="addPoint">＋ Точка</button><button type="submit" class="btn5 primary">Сохранить</button></div></form></fieldset>
       <p class="note5">${escapeHTML(scheduleState(settings.state))} · ${settings.timeTrusted ? 'Время подтверждено' :
-        settings.timeKnown ? 'Время известно, ожидается проверка' : 'Время неизвестно'}. График показывает черновик.
-      ${settings.dirty ? 'Запись во flash ожидается.' : ''}</p>`,
+        settings.timeKnown ? 'Время известно, ожидается проверка' : 'Время неизвестно'}.${settings.dirty ? ' Запись во flash ожидается.' : ''}</p>`,
     bind() {
       const preview = () => { $('scheduleChart').innerHTML = scheduleChart(points); };
       function editors() {
@@ -91,7 +90,11 @@ function scheduleView() {
           <input type="time" aria-label="Время точки ${i + 1}" required value="${Number.isInteger(p.minute) ? minutesLabel(p.minute) : ''}">
           <input type="number" aria-label="Уставка точки ${i + 1}, °C" min="${Number(min)}" max="${Number(max)}"
             step=".01" required value="${Number.isFinite(p.temperature) ? p.temperature : ''}">
-          <button type="button" class="btn5" aria-label="Удалить точку ${i + 1}">−</button></div>`).join('');
+          <button type="button" class="btn5 schedule-delete5" aria-label="Удалить точку ${i + 1}">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M6 6L18 18M18 6L6 18"/>
+            </svg></button></div>`).join('');
         setText('pointCount', points.length + ' / ' + limit);
         $('addPoint').disabled = points.length >= limit;
         [...$('pointRows').children].forEach((editor, i) => {

@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.2';
+const UI_VERSION = '5.4.6';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -190,6 +190,7 @@ const pages = {
 };
 
 let page = 'home', snapshot, frame, connection = 'offline', manualDraft;
+let hasConnected = false;
 let lastFrameTemperature;
 let commandBusy = false, holdWrites = false, waitingRestart, notice = '';
 let light = false, pageDirty = false, remoteChanged = false, pageGeneration = 0;
@@ -197,7 +198,15 @@ let lastPagePoll = -Infinity;
 const resources = new Map();
 const failures = new Map();
 const draftPages = new Map();
-const pageDetails = new Map();
+const detailsStorageKey = 'aura.details.v1';
+const maxSensorDetails = 128;
+const detailsKeys = {
+  home: /^(?:regulationDetails|graphdetails)$/,
+  system: /^(?:deviceDetails|wifiDetails|wifiEdit|mqttDetails|mqttEdit|clockDetails|clockEdit|maintenanceDetails|authDetails)$/,
+  sensors: /^(?:busDiagnostics|ble:(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|ds18b20:28-(?!0{12}$)[0-9a-f]{12})$/,
+};
+const pageDetails = loadDetailsState();
+const renderedDetails = new WeakMap();
 const heatingSamples = [];
 let heatingTarget, heatingSource;
 const dialMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -229,6 +238,7 @@ const transport = createTransport({
   },
   onConnection(kind) {
     connection = kind;
+    hasConnected ||= fresh();
     renderHome();
     updateControls();
     updateLivePage();
@@ -331,21 +341,43 @@ const lockIcon = `<svg class="lockicon" viewBox="0 0 64 64" fill="none" aria-hid
   <circle cx="32" cy="42" r="2.5" fill="currentColor"/></svg>`;
 
 function orbitState(s) {
-  if (transport.inOTA() || (fresh() && s.otaLocked === true)) return ['lock', 'Блокировка OTA', 'Обновление устройства', '231,125,140', '#ae4357'];
-  if (!fresh()) return ['offline', snapshot || frame ? 'Нет связи' : 'Подключение', 'Температура', '151,160,172', '#5f6975'];
+  const connected = fresh();
+  if (transport.inOTA() || (connected && s.otaLocked === true)) {
+    const favicon = connected || connection === 'paused' ? 'safe' : 'disconnected';
+    return ['lock', 'Блокировка OTA', 'Обновление устройства', '231,125,140', '#ae4357', favicon];
+  }
+  if (!connected) {
+    return ['offline', snapshot || frame ? 'Нет связи' : 'Подключение', 'Температура', '151,160,172', '#5f6975',
+      hasConnected ? 'disconnected' : 'boot'];
+  }
   if (s.mode === 'SAFE MODE' || s.relayForcedOff || s.relayLatchedNoData) {
-    return ['lock', 'Защитный режим', 'Регулирование заблокировано', '231,125,140', '#ae4357'];
+    return ['lock', 'Защитный режим', 'Регулирование заблокировано', '231,125,140', '#ae4357', 'safe'];
   }
   if (s.mode === 'BOOT') return ['boot', 'Инициализация', 'Ожидание измерений', '155,165,178', '#5f6975'];
-  if (s.mode === 'SENSOR BACKUP') return ['backup', 'Резервное регулирование', 'Температура недоступна', '219,190,111', '#88681e'];
+  if (s.mode === 'SENSOR BACKUP') return ['backup', 'Резервное регулирование', 'Температура недоступна', '219,190,111', '#88681e', 'backup'];
   if (s.stuckVerifying) return ['boot', 'Проверка датчика', 'Проверяется застывшее показание', '219,190,111', '#88681e'];
   if (s.mode !== 'NORMAL' || s.temperatureValid !== true || !Number.isFinite(s.temperature)) {
     return ['boot', 'Нет измерений', 'Температура недоступна', '219,190,111', '#88681e'];
   }
-  if (s.autoMode === false) return ['normal', 'Регулирование отключено', 'Температура', '151,160,172', '#5f6975'];
+  if (s.autoMode === false) return ['normal', 'Регулирование отключено', 'Температура', '151,160,172', '#5f6975', 'disabled'];
   return s.relay
-    ? ['normal', 'Нагрев активен', 'Температура', '245,160,102', '#9e4b18']
-    : ['normal', 'Ожидание нагрева', 'Температура', '139,190,234', '#316994'];
+    ? ['normal', 'Нагрев активен', 'Температура', '245,160,102', '#9e4b18', 'heating']
+    : ['normal', 'Ожидание нагрева', 'Температура', '139,190,234', '#316994', 'idle'];
+}
+
+const orbitFavicon = $('orbit-favicon');
+const orbitFaviconBoot = orbitFavicon?.getAttribute('href');
+const orbitFaviconColors = {
+  heating: 'eea16e', idle: '8bbee9', disabled: '929ba5',
+  backup: 'ddba66', safe: 'ec7885', disconnected: '59636f',
+};
+let orbitFaviconState = 'boot';
+
+function updateOrbitFavicon(state) {
+  if (!orbitFaviconBoot || state === orbitFaviconState) return;
+  const color = orbitFaviconColors[state];
+  orbitFavicon.href = color ? orbitFaviconBoot.replace(/%23777f89/g, '%23' + color) : orbitFaviconBoot;
+  orbitFaviconState = state;
 }
 
 function trackHeating() {
@@ -399,7 +431,8 @@ function backupPhase(backup) {
 
 function renderHome() {
   const s = liveStatus();
-  const [kind, status, heading, rgb, lightAccent] = orbitState(s);
+  const [kind, status, heading, rgb, lightAccent, favicon = 'boot'] = orbitState(s);
+  updateOrbitFavicon(favicon);
   const valid = fresh() && s.temperatureValid === true && Number.isFinite(s.temperature);
   const source = fresh() && s.source.active && s.source.active !== 'none' ? s.source.active.toUpperCase() : '—';
   document.body.style.setProperty('--rgb', rgb);
@@ -485,6 +518,7 @@ function renderHome() {
 }
 
 function updateControls() {
+  if (page === 'system') updateMaintenanceDetails();
   $('page5').querySelectorAll('fieldset[data-write]').forEach(fieldset => {
     fieldset.disabled = fieldset.dataset.write === 'climate' ? !canAdjust() : !writeAllowed();
   });
@@ -596,7 +630,8 @@ async function refreshPage({ quiet = false, force = false } = {}) {
   const expected = pageGeneration;
   const routes = page === 'graph' ? [graphRoute()] : pages[page][2];
   lastPagePoll = performance.now();
-  const requested = page === 'home' && $('graphdetails').open ? [...routes, '/api/graph'] : routes;
+  if (page === 'home') homeGraphOpen = $('graphdetails').open;
+  const requested = page === 'home' && homeGraphOpen ? [...routes, '/api/graph'] : routes;
   let changed = false;
   for (const route of requested) {
     if (expected !== pageGeneration || transport.inOTA()) return;
@@ -655,6 +690,83 @@ function cleanForm(form) {
   if (!pageDirty) remoteChanged = false;
 }
 
+function limitSensorDetails(states) {
+  const sensorKeys = Array.from(states.keys()).filter(key => key !== 'busDiagnostics');
+  for (const key of sensorKeys.slice(0, Math.max(0, sensorKeys.length - maxSensorDetails))) states.delete(key);
+}
+
+function loadDetailsState() {
+  const states = new Map(Object.keys(detailsKeys).map(view => [view, new Map()]));
+  try {
+    const saved = JSON.parse(localStorage.getItem(detailsStorageKey));
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+      for (const [view, entries] of states) {
+        const values = saved[view];
+        if (!values || typeof values !== 'object' || Array.isArray(values)) continue;
+        for (const [key, open] of Object.entries(values)) {
+          if (typeof open === 'boolean' && detailsKeys[view].test(key)) entries.set(key, open);
+        }
+      }
+    }
+    limitSensorDetails(states.get('sensors'));
+  } catch { /* Storage is optional. */ }
+  return states;
+}
+
+function saveDetailsState() {
+  try {
+    const entries = Array.from(pageDetails, ([view, states]) => [view, Object.fromEntries(states)]);
+    localStorage.setItem(detailsStorageKey, JSON.stringify(Object.fromEntries(entries)));
+  } catch { /* Keep the in-memory preferences when storage is unavailable. */ }
+}
+
+function getDetailsKey(view, item) {
+  const key = item.dataset.detailsKey ?? item.id;
+  if (detailsKeys[view]?.test(key)) return key;
+}
+
+function rememberDetailsState(item) {
+  const state = renderedDetails.get(item);
+  if (!state || item.open === state.open) return;
+  if (state.forced) {
+    item.open = state.open;
+    return;
+  }
+  state.open = item.open;
+  const states = pageDetails.get(state.view);
+  if (states.get(state.key) === state.open) return;
+  states.delete(state.key);
+  states.set(state.key, state.open);
+  if (state.view === 'sensors') limitSensorDetails(states);
+  saveDetailsState();
+}
+
+function restoreDetailsState(view, root) {
+  if (!pageDetails.has(view)) return;
+  for (const item of root.querySelectorAll('details[id]')) {
+    const key = getDetailsKey(view, item);
+    if (!key) continue;
+    const defaultOpen = renderedDetails.get(item)?.defaultOpen ?? item.open;
+    const forced = key === 'maintenanceDetails' && otaLocked();
+    const open = forced || (pageDetails.get(view).get(key) ?? defaultOpen);
+    // toggle is queued even for programmatic changes. Track the applied state before changing the DOM.
+    renderedDetails.set(item, { view, key, defaultOpen, forced, open });
+    item.open = open;
+  }
+}
+
+function updateMaintenanceDetails() {
+  const item = $('maintenanceDetails');
+  const state = renderedDetails.get(item);
+  if (!state) return;
+  const forced = otaLocked();
+  if (state.forced === forced) return;
+  if (!state.forced) rememberDetailsState(item);
+  state.forced = forced;
+  state.open = forced || (pageDetails.get('system').get(state.key) ?? state.defaultOpen);
+  item.open = state.open;
+}
+
 function renderPage(force) {
   if (page === 'home') return;
   const root = $('page5');
@@ -662,16 +774,16 @@ function renderPage(force) {
   const focused = root.contains(active) && active !== root &&
     !active.matches('[data-range], [data-retry-read], #chartcursor5');
   if (!force && (pageDirty || focused || commandBusy)) return;
-  const opened = new Map(Array.from(root.querySelectorAll('details[id]'), item => [item.id, item.open]));
-  if (root.dataset.view === page && opened.size) pageDetails.set(page, opened);
+  // A redraw can remove the old nodes before their queued toggle events reach the listener.
+  if (root.dataset.view === page && pageDetails.has(page)) {
+    root.querySelectorAll('details[id]').forEach(rememberDetailsState);
+  }
   root.dataset.view = page;
   const view = pages[page][3]();
   root.innerHTML = `<p id="pageLink" class="notice5" role="status"></p>${view.html}
     <button type="button" id="discardDraft" class="btn5" hidden>Отменить черновик</button>
     <p id="pageNotice" class="notice5" role="status"></p>`;
-  for (const [id, open] of pageDetails.get(page) || []) {
-    if ($(id)) $(id).open = open;
-  }
+  restoreDetailsState(page, root);
   view.bind?.();
   root.querySelectorAll('[data-retry-read]').forEach(button => button.onclick = () => void refreshPage({ force: true }));
   $('discardDraft').onclick = () => confirmAction('Отменить черновик', 'Несохранённые изменения на этой странице будут удалены.',
@@ -703,8 +815,7 @@ function navigate(next, focus = true) {
   if (commandBusy) return;
   const root = $('page5');
   if (page !== 'home' && page !== next) {
-    const opened = new Map(Array.from(root.querySelectorAll('details[id]'), item => [item.id, item.open]));
-    if (opened.size) pageDetails.set(page, opened);
+    if (pageDetails.has(page)) root.querySelectorAll('details[id]').forEach(rememberDetailsState);
     if (pageDirty) draftPages.set(page, { nodes: Array.from(root.childNodes), remoteChanged });
     root.replaceChildren();
   }
@@ -718,6 +829,7 @@ function navigate(next, focus = true) {
     if (draft) {
       root.dataset.view = next;
       root.replaceChildren(...draft.nodes);
+      restoreDetailsState(next, root);
       draftPages.delete(next);
       setText('pageNotice', '');
     } else {
@@ -757,8 +869,14 @@ $('more5').onkeydown = event => {
   closeMore();
   $('morebtn5').focus();
 };
+document.addEventListener('toggle', event => rememberDetailsState(event.target), true);
+restoreDetailsState('home', $('home5'));
+// The initial navigation already requests history for a restored open graph.
+let homeGraphOpen = $('graphdetails').open;
 $('graphdetails').ontoggle = () => {
-  if ($('graphdetails').open && page === 'home') void refreshPage();
+  const open = $('graphdetails').open;
+  if (open && !homeGraphOpen && page === 'home') void refreshPage();
+  homeGraphOpen = open;
 };
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) focusDial.reset();

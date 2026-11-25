@@ -6,6 +6,12 @@ const utf8 = value => new TextEncoder().encode(value).length;
 const sensorName = (item, index) => item.name || 'BLE · ' + (index + 1);
 const bleState = state => ({ live: 'На связи', stale: 'Устарели', new: 'Новый', restoring: 'Восстановление' })[state] || state;
 
+function sensorDetailsKeys(items, keyFor) {
+  const keys = items.map(keyFor);
+  const duplicates = new Set(keys.filter((key, i) => keys.indexOf(key) !== i));
+  return keys.map(key => detailsKeys.sensors.test(key) && !duplicates.has(key) ? key : '');
+}
+
 function sensorsView() {
   const dsRoute = '/api/sensors', bleRoute = '/api/ble';
   const ds = required(dsRoute), ble = required(bleRoute);
@@ -13,15 +19,18 @@ function sensorsView() {
   if (!ds || !Array.isArray(ds.sensors)) return { html: heading + loadMessage(dsRoute) };
   const wireless = ble?.supported === true && Array.isArray(ble.devices);
   const devices = wireless ? ble.devices.filter(item => isMac(item.mac)) : [];
+  // The API's ROM format contains the family and serial bytes, without the CRC byte.
+  const wiredKeys = sensorDetailsKeys(ds.sensors, s => typeof s.rom === 'string' ? 'ds18b20:' + s.rom.toLowerCase() : '');
+  const bleKeys = sensorDetailsKeys(devices, s => 'ble:' + s.mac.toLowerCase());
   const tabs = wireless ? `<div class="actions5">${[['all', 'Все'], ['ble', 'BLE'], ['ds', 'DS18B20']].map(([key, name]) =>
     `<button class="btn5" data-sensor-filter="${key}" aria-pressed="${key === sensorFilter}">${name}</button>`).join('')}</div>` : '';
-  const wiredRows = ds.sensors.map((s, i) => `<details id="wired_${i}"><summary><div class="sensor5" style="flex:1">
+  const wiredRows = ds.sensors.map((s, i) => `<details id="wired_${i}" data-details-key="${wiredKeys[i]}"><summary><div class="sensor5" style="flex:1">
     <div>DS18B20 · ${i + 1}<small class="muted5" id="wiredState_${i}" style="display:block">${dsLabel(s)}</small></div>
     <div class="value5" id="wiredTemp_${i}">${s.valid && s.online ? deg(s.raw) : '—'}</div></div></summary>
     ${row('Адрес ROM', s.rom || '—')}${row('Медиана', s.valid ? deg(s.median) : '—')}${row('Фильтрованная', s.valid ? deg(s.filtered) : '—')}
     ${row('Разрешение', unit(s.resolution, 'бит'))}${row('Ошибки чтения', s.failures)}${row('Место в реестре', s.slot === -1 ? 'Свободно' : s.slot)}
     ${row('Отсутствовал при поиске', s.absentScans)}${row('Состояние', typeof s.state === 'boolean' ? binary(s.state) : s.state)}</details>`).join('');
-  const bleRows = devices.map((s, i) => `<details id="ble_${escapeHTML(s.mac)}" ${s.act ? 'open' : ''}>
+  const bleRows = devices.map((s, i) => `<details id="ble_${escapeHTML(s.mac)}" data-details-key="${bleKeys[i]}" ${s.act ? 'open' : ''}>
     <summary><div class="sensor5" style="flex:1"><div>${escapeHTML(sensorName(s, i))}
     <small class="muted5" style="display:block">${s.act ? 'Активный источник · ' : ''}${escapeHTML(bleState(s.state))}</small></div>
     <div class="value5" data-ble-reading="${s.hasValue && s.state === 'live' ? deg(s.t / 100) : '—'}">

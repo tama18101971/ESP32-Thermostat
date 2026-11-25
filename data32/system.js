@@ -84,7 +84,7 @@ function systemView() {
       ${input('offset', 'Смещение UTC, минут', settings.utcOffsetMin, 'number', 'min="-720" max="840" step="1" required')}
       ${saveButton('Применить')}</form></fieldset>` : loadMessage('/api/settings')}
       <p class="note5">Фиксированное смещение UTC. Автоматический переход на летнее время не предусмотрен.</p></details></details>
-      <details id="maintenanceDetails" ${otaLocked() ? 'open' : ''}><summary>Обслуживание</summary>
+      <details id="maintenanceDetails"><summary>Обслуживание</summary>
       ${systemAction('exportBtn', 'Экспорт', 'Настройки и статистика в JSON', 'Скачать')}
       ${systemAction('apBtn', 'Точка доступа', 'Временное подключение к термостату', 'Включить', 'write')}
       ${systemAction('otaBtn', 'Обновление', 'Прошивка или образ LittleFS', 'Открыть', 'write')}

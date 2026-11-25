@@ -13,6 +13,7 @@ body {
   --line: #ffffff16;
   --accent: #9fc9eb;
   --rgb: 139,190,234;
+  --danger-rgb: 223,138,148;
   color: var(--text);
   background: var(--bg);
   font: 15px/1.5 'Segoe UI',system-ui,sans-serif;
@@ -947,13 +948,13 @@ html {
   position: relative;
 }
 .graphframe5.compact {
-  --graph-axis-font: 10px;
+  --graph-axis-font: 9px;
   --graph-gutter: calc(4.6 * var(--graph-axis-font) + 3px);
 }
 @supports (width: 1cqw) {
   .graphframe5.compact {
     container-type: inline-size;
-    --graph-axis-font: clamp(10px, 2.56cqw, 20px);
+    --graph-axis-font: clamp(9px, 2.3cqw, 18px);
   }
 }
 .graphframe5 > svg {
@@ -1030,6 +1031,38 @@ html {
 }
 .schedrow5 input {
   width: 100%;
+}
+.btn5.schedule-delete5 {
+  --delete-hover: #f6a6af;
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  line-height: 1;
+  color: rgb(var(--danger-rgb));
+  border-color: rgba(var(--danger-rgb),.32);
+  background: rgba(var(--danger-rgb),.04);
+}
+.light .schedule-delete5 {
+  --danger-rgb: 159,63,77;
+  --delete-hover: #832b38;
+}
+.schedule-delete5 svg {
+  display: block;
+  pointer-events: none;
+}
+@media (hover:hover) {
+  .btn5.schedule-delete5:hover:enabled {
+    color: var(--delete-hover);
+    border-color: rgba(var(--danger-rgb),.52);
+    background: rgba(var(--danger-rgb),.10);
+  }
+}
+.btn5.schedule-delete5:active:enabled {
+  border-color: rgba(var(--danger-rgb),.62);
+  background: rgba(var(--danger-rgb),.18);
 }
 .sensor5 {
   display: flex;
@@ -1443,7 +1476,7 @@ html {
   flex-shrink: 0;
 }
 .page5 .danger5 {
-  color: #df8a94;
+  color: rgb(var(--danger-rgb));
 }
 .page5 .action-note5 {
   font-size: 12px;
@@ -1585,11 +1618,41 @@ body {
   --chart-temperature: #8bcaef;
   --chart-target: #cfb4f4;
   --chart-relay: #e5a265;
+  --chart-backup: #dbbe6f;
+  --chart-safe: #e77d8c;
+  --chart-mode-opacity: .12;
 }
 body.light {
   --chart-temperature: #24658e;
   --chart-target: #7047a0;
   --chart-relay: #9e531d;
+  --chart-backup: #88681e;
+  --chart-safe: #ae4357;
+  --chart-mode-opacity: .16;
+}
+.mode5 { --mode-color: var(--muted); }
+.mode5.backup { --mode-color: var(--chart-backup); }
+.mode5.safe { --mode-color: var(--chart-safe); }
+.modes5 { pointer-events: none; }
+.modes5 .mode5 {
+  fill: var(--mode-color);
+  opacity: var(--chart-mode-opacity);
+}
+.modes5 line.mode5 {
+  stroke: var(--mode-color);
+  opacity: .45;
+}
+.legend5 i.mode5 { background: var(--mode-color); }
+.graphnodata5 {
+  position: absolute;
+  inset: 45% 0 auto var(--graph-gutter);
+  transform: translateY(-50%);
+  margin: 0;
+  padding-inline: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+  pointer-events: none;
 }
 .graph .curve5 { vector-effect: non-scaling-stroke; }
 .page5 .schedule-summary .bigstat5 .value5 { font-size: clamp(18px, 3vw, 22px); }

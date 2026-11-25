@@ -7,7 +7,7 @@ function historyView() {
   const max = Math.max(1, ...[...history.heating, ...history.cooling].map(cycle => Number(cycle.seconds) || 0));
   function cycles(entries, color) {
     if (!entries.length) return '<p class="empty5">Нет завершённых циклов.</p>';
-    return entries.map((cycle, i) => {
+    return entries.slice().reverse().map((cycle, i) => {
       const start = cycle.startEpoch > 0 ? cycle.startLocal : '';
       const end = cycle.endEpoch > 0 ? cycle.endLocal : '';
       return `<div class="cycle5" title="${escapeHTML(start && end ? start + ' — ' + end : 'Время неизвестно')}">
