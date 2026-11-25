@@ -58,10 +58,11 @@ test('matches the archived integer algorithm on valid common inputs', () => {
   }
 });
 
-test('short graphs scale the filtered curve and retain stepped targets on frozen input', () => {
+test('short graphs scale the smoothed active source and retain stepped targets on frozen input', () => {
   const points = Object.freeze([2330, 2331, 4500, 2332, 2333, 2334, -12700, 2336].map((t, i) =>
-    Object.freeze([i * 300, 8500, t, i < 4 ? 2330 : 2340, i % 2, 1])));
-  const { display } = graphValues(points, false, 300);
+    Object.freeze([i * 300, t, 2558, i < 4 ? 2330 : 2340, i % 2, 1])));
+  const { raw, display } = graphValues(points, false, 300);
+  assert.equal(raw[0], 23.3);
   assert.ok(display[2] < 23.33);
   assert.ok(Number.isNaN(display[6]));
   for (const compact of [false, true]) {
@@ -71,8 +72,8 @@ test('short graphs scale the filtered curve and retain stepped targets on frozen
     assert.match(chart, /H[\d.]+ V[\d.]+/);
     assert.doesNotMatch(chart, /NaN|Infinity/);
   }
-  assert.equal(points[2][2], 4500);
-  const newer = [...points, [2400, 2500, 2500, 2340, 1, 1]];
+  assert.equal(points[2][1], 4500);
+  const newer = [...points, [2400, 2500, 2558, 2340, 1, 1]];
   assert.match(graphPlot({ points: newer }, false).chart, /25\.2°/);
 });
 
@@ -105,8 +106,8 @@ test('Bezier control points stay between the measured endpoints in both directio
 
 test('invalid payloads produce empty output and flat labels stay distinct', () => {
   for (const source of [null, {}, { points: 'bad' }, { points: [null, ['300', 0, 2330, 2330, 0, 1]] },
-    { points: [[0, 8500, -32768, undefined, 0, 1], [300, 8500, -32767, null, 0, 1],
-      [600, 8500, 2330, null, 1, 2], [900, 8500, 32768, null, 0, 1]] }]) {
+    { points: [[0, -32768, 2558, undefined, 0, 1], [300, -32767, 2558, null, 0, 1],
+      [600, 2330, 2558, null, 1, 2], [900, 32768, 2558, null, 0, 1]] }]) {
     assert.equal(graphPlot(source, false), undefined);
   }
   const { chart } = graphPlot({ points: [[0, 2330, 2330, null, 0, 1]] }, false);

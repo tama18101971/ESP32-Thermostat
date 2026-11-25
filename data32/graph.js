@@ -24,7 +24,8 @@ const centi = value => Number.isInteger(value) && value > -32767 && value <= 327
   value !== GRAPH_DISCONNECTED_CENTI ? value / 100 : NaN;
 
 function graphValues(rows, long, interval) {
-  const raw = rows.map(row => row[5] === 1 ? centi(row[long ? 1 : 2]) : NaN);
+  // Both routes put the active-source temperature in column 1 (hourly mean for history).
+  const raw = rows.map(row => row[5] === 1 ? centi(row[1]) : NaN);
   if (long) return { raw, display: raw };
   const adjacent = i => i > 0 && i < rows.length - 1 &&
     rows[i][0] - rows[i - 1][0] <= interval * 1.5 &&
@@ -176,8 +177,8 @@ function graphView() {
       type="range" min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
       <div id="pointinfo5" class="line5"></div></div>
       <p class="note5">${escapeHTML(source.count)} записей из ${escapeHTML(source.capacity)} ·
-      ${long ? '1 час. Температура — средняя за час. Полоса — доля работы реле за час.' :
-        '5 минут. Температура слегка сглажена для отображения. Полоса — состояние реле в точках измерений.'}
+      ${long ? '1 час. Температура активного источника усреднена за час. Полоса — доля работы реле за час.' :
+        '5 минут. Температура активного источника слегка сглажена. Полоса — состояние реле в точках измерений.'}
       Пропуски сохранены.</p>
       ${error ? loadMessage(route) : ''}
       <div class="split5 section5 compactstats5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}</div>`,
@@ -230,7 +231,7 @@ function renderHomeGraph() {
        <span><i style="background:var(--chart-temperature)"></i>Температура</span>
        <span><i style="background:none;border-top:2px dashed var(--chart-target)"></i>Уставка</span>
        <span><i style="background:var(--chart-relay)"></i>Реле</span></div>
-       ${plot.chart}<p class="chartnote">Фильтрованная температура со сглаживанием. Пунктир — уставка.
+       ${plot.chart}<p class="chartnote">Температура активного источника со сглаживанием. Пунктир — уставка.
        Полоса — состояние реле в точках измерений.</p>`
     : `<p class="empty5">${escapeHTML(failures.get('/api/graph') || (source ? 'Нет данных.' : 'Запрашиваем данные…'))}</p>`;
 }

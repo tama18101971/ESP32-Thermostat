@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 const SHORT = '/api/graph', LONG = '/api/graph/history';
 const narrow = Array.from({ length: 70 }, (_, i) => {
   const temp = i === 0 ? 2312 : i === 69 ? 2341 : Math.round(2327 + 8 * Math.sin(i / 3) + 4 * Math.sin(i / 11));
-  return [i * 300, temp + 1, temp, 2330, i % 13 < 5 ? 1 : 0, 1];
+  return [i * 300, temp, 2558, 2330, i % 13 < 5 ? 1 : 0, 1];
 });
 const wide = narrow.map(([time, , , target, relay, mode], i) => {
   const temp = Math.round(2270 + 490 * Math.sin(i / 76 * Math.PI));
@@ -50,7 +50,7 @@ export async function checkGraphScale({ js, cdp, click, waitFor, visit, viewport
       history(points);
       await viewport(width, width < 681 ? 844 : 1000);
       await visit(`/graph-scale-${before ? 'before' : 'after'}-${name}`);
-      await waitFor(`typeof UI_VERSION !== 'undefined' && UI_VERSION === '${before ? '5.4.0' : '5.4.1'}' && fresh()`);
+      await waitFor(`typeof UI_VERSION !== 'undefined' && UI_VERSION === '${before ? '5.4.0' : '5.4.2'}' && fresh()`);
       const homeCase = period === 'home';
       if (homeCase) await clickHome();
       else {
@@ -72,6 +72,11 @@ export async function checkGraphScale({ js, cdp, click, waitFor, visit, viewport
         assert.equal(ticks.length, homeCase ? 3 : 5);
         if (name.endsWith('narrow')) {
           assert.deepEqual([ticks.at(-1), ticks[0]], homeCase ? ['23,1°', '23,5°'] : ['23,08°', '23,45°']);
+          if (!homeCase) {
+            assert.match(await js(`document.querySelector('#pointinfo5 strong').textContent`), /^23,41 °C/);
+            assert.deepEqual(await js(`[...document.querySelectorAll('.compactstats5 .value5')].map(el => el.textContent)`),
+              ['23,12 °C', '23,41 °C']);
+          }
         }
         if (period === 'long') assert.deepEqual([ticks.at(-1), ticks[0]], ['19,9°', '25,1°']);
       }
@@ -131,7 +136,7 @@ export async function checkGraphScale({ js, cdp, click, waitFor, visit, viewport
   console.log('PASS flat negative labels align with all grid lines at 320, 360, 390, 430, 768, 1440 and 1920 px');
 
   await viewport(390, 844);
-  const filtered = narrow.map((row, i) => i === 18 ? row.with(2, 4500) : i === 39 ? row.with(2, -12700) : row);
+  const filtered = narrow.map((row, i) => i === 18 ? row.with(1, 4500) : i === 39 ? row.with(1, -12700) : row);
   history(filtered);
   await refresh();
   assert.deepEqual(await labels(home), ['23,5°', '23,3°', '23,1°']);

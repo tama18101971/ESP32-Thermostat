@@ -174,7 +174,7 @@ for (const upload of ['raw', 'multipart']) {
 }
 console.log('PASS OTA confirmation, inert metadata, chip/header/size, raw and multipart, no polling during OTA, 409, explicit release');
 
-const sample = (time, value, mode = 1) => [time, 999, value, 2150, 0, mode];
+const sample = (time, value, mode = 1) => [time, value, 2558, 2150, 0, mode];
 const samples = [sample(0, 2000), sample(300, 2000), sample(600, 2200), sample(900, 2000),
   sample(1800, 2200), sample(2100, 2200), sample(2400, 2200), sample(2700, 0, 2),
   sample(3000, 0, 0), sample(3300, 0, 3), sample(3600, -32768)];

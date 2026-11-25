@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.1';
+const UI_VERSION = '5.4.2';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
