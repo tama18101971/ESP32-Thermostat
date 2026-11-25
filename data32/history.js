@@ -20,7 +20,7 @@ function historyView() {
     ${stat('Расчётный нагрев', fmt(history.estimatedHeatingSeconds / 60, 1) + ' мин')}
     ${stat('Расчётное охлаждение', fmt(history.estimatedCoolingSeconds / 60, 1) + ' мин')}</div>
     <section class="section5"><h2>Нагрев · ${history.heating.length}</h2>${cycles(history.heating, '#d8a17b')}</section>
-    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, 'var(--accent)')}</section>
+    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>
     <section class="section5"><h2>Резервное регулирование</h2>
     ${row('Готовность', history.backupAvailable ? 'Доступно' : 'Недоступно')}
     ${row('Минимум циклов', history.minCyclesForBackup)}

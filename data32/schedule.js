@@ -77,7 +77,9 @@ function scheduleView() {
     html: heading + `<div class="split5 schedule-summary">${stat('Активная уставка', '<span id="activeLive">' + deg(settings.activeSetpoint) + '</span>')}
       ${stat('Следующее переключение', escapeHTML(next))}</div>
       <div id="scheduleChart"></div><fieldset data-write disabled><form id="scheduleForm">
-      <label class="line5"><span>Использовать расписание</span><input id="scheduleOn" type="checkbox" ${settings.enabled ? 'checked' : ''}></label>
+      <label class="line5"><span>Расписание</span><select id="scheduleOn">
+      <option value="true" ${settings.enabled ? 'selected' : ''}>Включено</option>
+      <option value="false" ${settings.enabled ? '' : 'selected'}>Отключено</option></select></label>
       <div class="captionline" style="margin-top:20px"><strong>Точки переключения</strong><span class="muted5" id="pointCount"></span></div>
       <div id="pointRows"></div><div class="actions5">
       <button type="button" class="btn5" id="addPoint">＋ Точка</button><button type="submit" class="btn5 primary">Сохранить</button></div></form></fieldset>
@@ -136,7 +138,7 @@ function scheduleView() {
             sorted[i - 1]?.minute === p.minute || !Number.isFinite(p.temperature) || p.temperature < min || p.temperature > max)) {
           return setNotice('Укажите разные времена и уставки в допустимом диапазоне.');
         }
-        void save(route, { enabled: $('scheduleOn').checked, minutes: sorted.map(p => p.minute), setpoints: sorted.map(p => p.temperature) },
+        void save(route, { enabled: $('scheduleOn').value === 'true', minutes: sorted.map(p => p.minute), setpoints: sorted.map(p => p.temperature) },
           { form: event.currentTarget });
       };
       editors();

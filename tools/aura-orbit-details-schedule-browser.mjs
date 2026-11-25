@@ -138,6 +138,8 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   const active = byKey('ble:02:ab:00:00:00:03'), wiredFirst = byKey('ds18b20:28-ff3c4a190301');
   await openSensors();
   await waitFor(`document.querySelector(${JSON.stringify(active)})?.open`);
+  assert.deepEqual(await js(`[getComputedStyle($('busDiagnostics')).borderBottomWidth,
+    getComputedStyle($('busDiagnostics').nextElementSibling).borderTopWidth]`), ['1px', '0px']);
   await toggle(first, true);
   await toggle(second, true);
   await toggle(active, false);
@@ -145,6 +147,7 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   await toggle(wiredFirst, true);
   await toggle('#busDiagnostics', true);
   await click('[data-sensor-filter=ble]');
+  assert.equal(await js("getComputedStyle($('sourceForm').closest('.section5')).borderTopWidth"), '1px');
   const open = selector => js(`document.querySelector(${JSON.stringify(selector)})?.open`);
   assert.deepEqual(await Promise.all([open(first), open(second), open(active), open('#busDiagnostics')]), [true, true, false, undefined]);
   await click('[data-sensor-filter=all]');
@@ -220,10 +223,13 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   await reload();
   console.log('PASS defaults, explicit false, redraw, reload, reopened tab, browser and mock device restart, theme, nested sections, OTA, drafts, sensors, bounded storage, storage errors and graph request deduplication');
 
-  await testSchedule({ js, cdp, click, waitFor, viewport, shot, openPage, calls, confirmedSave, schedule, key });
+  await openPage('history', true);
+  await waitFor("!!document.querySelector('#page5 .section5:nth-of-type(2) .bar5 i')");
+  assert.equal(await js("getComputedStyle(document.querySelector('#page5 .section5:nth-of-type(2) .bar5 i')).backgroundColor"), 'rgb(191, 115, 63)');
+  await testSchedule({ js, cdp, click, waitFor, viewport, shot, openPage, calls, enter, confirmedSave, schedule, key });
 }
 
-async function testSchedule({ js, cdp, click, waitFor, viewport, shot, openPage, calls, confirmedSave, schedule, key }) {
+async function testSchedule({ js, cdp, click, waitFor, viewport, shot, openPage, calls, enter, confirmedSave, schedule, key }) {
   const selector = '.schedule-delete5';
   const button = n => `#pointRows > :nth-child(${n}) ${selector}`;
   const points = () => js(`[...document.querySelectorAll('#pointRows > div')].map(row => row.firstElementChild.value)`);
@@ -237,6 +243,8 @@ async function testSchedule({ js, cdp, click, waitFor, viewport, shot, openPage,
   const startTheme = await js('document.body.classList.contains("light")');
   await openPage('schedule', true);
   await waitFor(`!!document.querySelector('${selector}')`);
+  assert.deepEqual(await js("[...$('scheduleOn').options].map(option => option.textContent)"), ['Включено', 'Отключено']);
+  assert.equal(await js("$('scheduleOn').value"), String(schedule.enabled));
   assert.equal(await js(`document.querySelector('${selector}').matches(':disabled')`), true);
   let location = await center(button(1));
   const color = () => js(`getComputedStyle(document.querySelector('${selector}')).color`);
@@ -339,9 +347,11 @@ async function testSchedule({ js, cdp, click, waitFor, viewport, shot, openPage,
   await openPage('schedule', true);
   assert.deepEqual(await points(), edited);
   assert.equal(scheduleWrites(), 0);
+  await enter('#scheduleOn', 'false');
   await click('#scheduleForm button[type=submit]');
   await confirmedSave();
   assert.equal(scheduleWrites(), 1);
+  assert.equal(schedule.enabled, false);
   assert.equal(schedule.points.length, originalPoints.length - 1);
   assert.equal(schedule.points.some(p => p.minute === 420), false);
   await cdp('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion', value:'reduce'}]});
