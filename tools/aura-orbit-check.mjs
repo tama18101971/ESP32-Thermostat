@@ -185,7 +185,7 @@ assert.deepEqual(Array.from(display.slice(4, 7)), [22, 22, 22]);
 assert.ok(display.slice(7).every(Number.isNaN));
 const path = graphPath(samples, display, row => row[0], value => value, 300);
 assert.equal(path.path.match(/M/g).length, 2);
-assert.match(graphPath(samples, raw, row => row[0], value => value, 300, true).path, /H\d+\.00 V/);
+assert.match(graphPath(samples, raw, row => row[0], value => value, 300, true).path, /H\d+ V/);
 assert.equal(graphRows([sample(500, 2000), sample(0, 2100)], false).length, 1);
 assert.equal(graphPath([samples[0]], [20], r => r[0], v => v, 300).isolated.length, 1);
 assert.equal(graphPath([], [], r => r[0], v => v, 300).path, '');

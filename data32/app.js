@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.0';
+const UI_VERSION = '5.4.1';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -659,7 +659,8 @@ function renderPage(force) {
   if (page === 'home') return;
   const root = $('page5');
   const active = document.activeElement;
-  const focused = root.contains(active) && active !== root && !active.matches('[data-range], [data-retry-read]');
+  const focused = root.contains(active) && active !== root &&
+    !active.matches('[data-range], [data-retry-read], #chartcursor5');
   if (!force && (pageDirty || focused || commandBusy)) return;
   const opened = new Map(Array.from(root.querySelectorAll('details[id]'), item => [item.id, item.open]));
   if (root.dataset.view === page && opened.size) pageDetails.set(page, opened);
@@ -679,6 +680,7 @@ function renderPage(force) {
       renderPage(true);
     });
   if (active?.dataset.range) root.querySelector('[aria-pressed=true]')?.focus();
+  if (active?.id === 'chartcursor5') $('chartcursor5')?.focus({ preventScroll: true });
   setText('pageNotice', notice);
   updateControls();
   updateLivePage();

@@ -7,11 +7,16 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { checkFocus } from './aura-orbit-focus-browser.mjs';
+import { checkGraphScale } from './aura-orbit-graph-scale-browser.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const handoff = join(root, 'docs/aura-orbit-handoff');
-const out = join(root, 'work/aura-orbit-focus-screens');
 const demo = process.argv.includes('--demo');
+const graphScale = process.argv.includes('--graph-scale');
+const graphWork = join(root, 'work/aura-orbit-y-scale');
+const out = process.env.AURA_BROWSER_OUT || (graphScale ? join(graphWork, 'screens') : join(root, 'work/aura-orbit-focus-screens'));
+const currentAssets = join(root, 'data32');
+let assetDir = currentAssets;
 const readJSON = async path => JSON.parse(await readFile(path, 'utf8'));
 const sample = name => readJSON(join(handoff, 'audit/mock-data', name + '.json'));
 const archived = name => readJSON(join(handoff, 'audit/live-device-audit/snapshots', name + '.json'));
@@ -49,10 +54,10 @@ const server = createServer(async (request, response) => {
       return send(html.replace('</head>', '<script>window.WebSocket=undefined;parent.attachFocusDemo?.(window)</script>\n</head>'), 200, 'text/html');
     }
     if (path === '/reference') return send(await readFile(join(handoff, 'design/Aura-Orbit-5.3.html')), 200, 'text/html');
-    if (path === '/' || assets.test(path)) {
-      const asset = path === '/' ? '/index.html' : path;
+    if (path === '/' || (graphScale && path.startsWith('/graph-scale-')) || assets.test(path)) {
+      const asset = assets.test(path) ? path : '/index.html';
       const type = ({ html: 'text/html', js: 'application/javascript', css: 'text/css' })[asset.split('.').at(-1)];
-      return send(await readFile(join(root, 'data32', asset + '.gz')), 200, type, { 'Content-Encoding': 'gzip' });
+      return send(await readFile(join(assetDir, asset + '.gz')), 200, type, { 'Content-Encoding': 'gzip' });
     }
     calls.push([request.method, path]);
     if (down) return request.socket.destroy();
@@ -183,8 +188,13 @@ try {
   })()`);
   const confirmedSave = () => waitFor('document.querySelector("#pageNotice").textContent.includes("значения сверены")');
   const viewport = (width, height) => cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 681 });
-  const shot = async name => {
-    const png = await cdp('Page.captureScreenshot', { format: 'png', fromSurface: true });
+  const shot = async (name, selector) => {
+    const clip = selector && await js(`(() => {
+      const { x, y, width, height } = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return { x: x + scrollX - 12, y: y + scrollY, width: width + 24, height, scale: 1 };
+    })()`);
+    const png = await cdp('Page.captureScreenshot', { format: 'png', fromSurface: true,
+      ...(clip && { clip, captureBeyondViewport: true }) });
     await writeFile(join(out, name + '.png'), Buffer.from(png.data, 'base64'));
   };
   async function visit(path) {
@@ -229,6 +239,15 @@ try {
         close() { this.onclose?.(); }
       };`,
   });
+
+  if (graphScale) {
+    await checkGraphScale({ js, cdp, click, waitFor, visit, viewport, shot, openPage, calls, graphs,
+      useBaseline(value) { assetDir = value ? join(graphWork, 'before-assets') : currentAssets; },
+      setDown(value) { down = value; },
+      frame: { ...await sample('ws-normal'), bt: clean.system.uptimeSeconds },
+    });
+    assert.deepEqual(errors, []);
+  } else {
 
   for (const [width, height] of layouts) {
     await viewport(width, height);
@@ -495,6 +514,7 @@ try {
   console.log('PASS local demo iframe, sudden temperature changes, reserve progress and slow sweep controls');
   assert.deepEqual(errors, []);
   console.log('Browser requests:', calls.length, 'API calls across screenshots, reloads and interaction suites');
+  }
 } finally {
   ws?.close();
   browser.kill();

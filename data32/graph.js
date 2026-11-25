@@ -4,6 +4,11 @@ let graphRange = 'short';
 let graphFetched;
 const graphRoute = () => graphRange === 'long' ? '/api/graph/history' : '/api/graph';
 
+const GRAPH_Y_PADDING_RATIO = 0.14;
+const GRAPH_Y_MIN_THRESHOLD_C = 0.01;
+const GRAPH_Y_FLAT_MARGIN_C = 0.005;
+const GRAPH_DISCONNECTED_CENTI = -12700;
+
 function graphRows(source, long) {
   const rows = (Array.isArray(source) ? source : []).filter(row =>
     Array.isArray(row) && row.length >= 6 && Number.isInteger(row[0]) && row[0] >= 0);
@@ -15,7 +20,8 @@ function graphRows(source, long) {
   return rows.slice(first);
 }
 
-const centi = value => Number.isInteger(value) && value > -32767 ? value / 100 : NaN;
+const centi = value => Number.isInteger(value) && value > -32767 && value <= 32767 &&
+  value !== GRAPH_DISCONNECTED_CENTI ? value / 100 : NaN;
 
 function graphValues(rows, long, interval) {
   const raw = rows.map(row => row[5] === 1 ? centi(row[long ? 1 : 2]) : NaN);
@@ -38,6 +44,27 @@ function graphValues(rows, long, interval) {
   return { raw, display };
 }
 
+function computeTemperatureDomain(temperatures, setpoints = []) {
+  let min = Infinity, max = -Infinity;
+  for (const series of [temperatures, setpoints]) {
+    for (const value of series) {
+      if (!Number.isFinite(value)) continue;
+      min = Math.min(min, value);
+      max = Math.max(max, value);
+    }
+  }
+  if (min === Infinity) return null;
+
+  // Adjacent centidegrees can subtract to just below 0.01 in binary floating point.
+  const tolerance = Number.EPSILON * Math.max(1, Math.abs(min), Math.abs(max));
+  if (max - min < GRAPH_Y_MIN_THRESHOLD_C - tolerance) {
+    min -= GRAPH_Y_FLAT_MARGIN_C;
+    max += GRAPH_Y_FLAT_MARGIN_C;
+  }
+  const padding = (max - min) * GRAPH_Y_PADDING_RATIO;
+  return { yMin: min - padding, yMax: max + padding };
+}
+
 function graphPath(rows, values, x, y, interval, step = false) {
   let path = '', previous;
   const isolated = [];
@@ -50,14 +77,13 @@ function graphPath(rows, values, x, y, interval, step = false) {
     if (previous && row[0] - previous.time > interval * 1.5) previous = undefined;
     const px = x(row), py = y(value);
     if (!previous) {
-      path += `M${px.toFixed(2)} ${py.toFixed(2)} `;
+      path += `M${px} ${py} `;
       if (!Number.isFinite(values[i + 1]) || rows[i + 1][0] - row[0] > interval * 1.5) isolated.push([px, py]);
     } else if (step) {
-      path += `H${px.toFixed(2)} V${py.toFixed(2)} `;
+      path += `H${px} V${py} `;
     } else {
       const dx = (px - previous.x) / 3, dy = (py - previous.y) * .15;
-      path += `C${(previous.x + dx).toFixed(2)} ${(previous.y + dy).toFixed(2)}
-        ${(px - dx).toFixed(2)} ${(py - dy).toFixed(2)} ${px.toFixed(2)} ${py.toFixed(2)} `;
+      path += `C${previous.x + dx} ${previous.y + dy} ${px - dx} ${py - dy} ${px} ${py} `;
     }
     previous = { time: row[0], x: px, y: py };
   });
@@ -65,26 +91,27 @@ function graphPath(rows, values, x, y, interval, step = false) {
 }
 
 function graphPlot(source, long, compact = false) {
-  const rows = graphRows(long ? source.hours : source.points, long);
+  const rows = graphRows(long ? source?.hours : source?.points, long);
   if (!rows.length) return;
-  const interval = long ? 1 : Number(source.intervalSec) > 0 ? Number(source.intervalSec) : 300;
+  const sampleInterval = source.intervalSec;
+  const interval = long ? 1 : Number.isFinite(sampleInterval) && sampleInterval > 0 ? sampleInterval : 300;
   const { raw, display } = graphValues(rows, long, interval);
   const targets = long ? [] : rows.map(row => centi(row[3]));
-  const values = [...display, ...targets].filter(Number.isFinite);
-  if (!values.length) return;
-  const lo = Math.floor(Math.min(...values) * 2) / 2;
-  const hi = Math.max(lo + .5, Math.ceil(Math.max(...values) * 2) / 2);
+  const domain = computeTemperatureDomain(display, targets);
+  if (!domain) return;
+  const { yMin, yMax } = domain;
   const [width, height, left, right, top, bottom, relayY, axisY, lines] =
-    compact ? [390, 143, 36, 376, 14, 105, 115, 137, 3] : [770, 290, 45, 756, 15, 230, 248, 280, 5];
+    compact ? [390, 143, 6, 376, 14, 105, 115, 137, 3] : [770, 290, 6, 756, 17, 230, 248, 280, 5];
   const start = rows[0][0], span = rows.at(-1)[0] - start;
   const x = row => span ? left + (row[0] - start) / span * (right - left) : (left + right) / 2;
-  const y = value => top + (hi - value) / (hi - lo) * (bottom - top);
-  const grid = Array.from({ length: lines }, (_, i) => {
-    const value = hi - i * (hi - lo) / (lines - 1);
-    return `<path d="M${left} ${y(value)}H${right}" stroke="var(--line)"/>
-      <text x="${left - 6}" y="${y(value) + 4}" text-anchor="end" fill="var(--muted)"
-        font-size="${compact ? 10 : 12}">${fmt(value, 1)}</text>`;
-  }).join('');
+  const range = yMax - yMin, intervals = lines - 1;
+  const y = value => top + (yMax - value) / range * (bottom - top);
+  const ticks = Array.from({ length: lines }, (_, i) => yMax - range * i / intervals);
+  const decimals = range / intervals >= 0.1 ? 1 : 2;
+  let labels = ticks.map(value => fmt(value, decimals));
+  if (new Set(labels).size < lines) labels = ticks.map(value => fmt(value, decimals + 1));
+  const grid = ticks.map(value => `<path d="M${left} ${y(value)}H${right}" stroke="var(--line)"/>`).join('');
+  const axis = labels.map((label, i) => `<span style="top:${y(ticks[i]) / height * 100}%">${label}°</span>`).join('');
   const targetColor = 'var(--chart-target)';
   function line(data, color, step = false) {
     const { path, isolated } = graphPath(rows, data, x, y, interval, step);
@@ -101,6 +128,7 @@ function graphPlot(source, long, compact = false) {
   }).join('');
   const last = x(rows.at(-1));
   const svg = `<svg ${compact ? '' : 'id="plot5"'} class="${compact ? 'graph' : 'graph5'}" viewBox="0 0 ${width} ${height}"
+    preserveAspectRatio="none"
     role="img" aria-label="Температура, ${long ? '' : 'уставка и '}реле">${grid}${line(display, 'var(--chart-temperature)')}
     ${long ? '' : line(targets, targetColor, true)}${relay}
     ${compact ? '' : `<line id="cursor5" x1="${last}" x2="${last}" y1="${top}" y2="257"
@@ -108,7 +136,9 @@ function graphPlot(source, long, compact = false) {
     <text x="${left}" y="${axisY}" font-size="12" fill="var(--muted)">0</text>
     <text x="${right}" y="${axisY}" text-anchor="end" font-size="12" fill="var(--muted)">${long ? span + ' ч' : span / 60 + ' мин'}</text>
     </svg>`;
-  return { svg, rows, x, raw, display, interval };
+  const chart = `<div class="graphframe5${compact ? ' compact' : ''}" style="aspect-ratio:${width}/${height}">
+    <div class="graphaxis5" aria-hidden="true">${axis}</div>${svg}</div>`;
+  return { chart, rows, x, raw, width };
 }
 
 function graphView() {
@@ -119,6 +149,9 @@ function graphView() {
     <button class="btn5" data-range="short" aria-pressed="${!long}">До 24 часов</button>
     <button class="btn5" data-range="long" aria-pressed="${long}">До 6 суток</button></div>`;
   const plot = source && graphPlot(source, long);
+  const cursor = $('chartcursor5');
+  const selectedTime = cursor && cursor.value !== cursor.max &&
+    $('page5').querySelector(`[data-range="${graphRange}"][aria-pressed=true]`) ? Number(cursor.dataset.time) : NaN;
   const bind = () => {
     $('page5').querySelectorAll('[data-range]').forEach(button => button.onclick = () => {
       if (graphRange === button.dataset.range) return;
@@ -128,7 +161,7 @@ function graphView() {
       $('page5').querySelector('[aria-pressed=true]')?.focus();
       void refreshPage();
     });
-    if (plot) bindGraph(plot, long);
+    if (plot) bindGraph(plot, long, selectedTime);
   };
   if (!plot) return { html: heading + tabs + (source ? '<p class="empty5">Нет данных для графика.</p>' : loadMessage(route)), bind };
   const lows = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[2])) : plot.raw;
@@ -139,7 +172,7 @@ function graphView() {
     html: heading + tabs + `<div class="legend5 static-legend5"><span><i style="background:var(--chart-temperature)"></i>Температура</span>
       ${long ? '' : '<span><i style="background:none;border-top:2px dashed var(--chart-target)"></i>Уставка</span>'}
       <span><i style="background:var(--chart-relay)"></i>Реле</span></div>
-      <div class="plot5">${plot.svg}<input class="range5" id="chartcursor5" aria-label="Выбрать точку графика"
+      <div class="plot5">${plot.chart}<input class="range5" id="chartcursor5" aria-label="Выбрать точку графика"
       type="range" min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
       <div id="pointinfo5" class="line5"></div></div>
       <p class="note5">${escapeHTML(source.count)} записей из ${escapeHTML(source.capacity)} ·
@@ -152,10 +185,11 @@ function graphView() {
   };
 }
 
-function bindGraph(plot, long) {
+function bindGraph(plot, long, selectedTime) {
   const cursor = $('chartcursor5'), svg = $('plot5');
   const select = () => {
     const index = Number(cursor.value), sample = plot.rows[index], x = plot.x(sample);
+    cursor.dataset.time = sample[0];
     $('cursor5').setAttribute('x1', x);
     $('cursor5').setAttribute('x2', x);
     const s = liveStatus();
@@ -171,11 +205,15 @@ function bindGraph(plot, long) {
     $('pointinfo5').innerHTML = `<span>${escapeHTML(note)}</span><strong>${measured} · ${relay}</strong>`;
   };
   cursor.oninput = select;
+  if (Number.isFinite(selectedTime)) {
+    const index = plot.rows.findIndex(row => row[0] >= selectedTime);
+    if (index >= 0) cursor.value = index;
+  }
   select();
   svg.onpointermove = event => {
     if (event.pointerType !== 'mouse' && !event.buttons) return;
     const bounds = svg.getBoundingClientRect();
-    const x = (event.clientX - bounds.left) / bounds.width * 770;
+    const x = (event.clientX - bounds.left) / bounds.width * plot.width;
     const index = plot.rows.reduce((best, row, i) =>
       Math.abs(plot.x(row) - x) < Math.abs(plot.x(plot.rows[best]) - x) ? i : best, 0);
     cursor.value = index;
@@ -192,7 +230,7 @@ function renderHomeGraph() {
        <span><i style="background:var(--chart-temperature)"></i>Температура</span>
        <span><i style="background:none;border-top:2px dashed var(--chart-target)"></i>Уставка</span>
        <span><i style="background:var(--chart-relay)"></i>Реле</span></div>
-       ${plot.svg}<p class="chartnote">Фильтрованная температура со сглаживанием. Пунктир — уставка.
+       ${plot.chart}<p class="chartnote">Фильтрованная температура со сглаживанием. Пунктир — уставка.
        Полоса — состояние реле в точках измерений.</p>`
     : `<p class="empty5">${escapeHTML(failures.get('/api/graph') || (source ? 'Нет данных.' : 'Запрашиваем данные…'))}</p>`;
 }

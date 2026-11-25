@@ -942,6 +942,43 @@ html {
 .plot5 {
   margin-top: 22px;
 }
+.graphframe5 {
+  --graph-gutter: 61px;
+  position: relative;
+}
+.graphframe5.compact {
+  --graph-axis-font: 10px;
+  --graph-gutter: calc(4.6 * var(--graph-axis-font) + 3px);
+}
+@supports (width: 1cqw) {
+  .graphframe5.compact {
+    container-type: inline-size;
+    --graph-axis-font: clamp(10px, 2.56cqw, 20px);
+  }
+}
+.graphframe5 > svg {
+  position: absolute;
+  left: var(--graph-gutter);
+  width: calc(100% - var(--graph-gutter));
+  height: 100%;
+}
+.graphaxis5 {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--graph-gutter) - 3px);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.graphaxis5 span {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+}
+.graphframe5.compact .graphaxis5 {
+  font-size: var(--graph-axis-font);
+}
 .legend5 {
   display: flex;
   gap: 14px;
