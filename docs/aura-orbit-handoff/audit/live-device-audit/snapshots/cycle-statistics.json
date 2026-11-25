@@ -1,0 +1,25 @@
+{
+  "projection": {
+    "source": "mock-data/history.json",
+    "capturedAtLocal": "2026-11-24 13:20:52 +03:00",
+    "note": "Convenience projection of actual /api/history values; not a separate API response."
+  },
+  "counts": {
+    "heating": 5,
+    "cooling": 5
+  },
+  "lastHeating": "00:30:10",
+  "lastCooling": "00:30:00",
+  "estimatedHeating": "00:35:00",
+  "estimatedCooling": "00:22:24",
+  "estimatedHeatingSeconds": 2100,
+  "estimatedCoolingSeconds": 1344,
+  "backupAvailable": true,
+  "minCyclesForBackup": 2,
+  "weights": [1, 2, 3, 4, 5],
+  "currentCycleSeconds": 1346,
+  "interruptedCycleSeconds": 0,
+  "rejected": 0,
+  "timeKnown": true,
+  "utcOffsetMin": 180
+}

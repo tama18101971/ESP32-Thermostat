@@ -338,7 +338,7 @@ function createTransport({
 
   return {
     get, put, action, sync, start, stop, setToken, prepareOTA, uploadOTA, observeOTA, resumeAfterOTA,
-    hasToken: () => Boolean(key), inOTA: () => ota,
+    hasToken: () => Boolean(key), inOTA: () => ota, refreshConnection: publish,
   };
 }
 

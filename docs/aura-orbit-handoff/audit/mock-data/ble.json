@@ -1,0 +1,1 @@
+{"supported":true,"preferred":{"kind":"ds18b20","mac":""},"active":{"kind":"ds18b20","mac":"","reason":"ds18b20_preferred"},"bleAvailable":true,"dropped":0,"devices":[{"mac":"AA:BB:CC:DD:EE:01","fmt":"atc","name":"Hall","named":true,"hasValue":true,"t":2050,"h":4500,"mv":3000,"b":90,"rssi":-64,"state":"live","ageS":2,"pref":false,"act":false}]}

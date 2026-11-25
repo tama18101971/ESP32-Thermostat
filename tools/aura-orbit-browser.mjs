@@ -6,14 +6,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { checkFocus } from './aura-orbit-focus-browser.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const handoff = join(root, 'docs/aura-orbit-handoff');
-const out = join(root, 'work/aura-orbit-screens');
+const out = join(root, 'work/aura-orbit-focus-screens');
+const demo = process.argv.includes('--demo');
 const readJSON = async path => JSON.parse(await readFile(path, 'utf8'));
 const sample = name => readJSON(join(handoff, 'audit/mock-data', name + '.json'));
 const archived = name => readJSON(join(handoff, 'audit/live-device-audit/snapshots', name + '.json'));
 const clean = await archived('status');
+const wsArchive = (await readFile(join(handoff, 'audit/live-device-audit/websocket/telemetry.jsonl'), 'utf8'))
+  .trim().split(/\r?\n/).map(line => JSON.parse(line).message).filter(message => Number.isInteger(message?.seq));
 let status = structuredClone(clean);
 const settings = await archived('settings'), wifi = await archived('wifi'), mqtt = await archived('mqtt');
 const ds = await archived('sensors'), ble = await archived('ble');
@@ -38,6 +42,12 @@ const server = createServer(async (request, response) => {
   };
   try {
     if (path === '/favicon.ico') return send('', 204, 'text/plain');
+    if (demo && (request.method !== 'GET' || path === '/update')) return send({ error: 'read-only demo' }, 405);
+    if (path === '/focus-demo') return send(await readFile(join(root, 'tools/aura-orbit-focus-demo.html')), 200, 'text/html');
+    if (path === '/focus-preview') {
+      const html = await readFile(join(root, 'data32/index.html'), 'utf8');
+      return send(html.replace('</head>', '<script>window.WebSocket=undefined;parent.attachFocusDemo?.(window)</script>\n</head>'), 200, 'text/html');
+    }
     if (path === '/reference') return send(await readFile(join(handoff, 'design/Aura-Orbit-5.3.html')), 200, 'text/html');
     if (path === '/' || assets.test(path)) {
       const asset = path === '/' ? '/index.html' : path;
@@ -68,7 +78,10 @@ const server = createServer(async (request, response) => {
             if ('hostname' in payload) wifi.mdns = payload.hostname;
           } else {
             Object.assign(settings, payload);
-            if ('setpoint' in payload) status.setpoint = payload.setpoint;
+            if ('setpoint' in payload) {
+              status.setpoint = status.schedule.manualSetpoint = payload.setpoint;
+              if (status.schedule.state !== 'active') status.schedule.activeSetpoint = payload.setpoint;
+            }
             if ('autoMode' in payload) status.autoMode = payload.autoMode;
           }
         } else if (path === '/api/schedule') {
@@ -102,9 +115,14 @@ const server = createServer(async (request, response) => {
     send({}, 500);
   }
 });
-server.listen(0, '127.0.0.1');
+server.listen(demo ? Number(process.env.AURA_DEMO_PORT || 8785) : 0, '127.0.0.1');
 await once(server, 'listening');
 const base = 'http://127.0.0.1:' + server.address().port;
+if (demo) {
+  console.log('Aura Orbit Focus Continuous: ' + base + '/focus-demo');
+  await once(server, 'close');
+  process.exit(0);
+}
 const profile = await mkdtemp(join(tmpdir(), 'aura-edge-'));
 const edge = process.env.AURA_EDGE || join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe');
 const browser = spawn(edge, [
@@ -157,13 +175,14 @@ try {
     return reply.result.value;
   }
   const click = selector => js(`document.querySelector(${JSON.stringify(selector)}).click()`);
-  const waitFor = (expr, note = expr) => poll(() => js(expr), note);
+  const waitFor = (expr, note = expr, rounds) => poll(() => js(expr), note, rounds);
   const enter = (selector, value) => js(`(() => {
     const element = document.querySelector(${JSON.stringify(selector)});
     element.value = ${JSON.stringify(value)};
     element.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   const confirmedSave = () => waitFor('document.querySelector("#pageNotice").textContent.includes("значения сверены")');
+  const viewport = (width, height) => cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 681 });
   const shot = async name => {
     const png = await cdp('Page.captureScreenshot', { format: 'png', fromSurface: true });
     await writeFile(join(out, name + '.png'), Buffer.from(png.data, 'base64'));
@@ -188,6 +207,22 @@ try {
   await cdp('Page.enable');
   await cdp('Page.addScriptToEvaluateOnNewDocument', {
     source: `window.mockSockets = [];
+      const focusRequests = window.focusRequests = { active: new Set(), peak: 0, frames: 0 };
+      const requestFrame = window.requestAnimationFrame.bind(window), cancelFrame = window.cancelAnimationFrame.bind(window);
+      window.requestAnimationFrame = callback => {
+        const id = requestFrame(time => {
+          focusRequests.active.delete(id);
+          focusRequests.frames++;
+          callback(time);
+        });
+        focusRequests.active.add(id);
+        focusRequests.peak = Math.max(focusRequests.peak, focusRequests.active.size);
+        return id;
+      };
+      window.cancelAnimationFrame = id => {
+        focusRequests.active.delete(id);
+        cancelFrame(id);
+      };
       window.WebSocket = class {
         constructor(url) { this.url = url; window.mockSockets.push(this); }
         emit(data) { this.onmessage?.({data:JSON.stringify(data)}); }
@@ -196,7 +231,7 @@ try {
   });
 
   for (const [width, height] of layouts) {
-    await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 681 });
+    await viewport(width, height);
     await visit('/');
     for (const [name, selector] of Object.entries(pageChecks)) {
       if (name !== 'home') await openPage(name, width < 681);
@@ -244,7 +279,7 @@ try {
     console.log('PASS all seven views, responsive width, first-level system disclosure, theme at', width + '×' + height);
   }
 
-  await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await viewport(390, 844);
   await visit('/');
   await waitFor('!!document.querySelector("#reading .unit")');
   await click('#morebtn5');
@@ -428,12 +463,37 @@ try {
   down = true;
   await poll(() => js('connection === "offline" && document.querySelector("#reading").textContent === "—"'),
     'stale telemetry after HTTP and WS loss', 420);
+  assert.ok(await js(`$('focus-scale').hasAttribute('hidden') && $('focus-fill').hasAttribute('hidden') &&
+    $('relay').textContent === 'Неизвестно' && focusRequests.active.size === 0`));
   await shot('offline-390');
   down = false;
   await js('transport.sync().then(() => true)');
   await waitFor('fresh() && !!document.querySelector("#reading .unit")', 'HTTP reconnection');
-  assert.deepEqual(errors, []);
   console.log('PASS keyboard, dialogs, climate, schedule, BLE name/preferred, Wi-Fi, MQTT, UTC, export, 401, XSS, AP, OTA pause/release, factory, draft/multi-client, WS modes, empty graph');
+  await checkFocus({
+    js, cdp, click, waitFor, visit, viewport, shot, openPage, pause, calls, key, clean, wsArchive,
+    setStatus(value) { status = structuredClone(value); settings.setpoint = value.setpoint; },
+    setReject(value) { reject = value; },
+  });
+  status = structuredClone(clean);
+  await js('transport.setToken()');
+  await visit('/focus-demo');
+  const inPreview = id => `document.getElementById('preview').contentDocument.getElementById('${id}')`;
+  await waitFor(`${inPreview('reading')}?.firstChild?.textContent === '23,39'`, 'local demo uses production app');
+  await click('#step');
+  await waitFor(`${inPreview('focus-min')}?.textContent === '14,98°'`, 'local demo expands via WebSocket');
+  await click('#step');
+  await waitFor(`${inPreview('focus-min')}?.textContent === '22,30°'`, 'local demo contracts via WebSocket');
+  await enter('#scene', 'backup-pause');
+  await waitFor(`${inPreview('reading')}?.textContent === '00:12:00'`, 'local demo backup');
+  await enter('#phase', '900');
+  await waitFor(`${inPreview('reading')}?.textContent === '00:15:00'`, 'local demo phase slider');
+  await enter('#scene', 'idle');
+  await click('#sweep');
+  await waitFor("document.getElementById('sweep').getAttribute('aria-pressed') === 'true'");
+  await click('#sweep');
+  console.log('PASS local demo iframe, sudden temperature changes, reserve progress and slow sweep controls');
+  assert.deepEqual(errors, []);
   console.log('Browser requests:', calls.length, 'API calls across screenshots, reloads and interaction suites');
 } finally {
   ws?.close();

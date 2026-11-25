@@ -1,0 +1,98 @@
+{
+  "projection": {
+    "source": [
+      "mock-data/status.json",
+      "mock-data/sensors.json",
+      "mock-data/wifi.json",
+      "mock-data/mqtt.json"
+    ],
+    "captureWindowLocal": "2026-11-24 13:20:43–13:29:56 +03:00",
+    "note": "Convenience projection of fields from actual API responses collected sequentially in this window; not an atomic snapshot or separate API response."
+  },
+  "firmware": {
+    "version": "2.2.8",
+    "buildTime": "Nov 20 2026 19:29:03",
+    "device": "ESP32 Wi-Fi Thermostat (esp32-c3-devkitm-1)"
+  },
+  "system": {
+    "uptimeSeconds": 7127,
+    "freeHeap": 101536,
+    "wsClients": 1,
+    "wsSlots": 4,
+    "relayChanges": 4,
+    "nvsHealthy": true,
+    "nvsLayout": 1,
+    "nvsDropped": 0,
+    "nvsWrites": 38,
+    "nvsErases": 1,
+    "nvsRotations": 1,
+    "nvsEraseMsLast": 21,
+    "nvsEraseMsMax": 21,
+    "settingsDirty": false,
+    "settingsSaves": 0,
+    "cycleSaves": 4,
+    "diagnostics": {
+      "crcErrors": 0,
+      "lossEvents": 0,
+      "readGlitches": 0,
+      "powerOnResets": 0,
+      "stuckTrips": 0,
+      "stuckFalseAlarms": 0
+    }
+  },
+  "clock": {
+    "valid": true,
+    "source": "sntp",
+    "utcOffsetMin": 180,
+    "rtcPresent": true,
+    "rtcBadData": false,
+    "rtcOscStopped": false,
+    "driftValid": true,
+    "rtcDriftSeconds": 0,
+    "rtcReads": 119,
+    "rtcErrors": 0,
+    "rtcWrites": 0,
+    "sntpAttempts": 2,
+    "sntpSets": 2,
+    "graphTimeKnown": true,
+    "graphBaseEpochHour": 497679
+  },
+  "sensors": {
+    "onlineCount": 2,
+    "knownSlots": 2,
+    "sensorRebinds": 2,
+    "registryEvictions": 0,
+    "crcErrors": 0,
+    "lossEvents": 0,
+    "readGlitches": 0,
+    "sensor0": {
+      "online": true,
+      "valid": true,
+      "failures": 0,
+      "crcErrors": 0,
+      "lossEvents": 0
+    },
+    "sensor1": {
+      "online": true,
+      "valid": true,
+      "failures": 0,
+      "crcErrors": 0,
+      "lossEvents": 0
+    }
+  },
+  "wifi": {
+    "connected": true,
+    "state": "CONNECTED",
+    "rssi": -40,
+    "fails": 0,
+    "backoffSec": 10
+  },
+  "mqtt": {
+    "supported": true,
+    "enabled": true,
+    "connected": true,
+    "state": "online",
+    "reconnects": 1,
+    "dropped": 0
+  }
+}

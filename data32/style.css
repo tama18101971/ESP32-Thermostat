@@ -189,13 +189,38 @@ button {
   place-items: center;
   margin: -2px 0 -3px;
 }
-.dial svg {
+.dial > svg {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   overflow: visible;
   pointer-events: none;
+}
+.focus-track {
+  opacity: .32;
+}
+.dial[data-mode=lock] .focus-track {
+  opacity: .65;
+}
+.dial:is([data-mode=boot],[data-mode=offline]) .focus-track {
+  stroke-dasharray: .0025 .0125;
+  opacity: .45;
+}
+.focus-boundary, .focus-outside {
+  text-anchor: middle;
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
+  fill: var(--muted);
+}
+.focus-outside {
+  font-size: 15px;
+}
+#focus-manual {
+  fill: var(--text);
+}
+#focus-manual.draft {
+  fill: var(--surface);
 }
 .dial .center {
   position: relative;

@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "enabled": true,
+  "count": 4,
+  "state": "active",
+  "timeKnown": true,
+  "timeTrusted": true,
+  "activeIndex": 2,
+  "activeSetpoint": 23.3,
+  "manualSetpoint": 23.5,
+  "dirty": false,
+  "saves": 0,
+  "changes": 0,
+  "nextChange": 1795546800,
+  "nextChangeLocal": "2026-11-24 22:00:00",
+  "points": [
+    {
+      "minute": 60,
+      "setpoint": 2170
+    },
+    {
+      "minute": 420,
+      "setpoint": 2225
+    },
+    {
+      "minute": 540,
+      "setpoint": 2330
+    },
+    {
+      "minute": 1320,
+      "setpoint": 2275
+    }
+  ],
+  "limits": {
+    "maxPoints": 8,
+    "setpointMin": 10.0,
+    "setpointMax": 30.0
+  }
+}

@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Aura Orbit · Термостат</title>
 <meta name="color-scheme" content="dark light">
-<link rel="stylesheet" href="/style.css?v=5.3.4">
-<script defer src="/climate.js?v=5.3.4"></script>
-<script defer src="/graph.js?v=5.3.4"></script>
-<script defer src="/history.js?v=5.3.4"></script>
-<script defer src="/schedule.js?v=5.3.4"></script>
-<script defer src="/sensors.js?v=5.3.4"></script>
-<script defer src="/system.js?v=5.3.4"></script>
-<script defer src="/app.js?v=5.3.4"></script>
+<link rel="stylesheet" href="/style.css?v=5.4.0">
+<script defer src="/climate.js?v=5.4.0"></script>
+<script defer src="/graph.js?v=5.4.0"></script>
+<script defer src="/history.js?v=5.4.0"></script>
+<script defer src="/schedule.js?v=5.4.0"></script>
+<script defer src="/sensors.js?v=5.4.0"></script>
+<script defer src="/system.js?v=5.4.0"></script>
+<script defer src="/app.js?v=5.4.0"></script>
 </head>
 <body data-layout="orbit"><div class="wrap">
   <header class="top"><div class="brand">
@@ -20,8 +20,34 @@
   <button class="pill theme" id="theme" aria-label="Переключить тему">☼</button></div></header>
   <nav class="nav5" id="nav5" aria-label="Разделы"></nav><div id="more5" class="morepanel5" aria-label="Дополнительные разделы" hidden></div>
   <main tabindex="-1" class="stage" id="home5">
-  <section class="hero"><div class="status" aria-live="polite"><span class="dot"></span><span id="status"></span></div><div class="dial">
-  <svg viewBox="0 0 440 440" aria-hidden="true"><defs><radialGradient id="halo"><stop offset=".54" stop-color="var(--accent)" stop-opacity="0"/><stop offset=".76" stop-color="var(--accent)" stop-opacity=".20"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></radialGradient><radialGradient id="face" cx=".5" cy=".35" r=".72"><stop stop-color="var(--accent)" stop-opacity=".045"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".095"/></radialGradient><linearGradient id="ringColor" x1="0" y1="0" x2="1" y2="1"><stop stop-color="var(--accent)" stop-opacity=".65"/><stop offset=".42" stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".82"/></linearGradient><filter id="blur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="8"/></filter></defs><circle cx="220" cy="220" r="219" fill="url(#halo)"/><circle cx="220" cy="220" r="176" fill="url(#face)" stroke="var(--accent)" stroke-opacity=".10"/><circle class="rim" cx="220" cy="220" r="186" fill="none" stroke="var(--accent)" stroke-opacity=".18" stroke-width="1"/><circle cx="220" cy="220" r="171" fill="none" stroke="var(--accent)" stroke-opacity=".26" stroke-width="2"/><path id="glowring" class="glowring" d="M99.1 340.9 A171 171 0 1 1 340.9 340.9" fill="none" stroke="var(--accent)" stroke-width="8" stroke-linecap="round" opacity=".85" filter="url(#blur)"/><path id="ring" d="M99.1 340.9 A171 171 0 1 1 340.9 340.9" fill="none" stroke="url(#ringColor)" stroke-width="4.4" stroke-linecap="round"/><path d="M99.1 340.9 A171 171 0 0 0 340.9 340.9" stroke="var(--accent)" opacity=".32" fill="none" stroke-width="2"/></svg>
+  <section class="hero"><div class="status" aria-live="polite"><span class="dot"></span><span id="status"></span></div><div class="dial" id="focus-dial" data-mode="boot">
+  <svg viewBox="0 0 440 440" aria-hidden="true">
+    <defs>
+      <radialGradient id="halo"><stop offset=".54" stop-color="var(--accent)" stop-opacity="0"/><stop offset=".76" stop-color="var(--accent)" stop-opacity=".20"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></radialGradient>
+      <radialGradient id="face" cx=".5" cy=".35" r=".72"><stop stop-color="var(--accent)" stop-opacity=".045"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".095"/></radialGradient>
+      <linearGradient id="ringColor" x1="0" y1="0" x2="1" y2="1"><stop stop-color="var(--accent)" stop-opacity=".65"/><stop offset=".42" stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".82"/></linearGradient>
+      <filter id="blur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="8"/></filter>
+      <path id="focus-arc" pathLength="1" d="M99.0847 340.9153 A171 171 0 1 1 340.9153 340.9153"/>
+    </defs>
+    <circle cx="220" cy="220" r="219" fill="url(#halo)"/>
+    <circle cx="220" cy="220" r="176" fill="url(#face)" stroke="var(--accent)" stroke-opacity=".10"/>
+    <circle class="rim" cx="220" cy="220" r="186" fill="none" stroke="var(--accent)" stroke-opacity=".18"/>
+    <path d="M99.0847 340.9153 A171 171 0 0 0 340.9153 340.9153" stroke="var(--accent)" opacity=".18" fill="none" stroke-width="2"/>
+    <use class="focus-track" href="#focus-arc" stroke="var(--accent)" stroke-width="2" fill="none"/>
+    <g id="focus-fill" fill="none" stroke-linecap="round" hidden>
+      <use id="glowring" href="#focus-arc" stroke="var(--accent)" stroke-width="8" opacity=".85" filter="url(#blur)"/>
+      <use id="ring" href="#focus-arc" stroke="url(#ringColor)" stroke-width="4.4"/>
+    </g>
+    <g id="focus-scale" hidden>
+      <path id="focus-ticks" stroke="var(--muted)" opacity=".58" stroke-linecap="round"/>
+      <path d="M220 28V40" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
+      <circle id="focus-temperature" r="5.6" fill="var(--accent)" stroke="var(--text)" stroke-width="1.25"/>
+      <path id="focus-manual" d="M0 -6L6 0 0 6 -6 0Z" stroke="var(--text)" stroke-width="1.5" hidden/>
+      <text class="focus-boundary" id="focus-min" x="83" y="389"/>
+      <text class="focus-boundary" id="focus-max" x="357" y="389"/>
+      <text class="focus-outside" id="focus-manual-outside" x="220" y="379" hidden/>
+    </g>
+  </svg>
   <div class="center"><div class="readlabel" id="readlabel"></div><div class="read" id="reading"></div><div class="filtered" id="filtered"></div><div class="active" id="active"></div><div class="active-label" id="active-label"></div></div></div></section>
   <section class="controlpanel"><div class="context-intro">Управление климатом</div><h1 class="side-title">Настройка<br>температуры</h1><div class="control">
   <button class="round" id="minus" aria-label="Уменьшить ручную уставку">−</button><div class="manual"><div class="manual-label">Ручная уставка</div><div id="manual" class="manual-val"></div></div>

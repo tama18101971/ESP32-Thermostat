@@ -1,0 +1,1 @@
+{"host":"broker.local","port":1883,"user":"thermostat","prefix":"home/thermostat","enabled":true,"hasPassword":false,"supported":true,"deviceId":"thermostat-02:00:00:00:00:42","state":"online","connected":true,"published":120,"reconnects":1,"dropped":0}

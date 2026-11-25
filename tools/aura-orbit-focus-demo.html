@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Focus Continuous · локальная демонстрация</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { color-scheme: dark; }
+    body { margin: 0; background: #101216; color: #f1f2f1; font: 15px/1.5 'Segoe UI', system-ui, sans-serif; }
+    main { display: grid; grid-template-columns: minmax(230px, 290px) minmax(0, 1fr); gap: 22px; padding: 20px; }
+    h1 { margin: 0 0 6px; font-size: 24px; font-weight: 450; }
+    p { margin: 0 0 14px; color: #a1a9b4; font-size: 13px; }
+    label { display: block; margin: 15px 0; }
+    output { float: right; font-variant-numeric: tabular-nums; color: #9fc9eb; }
+    select, input { display: block; width: 100%; margin-top: 5px; font: inherit; }
+    input { min-height: 36px; accent-color: #9fc9eb; }
+    select, button { color: inherit; background: #191d23; border: 1px solid #ffffff24; border-radius: 9px; padding: 7px 11px; min-height: 44px; }
+    button { font: inherit; cursor: pointer; }
+    button:disabled, input:disabled { opacity: .4; }
+    button[aria-pressed=true] { border-color: #9fc9eb; color: #9fc9eb; }
+    .actions { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+    iframe { width: 100%; height: calc(100dvh - 40px); min-height: 650px; border: 1px solid #ffffff24; border-radius: 12px; }
+    @media (max-width: 720px) {
+      main { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 16px 10px; }
+      iframe { height: 850px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <section id="controls" aria-labelledby="title" hidden>
+    <h1 id="title">Focus Continuous</h1>
+    <p>Локальный стенд с главной страницей Aura Orbit. Управление использует тестовую телеметрию.</p>
+    <label>Состояние<select id="scene">
+      <option value="idle">Ожидание нагрева</option>
+      <option value="heat">Активный нагрев</option>
+      <option value="disabled">Регулирование отключено</option>
+      <option value="backup-heat">Резерв · нагрев</option>
+      <option value="backup-cool">Резерв · охлаждение</option>
+      <option value="backup-pause">Резерв · пауза</option>
+      <option value="boot">Инициализация</option>
+      <option value="safe">SAFE MODE</option>
+      <option value="forced">Реле принудительно отключено</option>
+      <option value="ota">Блокировка OTA</option>
+      <option value="offline">Потеря связи</option>
+    </select></label>
+    <label>Расписание<select id="schedule">
+      <option value="active">Активно</option>
+      <option value="off">Выключено</option>
+      <option value="no-time">Нет времени</option>
+      <option value="unverified-time">Время не подтверждено</option>
+    </select></label>
+    <label>Температура <output id="temperature-value" for="temperature"></output>
+      <input id="temperature" type="range" min="-55" max="125" step=".01"></label>
+    <label>Активная уставка <output id="active-value" for="active"></output>
+      <input id="active" type="range" min="10" max="30" step=".01"></label>
+    <label>Ручная уставка <output id="manual-value" for="manual"></output>
+      <input id="manual" type="range" min="10" max="30" step=".01"></label>
+    <label id="phase-control" hidden>Прогресс резервной фазы <output id="phase-value" for="phase"></output>
+      <input id="phase" type="range" min="0" max="1800" step="1" value="1080"></label>
+    <div class="actions">
+      <button id="sweep" type="button" aria-pressed="false">Медленный цикл</button>
+      <button id="step" type="button">Резкий шаг</button>
+    </div>
+    <p id="note" aria-live="polite">Тема переключается кнопкой в окне термостата.</p>
+  </section>
+  <p id="loading" role="status">Загрузка локального стенда…</p>
+  <iframe id="preview" title="Главная страница Aura Orbit" hidden></iframe>
+</main>
+<script type="module">
+  const byId = id => document.getElementById(id);
+  const scene = byId('scene'), schedule = byId('schedule'), phase = byId('phase');
+  const temperature = byId('temperature'), manual = byId('manual'), active = byId('active');
+  const sweep = byId('sweep'), step = byId('step');
+  const number = new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const states = ['off', 'active', 'no-time', 'unverified-time'];
+  const time = seconds => [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':');
+  let archive, lastTemperature, seq = 1, sweepStarted;
+  const sockets = new Set();
+
+  function status() {
+    const variant = scene.value;
+    const backup = variant.startsWith('backup');
+    const mode = backup ? 'SENSOR BACKUP' : variant === 'safe' ? 'SAFE MODE' : variant === 'boot' ? 'BOOT' : 'NORMAL';
+    const temperatureValid = mode === 'NORMAL';
+    if (temperatureValid) lastTemperature = temperature.valueAsNumber;
+    const setpoint = manual.valueAsNumber, elapsed = phase.valueAsNumber, duration = Number(phase.max);
+    return {
+      ...archive, mode, temperatureValid, temperature: temperature.valueAsNumber, setpoint,
+      filteredTemperature: temperature.valueAsNumber, relay: variant === 'heat' || variant === 'backup-heat',
+      autoMode: variant !== 'disabled', relayForcedOff: variant === 'forced', otaLocked: variant === 'ota',
+      schedule: { ...archive.schedule, enabled: schedule.value !== 'off', state: schedule.value,
+        nextChange: 0, activeSetpoint: schedule.value === 'active' ? active.valueAsNumber : setpoint },
+      backup: { ...archive.backup, phase: variant === 'backup-heat' ? 'HEATING' : 'COOLING',
+        phaseDuration: time(duration), phaseElapsed: time(elapsed), phaseRemaining: time(duration - elapsed),
+        suspended: variant === 'backup-pause', lastTemperature, lastTempValid: Number.isFinite(lastTemperature) },
+    };
+  }
+
+  window.attachFocusDemo = preview => {
+    sockets.clear();
+    preview.WebSocket = class {
+      constructor() { sockets.add(this); }
+      close() { if (sockets.delete(this)) this.onclose?.(); }
+    };
+    const request = preview.fetch.bind(preview);
+    preview.fetch = (path, options) => {
+      if (scene.value === 'offline' && String(path).startsWith('/api/')) return Promise.reject(new Error('Демонстрационная потеря связи'));
+      if (path === '/api/status') return Promise.resolve(new preview.Response(JSON.stringify(status()), {
+        headers: { 'Content-Type': 'application/json' },
+      }));
+      return request(path, options);
+    };
+  };
+
+  function publish() {
+    if (!sockets.size || scene.value === 'offline') return;
+    const s = status(), b = s.backup;
+    const data = JSON.stringify({
+      seq: seq++, bt: s.system.uptimeSeconds, m: s.mode, t: s.temperature, tv: s.temperatureValid,
+      tf: s.filteredTemperature, sp: s.setpoint, as: s.schedule.activeSetpoint, am: s.autoMode, r: s.relay,
+      hy: s.hysteresis, k: s.k, sc: states.indexOf(s.schedule.state), se: Number(s.schedule.enabled),
+      fo: s.relayForcedOff, ol: s.otaLocked, sa: s.source.active === 'ble' ? 1 : 0,
+      ph: b.phase === 'HEATING' ? 'H' : 'C', pd: Number(phase.max), pe: phase.valueAsNumber,
+      pr: Number(phase.max) - phase.valueAsNumber, bs: b.suspended, bv: Number(b.lastTempValid), bl: 0,
+    });
+    for (const socket of sockets) socket.onmessage?.({ data });
+  }
+
+  function update() {
+    const s = status();
+    const display = (id, value) => { byId(id + '-value').value = number.format(value) + ' °C'; };
+    display('temperature', s.temperature);
+    display('active', s.schedule.activeSetpoint);
+    display('manual', s.setpoint);
+    active.disabled = schedule.value !== 'active';
+    const backup = scene.value.startsWith('backup');
+    byId('phase-control').hidden = !backup;
+    byId('phase-value').value = Math.round(100 * phase.valueAsNumber / Number(phase.max)) + '%';
+    sweep.disabled = step.disabled = !['heat', 'idle', 'disabled'].includes(scene.value);
+    if (sweep.disabled) stopSweep();
+    byId('note').textContent = scene.value === 'offline' ? 'Прибор погасит шкалу после тайм-аута свежести телеметрии.' :
+      'Тема переключается кнопкой в окне термостата.';
+    publish();
+  }
+
+  function stopSweep() {
+    sweepStarted = undefined;
+    sweep.setAttribute('aria-pressed', 'false');
+  }
+
+  try {
+    const response = await fetch('/api/status');
+    if (!response.ok) throw new Error();
+    archive = await response.json();
+    temperature.value = archive.temperature;
+    active.value = archive.schedule.activeSetpoint;
+    manual.value = archive.setpoint;
+    schedule.value = archive.schedule.state;
+    scene.value = !archive.autoMode ? 'disabled' : archive.relay ? 'heat' : 'idle';
+    const preview = byId('preview');
+    preview.src = '/focus-preview';
+    preview.hidden = byId('controls').hidden = true;
+    preview.addEventListener('load', () => {
+      preview.hidden = byId('controls').hidden = false;
+      byId('loading').hidden = true;
+      update();
+    }, { once: true });
+    byId('controls').addEventListener('input', event => {
+      if (event.target === temperature) stopSweep();
+      update();
+    });
+    sweep.onclick = () => {
+      if (sweepStarted !== undefined) return stopSweep();
+      sweepStarted = performance.now();
+      sweep.setAttribute('aria-pressed', 'true');
+    };
+    step.onclick = () => {
+      stopSweep();
+      const center = status().schedule.activeSetpoint;
+      temperature.value = temperature.valueAsNumber < center - 1 ? center + .09 : center - 6.8;
+      update();
+    };
+    setInterval(() => {
+      if (sweepStarted === undefined) return;
+      const center = status().schedule.activeSetpoint;
+      temperature.value = center - 3.35 + 3.45 * Math.cos((performance.now() - sweepStarted) / 1800);
+      update();
+    }, 120);
+    setInterval(publish, 1000);
+  } catch {
+    byId('loading').textContent = 'Локальный стенд не загрузил снимок статуса.';
+  }
+</script>
+</body>
+</html>

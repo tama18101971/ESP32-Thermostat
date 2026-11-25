@@ -1,0 +1,110 @@
+{
+  "heating": [
+    {
+      "seconds": 1570,
+      "duration": "26 min",
+      "endEpoch": 1795498664,
+      "endLocal": "2026-11-24 08:37:44",
+      "startEpoch": 1795497093,
+      "startLocal": "2026-11-24 08:11:33"
+    },
+    {
+      "seconds": 3580,
+      "duration": "59 min",
+      "endEpoch": 1795503584,
+      "endLocal": "2026-11-24 09:59:44",
+      "startEpoch": 1795500004,
+      "startLocal": "2026-11-24 09:00:04"
+    },
+    {
+      "seconds": 2120,
+      "duration": "35 min",
+      "endEpoch": 1795507234,
+      "endLocal": "2026-11-24 11:00:34",
+      "startEpoch": 1795505114,
+      "startLocal": "2026-11-24 10:25:14"
+    },
+    {
+      "seconds": 1840,
+      "duration": "30 min",
+      "endEpoch": 1795510695,
+      "endLocal": "2026-11-24 11:58:15",
+      "startEpoch": 1795508855,
+      "startLocal": "2026-11-24 11:27:35"
+    },
+    {
+      "seconds": 1810,
+      "duration": "30 min",
+      "endEpoch": 1795514305,
+      "endLocal": "2026-11-24 12:58:25",
+      "startEpoch": 1795512495,
+      "startLocal": "2026-11-24 12:28:15"
+    }
+  ],
+  "cooling": [
+    {
+      "seconds": 2540,
+      "duration": "42 min",
+      "endEpoch": 1795497093,
+      "endLocal": "2026-11-24 08:11:33",
+      "startEpoch": 1795494553,
+      "startLocal": "2026-11-24 07:29:13"
+    },
+    {
+      "seconds": 1340,
+      "duration": "22 min",
+      "endEpoch": 1795500004,
+      "endLocal": "2026-11-24 09:00:04",
+      "startEpoch": 1795498664,
+      "startLocal": "2026-11-24 08:37:44"
+    },
+    {
+      "seconds": 1530,
+      "duration": "25 min",
+      "endEpoch": 1795505114,
+      "endLocal": "2026-11-24 10:25:14",
+      "startEpoch": 1795503584,
+      "startLocal": "2026-11-24 09:59:44"
+    },
+    {
+      "seconds": 337,
+      "duration": "5 min",
+      "endEpoch": 1795508855,
+      "endLocal": "2026-11-24 11:27:35",
+      "startEpoch": 1795507234,
+      "startLocal": "2026-11-24 11:00:34"
+    },
+    {
+      "seconds": 1800,
+      "duration": "30 min",
+      "endEpoch": 1795512495,
+      "endLocal": "2026-11-24 12:28:15",
+      "startEpoch": 1795510695,
+      "startLocal": "2026-11-24 11:58:15"
+    }
+  ],
+  "counts": {
+    "heating": 5,
+    "cooling": 5
+  },
+  "lastHeating": "00:30:10",
+  "lastCooling": "00:30:00",
+  "estimatedHeating": "00:35:00",
+  "estimatedCooling": "00:22:24",
+  "estimatedHeatingSeconds": 2100,
+  "estimatedCoolingSeconds": 1344,
+  "backupAvailable": true,
+  "minCyclesForBackup": 2,
+  "weights": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "currentCycleSeconds": 1346,
+  "interruptedCycleSeconds": 0,
+  "rejected": 0,
+  "timeKnown": true,
+  "utcOffsetMin": 180
+}

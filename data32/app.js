@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.3.4';
+const UI_VERSION = '5.4.0';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -32,6 +32,153 @@ const reason = code => [
   'Потеря показаний, используется история', 'Застывшее показание датчика', 'Измерения восстановлены',
 ][code] ?? code;
 
+// Kept in the existing app bundle so the instrument needs no extra request.
+const FocusDial = (() => {
+  const MIN_SPAN = 1, SPAN_PADDING = .5, SPAN_FACTOR = 1.15;
+  const EXPAND_TAU_MS = 100, CONTRACT_TAU_MS = 320, STABLE_TAU_MS = 115, EPSILON = .002;
+  const ORIGIN = 220, TRACK_RADIUS = 171, MANUAL_RADIUS = 204;
+  const SWEEP = 270, TOP = 270, START = TOP - SWEEP / 2;
+  const TICK_INTERVALS = 12;
+  const fields = ['center', 'span', 'delta', 'manualDelta'];
+  const formatScale = new Intl.NumberFormat('ru-RU', {
+    minimumFractionDigits: 2, maximumFractionDigits: 2, roundingMode: 'halfEven',
+  });
+
+  function target(temperature, center, manual, valid) {
+    if (valid !== true || !Number.isFinite(temperature) || !Number.isFinite(center)) return;
+    const delta = temperature - center;
+    const span = Math.max(MIN_SPAN, SPAN_PADDING + SPAN_FACTOR * Math.abs(delta));
+    if (!Number.isFinite(center - span) || !Number.isFinite(center + span) || center - span >= center + span) return;
+    const manualDelta = Number.isFinite(manual) ? manual - center : undefined;
+    return { center, span, delta, manualDelta: Number.isFinite(manualDelta) ? manualDelta : undefined };
+  }
+
+  function equal(a, b, epsilon = 0) {
+    return fields.every(key => a[key] === b[key] || Math.abs(a[key] - b[key]) <= epsilon);
+  }
+
+  function advance(current, next, dt) {
+    const spanChange = next.span - current.span;
+    const tau = spanChange > 0 ? EXPAND_TAU_MS : spanChange < 0 ? CONTRACT_TAU_MS : STABLE_TAU_MS;
+    const alpha = -Math.expm1(-dt / tau);
+    // Shared weights keep |delta| inside span throughout the transition.
+    const mix = (from, to) => from === to || from === undefined || to === undefined ? to : (1 - alpha) * from + alpha * to;
+    const visual = {
+      center: mix(current.center, next.center), span: mix(current.span, next.span),
+      delta: mix(current.delta, next.delta), manualDelta: mix(current.manualDelta, next.manualDelta),
+    };
+    return equal(visual, next, EPSILON) || (dt > 0 && equal(visual, current)) ? next : visual;
+  }
+
+  function point(angle, radius) {
+    const radians = angle * Math.PI / 180;
+    return [ORIGIN + radius * Math.cos(radians), ORIGIN + radius * Math.sin(radians)];
+  }
+
+  function geometry({ center, span, delta, manualDelta }) {
+    const normalized = Math.max(-1, Math.min(1, delta / span));
+    const manualOutside = Math.abs(manualDelta) > span ? Math.sign(manualDelta) : 0;
+    return {
+      min: center - span, max: center + span,
+      progress: (1 + normalized) / 2,
+      temperature: point(TOP + normalized * SWEEP / 2, TRACK_RADIUS),
+      manual: Math.abs(manualDelta) > EPSILON && !manualOutside
+        ? point(TOP + manualDelta / span * SWEEP / 2, MANUAL_RADIUS) : undefined,
+      manualOutside,
+    };
+  }
+
+  function mount(root, motion) {
+    const scale = root.querySelector('#focus-scale');
+    const temperature = scale.querySelector('#focus-temperature');
+    const manual = scale.querySelector('#focus-manual');
+    const outside = scale.querySelector('#focus-manual-outside');
+    const min = scale.querySelector('#focus-min'), max = scale.querySelector('#focus-max');
+    const arc = root.querySelector('#focus-fill');
+    const ring = arc.querySelector('#ring'), glow = arc.querySelector('#glowring');
+    const xy = point => point.map(value => value.toFixed(3)).join(' ');
+    const ticks = [];
+    for (let i = 0; i <= TICK_INTERVALS; i++) {
+      if (i === TICK_INTERVALS / 2) continue; // The active-setpoint mark is already in the SVG.
+      const angle = START + SWEEP * i / TICK_INTERVALS;
+      ticks.push(`M${xy(point(angle, TRACK_RADIUS + 8))}L${xy(point(angle, TRACK_RADIUS + (i % 3 ? 13 : 17)))}`);
+    }
+    scale.querySelector('#focus-ticks').setAttribute('d', ticks.join(' '));
+    let current, goal, raf, lastTime;
+
+    function setAttr(node, name, value) {
+      if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+    }
+
+    function paintArc(progress) {
+      arc.toggleAttribute('hidden', !(progress > 0));
+      if (!(progress > 0)) return;
+      const dash = progress + ' 1';
+      setAttr(ring, 'stroke-dasharray', dash);
+      setAttr(glow, 'stroke-dasharray', dash);
+    }
+
+    function paint() {
+      const drawing = geometry(current);
+      const boundary = value => formatScale.format(Math.abs(value) < .005 ? 0 : value) + '°';
+      setContent(min, boundary(drawing.min));
+      setContent(max, boundary(drawing.max));
+      paintArc(drawing.progress);
+      setAttr(temperature, 'transform', `translate(${xy(drawing.temperature)})`);
+      manual.toggleAttribute('hidden', !drawing.manual);
+      if (drawing.manual) setAttr(manual, 'transform', `translate(${xy(drawing.manual)})`);
+      outside.toggleAttribute('hidden', !drawing.manualOutside);
+      if (drawing.manualOutside) setContent(outside, drawing.manualOutside < 0 ? 'Ручная ниже шкалы' : 'Ручная выше шкалы');
+    }
+
+    function stop() {
+      if (raf !== undefined) cancelAnimationFrame(raf);
+      raf = undefined;
+    }
+
+    function reset() {
+      stop();
+      current = goal = undefined;
+    }
+
+    function tick(time) {
+      raf = undefined;
+      if (document.hidden || !root.isConnected) return reset();
+      // Limit the visual step after a main-thread stall.
+      current = advance(current, goal, Math.min(64, Math.max(0, time - lastTime)));
+      lastTime = time;
+      paint();
+      if (current !== goal) raf = requestAnimationFrame(tick);
+    }
+
+    function update(mode, next, isDraft, phaseProgress) {
+      if (document.hidden) return reset();
+      setAttr(root, 'data-mode', mode === 'normal' && !next ? 'boot' : mode);
+      scale.toggleAttribute('hidden', !next);
+      if (!next) {
+        reset();
+        paintArc(phaseProgress);
+        return;
+      }
+      manual.classList.toggle('draft', isDraft);
+      if (!goal || !equal(goal, next)) goal = next;
+      if (!current || motion.matches) {
+        stop();
+        if (current === goal) return;
+        current = goal;
+        paint();
+      } else if (current !== goal && raf === undefined) {
+        lastTime = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    }
+
+    return { update, reset };
+  }
+
+  return { target, advance, geometry, mount };
+})();
+
 const pages = {
   home: ['Главная', 'M3 11 12 3l9 8v10h-6v-7H9v7H3z', ['/api/settings']],
   climate: ['Климат', 'M10 15V5a2 2 0 014 0v10a4 4 0 11-4 0z M12 11v7', ['/api/settings'], climateView],
@@ -43,6 +190,7 @@ const pages = {
 };
 
 let page = 'home', snapshot, frame, connection = 'offline', manualDraft;
+let lastFrameTemperature;
 let commandBusy = false, holdWrites = false, waitingRestart, notice = '';
 let light = false, pageDirty = false, remoteChanged = false, pageGeneration = 0;
 let lastPagePoll = -Infinity;
@@ -52,13 +200,15 @@ const draftPages = new Map();
 const pageDetails = new Map();
 const heatingSamples = [];
 let heatingTarget, heatingSource;
+const dialMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const focusDial = FocusDial.mount($('focus-dial'), dialMotion);
 
 const transport = createTransport({
   onStatus(status, hasLaterFrame) {
     if (snapshot && status.system?.uptimeSeconds < snapshot.system?.uptimeSeconds && !hasLaterFrame) onDeviceReset();
     if (waitingRestart !== undefined && status.system?.uptimeSeconds < waitingRestart) waitingRestart = undefined;
     snapshot = status;
-    if (!hasLaterFrame) frame = undefined;
+    if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
     if (transport.resumeAfterOTA(status)) {
       setNotice('Устройство доступно. Блокировка OTA снята по данным статуса.');
       holdWrites = false;
@@ -71,6 +221,7 @@ const transport = createTransport({
   },
   onFrame(value) {
     frame = value;
+    if (value.tv === true && Number.isFinite(value.t)) lastFrameTemperature = value.t;
     trackHeating();
     renderHome();
     updateControls();
@@ -91,7 +242,8 @@ const transport = createTransport({
 });
 
 function onDeviceReset() {
-  snapshot = frame = undefined;
+  snapshot = frame = lastFrameTemperature = undefined;
+  focusDial.reset();
   waitingRestart = undefined;
   resources.clear();
   graphFetched = undefined;
@@ -99,9 +251,34 @@ function onDeviceReset() {
   heatingSamples.length = 0;
 }
 
+function phaseSeconds(value) {
+  if (typeof value !== 'string') return;
+  const parts = /^(\d{2,}):([0-5]\d):([0-5]\d)$/.exec(value);
+  if (!parts) return;
+  const seconds = Number(parts[1]) * 3600 + Number(parts[2]) * 60 + Number(parts[3]);
+  return Number.isSafeInteger(seconds) ? seconds : undefined;
+}
+
+function backupStatus(backup, telemetry) {
+  if (!telemetry) return {
+    ...backup, phaseDurationSeconds: phaseSeconds(backup.phaseDuration),
+    phaseElapsedSeconds: phaseSeconds(backup.phaseElapsed), phaseRemainingSeconds: phaseSeconds(backup.phaseRemaining),
+  };
+  const f = telemetry;
+  const lastTemperature = f.bv === 1
+    ? lastFrameTemperature ?? (backup.lastTempValid === true ? backup.lastTemperature : undefined) : undefined;
+  return {
+    ...backup, phase: ({ H: 'HEATING', C: 'COOLING' })[f.ph],
+    phaseDurationSeconds: f.pd, phaseElapsedSeconds: f.pe, phaseRemainingSeconds: f.pr,
+    suspended: f.bs, coldStart: f.bc === 1, lastTemperature, lastTempValid: Number.isFinite(lastTemperature),
+    lastTempAgeSeconds: Number.isFinite(f.bl) ? f.bl * 60 : undefined,
+  };
+}
+
 function liveStatus() {
   const base = snapshot || {};
-  if (!frame) return { ...base, schedule: base.schedule || {}, source: base.source || {}, backup: base.backup || {}, clock: base.clock || {}, system: base.system || {} };
+  const backup = backupStatus(base.backup || {}, frame);
+  if (!frame) return { ...base, backup, schedule: base.schedule || {}, source: base.source || {}, clock: base.clock || {}, system: base.system || {} };
   const f = frame;
   return {
     ...base,
@@ -117,12 +294,7 @@ function liveStatus() {
       state: ['off', 'active', 'no-time', 'unverified-time'][f.sc],
     },
     source: { ...base.source, active: f.sa === 1 ? 'ble' : f.tv ? 'ds18b20' : base.source?.active },
-    backup: {
-      ...base.backup, phase: f.ph === 'H' ? 'HEATING' : 'COOLING', phaseRemaining: phaseTime(f.pr),
-      phaseDuration: duration(f.pd), phaseElapsed: duration(f.pe), suspended: f.bs, coldStart: f.bc === 1,
-      lastTempValid: f.bv === 1 && base.backup?.lastTempValid,
-      lastTempAgeSeconds: Number.isFinite(f.bl) ? f.bl * 60 : undefined,
-    },
+    backup,
     system: { ...base.system, freeHeap: f.hf, uptimeSeconds: f.bt },
   };
 }
@@ -145,9 +317,12 @@ function canAdjust() {
     !s.relayForcedOff && !s.relayLatchedNoData && !s.stuckVerifying;
 }
 
-function setText(id, value) {
-  const element = $(id);
+function setContent(element, value) {
   if (element && element.textContent !== value) element.textContent = value;
+}
+
+function setText(id, value) {
+  setContent($(id), value);
 }
 
 const lockIcon = `<svg class="lockicon" viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -156,7 +331,7 @@ const lockIcon = `<svg class="lockicon" viewBox="0 0 64 64" fill="none" aria-hid
   <circle cx="32" cy="42" r="2.5" fill="currentColor"/></svg>`;
 
 function orbitState(s) {
-  if (otaLocked()) return ['lock', 'Блокировка OTA', 'Обновление устройства', '231,125,140', '#ae4357'];
+  if (transport.inOTA() || (fresh() && s.otaLocked === true)) return ['lock', 'Блокировка OTA', 'Обновление устройства', '231,125,140', '#ae4357'];
   if (!fresh()) return ['offline', snapshot || frame ? 'Нет связи' : 'Подключение', 'Температура', '151,160,172', '#5f6975'];
   if (s.mode === 'SAFE MODE' || s.relayForcedOff || s.relayLatchedNoData) {
     return ['lock', 'Защитный режим', 'Регулирование заблокировано', '231,125,140', '#ae4357'];
@@ -164,8 +339,10 @@ function orbitState(s) {
   if (s.mode === 'BOOT') return ['boot', 'Инициализация', 'Ожидание измерений', '155,165,178', '#5f6975'];
   if (s.mode === 'SENSOR BACKUP') return ['backup', 'Резервное регулирование', 'Температура недоступна', '219,190,111', '#88681e'];
   if (s.stuckVerifying) return ['boot', 'Проверка датчика', 'Проверяется застывшее показание', '219,190,111', '#88681e'];
-  if (s.mode !== 'NORMAL' || !s.temperatureValid) return ['boot', 'Нет измерений', 'Температура недоступна', '219,190,111', '#88681e'];
-  if (s.autoMode === false) return ['normal', 'Регулирование отключено', 'Температура', '139,190,234', '#316994'];
+  if (s.mode !== 'NORMAL' || s.temperatureValid !== true || !Number.isFinite(s.temperature)) {
+    return ['boot', 'Нет измерений', 'Температура недоступна', '219,190,111', '#88681e'];
+  }
+  if (s.autoMode === false) return ['normal', 'Регулирование отключено', 'Температура', '151,160,172', '#5f6975'];
   return s.relay
     ? ['normal', 'Нагрев активен', 'Температура', '245,160,102', '#9e4b18']
     : ['normal', 'Ожидание нагрева', 'Температура', '139,190,234', '#316994'];
@@ -207,6 +384,19 @@ function heatingEstimate(s) {
   return slope > .0004 && minutes >= 1 && minutes <= 600 ? '≈ ' + duration(minutes * 60).replace(/ 0 с$/, '') : '—';
 }
 
+function backupPhase(backup) {
+  const name = backup.phase === 'HEATING' ? 'Фаза нагрева' : backup.phase === 'COOLING' ? 'Фаза охлаждения' : '';
+  const { phaseDurationSeconds: total, phaseElapsedSeconds: elapsed, phaseRemainingSeconds: remaining } = backup;
+  const known = name && Number.isSafeInteger(total) && total > 0;
+  const inPhase = value => known && Number.isSafeInteger(value) && value >= 0 && value <= total;
+  const elapsedValid = inPhase(elapsed), remainingValid = inPhase(remaining);
+  const consistent = !(elapsedValid && remainingValid) || elapsed + remaining === total;
+  return {
+    name, progress: elapsedValid && consistent ? elapsed / total : undefined,
+    remaining: remainingValid && consistent ? remaining : undefined,
+  };
+}
+
 function renderHome() {
   const s = liveStatus();
   const [kind, status, heading, rgb, lightAccent] = orbitState(s);
@@ -214,22 +404,32 @@ function renderHome() {
   const source = fresh() && s.source.active && s.source.active !== 'none' ? s.source.active.toUpperCase() : '—';
   document.body.style.setProperty('--rgb', rgb);
   document.body.style.setProperty('--accent', light ? lightAccent : `rgb(${rgb})`);
+  if (page !== 'home' || document.hidden) return;
   setText('status', status);
   setText('readlabel', kind === 'normal' && source !== '—' ? heading + ' · ' + source : heading);
   const reading = $('reading');
   reading.className = 'read';
+  const chosen = manualDraft ?? s.setpoint;
+  const scale = kind === 'normal' ? FocusDial.target(s.temperature, s.schedule.activeSetpoint, chosen, valid) : undefined;
+  const backup = kind === 'backup' ? backupPhase(s.backup) : undefined;
+  focusDial.update(kind, scale, manualDraft !== undefined && !equals(manualDraft, s.setpoint), backup?.progress);
   if (kind === 'backup') {
     reading.classList.add('clock');
-    setText('reading', s.backup.phaseRemaining || '—');
-    setText('filtered', (s.backup.phase === 'HEATING' ? 'Фаза нагрева' : 'Фаза охлаждения') +
-      (s.backup.suspended ? ' · приостановлена' : ' · до конца'));
-    setText('active', s.backup.lastTempValid ? deg(s.backup.lastTemperature) : '—');
-    setText('active-label', s.backup.lastTempValid ? 'Последняя достоверная · ' + duration(s.backup.lastTempAgeSeconds) + ' назад' : 'Нет достоверного значения');
+    setText('reading', phaseTime(backup.remaining));
+    setText('filtered', backup.name ? backup.name + (s.backup.suspended ? ' · приостановлена' :
+      backup.remaining !== undefined ? ' · до конца' : '') : 'Нет данных о фазе');
+    const lastValid = s.backup.lastTempValid === true && Number.isFinite(s.backup.lastTemperature);
+    const age = s.backup.lastTempAgeSeconds;
+    setText('active', lastValid ? deg(s.backup.lastTemperature) : '—');
+    setText('active-label', lastValid ? 'Последняя достоверная' +
+      (Number.isFinite(age) && age > 0 ? ' · ' + duration(age) + ' назад' : '') : 'Нет достоверного значения');
   } else if (kind === 'lock') {
     reading.classList.add('symbol');
-    if (!reading.firstElementChild) reading.innerHTML = lockIcon;
+    if (!reading.firstElementChild?.classList.contains('lockicon')) reading.innerHTML = lockIcon;
+    const protection = s.relayLatchedNoData ? 'Реле заблокировано из-за потери данных' :
+      s.relayForcedOff ? 'Реле принудительно отключено' : '';
     setText('filtered', otaLocked() ? 'OTA · управление недоступно' :
-      s.relayLatchedNoData ? 'Реле заблокировано из-за потери данных' : s.relayForcedOff ? 'Реле принудительно отключено' : 'SAFE MODE');
+      [s.mode === 'SAFE MODE' ? 'SAFE MODE' : '', protection].filter(Boolean).join(' · '));
     setText('active', valid ? deg(s.temperature) : '—');
     setText('active-label', valid ? 'Измеренная температура' : 'Нет достоверной температуры');
   } else if (kind === 'normal' && valid) {
@@ -246,11 +446,6 @@ function renderHome() {
     setText('active', '—');
     setText('active-label', 'Активная уставка');
   }
-  $('ring').setAttribute('stroke-dasharray', kind === 'backup' ? '5 9' : ['boot', 'offline'].includes(kind) ? '2 10' : 'none');
-  $('ring').setAttribute('opacity', ['lock', 'offline'].includes(kind) ? '.55' : '1');
-  $('glowring').setAttribute('opacity', ['lock', 'offline'].includes(kind) ? '.18' : '.85');
-
-  const chosen = manualDraft ?? s.setpoint;
   const limits = resources.get('/api/settings')?.limits;
   const disabled = !limits || !Number.isFinite(chosen) || !canAdjust();
   $('minus').disabled = disabled || chosen <= limits.setpointMin;
@@ -360,7 +555,6 @@ async function save(path, payload, options = {}) {
     verified = result.verified;
     if (page === origin && verified) {
       if (options.form) cleanForm(options.form);
-      if (options.manual) manualDraft = undefined;
       if (!pageDirty) renderPage(true);
     }
     const detail = Object.hasOwn(payload, 'password') && payload.password ? ' · проверено наличие пароля' : '';
@@ -372,6 +566,10 @@ async function save(path, payload, options = {}) {
     setNotice(errorText(error));
   } finally {
     commandBusy = false;
+    if (options.manual) {
+      manualDraft = undefined;
+      renderHome();
+    }
     updateControls();
     if (network && holdWrites) {
       transport.stop();
@@ -526,6 +724,8 @@ function navigate(next, focus = true) {
   }
   $('home5').hidden = page !== 'home';
   root.hidden = page === 'home';
+  if (page === 'home') renderHome();
+  else focusDial.reset();
   closeMore();
   document.querySelectorAll('[data-page5]').forEach(button =>
     button.setAttribute('aria-current', button.dataset.page5 === page ? 'page' : 'false'));
@@ -558,6 +758,14 @@ $('more5').onkeydown = event => {
 $('graphdetails').ontoggle = () => {
   if ($('graphdetails').open && page === 'home') void refreshPage();
 };
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) focusDial.reset();
+  else {
+    transport.refreshConnection();
+    renderHome();
+  }
+});
+dialMotion.addEventListener('change', renderHome);
 
 function applyTheme() {
   document.body.classList.toggle('light', light);
