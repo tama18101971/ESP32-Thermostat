@@ -1,0 +1,413 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const handoff = join(root, 'docs/aura-orbit-handoff');
+const out = join(root, 'work/aura-orbit-screens');
+const readJSON = async path => JSON.parse(await readFile(path, 'utf8'));
+const sample = name => readJSON(join(handoff, 'audit/mock-data', name + '.json'));
+const archived = name => readJSON(join(handoff, 'audit/live-device-audit/snapshots', name + '.json'));
+const clean = await archived('status');
+let status = structuredClone(clean);
+const settings = await archived('settings'), wifi = await archived('wifi'), mqtt = await archived('mqtt');
+const ds = await archived('sensors'), ble = await archived('ble');
+const graphs = { '/api/graph': await archived('graph'), '/api/graph/history': await archived('graph-history') };
+const graphArchives = structuredClone(graphs);
+const poison = '<img src=x onerror=window.injection=1>';
+let lock = false, reject = false, down = false;
+const sideEffects = [];
+const calls = [];
+const key = '0123456789abcdef';
+const assets = /^\/(?:index\.html|style\.css|app\.js|climate\.js|schedule\.js|graph\.js|history\.js|sensors\.js|system\.js)$/;
+const fixture = {
+  '/api/history': await archived('history'), '/api/schedule': await archived('schedule'),
+  '/api/export': await archived('export'), '/api/sensors': ds, '/api/ble': ble,
+  '/api/settings': settings, '/api/wifi': wifi, '/api/mqtt': mqtt,
+};
+const server = createServer(async (request, response) => {
+  const path = new URL(request.url, 'http://127.0.0.1').pathname;
+  const send = (body, code = 200, type = 'application/json', headers = {}) => {
+    response.writeHead(code, { 'Content-Type': type + '; charset=utf-8', ...headers });
+    response.end(type === 'application/json' ? JSON.stringify(body) : body);
+  };
+  try {
+    if (path === '/favicon.ico') return send('', 204, 'text/plain');
+    if (path === '/reference') return send(await readFile(join(handoff, 'design/Aura-Orbit-5.3.html')), 200, 'text/html');
+    if (path === '/' || assets.test(path)) {
+      const asset = path === '/' ? '/index.html' : path;
+      const type = ({ html: 'text/html', js: 'application/javascript', css: 'text/css' })[asset.split('.').at(-1)];
+      return send(await readFile(join(root, 'data32', asset + '.gz')), 200, type, { 'Content-Encoding': 'gzip' });
+    }
+    calls.push([request.method, path]);
+    if (down) return request.socket.destroy();
+    if (path === '/update' || request.method !== 'GET') {
+      if (request.headers['x-auth-token'] !== key || reject) return send({ error: 'unauthorized' }, 401);
+      sideEffects.push(path);
+      if (path === '/update') {
+        lock = true;
+        return send("<form></form><script>window.injection=1;f.dataset.platform='esp32';f.dataset.fssize='917504';f.dataset.upload='raw';</script>", 200, 'text/html');
+      }
+      if (path === '/api/update/confirm') {
+        lock = false;
+        return send({ ok: true, relayRestored: true });
+      }
+      if (request.method === 'PUT') {
+        let body = '';
+        for await (const chunk of request) body += chunk;
+        const payload = JSON.parse(body);
+        if (path === '/api/settings') {
+          if (['ssid', 'hostname', 'staChannel', 'password'].some(key => key in payload)) {
+            assert.ok(!Object.hasOwn(payload, 'password'));
+            if ('ssid' in payload) wifi.ssid = payload.ssid;
+            if ('hostname' in payload) wifi.mdns = payload.hostname;
+          } else {
+            Object.assign(settings, payload);
+            if ('setpoint' in payload) status.setpoint = payload.setpoint;
+            if ('autoMode' in payload) status.autoMode = payload.autoMode;
+          }
+        } else if (path === '/api/schedule') {
+          fixture[path].enabled = payload.enabled;
+          fixture[path].points = payload.minutes.map((minute, i) => ({ minute, setpoint: Math.round(payload.setpoints[i] * 100) }));
+        } else if (path === '/api/mqtt') {
+          assert.ok(!Object.hasOwn(payload, 'password'));
+          Object.assign(mqtt, payload);
+        } else if (path === '/api/ble/name') {
+          const item = ble.devices.find(device => device.mac === payload.mac);
+          if (!item) return send({ ok: false }, 404);
+          item.name = payload.name;
+        } else if (path === '/api/ble/source') {
+          ble.preferred = { kind: payload.source, mac: payload.mac };
+        }
+        return send({ ok: true, accepted: true });
+      }
+      if (path === '/api/reboot' || path === '/api/factory-reset') {
+        status.system.uptimeSeconds = 1;
+        return send({ ok: true, pending: true }, 202);
+      }
+      if (path === '/api/ap/enable') return send({ ok: true, apSsid: 'Test AP', apIp: '192.168.4.1', apPassword: 'mock-only-pass' });
+      if (path === '/api/wifi/scan') return send(await sample('wifi-scan-started'), 202);
+      return send({ accepted: true });
+    }
+    if (path === '/api/status') return send({ ...status, otaLocked: lock });
+    if (path in fixture) return send(fixture[path]);
+    if (path in graphs) return send(graphs[path]);
+    return send({}, 404);
+  } catch {
+    send({}, 500);
+  }
+});
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const base = 'http://127.0.0.1:' + server.address().port;
+const profile = await mkdtemp(join(tmpdir(), 'aura-edge-'));
+const edge = process.env.AURA_EDGE || join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe');
+const browser = spawn(edge, [
+  '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+  '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
+], { stdio: 'ignore', windowsHide: true });
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const poll = async (action, label, rounds = 160) => {
+  let last;
+  for (let i = 0; i < rounds; i++) {
+    try { if (await action()) return; } catch (error) { last = error; }
+    await pause(50);
+  }
+  throw new Error('Timed out: ' + label + (last ? ' · ' + last.message : ''));
+};
+
+let ws;
+try {
+  let port;
+  await poll(async () => {
+    port = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split(/\s+/)[0];
+    return port;
+  }, 'Edge DevTools endpoint');
+  const debug = 'http://127.0.0.1:' + port;
+  const targets = await (await fetch(debug + '/json/list')).json();
+  ws = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl);
+  await once(ws, 'open');
+  const pending = new Map(), errors = [];
+  let lastId = 0;
+  ws.addEventListener('message', event => {
+    const message = JSON.parse(event.data);
+    if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text);
+    const command = pending.get(message.id);
+    if (command) {
+      pending.delete(message.id);
+      if (message.error) command.reject(new Error(message.error.message));
+      else command.resolve(message.result);
+    }
+  });
+  function cdp(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = ++lastId;
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async function js(expression) {
+    const reply = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description || reply.exceptionDetails.text);
+    return reply.result.value;
+  }
+  const click = selector => js(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const waitFor = (expr, note = expr) => poll(() => js(expr), note);
+  const enter = (selector, value) => js(`(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    element.value = ${JSON.stringify(value)};
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const confirmedSave = () => waitFor('document.querySelector("#pageNotice").textContent.includes("значения сверены")');
+  const shot = async name => {
+    const png = await cdp('Page.captureScreenshot', { format: 'png', fromSurface: true });
+    await writeFile(join(out, name + '.png'), Buffer.from(png.data, 'base64'));
+  };
+  async function visit(path) {
+    await cdp('Page.navigate', { url: base + path });
+    await waitFor(`document.readyState === 'complete' && location.pathname === ${JSON.stringify(path)}`);
+  }
+  async function openPage(page, small) {
+    if (small && ['history', 'sensors', 'system'].includes(page)) {
+      await click('#morebtn5');
+      await click('#more5 [data-page5=' + page + ']');
+    } else await click('#nav5 [data-page5=' + page + ']');
+  }
+  const pageChecks = {
+    home: '#reading .unit', climate: '#climateForm', graph: '#chartcursor5', schedule: '#scheduleForm',
+    history: '.cycle5', sensors: '[id^=wired_]', system: '#wifiForm',
+  };
+  const layouts = [[1440, 900], [390, 844], [320, 844]];
+  await mkdir(out, { recursive: true });
+  await cdp('Runtime.enable');
+  await cdp('Page.enable');
+  await cdp('Page.addScriptToEvaluateOnNewDocument', {
+    source: `window.mockSockets = [];
+      window.WebSocket = class {
+        constructor(url) { this.url = url; window.mockSockets.push(this); }
+        emit(data) { this.onmessage?.({data:JSON.stringify(data)}); }
+        close() { this.onclose?.(); }
+      };`,
+  });
+
+  for (const [width, height] of layouts) {
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 681 });
+    await visit('/');
+    for (const [name, selector] of Object.entries(pageChecks)) {
+      if (name !== 'home') await openPage(name, width < 681);
+      await waitFor(`!!document.querySelector(${JSON.stringify(selector)})`, name + ' at ' + width);
+      assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'), name + ' overflow at ' + width);
+      if (width !== 320 || name === 'home') await shot(name + '-' + width);
+    }
+    await click('#wifiDetails > summary');
+    assert.equal(await js('document.querySelector("#wifiEdit").open'), false);
+    await click('#wifiEdit > summary');
+    assert.equal(await js('document.querySelector("#wifiEdit").open'), true);
+    await click('#mqttDetails > summary');
+    assert.equal(await js('document.querySelector("#mqttEdit").open'), false);
+    await click('#clockDetails > summary');
+    assert.equal(await js('document.querySelector("#clockEdit").open'), false);
+    assert.ok(await js('document.querySelector("#deviceDetails").innerText.includes("ESP32-C3")'));
+    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'));
+    if (width !== 320) await shot('system-info-' + width);
+    await click('#theme');
+    assert.equal(await js('document.body.classList.contains("light")'), true);
+    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'));
+    if (width === 390 || width === 1440) {
+      await openPage('home', width < 681);
+      await shot('home-light-' + width);
+      await click('#theme');
+      await visit('/reference');
+      for (const name of Object.keys(pageChecks)) {
+        if (name !== 'home') await openPage(name, width < 681);
+        await shot('reference-' + name + '-' + width);
+      }
+    } else {
+      await click('#theme');
+    }
+    console.log('PASS all seven views, responsive width, first-level system disclosure, theme at', width + '×' + height);
+  }
+
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await visit('/');
+  await waitFor('!!document.querySelector("#reading .unit")');
+  await click('#morebtn5');
+  assert.equal(await js('document.activeElement.dataset.page5'), 'history');
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  assert.equal(await js('document.activeElement.id'), 'morebtn5');
+  await openPage('system', true);
+  await waitFor('!!document.querySelector("#wifiForm")');
+  await click('#authDetails > summary');
+  await click('#authButton');
+  assert.equal(await js('document.activeElement.id'), 'accessInput');
+  await js(`document.querySelector('#accessInput').value = '${key}'`);
+  await click('#modal53 button[type=submit]');
+  assert.equal(await js('localStorage.getItem("th.auth.token")'), null);
+  assert.equal(await js('document.documentElement.outerHTML.includes(' + JSON.stringify(key) + ')'), false);
+  assert.equal(sideEffects.length, 0);
+  await openPage('home', true);
+  await click('#plus');
+  await click('#apply');
+  await waitFor('document.querySelector("#hint").textContent.includes("значения сверены")');
+  assert.equal(sideEffects.filter(route => route === '/api/settings').length, 1);
+
+  const heatingFrame = await sample('ws-normal');
+  let seq = 2000;
+  const emit = value => js(`window.mockSockets.at(-1).emit(${JSON.stringify({ ...heatingFrame, seq: seq++, bt: clean.system.uptimeSeconds, ...value })})`);
+  const modeTests = [
+    [{ m: 'BOOT', tv: false, r: false }, 'Инициализация'],
+    [{ m: 'NORMAL', tv: true, am: true, r: true }, 'Нагрев активен'],
+    [{ m: 'NORMAL', tv: true, am: true, r: false }, 'Ожидание нагрева'],
+    [{ m: 'NORMAL', tv: true, am: false, r: false }, 'Регулирование отключено'],
+    [{ m: 'SENSOR BACKUP', tv: false, r: true, pr: 720, ph: 'H' }, 'Резервное регулирование'],
+    [{ m: 'SAFE MODE', fo: true, r: false, tv: false }, 'Защитный режим'],
+    [{ ol: true, r: false }, 'Блокировка OTA'],
+  ];
+  for (const [frame, label] of modeTests) {
+    await emit({ fo: false, ol: false, sv: 0, ...frame });
+    assert.equal(await js('document.querySelector("#status").textContent'), label);
+    if (frame.m === 'SENSOR BACKUP' || frame.m === 'SAFE MODE' || frame.ol) {
+      await shot((frame.ol ? 'ota' : frame.m === 'SAFE MODE' ? 'safe' : 'backup') + '-390');
+    }
+  }
+  await emit({ fo: false, ol: false, am: true, r: false });
+  await openPage('climate', true);
+  await waitFor('!!document.querySelector("#climateForm")');
+  await js(`const slider = document.querySelector('#climate_k'); slider.value = '.91'; slider.dispatchEvent(new Event('input', {bubbles:true}));`);
+  settings.k = .14;
+  await js('refreshPage({force:true}).then(() => true)');
+  assert.equal(await js('document.querySelector("#climate_k").value'), '0.91');
+  assert.match(await js('document.querySelector("#pageLink").textContent'), /Проверьте черновик/);
+  await openPage('home', true);
+  await openPage('climate', true);
+  assert.equal(await js('document.querySelector("#climate_k").value'), '0.91');
+  await click('#discardDraft');
+  await click('#modal53 button[type=submit]');
+  assert.equal(await js('document.querySelector("#climate_k").value'), '0.14');
+
+  await openPage('schedule', true);
+  await waitFor('!!document.querySelector("#addPoint")');
+  const pointsBefore = fixture['/api/schedule'].points.length;
+  await click('#addPoint');
+  await enter('#pointRows .schedrow5:last-child input[type=number]', '20.31');
+  await click('#scheduleForm button[type=submit]');
+  await confirmedSave();
+  assert.equal(fixture['/api/schedule'].points.length, pointsBefore + 1);
+  assert.ok(fixture['/api/schedule'].points.some(p => p.setpoint === 2031));
+
+  await openPage('graph', true);
+  await waitFor('!!document.querySelector("#chartcursor5")');
+  await click('[data-range=long]');
+  await waitFor('!!document.querySelector("#chartcursor5")');
+  assert.equal(await js('document.querySelectorAll(".legend5 span").length'), 2);
+  graphs['/api/graph/history'] = { count: 0, capacity: 144, hours: [] };
+  await js('refreshPage({force:true}).then(() => true)');
+  assert.match(await js('document.querySelector("#page5").innerText'), /Нет данных для графика/);
+  await click('[data-range=short]');
+  await waitFor('!!document.querySelector("#chartcursor5")');
+  graphs['/api/graph/history'] = graphArchives['/api/graph/history'];
+
+  await openPage('sensors', true);
+  await waitFor('!!document.querySelector("#sourceForm")');
+  await enter('#sourceChoice', 'ds18b20');
+  await click('#sourceForm button[type=submit]');
+  await confirmedSave();
+  assert.equal(ble.preferred.kind, 'ds18b20');
+  assert.equal(ble.active.kind, 'ble');
+  await enter('[data-sensor-name] input', 'Гостиная');
+  await click('[data-sensor-name] button[type=submit]');
+  await confirmedSave();
+  assert.equal(ble.devices[0].name, 'Гостиная');
+
+  wifi.ssid = poison;
+  mqtt.host = poison;
+  ble.devices[0].name = poison;
+  await openPage('sensors', true);
+  await waitFor('document.querySelector("#page5").textContent.includes("<img src=x")');
+  await openPage('system', true);
+  await waitFor('document.querySelector("#wifiSSID")?.value.includes("<img src=x")');
+  assert.equal(await js('typeof window.injection'), 'undefined');
+  assert.equal(await js('document.querySelectorAll("img[src=x]").length'), 0);
+  await click('#wifiDetails > summary');
+  await click('#wifiEdit > summary');
+  await click('#scanBtn');
+  await click('#modal53 button[type=submit]');
+  await waitFor('document.querySelector("#scanBtn").textContent === "Проверить результат"');
+  await enter('#wifiSSID', 'Fixture LAN');
+  await click('#wifiForm button[type=submit]');
+  await click('#modal53 button[type=submit]');
+  await confirmedSave();
+  assert.equal(wifi.ssid, 'Fixture LAN');
+  await click('#mqttDetails > summary');
+  await click('#mqttEdit > summary');
+  await enter('#mqttHost', 'fixture-broker.invalid');
+  await click('#mqttForm button[type=submit]');
+  await confirmedSave();
+  assert.equal(mqtt.host, 'fixture-broker.invalid');
+  await click('#clockDetails > summary');
+  await click('#clockEdit > summary');
+  await enter('#offset', '210');
+  await click('#clockForm button[type=submit]');
+  await confirmedSave();
+  assert.equal(settings.utcOffsetMin, 210);
+
+  await click('#maintenanceDetails > summary');
+  await click('#exportBtn');
+  await poll(() => calls.some(([method, path]) => method === 'GET' && path === '/api/export'), 'export GET');
+  reject = true;
+  await click('#apBtn');
+  await click('#modal53 button[type=submit]');
+  await waitFor('document.querySelector("#modal53 .error5").textContent.includes("401")');
+  assert.equal(await js('transport.hasToken()'), false);
+  await click('#modal53 [data-cancel]');
+  reject = false;
+  await js(`transport.setToken('${key}')`);
+  await click('#apBtn');
+  await click('#modal53 button[type=submit]');
+  await waitFor('document.querySelector("#modal53").textContent.includes("mock-only-pass")');
+  await click('#modal53 button[type=submit]');
+  await waitFor('!document.querySelector("#modal53").textContent.includes("mock-only-pass")');
+  await click('#otaBtn');
+  assert.ok(!sideEffects.includes('/update'));
+  await click('#modal53 button[type=submit]');
+  await waitFor('!!document.querySelector("#imageFile")');
+  assert.equal(await js('typeof window.injection'), 'undefined');
+  const count = calls.length;
+  await click('#modal53 [data-cancel]');
+  await pause(1100);
+  assert.equal(calls.length, count);
+  assert.equal(lock, true);
+  await click('#releaseBtn');
+  await click('#modal53 button[type=submit]');
+  await waitFor('!transport.inOTA() && !otaLocked()');
+  assert.equal(lock, false);
+  await click('#factoryBtn');
+  await click('#modal53 button[type=submit]');
+  assert.ok(!sideEffects.includes('/api/factory-reset'));
+  await js("document.querySelector('#factoryWord').value = 'СБРОС'");
+  await click('#modal53 button[type=submit]');
+  await waitFor('!transport.hasToken() && document.querySelector("#pageNotice").textContent.includes("ожидается перезапуск")');
+  assert.equal(sideEffects.filter(route => route === '/api/factory-reset').length, 1);
+  assert.ok(sideEffects.every(path => path !== '/api/update'));
+  await openPage('home', true);
+  await waitFor('fresh()');
+  down = true;
+  await poll(() => js('connection === "offline" && document.querySelector("#reading").textContent === "—"'),
+    'stale telemetry after HTTP and WS loss', 420);
+  await shot('offline-390');
+  down = false;
+  await js('transport.sync().then(() => true)');
+  await waitFor('fresh() && !!document.querySelector("#reading .unit")', 'HTTP reconnection');
+  assert.deepEqual(errors, []);
+  console.log('PASS keyboard, dialogs, climate, schedule, BLE name/preferred, Wi-Fi, MQTT, UTC, export, 401, XSS, AP, OTA pause/release, factory, draft/multi-client, WS modes, empty graph');
+  console.log('Browser requests:', calls.length, 'API calls across screenshots, reloads and interaction suites');
+} finally {
+  ws?.close();
+  browser.kill();
+  server.close();
+}
