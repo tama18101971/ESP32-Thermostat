@@ -85,10 +85,10 @@ function graphPlot(source, long, compact = false) {
       <text x="${left - 6}" y="${y(value) + 4}" text-anchor="end" fill="var(--muted)"
         font-size="${compact ? 10 : 12}">${fmt(value, 1)}</text>`;
   }).join('');
-  const targetColor = '#e2b583';
+  const targetColor = 'var(--chart-target)';
   function line(data, color, step = false) {
     const { path, isolated } = graphPath(rows, data, x, y, interval, step);
-    return `<path class="curve5" d="${path}" stroke="${color}" stroke-width="${step ? 1.3 : 2.2}"
+    return `<path class="curve5" d="${path}" stroke="${color}" stroke-width="${step ? 1.25 : 1.35}"
       ${step ? 'stroke-dasharray="6 4"' : ''} fill="none" stroke-linecap="round" stroke-linejoin="round"/>` +
       isolated.map(([px, py]) => `<circle cx="${px}" cy="${py}" r="2.4" fill="${color}"/>`).join('');
   }
@@ -97,11 +97,11 @@ function graphPlot(source, long, compact = false) {
     const opacity = long ? Number.isFinite(row[4]) ? Math.max(0, Math.min(1, row[4] / 3600)) : 0
       : row[4] === 1 ? .85 : .08;
     return `<rect x="${x(row) - relayWidth / 2}" y="${relayY}" width="${relayWidth}" height="${compact ? 5 : 9}"
-      rx="1" fill="#d6a06f" opacity="${opacity}"/>`;
+      rx="1" fill="var(--chart-relay)" opacity="${opacity}"/>`;
   }).join('');
   const last = x(rows.at(-1));
   const svg = `<svg ${compact ? '' : 'id="plot5"'} class="${compact ? 'graph' : 'graph5'}" viewBox="0 0 ${width} ${height}"
-    role="img" aria-label="Температура, ${long ? '' : 'уставка и '}реле">${grid}${line(display, 'var(--accent)')}
+    role="img" aria-label="Температура, ${long ? '' : 'уставка и '}реле">${grid}${line(display, 'var(--chart-temperature)')}
     ${long ? '' : line(targets, targetColor, true)}${relay}
     ${compact ? '' : `<line id="cursor5" x1="${last}" x2="${last}" y1="${top}" y2="257"
       stroke="var(--muted)" stroke-dasharray="3 5"/>`}
@@ -114,7 +114,7 @@ function graphPlot(source, long, compact = false) {
 function graphView() {
   const long = graphRange === 'long';
   const route = graphRoute(), source = required(route);
-  const heading = title('03', 'Графики', 'Записанная история терморегулирования.');
+  const heading = title('04', 'Графики', 'Записанная история терморегулирования.');
   const tabs = `<div class="actions5">
     <button class="btn5" data-range="short" aria-pressed="${!long}">До 24 часов</button>
     <button class="btn5" data-range="long" aria-pressed="${long}">До 6 суток</button></div>`;
@@ -136,9 +136,9 @@ function graphView() {
   const min = Math.min(...lows.filter(Number.isFinite)), max = Math.max(...highs.filter(Number.isFinite));
   const error = failures.get(route);
   return {
-    html: heading + tabs + `<div class="legend5 static-legend5"><span><i style="background:var(--accent)"></i>Температура</span>
-      ${long ? '' : '<span><i style="background:none;border-top:2px dashed #e2b583"></i>Уставка</span>'}
-      <span><i style="background:#d6a06f"></i>Реле</span></div>
+    html: heading + tabs + `<div class="legend5 static-legend5"><span><i style="background:var(--chart-temperature)"></i>Температура</span>
+      ${long ? '' : '<span><i style="background:none;border-top:2px dashed var(--chart-target)"></i>Уставка</span>'}
+      <span><i style="background:var(--chart-relay)"></i>Реле</span></div>
       <div class="plot5">${plot.svg}<input class="range5" id="chartcursor5" aria-label="Выбрать точку графика"
       type="range" min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
       <div id="pointinfo5" class="line5"></div></div>
@@ -188,6 +188,10 @@ function renderHomeGraph() {
   const plot = source && graphPlot(source, false, true);
   $('graphDetail').innerHTML = plot
     ? `<div class="captionline"><strong>Температура</strong><span class="micro">${plot.rows.length} точек · 5 мин</span></div>
+       <div class="legend5 static-legend5">
+       <span><i style="background:var(--chart-temperature)"></i>Температура</span>
+       <span><i style="background:none;border-top:2px dashed var(--chart-target)"></i>Уставка</span>
+       <span><i style="background:var(--chart-relay)"></i>Реле</span></div>
        ${plot.svg}<p class="chartnote">Фильтрованная температура со сглаживанием. Пунктир — уставка.
        Полоса — состояние реле в точках измерений.</p>`
     : `<p class="empty5">${escapeHTML(failures.get('/api/graph') || (source ? 'Нет данных.' : 'Запрашиваем данные…'))}</p>`;

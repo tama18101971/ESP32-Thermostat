@@ -27,12 +27,23 @@ function createTransport({
   let lastSync = -Infinity, opened = -Infinity, backoff = 1000, connection = '';
   let syncJob, readTail = Promise.resolve();
   const jobs = new Map();
+  const tokenKey = 'th.auth.token';
+  const validToken = value => /^[a-f0-9]{16}$/i.test(value) && !/^0{16}$/.test(value);
+
+  try {
+    const saved = globalThis.localStorage?.getItem(tokenKey);
+    if (saved && validToken(saved)) key = saved.toLowerCase();
+  } catch { /* Storage is optional. */ }
 
   function setToken(value = '') {
-    if (value && (!/^[a-f0-9]{16}$/i.test(value) || /^0{16}$/.test(value))) {
-      throw new Error('Введите действующий ключ из Serial (16 шестнадцатеричных знаков).');
+    if (value && !validToken(value)) {
+      throw new Error('Проверьте 16 знаков ключа из Serial.');
     }
     key = value.toLowerCase();
+    try {
+      if (key) globalThis.localStorage?.setItem(tokenKey, key);
+      else globalThis.localStorage?.removeItem(tokenKey);
+    } catch { /* The current tab can still use the key. */ }
     onAuth(Boolean(key));
   }
 

@@ -182,7 +182,7 @@ try {
     home: '#reading .unit', climate: '#climateForm', graph: '#chartcursor5', schedule: '#scheduleForm',
     history: '.cycle5', sensors: '[id^=wired_]', system: '#wifiForm',
   };
-  const layouts = [[1440, 900], [390, 844], [320, 844]];
+  const layouts = [[1440, 900], [715, 1253], [390, 844], [320, 844]];
   await mkdir(out, { recursive: true });
   await cdp('Runtime.enable');
   await cdp('Page.enable');
@@ -202,6 +202,10 @@ try {
       if (name !== 'home') await openPage(name, width < 681);
       await waitFor(`!!document.querySelector(${JSON.stringify(selector)})`, name + ' at ' + width);
       assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'), name + ' overflow at ' + width);
+      if (name === 'home' && width === 715) {
+        assert.ok(await js('document.querySelector(".dial").getBoundingClientRect().width >= 400'));
+      }
+      if (name === 'sensors') assert.equal(await js('document.querySelector("#busDiagnostics").open'), false);
       if (width !== 320 || name === 'home') await shot(name + '-' + width);
     }
     await click('#wifiDetails > summary');
@@ -215,6 +219,13 @@ try {
     assert.ok(await js('document.querySelector("#deviceDetails").innerText.includes("ESP32-C3")'));
     assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'));
     if (width !== 320) await shot('system-info-' + width);
+    assert.ok(await js('document.querySelector("#clockForm").closest("fieldset").disabled'));
+    await click('#authDetails > summary');
+    await click('#authButton');
+    assert.equal(await js('document.querySelectorAll("#accessInput input").length'), 16);
+    assert.ok(await js('document.querySelector("#modal53").scrollWidth <= document.querySelector("#modal53").clientWidth'));
+    await shot('access-' + width);
+    await click('#modal53 [data-cancel]');
     await click('#theme');
     assert.equal(await js('document.body.classList.contains("light")'), true);
     assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'));
@@ -244,12 +255,25 @@ try {
   await waitFor('!!document.querySelector("#wifiForm")');
   await click('#authDetails > summary');
   await click('#authButton');
-  assert.equal(await js('document.activeElement.id'), 'accessInput');
-  await js(`document.querySelector('#accessInput').value = '${key}'`);
+  assert.equal(await js('document.activeElement.getAttribute("aria-label")'), 'Знак 1 из 16');
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '1', code: 'Digit1', text: '1' });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ф', code: 'KeyA', text: 'ф' });
+  assert.deepEqual(await js('[...document.querySelectorAll("#accessInput input")].slice(0,2).map(input => input.value)'), ['1', 'a']);
+  assert.equal(await js('document.activeElement.getAttribute("aria-label")'), 'Знак 3 из 16');
+  assert.equal(await js('document.querySelector("#accessCount").textContent'), '2 / 16');
+  await js(`const field = document.querySelector('#accessInput input'); field.value = '${key.slice(0, 8)}–${key.slice(8)}'; field.dispatchEvent(new Event('input'))`);
+  await click('#accessReveal');
+  assert.equal(await js('document.querySelector("#accessInput input").type'), 'text');
+  await click('#accessReveal');
+  assert.equal(await js('document.querySelector("#accessInput input").type'), 'password');
   await click('#modal53 button[type=submit]');
-  assert.equal(await js('localStorage.getItem("th.auth.token")'), null);
+  assert.equal(await js('localStorage.getItem("th.auth.token")'), key);
   assert.equal(await js('document.documentElement.outerHTML.includes(' + JSON.stringify(key) + ')'), false);
   assert.equal(sideEffects.length, 0);
+  await cdp('Page.reload', { ignoreCache: true });
+  await waitFor('document.readyState === "complete" && transport.hasToken() && !document.querySelector("#plus").disabled');
+  assert.equal(await js('localStorage.getItem("th.auth.token")'), key);
+  assert.deepEqual(await js('[...document.querySelectorAll("#nav5 [data-page5]")].slice(2,4).map(b => b.dataset.page5)'), ['schedule', 'graph']);
   await openPage('home', true);
   await click('#plus');
   await click('#apply');
@@ -280,7 +304,8 @@ try {
   await waitFor('!!document.querySelector("#climateForm")');
   await js(`const slider = document.querySelector('#climate_k'); slider.value = '.91'; slider.dispatchEvent(new Event('input', {bubbles:true}));`);
   settings.k = .14;
-  await js('refreshPage({force:true}).then(() => true)');
+  await poll(() => js('refreshPage({force:true}).then(() => document.querySelector("#pageLink").textContent.includes("Проверьте черновик"))'),
+    'remote configuration change arrives without replacing draft');
   assert.equal(await js('document.querySelector("#climate_k").value'), '0.91');
   assert.match(await js('document.querySelector("#pageLink").textContent'), /Проверьте черновик/);
   await openPage('home', true);
@@ -314,6 +339,10 @@ try {
 
   await openPage('sensors', true);
   await waitFor('!!document.querySelector("#sourceForm")');
+  await click('[data-sensor-filter=ble]');
+  assert.equal(await js('!!document.querySelector("#busDiagnostics")'), false);
+  await click('[data-sensor-filter=all]');
+  assert.equal(await js('document.querySelector("#busDiagnostics").open'), false);
   await enter('#sourceChoice', 'ds18b20');
   await click('#sourceForm button[type=submit]');
   await confirmedSave();

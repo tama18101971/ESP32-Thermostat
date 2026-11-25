@@ -1517,3 +1517,57 @@ dialog input[type=file] {
     transition: none !important;
   }
 }
+
+.hero { width: 100%; }
+body {
+  --chart-temperature: #8bcaef;
+  --chart-target: #cfb4f4;
+  --chart-relay: #e5a265;
+}
+body.light {
+  --chart-temperature: #24658e;
+  --chart-target: #7047a0;
+  --chart-relay: #9e531d;
+}
+.graph .curve5 { vector-effect: non-scaling-stroke; }
+.page5 .schedule-summary .bigstat5 .value5 { font-size: clamp(18px, 3vw, 22px); }
+
+#accessInput {
+  display: grid;
+  gap: 10px;
+  max-width: 22rem;
+  margin: 14px 0 10px;
+}
+.access-group { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 5px; }
+#modal53 .access-group input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+  text-align: center;
+  font: 16px ui-monospace, monospace;
+}
+
+#modal53:has(.access-card) {
+  background: radial-gradient(ellipse at 20% 0, rgba(var(--rgb), .12), transparent 65%), var(--surface);
+  padding: clamp(15px, 5vw, 26px);
+}
+#modal53 .access-description { margin-bottom: 20px; }
+.access-meta {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+#modal53 #accessInput { max-width: none; margin: 8px 0 10px; gap: 8px; }
+#modal53 .access-group input { border-radius: 8px; }
+#modal53 .access-group input:valid {
+  border-color: rgba(var(--rgb), .48);
+  background: rgba(var(--rgb), .10);
+}
+#modal53 .access-group input:focus-visible {
+  outline-offset: 1px;
+}
+#modal53 #accessReveal { min-height: 44px; padding-inline: 12px; }
+#modal53 .access-card .error5:empty { display: none; }
+#modal53 .access-card .actions5 { margin-top: 16px; }

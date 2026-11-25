@@ -46,12 +46,12 @@ function sensorsView() {
     html: heading + tabs + (wireless && sensorFilter !== 'ds' ? `<h2>Bluetooth LE · ${devices.length}</h2>${bleRows ||
       '<p class="empty5">Датчики BLE пока не обнаружены.</p>'}` : '') +
       (!wireless || sensorFilter !== 'ble' ? `<h2>Проводные датчики · ${escapeHTML(ds.count)}</h2>${wiredRows}` : '') +
-      (!ble ? loadMessage(bleRoute) : '') + `<section class="section5"><h2>Диагностика шины</h2>
+      (!ble ? loadMessage(bleRoute) : '') + (sensorFilter !== 'ble' ? `<details id="busDiagnostics"><summary>Диагностика шины</summary>
       ${row('DS18B20 на связи', ds.onlineCount + ' / ' + ds.count)}${row('Известные слоты', ds.knownSlots)}
       ${row('CRC', ds.crcErrors)}${row('Потери', ds.lossEvents)}${row('Ошибки чтения', ds.readGlitches)}
       ${row('Перепривязки', ds.rebinds)}${row('Удаления из реестра', ds.registryEvictions)}
       ${row('Перезапуски датчика', ds.powerOnResets)}${row('Проверка застывания', binary(ds.stuckVerifying))}
-      ${row('Восстановление', binary(ds.recovering))}${row('Измерения для восстановления', ds.recoverySamples)}</section>` + preference,
+      ${row('Восстановление', binary(ds.recovering))}${row('Измерения для восстановления', ds.recoverySamples)}</details>` : '') + preference,
     bind() {
       $('page5').querySelectorAll('[data-sensor-filter]').forEach(button => button.onclick = () => {
         if (pageDirty || commandBusy) return setNotice('Сохраните черновик или отмените его перед сменой фильтра.');

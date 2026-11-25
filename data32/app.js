@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.3.0';
+const UI_VERSION = '5.3.4';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -35,8 +35,8 @@ const reason = code => [
 const pages = {
   home: ['Главная', 'M3 11 12 3l9 8v10h-6v-7H9v7H3z', ['/api/settings']],
   climate: ['Климат', 'M10 15V5a2 2 0 014 0v10a4 4 0 11-4 0z M12 11v7', ['/api/settings'], climateView],
-  graph: ['Графики', 'M3 3v18h18 M5 16l5-6 5 3 6-8', [], graphView],
   schedule: ['Расписание', 'M4 5h16v15H4zM8 3v4m8-4v4M4 10h16', ['/api/schedule'], scheduleView],
+  graph: ['Графики', 'M3 3v18h18 M5 16l5-6 5 3 6-8', [], graphView],
   history: ['История', 'M4 9a8 8 0 112 9M4 9V4m0 5h5m3-2v5l4 2', ['/api/history'], historyView],
   sensors: ['Датчики', 'M12 12h.01M8 16a6 6 0 010-8m8 0a6 6 0 010 8M5 19a10 10 0 010-14m14 0a10 10 0 010 14', ['/api/sensors', '/api/ble'], sensorsView],
   system: ['Система', 'M4 5h16v5H4zm0 9h16v5H4zm3-7h.01m0 9h.01', ['/api/wifi', '/api/mqtt', '/api/settings'], systemView],
@@ -567,7 +567,6 @@ function applyTheme() {
 }
 
 try {
-  localStorage.removeItem('th.auth.token');
   light = localStorage.getItem('aura.theme') === 'light';
 } catch { /* Storage is optional. */ }
 $('theme').onclick = () => {

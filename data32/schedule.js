@@ -68,13 +68,13 @@ function scheduleChart(points) {
 
 function scheduleView() {
   const route = '/api/schedule', settings = required(route);
-  const heading = title('04', 'Расписание', 'Один суточный профиль, до восьми точек переключения.');
+  const heading = title('03', 'Расписание', 'Один суточный профиль, до восьми точек переключения.');
   if (!settings?.limits || !Array.isArray(settings.points)) return { html: heading + loadMessage(route) };
   const points = settings.points.map(p => ({ minute: p.minute, temperature: p.setpoint / 100 }));
   const { setpointMin: min, setpointMax: max, maxPoints: limit } = settings.limits;
   const next = settings.state === 'active' && settings.nextChange && settings.nextChangeLocal ? settings.nextChangeLocal.slice(11, 16) : '—';
   return {
-    html: heading + `<div class="split5">${stat('Активная уставка', '<span id="activeLive">' + deg(settings.activeSetpoint) + '</span>')}
+    html: heading + `<div class="split5 schedule-summary">${stat('Активная уставка', '<span id="activeLive">' + deg(settings.activeSetpoint) + '</span>')}
       ${stat('Следующее переключение', escapeHTML(next))}</div>
       <div id="scheduleChart"></div><fieldset data-write disabled><form id="scheduleForm">
       <label class="line5"><span>Использовать расписание</span><input id="scheduleOn" type="checkbox" ${settings.enabled ? 'checked' : ''}></label>

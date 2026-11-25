@@ -9,7 +9,7 @@ const systemAction = (id, label, detail, caption, gate = '') =>
     <button type="button" id="${id}" class="btn5" ${gate ? 'data-maintenance="' + gate + '"' : ''}>${caption}</button></div>`;
 
 function updateAuth() {
-  setText('authState', transport.hasToken() ? 'Ключ в памяти вкладки' : 'Только чтение');
+  setText('authState', transport.hasToken() ? 'Ключ введён' : 'Только чтение');
   setText('authButton', transport.hasToken() ? 'Удалить ключ' : 'Ввести ключ');
 }
 
@@ -96,7 +96,7 @@ function systemView() {
       </details>
       <details id="authDetails"><summary>Доступ</summary><div class="line5"><span>Ключ доступа</span><strong id="authState"></strong></div>
       <div class="actions5"><button class="btn5" id="authButton"></button></div>
-      <p class="note5">Ключ из Serial действует в этой вкладке. Используйте HTTP в доверенной локальной сети.</p></details>`,
+      <p class="note5">Браузер запоминает ключ для этого адреса. Используйте HTTP в доверенной локальной сети.</p></details>`,
     bind() {
       if (w) bindWifi(w);
       if (m?.supported) bindMqtt(m);
@@ -317,15 +317,72 @@ async function restartDevice(factory) {
 function bindMaintenance() {
   $('authButton').onclick = () => {
     if (transport.hasToken()) return transport.setToken();
-    modal('Ключ доступа', `<p>Введите 16 шестнадцатеричных знаков, выданных устройством в Serial.</p>
-      <label class="line5"><span>Ключ</span><input data-initial-focus type="password" id="accessInput" required minlength="16"
-      maxlength="16" autocomplete="off" spellcheck="false"></label>`, 'Использовать ключ', () => {
-      const entry = $('accessInput');
-      const value = entry.value.trim();
-      entry.value = '';
+    const group = start => '<div class="access-group">' + Array.from({ length: 8 }, (_, offset) => {
+      const i = start + offset;
+      return `<input type="password" aria-label="Знак ${i + 1} из 16" required maxlength="1" autocomplete="off"
+        autocapitalize="off" spellcheck="false" ${i === 0 ? 'data-initial-focus' : ''}>`;
+    }).join('') + '</div>';
+    modal('Ключ доступа', `<p class="access-description">Введите или вставьте ключ из Serial.</p>
+      <div class="access-meta"><span>16 знаков</span><span id="accessCount">0 / 16</span></div>
+      <div id="accessInput" role="group" aria-label="Ключ">${group(0)}${group(8)}</div>
+      <button type="button" class="btn5" id="accessReveal" aria-controls="accessInput" aria-pressed="false">Показать</button>`,
+    'Использовать ключ', () => {
+      const value = fields.map(field => field.value).join('');
       transport.setToken(value);
+      fields.forEach(field => { field.value = ''; });
       setNotice('Ключ принят вкладкой. Устройство проверит его при первой команде.');
     });
+    const fields = [...$('accessInput').querySelectorAll('input')];
+    $('accessInput').closest('form').classList.add('access-card');
+    function updateCount() {
+      setText('accessCount', fields.filter(field => field.value).length + ' / 16');
+    }
+    function distribute(value, index) {
+      const clean = value.replace(/[\s\-\u2010-\u2015\u2212]/g, '');
+      if (!/^[a-f0-9]*$/i.test(clean) || clean.length > fields.length) return false;
+      if (clean.length === fields.length) index = 0;
+      for (const [offset, char] of [...clean].entries()) {
+        if (fields[index + offset]) fields[index + offset].value = char;
+      }
+      if (clean) fields[Math.min(index + clean.length, fields.length - 1)].focus();
+      updateCount();
+      return true;
+    }
+    fields.forEach((field, i) => {
+      field.onfocus = () => field.select();
+      field.oninput = () => {
+        const value = field.value;
+        field.value = '';
+        distribute(value, i);
+      };
+      field.onpaste = event => {
+        event.preventDefault();
+        distribute(event.clipboardData.getData('text'), i);
+      };
+      field.onkeydown = event => {
+        if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing) {
+          const char = /^[a-f0-9]$/i.test(event.key) ? event.key :
+            /^[а-яё]$/i.test(event.key) && /^Key[A-F]$/.test(event.code) ? event.code.slice(-1).toLowerCase() : '';
+          if (char) {
+            event.preventDefault();
+            distribute(char, i);
+            return;
+          }
+        }
+        const offset = event.key === 'ArrowLeft' || event.key === 'Backspace' && !field.value ? -1 :
+          event.key === 'ArrowRight' ? 1 : 0;
+        if (offset && fields[i + offset]) {
+          event.preventDefault();
+          fields[i + offset].focus();
+        }
+      };
+    });
+    $('accessReveal').onclick = () => {
+      const reveal = fields[0].type === 'password';
+      fields.forEach(field => { field.type = reveal ? 'text' : 'password'; });
+      $('accessReveal').setAttribute('aria-pressed', String(reveal));
+      setText('accessReveal', reveal ? 'Скрыть' : 'Показать');
+    };
   };
   $('exportBtn').onclick = async () => {
     try {
