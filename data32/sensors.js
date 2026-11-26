@@ -8,8 +8,8 @@ const bleState = state => ({ live: 'На связи', stale: 'Устарели',
 const sourceKind = kind => ({ ble: 'BLE', ds18b20: 'DS18B20', none: 'Нет доступного источника' })[kind] || 'Неизвестный источник';
 const sourceReason = reason => ({
   none: 'Источник ещё не выбран',
-  ds18b20_preferred: 'Используется предпочтительный датчик DS18B20',
-  ble_live: 'Используется выбранный датчик BLE',
+  ds18b20_preferred: 'Выбран по умолчанию',
+  ble_live: 'Выбран пользователем',
   ble_fallback: 'BLE-датчик недоступен; используется DS18B20',
   ble_restoring: 'Ожидается восстановление показаний BLE-датчика',
   no_source: 'Нет доступных показаний датчиков',
@@ -44,7 +44,7 @@ function sensorsView() {
     <small class="muted5" style="display:block">${s.act ? 'Активный источник · ' : ''}${escapeHTML(bleState(s.state))}</small></div>
     <div class="value5" data-ble-reading="${s.hasValue && s.state === 'live' ? deg(s.t / 100) : '—'}">
       ${s.hasValue && s.state === 'live' ? deg(s.t / 100) : '—'}</div></div></summary>
-    ${row('MAC', s.mac)}${row('Формат', s.fmt)}
+    ${row('MAC', s.mac)}
     ${row('Влажность', s.hasValue && s.h >= 0 ? fmt(s.h / 100) + ' %' : '—')}
     ${row('Батарея', s.b >= 0 ? unit(s.b, '%') : '—')}${row('Напряжение', s.mv >= 0 ? unit(s.mv, 'мВ') : '—')}
     ${row('RSSI', unit(s.rssi, 'dBm'))}${row('Возраст данных', unit(s.ageS, 'с'))}${row('Предпочтительный источник', binary(s.pref))}

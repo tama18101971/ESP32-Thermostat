@@ -4,6 +4,7 @@ function historyView() {
   const route = '/api/history', history = required(route);
   const heading = title('05', 'История', 'Завершённые циклы и оценки резервного алгоритма.');
   if (!history || !Array.isArray(history.heating) || !Array.isArray(history.cooling)) return { html: heading + loadMessage(route) };
+  const currentCycle = fresh() ? liveStatus().currentCycleSeconds : history.currentCycleSeconds;
   const max = Math.max(1, ...[...history.heating, ...history.cooling].map(cycle => Number(cycle.seconds) || 0));
   function cycles(entries, color) {
     if (!entries.length) return '<p class="empty5">Нет завершённых циклов.</p>';
@@ -24,8 +25,8 @@ function historyView() {
     <section class="section5"><h2>Резервное регулирование</h2>
     ${row('Готовность', history.backupAvailable ? 'Доступно' : 'Недоступно')}
     ${row('Минимум циклов', history.minCyclesForBackup)}
-    ${row('Текущий цикл', duration(liveStatus().currentCycleSeconds ?? history.currentCycleSeconds))}
-    ${row('Прерванный цикл', duration(history.interruptedCycleSeconds))}
+    <div class="line5"><span>Текущий цикл</span><strong id="currentCycleLive">${escapeHTML(duration(currentCycle))}</strong></div>
+    ${row('Прерванный цикл', history.interruptedCycleSeconds > 0 ? duration(history.interruptedCycleSeconds) : 'Нет')}
     ${row('Отклонённые циклы', history.rejected)}</section>
     <p class="note5">Длительности резервного алгоритма рассчитаны по сохранённым циклам.</p>` };
 }

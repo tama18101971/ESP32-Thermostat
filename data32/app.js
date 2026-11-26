@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.8';
+const UI_VERSION = '5.4.11';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -226,6 +226,7 @@ const transport = createTransport({
     trackHeating();
     renderHome();
     updateControls();
+    updateLivePage();
     if (!transport.inOTA() && performance.now() - lastPagePoll >= 29000) void refreshPage({ quiet: true });
   },
   onFrame(value) {
@@ -470,7 +471,10 @@ function renderHome() {
     if (reading.firstChild?.textContent !== value || !reading.firstElementChild) {
       reading.innerHTML = value + '<span class="unit">°C</span>';
     }
-    setText('filtered', 'Фильтрованная ' + deg(s.filteredTemperature));
+    const deviation = s.temperature - s.schedule.activeSetpoint;
+    const deviationText = Number.isFinite(deviation)
+      ? (deviation > 0 ? '+' : deviation < 0 ? '−' : '') + fmt(Math.abs(deviation)) + ' °C' : '—';
+    setText('filtered', 'Отклонение от уставки ' + deviationText);
     setText('active', deg(s.schedule.activeSetpoint));
     setText('active-label', 'Активная уставка');
   } else {
@@ -674,6 +678,7 @@ function configVersion(route, value) {
 
 function updateLivePage() {
   const s = liveStatus();
+  if (page === 'history') setText('currentCycleLive', fresh() ? duration(s.currentCycleSeconds) : '—');
   if (page === 'system') {
     setText('uptimeLive', fresh() ? duration(s.system.uptimeSeconds, true) : '—');
     setText('clockLive', fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin) : '—');
