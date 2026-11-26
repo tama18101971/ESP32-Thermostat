@@ -1110,11 +1110,17 @@ html {
   box-shadow: 0 12px 50px #0006;
 }
 .morepanel5 button {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 12px;
   width: 100%;
   text-align: left;
   padding: 12px 18px;
   min-height: 48px;
+}
+.morepanel5 button svg {
+  flex: none;
+  color: var(--muted);
 }
 .footer {
   position: relative;

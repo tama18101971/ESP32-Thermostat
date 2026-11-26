@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.11';
+const UI_VERSION = '5.4.13';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -805,11 +805,23 @@ function renderPage(force) {
 
 const navIcon = path => `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
   stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+function nativeHost() {
+  try {
+    const bridge = window.ThermostatApp;
+    return !!bridge && typeof bridge.openAppSettings === 'function';
+  } catch { return false; }
+}
+function appSettingsItem() {
+  if (!nativeHost()) return '';
+  const sliders = 'M4 7h4m4 0h8M4 12h10m4 0h2M4 17h2m4 0h10M8 5h4v4H8zM14 10h4v4h-4zM6 15h4v4H6z';
+  return `<button type="button" data-app-settings="1">${navIcon(sliders)}<span>Настройки приложения</span></button>`;
+}
 const navigation = Object.entries(pages);
 $('nav5').innerHTML = navigation.map(([key, [label, path]], i) =>
   `<button data-page5="${key}" ${i > 3 ? 'class="desktoponly5"' : ''}>${navIcon(path)}${label}</button>`).join('') +
   `<button class="more5" id="morebtn5" aria-expanded="false" aria-controls="more5">${navIcon('M4 12h.01m8 0h.01m8 0h.01')}Ещё</button>`;
-$('more5').innerHTML = navigation.slice(4).map(([key, [label]]) => `<button data-page5="${key}">${label}</button>`).join('');
+$('more5').innerHTML = navigation.slice(4).map(([key, [label, path]]) =>
+  `<button type="button" data-page5="${key}">${navIcon(path)}<span>${label}</span></button>`).join('') + appSettingsItem();
 
 function closeMore() {
   $('more5').hidden = true;
@@ -869,6 +881,12 @@ $('morebtn5').onclick = () => {
   $('morebtn5').setAttribute('aria-expanded', 'true');
   $('more5').querySelector('button').focus();
 };
+$('more5').addEventListener('click', event => {
+  if (!event.target.closest('[data-app-settings]')) return;
+  event.preventDefault();
+  closeMore();
+  try { window.ThermostatApp.openAppSettings(); } catch { /* The app may be closing. */ }
+});
 $('more5').onkeydown = event => {
   if (event.key !== 'Escape') return;
   closeMore();
