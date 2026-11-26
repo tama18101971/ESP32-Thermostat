@@ -5583,6 +5583,8 @@ bool begin() {
         if (port::uiSingleBundle()) {
             g_server.on("/pages.js", port::Method::kGet, []() { serveFile("/pages.js", "application/javascript; charset=utf-8"); });
         } else {
+            g_server.on("/favicon.ico", port::Method::kGet, []() { serveFile("/favicon.ico", "image/x-icon"); });
+            g_server.on("/favicon.svg", port::Method::kGet, []() { serveFile("/favicon.svg", "image/svg+xml"); });
             g_server.on("/climate.js",  port::Method::kGet, []() { serveFile("/climate.js",  "application/javascript; charset=utf-8"); });
             g_server.on("/graph.js",    port::Method::kGet, []() { serveFile("/graph.js",    "application/javascript; charset=utf-8"); });
             g_server.on("/history.js",  port::Method::kGet, []() { serveFile("/history.js",  "application/javascript; charset=utf-8"); });
