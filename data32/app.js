@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.7';
+const UI_VERSION = '5.4.8';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -486,7 +486,7 @@ function renderHome() {
   $('apply').disabled = disabled || manualDraft === undefined || equals(chosen, s.setpoint);
   setText('manual', fresh() || manualDraft !== undefined ? deg(chosen) : '—');
   setText('hint', page === 'home' && notice ? notice :
-    manualDraft !== undefined ? 'Черновик · ' + (disabled ? 'сохранение сейчас недоступно' : 'подтвердите изменение') :
+    manualDraft !== undefined ? 'Изменение уставки · ' + (disabled ? 'применение сейчас недоступно' : 'подтвердите применение') :
       !transport.hasToken() ? 'Только чтение · ключ доступа в разделе «Система»' :
         disabled ? 'Изменение уставки сейчас недоступно.' :
           s.schedule.state === 'active' ? 'Расписание управляет активной уставкой.' : 'Активна ручная уставка.');
@@ -531,7 +531,7 @@ function updateControls() {
   if (cancel) cancel.hidden = !pageDirty || commandBusy;
   const note = $('pageLink');
   if (note) note.textContent = !fresh() ? 'Нет свежего статуса · сохранение недоступно.' :
-    remoteChanged && pageDirty ? 'Устройство изменило данные. Проверьте черновик перед сохранением.' : '';
+    remoteChanged && pageDirty ? 'Устройство изменило данные. Проверьте изменения перед сохранением.' : '';
 }
 
 function setNotice(message) {
@@ -781,12 +781,12 @@ function renderPage(force) {
   root.dataset.view = page;
   const view = pages[page][3]();
   root.innerHTML = `<p id="pageLink" class="notice5" role="status"></p>${view.html}
-    <button type="button" id="discardDraft" class="btn5" hidden>Отменить черновик</button>
+    <button type="button" id="discardDraft" class="btn5" hidden>Отменить изменения</button>
     <p id="pageNotice" class="notice5" role="status"></p>`;
   restoreDetailsState(page, root);
   view.bind?.();
   root.querySelectorAll('[data-retry-read]').forEach(button => button.onclick = () => void refreshPage({ force: true }));
-  $('discardDraft').onclick = () => confirmAction('Отменить черновик', 'Несохранённые изменения на этой странице будут удалены.',
+  $('discardDraft').onclick = () => confirmAction('Отменить изменения', 'Несохранённые изменения на этой странице будут удалены.',
     'Отменить изменения', () => {
       pageDirty = remoteChanged = false;
       renderPage(true);

@@ -33,6 +33,37 @@ function graphRows(source, long) {
   return rows.reverse();
 }
 
+function graphRelayTotals(rows, long, interval) {
+  let on = 0, off = 0, hasData = false;
+  if (long) {
+    for (const row of rows) {
+      const seconds = row[4];
+      if (!Number.isInteger(seconds) || seconds < 0 || seconds > 3600) continue;
+      on += seconds;
+      off += 3600 - seconds;
+      hasData = true;
+    }
+  } else {
+    for (let i = 0; i < rows.length - 1; i++) {
+      const state = rows[i][4], seconds = rows[i + 1][0] - rows[i][0];
+      if ((state !== 0 && state !== 1) || seconds <= 0 || seconds > interval * 1.5) continue;
+      if (state) on += seconds;
+      else off += seconds;
+      hasData = true;
+    }
+  }
+  return hasData ? { on, off } : { on: NaN, off: NaN };
+}
+
+function graphRelayTime(seconds) {
+  if (!Number.isFinite(seconds)) return '—';
+  if (seconds === 0) return '0 мин';
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return fmt(seconds / 60, 1) + ' мин';
+  const hours = Math.floor(minutes / 60), remainder = minutes % 60;
+  return hours + ' ч' + (remainder ? ' ' + remainder + ' мин' : '');
+}
+
 const centi = value => Number.isInteger(value) && value > -32767 && value <= 32767 &&
   value !== GRAPH_DISCONNECTED_CENTI ? value / 100 : NaN;
 
@@ -233,6 +264,7 @@ function graphView() {
   const lows = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[2])) : plot.raw;
   const highs = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[3])) : plot.raw;
   const min = Math.min(...lows.filter(Number.isFinite)), max = Math.max(...highs.filter(Number.isFinite));
+  const relayTotals = graphRelayTotals(plot.rows, long, plot.interval);
   const error = failures.get(route);
   return {
     html: heading + tabs + graphLegend(long, plot.modes) + `
@@ -242,9 +274,11 @@ function graphView() {
       <p class="note5">${escapeHTML(source.count)} записей из ${escapeHTML(source.capacity)} ·
       ${long ? '1 час. Температура активного источника усреднена за час. Полоса — доля работы реле за час.' :
         '5 минут. Температура активного источника слегка сглажена. Полоса — состояние реле в точках измерений.'}
-      Пропуски сохранены. ${plot.modes.length ? graphModeNote : ''}</p>
+      Пропуски сохранены. ${long ? 'Итог реле суммирует сохранённые часы.' :
+        'Время реле оценено по состоянию между соседними сохранёнными точками.'} ${plot.modes.length ? graphModeNote : ''}</p>
       ${error ? loadMessage(route) : ''}
-      <div class="split5 section5 compactstats5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}</div>`,
+      <div class="split5 section5 compactstats5 graph-summary5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}
+      ${stat('Реле включено', graphRelayTime(relayTotals.on))}${stat('Реле выключено', graphRelayTime(relayTotals.off))}</div>`,
     bind,
   };
 }
@@ -268,7 +302,7 @@ function bindGraph(plot, long, selectedTime) {
       ? (long ? at(epoch, 0) : at(epoch, s.clock.utcOffsetMin)).slice(5, 16)
       : long ? 'Час ' + sample[0] : '+' + (sample[0] - plot.rows[0][0]) / 60 + ' мин';
     const measured = Number.isFinite(plot.raw[index]) ? deg(plot.raw[index]) : 'Нет данных';
-    const relay = long ? Number.isInteger(sample[4]) && sample[4] >= 0 ? unit(sample[4], 'с реле') : 'Реле — Нет данных'
+    const relay = long ? Number.isInteger(sample[4]) && sample[4] >= 0 ? fmt(sample[4] / 60, 1) + ' мин реле' : 'Реле — Нет данных'
       : 'Уставка ' + deg(centi(sample[3])) + ' · реле ' +
         (sample[4] === 1 ? 'вкл.' : sample[4] === 0 ? 'выкл.' : '— Нет данных');
     const mode = long ? '' : `<small>Режим · ${GRAPH_MODE_LABELS[historicalMode(sample[5])]}</small>`;

@@ -11,7 +11,7 @@ function historyView() {
       const start = cycle.startEpoch > 0 ? cycle.startLocal : '';
       const end = cycle.endEpoch > 0 ? cycle.endLocal : '';
       return `<div class="cycle5" title="${escapeHTML(start && end ? start + ' — ' + end : 'Время неизвестно')}">
-        <span>${escapeHTML(end ? end.slice(11, 16) : '#' + (i + 1))}</span>
+        <span>${escapeHTML(start ? start.slice(11, 16) : '#' + (i + 1))}</span>
         <div class="bar5"><i style="width:${Number.isFinite(cycle.seconds) ? 100 * cycle.seconds / max : 0}%;background:${color}"></i></div>
         <strong>${fmt(cycle.seconds / 60, 1)} мин</strong></div>`;
     }).join('');

@@ -1335,6 +1335,22 @@ html {
 .page5 .compactstats5 .value5 {
   font-size: 24px;
 }
+.page5 .graph-summary5 {
+  grid-template-areas: "minimum relay-on" "maximum relay-off";
+  row-gap: 8px;
+}
+.graph-summary5 .bigstat5:nth-child(1) {
+  grid-area: minimum;
+}
+.graph-summary5 .bigstat5:nth-child(2) {
+  grid-area: maximum;
+}
+.graph-summary5 .bigstat5:nth-child(3) {
+  grid-area: relay-on;
+}
+.graph-summary5 .bigstat5:nth-child(4) {
+  grid-area: relay-off;
+}
 .page5[data-view=graph] {
   padding-bottom: 22px;
   min-height: 0;

@@ -5,6 +5,15 @@ const isMac = value => typeof value === 'string' && /^(?:[0-9a-f]{2}:){5}[0-9a-f
 const utf8 = value => new TextEncoder().encode(value).length;
 const sensorName = (item, index) => item.name || 'BLE · ' + (index + 1);
 const bleState = state => ({ live: 'На связи', stale: 'Устарели', new: 'Новый', restoring: 'Восстановление' })[state] || state;
+const sourceKind = kind => ({ ble: 'BLE', ds18b20: 'DS18B20', none: 'Нет доступного источника' })[kind] || 'Неизвестный источник';
+const sourceReason = reason => ({
+  none: 'Источник ещё не выбран',
+  ds18b20_preferred: 'Используется предпочтительный датчик DS18B20',
+  ble_live: 'Используется выбранный датчик BLE',
+  ble_fallback: 'BLE-датчик недоступен; используется DS18B20',
+  ble_restoring: 'Ожидается восстановление показаний BLE-датчика',
+  no_source: 'Нет доступных показаний датчиков',
+})[reason] || 'Причина выбора неизвестна';
 
 function sensorDetailsKeys(items, keyFor) {
   const keys = items.map(keyFor);
@@ -43,7 +52,7 @@ function sensorsView() {
     <label class="line5"><span>Имя датчика</span><input type="text" value="${escapeHTML(s.name || '')}" maxlength="24" required autocomplete="off"></label>
     ${saveButton('Сохранить имя')}</form></fieldset></div></details>`).join('');
   const preference = wireless ? `<section class="section5 config5"><h2>Источник регулирования</h2>
-    ${row('Активный', ble.active?.kind)}${row('Причина выбора', ble.active?.reason)}${row('Пропущенные объявления BLE', ble.dropped)}
+    ${row('Активный', sourceKind(ble.active?.kind))}${row('Причина выбора', sourceReason(ble.active?.reason))}${row('Пропущенные объявления BLE', ble.dropped)}
     <fieldset data-write disabled><form id="sourceForm"><label class="line5"><span>Предпочтительный</span>
     <select id="sourceChoice"><option value="ds18b20" ${ble.preferred?.kind !== 'ble' ? 'selected' : ''}>DS18B20</option>
     ${ble.preferred?.kind === 'ble' && isMac(ble.preferred.mac) && !devices.some(s => s.mac === ble.preferred.mac)
@@ -63,7 +72,7 @@ function sensorsView() {
       ${row('Восстановление', binary(ds.recovering))}${row('Измерения для восстановления', ds.recoverySamples)}</details>` : '') + preference,
     bind() {
       $('page5').querySelectorAll('[data-sensor-filter]').forEach(button => button.onclick = () => {
-        if (pageDirty || commandBusy) return setNotice('Сохраните черновик или отмените его перед сменой фильтра.');
+        if (pageDirty || commandBusy) return setNotice('Сохраните изменения или отмените их перед сменой фильтра.');
         sensorFilter = button.dataset.sensorFilter;
         renderPage(true);
         $('page5').querySelector('[aria-pressed=true]')?.focus();
