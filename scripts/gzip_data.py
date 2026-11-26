@@ -27,56 +27,21 @@ app.js и ?v= переписываются автоматически: расс�
 построению. САМ bump UI_VERSION остаётся ручным решением — см. скилл
 ui-release (.kilo/skills/ui-release/SKILL.md).
 
-СБОРКА pages.js [L-03, UI 3.4.0]. data/ (ESP8266) — это UI 3.x, чьи
-страницы-модули сохранены в ui-legacy/esp32-4.2/. ESP8266 не может грузить шесть
-модулей по одному (одно соединение за раз + SYN-бэклог 5 — седьмой запрос
-в порт не доходит), поэтому для data/ здесь собирается бандл pages.js =
-склейка сохранённых модулей {climate,graph,history,schedule,sensors,system}.js.
-Перезаписывается только при изменении, чтобы не дёргать gzip по mtime.
-Отдельный запуск без PlatformIO:  python scripts/gzip_data.py
+ESP8266 получает тот же интерфейс, что ESP32/C3. Источники лежат в
+data32/. Для ESP8266 шесть модулей объединяются в pages.js, чтобы не
+переполнить очередь соединений lwIP при загрузке страницы.
+Ручная генерация обоих наборов: python scripts/gzip_data.py
 """
 
 import gzip
-import json
 import os
 import re
 
-# Только файлы, которые serveFile() отдаёт наружу (белый список маршрутов
-# в web::begin()). Модули страниц грузятся лениво, но сжимаются так же.
-#
-# [L-03] pages.js — все страницы-модули одним файлом. В data/ (ESP8266,
-# UI 3.4.x) отдельных модулей НЕТ: их исходники — в ui-legacy/esp32-4.2/,
-# а бандл собирается build_pages_bundle() ниже. В data32/ (ESP32/C3)
-# бандл не нужен (стек параллелен) и не собирается; там жмутся сами
-# модули. Отсутствующего в каталоге файла os.path.exists() тихо пропустит.
-GZIP_TARGETS = ("index.html", "style.css", "app.js", "pages.js",
-                "climate.js", "graph.js", "history.js",
-                "schedule.js", "sensors.js", "system.js")
-
-# Порядок модулей в бандле — порядок разделов; значения не имеет, каждый
-# модуль — IIFE с собственной областью, регистрирующий себя через
-# window.TH.register('<name>', ...).
+# Список соответствует маршрутам статических файлов в web::begin().
 PAGE_MODULES = ("climate.js", "graph.js", "history.js",
                 "schedule.js", "sensors.js", "system.js")
+GZIP_TARGETS = ("index.html", "style.css", "app.js", "pages.js") + PAGE_MODULES
 
-# Сохраняем историческую шапку, чтобы бандл ESP8266 остался побайтно прежним.
-PAGES_HEADER = """'use strict';
-// [L-03] Все страницы-модули одним файлом. СОБИРАЕТСЯ АВТОМАТИЧЕСКИ из
-// data32/{climate,graph,history,schedule,sensors,system}.js скриптом
-// scripts/gzip_data.py при каждой сборке образа FS (и вручную:
-// python scripts/gzip_data.py). НЕ РЕДАКТИРОВАТЬ — правится источник
-// в data32/, этот файл перезаписывается.
-//
-// ЗАЧЕМ ОДИН ФАЙЛ. ESP8266 принимает ОДНО соединение за раз, и очередь
-// lwIP вмещает 5 SYN'ов. Шесть отдельных модулей + index.html + style.css
-// + app.js — это девять одновременных запросов: седьмой и следующие в порт
-// не доходят вовсе, и раздел интерфейса остаётся нерабочим. Одним файлом
-// страницы запрашиваются одним соединением, а не шестью.
-//
-// ПОВЕДЕНИЕ НЕ МЕНЯЕТСЯ. Каждый модуль — IIFE, который вызывает
-// TH.register(): ни один не оставляет имён в общей области, поэтому
-// склейка безопасна.
-"""
 
 # Файл-источник версии UI и файл, куда подставляются ?v=.
 UI_SOURCE = "app.js"
@@ -86,97 +51,43 @@ UI_CONSUMER = "index.html"
 UI_VERSION_RE = re.compile(r"const UI_VERSION\s*=\s*'([0-9A-Za-z.\-]+)'")
 
 
-def load_strip_rules(project_dir):
-    """Правила сборки ESP8266-бандла (scripts/ui8266_strip.json).
-
-    Единый источник правил: их же читает tools/check_ui.js при проверке
-    свежести бандла, чтобы два источника истины не разъезжались.
-    """
-    path = os.path.join(project_dir, "scripts", "ui8266_strip.json")
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def apply_strip_rules(text, rules, name, fired):
-    """Вырезать из текста модуля фичи, неподдерживаемые на ESP8266.
-
-    Правила — диапазоны (от from до to) и замены. Якорь живёт в ОДНОМ модуле,
-    поэтому правило, не нашедшее себя в этом модуле, пропускается; сборка
-    в конце требует, чтобы КАЖДОЕ правило сработало ровно один раз на весь
-    бандл (счётчик fired). Так правило не «отваливается» молча при правке
-    data32: молча отдать бандл с интерфейсом несуществующей функции хуже,
-    чем упасть сборкой.
-    """
-    for i, r in enumerate(rules.get("ranges", [])):
-        start = text.find(r["from"])
-        if start < 0:
-            continue
-        end = text.find(r["to"], start + len(r["from"]))
-        if end < 0:
-            raise SystemExit(
-                "ui8266_strip: якорь to не найден в %s (%s): %r"
-                % (name, r.get("why", ""), r["to"][:60]))
-        if r.get("toInclusive"):
-            nl = text.find("\n", end)
-            end = (nl + 1) if nl >= 0 else len(text)
-        text = text[:start] + text[end:]
-        fired["range:%d" % i] = fired.get("range:%d" % i, 0) + 1
-    for i, r in enumerate(rules.get("replaces", [])):
-        if r["from"] not in text:
-            continue
-        text = text.replace(r["from"], r["to"])
-        fired["replace:%d" % i] = fired.get("replace:%d" % i, 0) + 1
-    return text
-
-
-def check_strip_rules(rules, fired):
-    """Каждое правило обязано сработать ровно один раз на весь бандл."""
-    keys = ["range:%d" % i for i in range(len(rules.get("ranges", [])))] + \
-           ["replace:%d" % i for i in range(len(rules.get("replaces", [])))]
-    for key in keys:
-        n = fired.get(key, 0)
-        if n != 1:
-            raise SystemExit(
-                "ui8266_strip: правило %s сработало %d раз (нужен ровно 1) — "
-                "якорь пропал или стал неоднозначным; см. scripts/ui8266_strip.json"
-                % (key, n))
-
-
-def build_pages_bundle(project_dir):
-    """Собрать data/pages.js из сохранённых модулей UI 4.2.
-
-    Вызывается только для каталога data/ (ESP8266): там страниц у UI 3.x
-    нет по одной — платформа не выдерживает шесть параллельных запросов.
-    Запись — только при изменении содержимого, чтобы не ломать
-    mtime-логику gzip ниже и воспроизводимость образа.
-    """
-    src_dir = os.path.join(project_dir, "ui-legacy", "esp32-4.2")
-    out = os.path.join(project_dir, "data", "pages.js")
-    if not os.path.isdir(src_dir):
-        raise SystemExit(
-            "gzip_data: %s не найден — не из чего собрать data/pages.js" % src_dir)
-    rules = load_strip_rules(project_dir)
-    fired = {}
-    parts = [PAGES_HEADER]
-    for name in PAGE_MODULES:
-        with open(os.path.join(src_dir, name), "r", encoding="utf-8") as f:
-            content = apply_strip_rules(f.read().rstrip() + "\n", rules, name, fired)
-        parts.append("\n// ---- %s ----\n" % name)
-        parts.append(content)
-    check_strip_rules(rules, fired)
-    bundle = "".join(parts)
-    for bad in rules.get("forbidden", []):
-        if bad in bundle:
-            raise SystemExit(
-                "ui8266_strip: в ESP8266-бандле остался запрещённый фрагмент %r "
-                "(см. scripts/ui8266_strip.json)" % bad)
-    if os.path.exists(out):
-        with open(out, "r", encoding="utf-8") as f:
-            if f.read() == bundle:
+def write_ui_asset(path, content):
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as existing:
+            if existing.read() == content:
                 return
-    with open(out, "w", encoding="utf-8", newline="\n") as f:
-        f.write(bundle)
-    print("gzip_data: data/pages.js <- ui-legacy/esp32-4.2 (%d байт)" % len(bundle.encode("utf-8")))
+    with open(path, "w", encoding="utf-8", newline="\n") as output:
+        output.write(content)
+
+
+def build_esp8266_ui(source, target):
+    def read_asset(name):
+        with open(os.path.join(source, name), "r", encoding="utf-8") as asset:
+            return asset.read()
+
+    html = read_asset("index.html").replace('<html lang="ru">', '<html lang="ru" data-platform="esp8266">')
+    html = html.replace("Obsidian X · ESP32", "Obsidian X · ESP8266")
+    # ESP8266 serves the inline SVG and has no separate favicon route.
+    html = re.sub(r'^<!-- Advertise the largest ICO frame[^\n]*\n<link rel="icon" href="/favicon.ico[^\n]+\n',
+                  "", html, flags=re.MULTILINE)
+    version = UI_VERSION_RE.search(read_asset("app.js")).group(1)
+    for name in PAGE_MODULES:
+        pattern = r'^<script defer src="/' + re.escape(name) + r'\?v=[^"]+"></script>\n'
+        replacement = '<script defer src="/pages.js?v=%s"></script>\n' % version if name == PAGE_MODULES[0] else ""
+        html, count = re.subn(pattern, replacement, html, flags=re.MULTILINE)
+        if count != 1:
+            raise SystemExit("gzip_data: ожидается одна ссылка на %s в index.html" % name)
+    if 'data-platform="esp8266"' not in html:
+        raise SystemExit("gzip_data: не удалось задать платформу ESP8266 в index.html")
+
+    parts = ["// Генерируется из data32/ скриптом scripts/gzip_data.py.\n"]
+    for name in PAGE_MODULES:
+        parts.append("\n// ---- %s ----\n" % name)
+        parts.append(read_asset(name).rstrip() + "\n")
+    write_ui_asset(os.path.join(target, "pages.js"), "'use strict';\n" + "".join(parts))
+    write_ui_asset(os.path.join(target, "index.html"), html)
+    for name in ("app.js", "style.css"):
+        write_ui_asset(os.path.join(target, name), read_asset(name))
 
 
 def sync_ui_version(src_dir):
@@ -214,22 +125,10 @@ def sync_ui_version(src_dir):
         pass  # уже синхронизировано
 
 
-def gzip_data():
-    # Каталог UI выбирается сборкой: data/ для ESP8266, data32/ для
-    # ESP32/C3 (переключает scripts/ui_data_dir.py через PROJECT_DATA_DIR).
-    # Жмём именно тот набор, который уедет в образ LittleFS этого env.
-    src_dir = env.subst("$PROJECT_DATA_DIR")  # noqa: F821
+def gzip_data(src_dir, project_dir):
     if os.path.basename(os.path.normpath(src_dir)) == "data":
-        # [L-03] Бандл страниц ESP8266 — из единственного экземпляра
-        # старого UI; собирается ДО gzip, чтобы сжалась свежая копия.
-        build_pages_bundle(env.subst("$PROJECT_DIR"))  # noqa: F821
+        build_esp8266_ui(os.path.join(project_dir, "data32"), src_dir)
     sync_ui_version(src_dir)
-    # [STALE-GZ] .gz без исходника — мёртвый груз. До [L-03] в data/ жили
-    # отдельные модули climate.js и т.п.; после перехода на бандл pages.js их
-    # исходники удалены, а .gz остались в старых чекаутах: они уезжают в образ
-    # LittleFS, но не отдаются никогда — app.js запрашивает только pages.js.
-    # Считаем инвариантом «.gz существует, только если есть исходник» (верно
-    # и для data32/ — там исходники на все файлы) и выметаем нарушителей.
     for entry in os.listdir(src_dir):
         if entry.endswith(".gz") and not os.path.exists(os.path.join(src_dir, entry[:-3])):
             os.remove(os.path.join(src_dir, entry))
@@ -264,11 +163,8 @@ def _in_scons():
 
 if _in_scons():
     Import("env")  # noqa: F821 — предоставляется PlatformIO
-    gzip_data()
+    gzip_data(env.subst("$PROJECT_DATA_DIR"), env.subst("$PROJECT_DIR"))
 else:
-    # Автономный режим: обновить data/pages.js и ?v= в ОБОИХ
-    # каталогах без сборки (проверки tools/check_ui*.js ждут синхронизацию).
     project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    build_pages_bundle(project_dir)
-    sync_ui_version(os.path.join(project_dir, "data"))
-    sync_ui_version(os.path.join(project_dir, "data32"))
+    for directory in ("data32", "data"):
+        gzip_data(os.path.join(project_dir, directory), project_dir)

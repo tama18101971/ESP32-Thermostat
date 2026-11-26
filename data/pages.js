@@ -1,2006 +1,1560 @@
 'use strict';
-// [L-03] Все страницы-модули одним файлом. СОБИРАЕТСЯ АВТОМАТИЧЕСКИ из
-// data32/{climate,graph,history,schedule,sensors,system}.js скриптом
-// scripts/gzip_data.py при каждой сборке образа FS (и вручную:
-// python scripts/gzip_data.py). НЕ РЕДАКТИРОВАТЬ — правится источник
-// в data32/, этот файл перезаписывается.
-//
-// ЗАЧЕМ ОДИН ФАЙЛ. ESP8266 принимает ОДНО соединение за раз, и очередь
-// lwIP вмещает 5 SYN'ов. Шесть отдельных модулей + index.html + style.css
-// + app.js — это девять одновременных запросов: седьмой и следующие в порт
-// не доходят вовсе, и раздел интерфейса остаётся нерабочим. Одним файлом
-// страницы запрашиваются одним соединением, а не шестью.
-//
-// ПОВЕДЕНИЕ НЕ МЕНЯЕТСЯ. Каждый модуль — IIFE, который вызывает
-// TH.register(): ни один не оставляет имён в общей области, поэтому
-// склейка безопасна.
+// Генерируется из data32/ скриптом scripts/gzip_data.py.
 
 // ---- climate.js ----
 'use strict';
-// Страница «Климат» (UI 3.x): ручная уставка, гистерезис, K, регулирование.
-// Показывает РУЧНУЮ и ДЕЙСТВУЮЩУЮ уставки раздельно: если расписание меняет
-// уставку, ползунок всё равно остаётся ручным, и это должно быть видно.
-// Контракт: PUT /api/settings {setpoint|hysteresis|k|autoMode} — частичный,
-// ответ содержит применённые значения; запись во Flash — через 5 с без правок.
-(function () {
-  const T = window.TH;
-  let root = null;
-  let saveTimer = null;
-  const localDirty = new Set();
-  let settingsDirtyLocal = false;
-  let limits = null;
 
-  const q = (id) => root && root.querySelector('#' + id);
+const esp8266UI = globalThis.document?.documentElement?.dataset.platform === 'esp8266';
 
-  function setInput(name, value) {
-    const r = q(name), n = q(name + 'Num');
-    if (r && document.activeElement !== r) r.value = value;
-    if (n && document.activeElement !== n) n.value = Number(value).toFixed(2);
-  }
+// Same-origin device API. Read routes are intentionally separate from commands.
+function createTransport({
+  onStatus = () => {}, onFrame = () => {}, onConnection = () => {},
+  onAuth = () => {}, onReset = () => {},
+  fetchImpl = globalThis.fetch.bind(globalThis),
+  WebSocketImpl = globalThis.WebSocket,
+  location = globalThis.location, now = () => performance.now(),
+  timeoutMs = 7000, tickMs = 1000,
+} = {}) {
+  const reads = new Set([
+    '/api/ping', '/api/status', '/api/settings', '/api/schedule', '/api/sensors',
+    '/api/graph', '/api/graph/history', '/api/history', '/api/wifi', '/api/export',
+    ...(!esp8266UI ? ['/api/ble', '/api/mqtt'] : []),
+  ]);
+  const puts = new Map([
+    ['/api/settings', '/api/settings'], ['/api/schedule', '/api/schedule'],
+    ...(!esp8266UI ? [
+      ['/api/mqtt', '/api/mqtt'], ['/api/ble/source', '/api/ble'], ['/api/ble/name', '/api/ble'],
+    ] : []),
+  ]);
+  const actions = new Set([
+    '/api/wifi/scan', '/api/reboot', '/api/ap/enable', '/api/factory-reset', '/api/update/confirm',
+  ]);
+  let key = '', running = false, busy = false, ota = false, observing = false;
+  let generation = 0, revision = 0, bootEpoch = 0, lastSeq, lastUptime, socket, reconnect, tick;
+  let lastFrame = -Infinity, lastGood = -Infinity, lastAttempt = -Infinity;
+  let lastSync = -Infinity, opened = -Infinity, backoff = 1000, connection = '';
+  let syncJob, readTail = Promise.resolve(), requestTail = Promise.resolve();
+  const jobs = new Map();
+  const tokenKey = 'th.auth.token';
+  const validToken = value => /^[a-f0-9]{16}$/i.test(value) && !/^0{16}$/.test(value);
 
-  function markSave() {
-    settingsDirtyLocal = true;
-    if (q('saveState')) T.setText(q('saveState'), 'Изменение ожидает сохранения…');
-  }
+  try {
+    const saved = globalThis.localStorage?.getItem(tokenKey);
+    if (saved && validToken(saved)) key = saved.toLowerCase();
+  } catch { /* Storage is optional. */ }
 
-  function scheduleSave(field) {
-    localDirty.add(field);
-    markSave();
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(doSave, 500);
-  }
-
-  async function doSave() {
-    const body = {};
-    if (localDirty.has('setpoint')) body.setpoint = parseFloat(q('setpoint').value);
-    if (localDirty.has('hysteresis')) body.hysteresis = parseFloat(q('hysteresis').value);
-    if (localDirty.has('k')) body.k = parseFloat(q('k').value);
-    if (localDirty.has('autoMode')) body.autoMode = q('autoMode').checked;
-    if (!Object.keys(body).length) { settingsDirtyLocal = false; return; }
-    try {
-      const res = await T.putJSON('/api/settings', body);
-      settingsDirtyLocal = false;
-      localDirty.clear();
-      const cur = `${res.settings.setpoint} / ${res.settings.hysteresis} / ${res.settings.k}`;
-      T.setText(q('saveState'), `Применено (${cur}). Запись во Flash через 5 с…`);
-      setTimeout(async () => {
-        try {
-          // [находка владельца 19.10.2026] Снимок обновляется и в общем
-          // состоянии: иначе счётчик «Записи в Flash» на «Системе» ждал
-          // ближайший 30-секундный опрос или F5.
-          await T.refreshStatus();
-          const st = T.state.last || {};
-          if (!T.state.httpAlive) {
-            T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
-          } else if (st.system && st.system.settingsDirty) {
-            T.setText(q('saveState'), `Не записано во Flash (устройство сообщает об отказе; ${cur}). Смотрите журнал.`);
-          } else {
-            T.setText(q('saveState'), `Сохранено во Flash (${cur}).`);
-          }
-        } catch (e) {
-          T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
-        }
-      }, 6500);
-    } catch (e) {
-      T.setText(q('saveState'), 'Ошибка сохранения: ' + e.message);
+  function setToken(value = '') {
+    if (value && !validToken(value)) {
+      throw new Error('Проверьте 16 знаков ключа из Serial.');
     }
+    key = value.toLowerCase();
+    try {
+      if (key) globalThis.localStorage?.setItem(tokenKey, key);
+      else globalThis.localStorage?.removeItem(tokenKey);
+    } catch { /* The current tab can still use the key. */ }
+    onAuth(Boolean(key));
   }
 
-  function applyLimits() {
-    if (!limits) return;
-    T.setText(q('setpointHint'), `${limits.setpointMin} … ${limits.setpointMax} °C`);
-    T.setText(q('hysteresisHint'), `${limits.hysteresisMin} … ${limits.hysteresisMax} °C`);
-    T.setText(q('kHint'), `${limits.kMin.toFixed(2)} … ${limits.kMax.toFixed(2)}`);
+  function request(path, options) {
+    if (!esp8266UI) return sendRequest(path, options);
+    const job = requestTail.then(() => sendRequest(path, options));
+    requestTail = job.catch(() => {});
+    return job;
   }
 
-  function bindRange(name) {
-    const r = q(name), n = q(name + 'Num');
-    const onChange = (v) => {
-      const clamped = Math.min(parseFloat(r.max), Math.max(parseFloat(r.min), v));
-      if (!isNaN(clamped)) { r.value = clamped; n.value = clamped.toFixed(2); scheduleSave(name); }
-    };
-    r.addEventListener('input', () => { n.value = parseFloat(r.value).toFixed(2); scheduleSave(name); });
-    n.addEventListener('input', () => { const v = parseFloat(n.value); if (!isNaN(v)) { r.value = v; scheduleSave(name); } });
-    r.addEventListener('change', () => onChange(parseFloat(r.value)));
-    n.addEventListener('change', () => onChange(parseFloat(n.value)));
-  }
-
-  function activeNote(s) {
-    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
-    const active = T.activeSetpointOf(s);
-    // Расписание ведёт уставку (sc = active) — ручная уставка не действует, и
-    // ползунок с полем выключаются, а причина объясняется под ними. Иначе
-    // ползунок двигается, значение в поле меняется, в ответ — тишина: ручная
-    // уставка применена, но её перебивает расписание.
-    const off = T.scheduleOverrides(s);
-    const note = q('setpointActiveNote');
-    if (note) {
-      if (off && manual !== null && active !== null) {
-        note.hidden = false;
-        note.className = 'climate-sched-note';
-        note.innerHTML = `<div class="climate-sched-info">${T.icon('schedule')}<span>Действует расписание (${active.toFixed(2)} °C) — ручная уставка (${manual.toFixed(2)} °C) заблокирована</span></div>`
-          + `<a class="climate-sched-link" href="#/schedule">Расписание →</a>`;
-      } else {
-        note.hidden = true;
+  async function sendRequest(path, {
+    method = 'GET', body, command = false, html = false,
+    timeout = timeoutMs, headers = {}, controller = new AbortController(),
+  } = {}) {
+    if (controller.signal.aborted) throw new DeviceError('Запрос отменён.');
+    if (command && !key) throw new DeviceError('Введите ключ доступа.', 401);
+    if (command) headers['X-Auth-Token'] = key;
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetchImpl(path, {
+        method, body, headers, cache: 'no-store', redirect: 'error', signal: controller.signal,
+      });
+      if (response.status === 401 && command && headers['X-Auth-Token'] === key) setToken();
+      if (!response.ok) {
+        const kind = (response.headers.get('content-type') || '').includes('text/html') ? ' · HTML-ответ' : '';
+        const messages = {
+          400: 'Устройство отклонило параметры', 401: 'Ключ не принят. Введите его снова',
+          403: 'Источник запроса запрещён', 404: 'Маршрут недоступен',
+          409: 'На устройстве уже выполняется обновление', 413: 'Тело запроса слишком велико',
+          503: 'Устройство занято',
+        };
+        const uncertain = command && response.status >= 500 && response.status !== 503;
+        throw new DeviceError((messages[response.status] || 'Ошибка устройства') + ' (HTTP ' + response.status + ')' + kind, response.status, uncertain);
       }
+      if (html) return await response.text();
+      try {
+        return await response.json();
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        throw new DeviceError('Устройство вернуло неполный JSON или HTML вместо JSON.', response.status, command);
+      }
+    } catch (error) {
+      if (error instanceof DeviceError) throw error;
+      throw new DeviceError(controller.signal.aborted ? 'Истекло время ожидания.' : 'Соединение прервано.', 0, command);
+    } finally {
+      clearTimeout(timer);
     }
-    const r = q('setpoint'), n = q('setpointNum');
-    if (r) r.disabled = off;
-    if (n) n.disabled = off;
-    const ctrl = r ? r.closest('.ctrl') : null;
-    if (ctrl) ctrl.classList.toggle('is-disabled', off);
-    const act = q('activeSp');
-    if (act) T.setText(act, (active === null ? '—' : active.toFixed(2) + ' °C'));
   }
 
-  function mount(el) {
-    root = el;
-    root.innerHTML = `
-      <div class="grid">
-        <section class="card span12" id="climateCard">
-          <div class="card-header">
-            <h2 class="card-title">${T.icon('climate')}<span>Управление отоплением</span></h2>
-          </div>
-
-          <div class="ctrl switch" style="padding:0.75rem 0;border-bottom:1px solid var(--line-light)">
-            <div>
-              <label for="autoMode" style="font-weight:600;font-size:0.95rem">Автоматическое регулирование</label>
-              <div class="hint" style="margin-top:2px;font-size:0.8rem;color:var(--muted)">Управление нагревом по уставке и гистерезису</div>
-            </div>
-            <input type="checkbox" id="autoMode" class="toggle" role="switch" checked>
-          </div>
-          <div class="small" style="color:var(--faint);line-height:1.4">
-            Выкл — реле удерживается выключенным, фазы аварийного режима замораживаются. Это «ручной OFF», а не пауза одного цикла.
-          </div>
-
-          <div class="stat-row" style="background:var(--surface-hover);padding:0.75rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin:0.5rem 0">
-            <span class="k" style="font-weight:600">Действующая уставка</span>
-            <span class="v tabular" id="activeSp" style="font-weight:700;font-size:1.15rem;color:var(--setp)">—</span>
-          </div>
-          <div class="climate-sched-note" id="setpointActiveNote" hidden></div>
-
-          <div class="ctrl" style="margin-top:0.5rem">
-            <label for="setpoint">
-              <span>Ручная уставка</span>
-              <span class="hint" id="setpointHint">10 … 30 °C</span>
-            </label>
-            <div class="ctrl-row">
-              <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25" aria-label="Ручная уставка, ползунок">
-              <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00" aria-label="Ручная уставка, значение" style="width:110px">
-            </div>
-          </div>
-
-          <div class="ctrl" style="margin-top:0.75rem">
-            <label for="hysteresis">
-              <span>Гистерезис</span>
-              <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span>
-            </label>
-            <div class="ctrl-row">
-              <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
-              <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50" aria-label="Гистерезис, значение" style="width:110px">
-            </div>
-            <span class="hint" style="color:var(--faint);font-size:0.75rem">Ширина окна переключения: реле включается ниже Sp - Hy/2 и выключается выше Sp + Hy/2</span>
-          </div>
-
-          <div class="ctrl" style="margin-top:0.75rem">
-            <label for="k">
-              <span>K — коэффициент предсказания</span>
-              <span class="hint" id="kHint">0.00 … 1.00</span>
-            </label>
-            <div class="ctrl-row">
-              <input type="range" id="k" min="0" max="1" step="0.01" value="0.5" aria-label="K, ползунок">
-              <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50" aria-label="K, значение" style="width:110px">
-            </div>
-            <span class="hint" style="color:var(--faint);font-size:0.75rem">Весовой коэффициент фильтра: больше значение — быстрее реакция, меньше — стабильнее при шумах</span>
-          </div>
-
-          <div class="row small" id="saveState" style="margin-top:1rem;padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
-            Изменения сохраняются в Flash через 5 с после последнего изменения.
-          </div>
-        </section>
-      </div>`;
-
-    bindRange('setpoint');
-    bindRange('hysteresis');
-    bindRange('k');
-    q('autoMode').addEventListener('change', () => scheduleSave('autoMode'));
-
-    if (T.state.last) live(T.state.last);
-    loadSettings();
+  function get(path) {
+    if (!reads.has(path)) throw new Error('Маршрут чтения недоступен.');
+    if (ota && !observing) return Promise.reject(new DeviceError('Чтение приостановлено на время OTA.'));
+    if (jobs.has(path)) return jobs.get(path).promise;
+    const controller = new AbortController();
+    const job = {};
+    job.cancel = () => controller.abort();
+    job.promise = readTail.then(async () => {
+      if (controller.signal.aborted) throw new DeviceError('Чтение отменено.');
+      try {
+        return await request(path, { controller });
+      } catch (error) {
+        if (error.status !== 503 || controller.signal.aborted) throw error;
+        await new Promise(resolve => setTimeout(resolve, 550));
+        if (controller.signal.aborted) throw new DeviceError('Чтение отменено.');
+        return request(path, { controller });
+      }
+    }).finally(() => {
+      if (jobs.get(path) === job) jobs.delete(path);
+    });
+    jobs.set(path, job);
+    readTail = job.promise.catch(() => {});
+    return job.promise;
   }
 
-  async function loadSettings() {
+  async function once(confirmed, operation) {
+    if (confirmed !== true) throw new DeviceError('Подтвердите действие.');
+    if (busy) throw new DeviceError('Другая команда выполняется.');
+    busy = true;
     try {
-      const s = await T.getJSON('/api/settings');
-      settingsDirtyLocal = false;
-      localDirty.clear();
-      setInput('setpoint', s.setpoint);
-      setInput('hysteresis', s.hysteresis);
-      setInput('k', s.k);
-      if (q('autoMode')) q('autoMode').checked = !!s.autoMode;
-      limits = s.limits || null;
-      T.state.limits = limits;
-      applyLimits();
-    } catch (e) { }
-  }
-
-  function live(s) {
-    if (!root) return;
-    activeNote(s);
-    if (!settingsDirtyLocal) {
-      setInput('setpoint', s.setpoint);
-      setInput('hysteresis', s.hysteresis);
-      setInput('k', s.k);
-      if (q('autoMode') && document.activeElement !== q('autoMode')) q('autoMode').checked = !!s.autoMode;
+      return await operation();
+    } finally {
+      busy = false;
     }
   }
 
-  function unmount() { clearTimeout(saveTimer); root = null; }
+  async function put(path, payload, { confirmed, matches, onAccepted = () => {} } = {}) {
+    if (!puts.has(path) || ota) throw new DeviceError('Запись сейчас недоступна.');
+    const body = JSON.stringify(payload);
+    if (new TextEncoder().encode(body).length > 1024) throw new DeviceError('Тело JSON превышает 1024 байта.', 413);
+    return once(confirmed, async () => {
+      const reply = await request(path, {
+        method: 'PUT', command: true, body, headers: { 'Content-Type': 'application/json' },
+      });
+      if (reply?.accepted !== true) throw new DeviceError('Нет подтверждения приёма команды.', 0, reply?.ok !== false);
+      onAccepted();
+      const wifi = path === '/api/settings' && ['ssid', 'hostname', 'password', 'staChannel'].some(field => field in payload);
+      const target = wifi ? '/api/wifi' : puts.get(path);
+      const started = now();
+      let snapshot;
+      // Only GETs repeat. A readback verifies visible state, not authorship or persistence.
+      for (const delay of [200, 500, 1100, 1900]) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        try {
+          snapshot = await get(target);
+          if (matches(snapshot)) return { target, snapshot, verified: true };
+        } catch (error) {
+          if (now() - started > timeoutMs) break;
+        }
+      }
+      return { target, snapshot, verified: false };
+    });
+  }
 
-  T.register('climate', { mount, unmount, live });
-})();
+  async function action(path, { confirmed } = {}) {
+    if (!actions.has(path) || (ota && path !== '/api/update/confirm')) throw new DeviceError('Команда сейчас недоступна.');
+    return once(confirmed, async () => {
+      const reply = await request(path, { method: 'POST', command: true });
+      if (path === '/api/update/confirm' && reply?.ok && reply?.relayRestored) {
+        ota = observing = false;
+        stop();
+        start();
+      }
+      return reply;
+    });
+  }
+
+  function publish() {
+    const time = now();
+    const kind = !running ? 'paused' : !observing && time - lastFrame < 10000 ? 'ws' :
+      time - lastGood < 15000 ? 'poll' : 'offline';
+    if (kind !== connection) {
+      connection = kind;
+      onConnection(kind);
+    }
+  }
+
+  function sync() {
+    if (!running) return Promise.resolve();
+    if (syncJob) return syncJob;
+    const gen = generation, marker = revision, boot = bootEpoch;
+    lastAttempt = now();
+    const job = get('/api/status').then(snapshot => {
+      if (!running || gen !== generation || boot !== bootEpoch) return;
+      if (typeof snapshot?.mode !== 'string' || typeof snapshot.temperatureValid !== 'boolean') return;
+      lastSync = lastGood = now();
+      onStatus(snapshot, marker !== revision && now() - lastFrame < 10000);
+      publish();
+      return snapshot;
+    }).catch(() => publish()).finally(() => {
+      if (syncJob === job) syncJob = undefined;
+    });
+    syncJob = job;
+    return job;
+  }
+
+  function scheduleReconnect(gen) {
+    if (reconnect !== undefined || gen !== generation || !running || observing) return;
+    reconnect = setTimeout(() => {
+      reconnect = undefined;
+      connect(gen);
+    }, backoff);
+    backoff = Math.min(10000, backoff * 2);
+  }
+
+  function connect(gen) {
+    if (!WebSocketImpl || !running || observing || gen !== generation) return;
+    let ws;
+    try {
+      ws = new WebSocketImpl('ws://' + location.hostname + ':81/');
+    } catch {
+      scheduleReconnect(gen);
+      return;
+    }
+    socket = ws;
+    opened = now();
+    ws.onmessage = event => {
+      if (socket !== ws || gen !== generation) return;
+      let frame;
+      try { frame = JSON.parse(event.data); } catch { return; }
+      if (frame?.snap || frame?.refetch) {
+        void sync();
+        return;
+      }
+      if (!Number.isInteger(frame?.seq) || !Number.isInteger(frame.bt) ||
+          typeof frame.tv !== 'boolean' || typeof frame.m !== 'string' || typeof frame.r !== 'boolean') return;
+      const rebooted = lastUptime !== undefined && (frame.bt < lastUptime ||
+        lastFrame < opened && frame.seq < lastSeq && lastSeq - frame.seq < 0x80000000);
+      if (!rebooted && lastSeq !== undefined && frame.seq <= lastSeq) {
+        if (frame.seq === lastSeq || lastSeq - frame.seq < 0x80000000) return;
+      }
+      if (rebooted) {
+        bootEpoch++;
+        onReset();
+        if (syncJob) void syncJob.then(() => sync());
+        else void sync();
+      }
+      lastSeq = frame.seq;
+      lastUptime = frame.bt;
+      lastFrame = lastGood = now();
+      revision++;
+      backoff = 1000;
+      onFrame(frame);
+      publish();
+    };
+    ws.onclose = () => {
+      if (socket === ws) socket = undefined;
+      scheduleReconnect(gen);
+    };
+    ws.onerror = () => ws.close();
+  }
+
+  function stop() {
+    running = false;
+    generation++;
+    clearInterval(tick);
+    clearTimeout(reconnect);
+    reconnect = undefined;
+    const previous = socket;
+    socket = undefined;
+    if (previous) previous.close();
+    for (const job of jobs.values()) job.cancel();
+    jobs.clear();
+    syncJob = undefined;
+    lastFrame = lastGood = lastAttempt = lastSync = -Infinity;
+    lastSeq = lastUptime = undefined;
+    publish();
+  }
+
+  function start() {
+    if (running || (ota && !observing)) return;
+    running = true;
+    const gen = ++generation;
+    backoff = 1000;
+    void sync();
+    connect(gen);
+    tick = setInterval(() => {
+      const time = now();
+      if (time - lastAttempt >= 5000 &&
+          (time - lastSync >= 30000 || (time - lastFrame >= 10000 && time - lastSync >= 5000))) void sync();
+      if (socket && time - Math.max(opened, lastFrame) > 15000) socket.close();
+      publish();
+    }, tickMs);
+  }
+
+  function prepareOTA({ confirmed } = {}) {
+    if (ota) throw new DeviceError('Сессия OTA уже открыта.');
+    if (!key) throw new DeviceError('Введите ключ доступа.', 401);
+    return once(confirmed, async () => {
+      ota = true;
+      stop();
+      try {
+        const html = await request('/update', { command: true, html: true });
+        return parseOTA(html);
+      } catch (error) {
+        if ([401, 403, 404].includes(error.status)) {
+          ota = false;
+          start();
+        }
+        throw error;
+      }
+    });
+  }
+
+  function uploadOTA(file, { confirmed, fs, format, chipId }) {
+    if (!ota || observing) throw new DeviceError('Сначала откройте режим OTA.');
+    return once(confirmed, async () => {
+      await validateOTAFile(file, fs, format, chipId);
+      const headers = {};
+      let body = file;
+      if (format.upload === 'raw') {
+        headers['Content-Type'] = 'application/octet-stream';
+        headers['X-File-Name'] = file.name.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(-100);
+      } else {
+        body = new FormData();
+        body.append('firmware', file);
+      }
+      const html = await request('/api/update' + (fs ? '?fs=1' : ''), {
+        method: 'POST', command: true, html: true, body, headers, timeout: 180000,
+      });
+      const expected = fs ? 'Файловая система обновлена.' : 'Прошивка установлена.';
+      if (!html.includes('<h3>' + expected + ' Перезагрузка...</h3>')) {
+        throw new DeviceError('Ответ сервера не подтвердил завершение загрузки.', 200, true);
+      }
+    });
+  }
+
+  function observeOTA() {
+    if (!ota || busy || observing) return;
+    observing = true;
+    start();
+  }
+
+  function resumeAfterOTA(snapshot) {
+    if (!ota || !observing || snapshot?.otaLocked !== false) return false;
+    ota = observing = false;
+    stop();
+    start();
+    return true;
+  }
+
+  return {
+    get, put, action, sync, start, stop, setToken, prepareOTA, uploadOTA, observeOTA, resumeAfterOTA,
+    hasToken: () => Boolean(key), inOTA: () => ota, refreshConnection: publish,
+  };
+}
+
+class DeviceError extends Error {
+  constructor(message, status = 0, uncertain = false) {
+    super(message);
+    this.status = status;
+    this.uncertain = uncertain;
+  }
+}
+
+function parseOTA(html) {
+  // The device emits dataset assignments as source text. Nothing in this response is executed.
+  const platform = html.match(/f\.dataset\.platform='(esp32|esp8266)'/)?.[1];
+  const fssize = Number(html.match(/f\.dataset\.fssize='([0-9]+)'/)?.[1]);
+  const upload = html.match(/f\.dataset\.upload='(raw|multipart)'/)?.[1];
+  const budgets = { esp32: 917504, esp8266: 2097152 };
+  if (!platform || !upload || fssize !== budgets[platform]) {
+    throw new DeviceError('Прошивка вернула неизвестный формат OTA. Проверьте состояние блокировки.', 200, true);
+  }
+  return { platform, fssize, upload };
+}
+
+async function validateOTAFile(file, fs, format, chipId) {
+  if (!file || !/\.bin$/i.test(file.name)) throw new DeviceError('Выберите образ .bin.');
+  const esp8266 = chipId === 'esp8266';
+  const [minFirmware, maxFirmware, filesystemSize] = esp8266
+    ? [200000, 1100000, 2097152] : [300000, 1550000, 917504];
+  if (!format || !['raw', 'multipart'].includes(format.upload) ||
+      format.platform !== (esp8266 ? 'esp8266' : 'esp32') || format.fssize !== filesystemSize ||
+      (!esp8266 && ![0, 5].includes(chipId))) {
+    throw new DeviceError('Профиль устройства не распознан.');
+  }
+  if (fs ? file.size !== filesystemSize : file.size < minFirmware || file.size > maxFirmware) {
+    throw new DeviceError(fs ? 'LittleFS должен занимать ровно ' + filesystemSize.toLocaleString('ru-RU') + ' байт.'
+      : 'Размер прошивки должен быть от ' + minFirmware.toLocaleString('ru-RU') + ' до ' + maxFirmware.toLocaleString('ru-RU') + ' байт.');
+  }
+  const header = new Uint8Array(await file.slice(0, fs ? 4096 : 24).arrayBuffer());
+  if (fs) {
+    const signature = new TextDecoder().decode(header).includes('littlefs');
+    if (!signature) throw new DeviceError('В первом блоке отсутствует сигнатура LittleFS.');
+  } else {
+    // ESP8266 has an 8-byte image header and no chip ID. Its entry point is in Xtensa IRAM.
+    const entry = new DataView(header.buffer).getUint32(4, true);
+    const compatible = esp8266 ? entry >= 0x40100000 && entry < 0x40110000
+      : (header[12] | (header[13] << 8)) === chipId && !(entry >= 0x40100000 && entry < 0x40110000);
+    if (header[0] !== 0xe9 || !compatible) throw new DeviceError('Заголовок образа несовместим с чипом устройства.');
+  }
+}
 
 // ---- graph.js ----
 'use strict';
-// Страница «График» (UI 4.0).
-// Градиентная заливка под кривой температуры + интерактивный курсор-перекрестие
-// с подсказкой при наведении мышкой или касании на смартфоне.
-// Контракт /api/graph и /api/graph/history и календарная ось [BUG-065] сохранены.
-(function () {
-  const T = window.TH;
-  let root = null;
-  let graph = [];
-  let graphInterval = 300;
-  let hours = [];
-  let range = '24h';
-  let graphError = null;
-  let hoursError = null;
-  let timer = null;
-  let lastDraw = 0;
-  let resizeTimer = null;
-  let resizeObserver = null;
-  let hoverIdx = -1;
-  let plotMeta = null;
 
-  const q = (id) => root && root.querySelector('#' + id);
-  const NO_TEMP = -2000;
+let graphRange = 'short';
+let graphFetched;
+const graphRoute = () => graphRange === 'long' ? '/api/graph/history' : '/api/graph';
 
-  function bleActiveNow() {
-    const s = T.state.last;
-    if (!s) return false;
-    if (s.sourceActiveBle !== undefined) return !!s.sourceActiveBle;
-    return !!(s.source && s.source.active === 'ble');
+const GRAPH_Y_PADDING_RATIO = 0.14;
+const GRAPH_Y_MIN_THRESHOLD_C = 0.01;
+const GRAPH_Y_FLAT_MARGIN_C = 0.005;
+const GRAPH_DISCONNECTED_CENTI = -12700;
+const GRAPH_MODES = ['boot', 'normal', 'backup', 'safe'];
+const GRAPH_MODE_LABELS = {
+  boot: 'Запуск', normal: 'Нормальный', backup: 'Резервное регулирование',
+  safe: 'Защитный режим', unknown: 'Неизвестный режим',
+};
+
+const historicalMode = value => Number.isInteger(value) ? GRAPH_MODES[value] ?? 'unknown' : 'unknown';
+
+function graphRows(source, long) {
+  if (!Array.isArray(source)) return [];
+  const rows = [];
+  const limit = long ? 144 : 288;
+  // Retain the newest chronological segment and the last record for a duplicate slot.
+  let nextTime = Infinity;
+  for (let i = source.length - 1; i >= 0 && rows.length < limit; i--) {
+    const row = source[i];
+    if (!Array.isArray(row) || row.length < 6 || !Number.isInteger(row[0]) || row[0] < 0) continue;
+    if (row[0] > nextTime) break;
+    if (row[0] === nextTime) continue;
+    rows.push(row);
+    nextTime = row[0];
   }
+  return rows.reverse();
+}
 
-  function syncLegend() {
-    const sw = q('legFiltSw');
-    if (sw) sw.className = (range === '6d' || bleActiveNow()) ? 'l-raw' : 'l-filt';
-    const lt = q('legFiltText');
-    if (lt) T.setText(lt, range === '6d' ? 'температура (средняя за час)'
-      : (bleActiveNow() ? 'температура · источник BLE' : 'температура · источник DS18B20'));
-  }
-
-  function hoursLabel(t) {
-    const nowSec = (T.state.last && T.state.last.system) ? (T.state.last.system.uptimeSeconds || 0) : 0;
-    const hoursAgo = Math.round((nowSec - t) / 3600);
-    if (hoursAgo <= 0) return 'сейчас';
-    if (hoursAgo < 24) return `-${hoursAgo} ч`;
-    return `-${Math.round(hoursAgo / 24)} дн`;
-  }
-
-  function dropWrapped(points) {
-    for (let i = 1; i < points.length; i++) {
-      if (points[i][0] < points[i - 1][0]) {
-        console.warn('График: переполнение uptime, оставлено точек', points.length - i, 'из', points.length);
-        return points.slice(i);
-      }
+function graphRelayTotals(rows, long, interval) {
+  let on = 0, off = 0, hasData = false;
+  if (long) {
+    for (const row of rows) {
+      const seconds = row[4];
+      if (!Number.isInteger(seconds) || seconds < 0 || seconds > 3600) continue;
+      on += seconds;
+      off += 3600 - seconds;
+      hasData = true;
     }
-    return points;
+  } else {
+    for (let i = 0; i < rows.length - 1; i++) {
+      const state = rows[i][4], seconds = rows[i + 1][0] - rows[i][0];
+      if ((state !== 0 && state !== 1) || seconds <= 0 || seconds > interval * 1.5) continue;
+      if (state) on += seconds;
+      else off += seconds;
+      hasData = true;
+    }
   }
+  return hasData ? { on, off } : { on: NaN, off: NaN };
+}
 
-  function updateHint() {
-    const el = q('graphHint');
-    if (!el) return;
-    const fail = (range === '6d') ? hoursError : graphError;
-    if (fail) { T.setText(el, 'График не обновлён: не удалось получить данные — ' + fail); return; }
-    if (range === '6d') {
-      T.setText(el, `6 сут · агрегаты по часам из Flash · доступно ${(hours || []).length} ч`
-        + ' · шаг 1 ч · разрыв = нет данных');
-    } else if (!graph.length) {
-      T.setText(el, '24 ч · шаг 5 мин, из памяти · данных пока нет '
-        + '(кольцо живёт только в ОЗУ, после перезагрузки начинается заново)');
+function graphRelayTime(seconds) {
+  if (!Number.isFinite(seconds)) return '—';
+  if (seconds === 0) return '0 мин';
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return fmt(seconds / 60, 1) + ' мин';
+  const hours = Math.floor(minutes / 60), remainder = minutes % 60;
+  return hours + ' ч' + (remainder ? ' ' + remainder + ' мин' : '');
+}
+
+const centi = value => Number.isInteger(value) && value > -32767 && value <= 32767 &&
+  value !== GRAPH_DISCONNECTED_CENTI ? value / 100 : NaN;
+
+function graphValues(rows, long, interval) {
+  // Short history is written only on a measuredFresh_ tick, including recovery.
+  // The hourly route uses column 5 for temperature presence instead of mode.
+  const raw = rows.map(row => !long || row[5] === 1 ? centi(row[1]) : NaN);
+  if (long) return { raw, display: raw };
+  const adjacent = i => i > 0 && i < rows.length - 1 &&
+    rows[i][0] - rows[i - 1][0] <= interval * 1.5 &&
+    rows[i + 1][0] - rows[i][0] <= interval * 1.5;
+  const cleaned = raw.map((current, i) => {
+    if (!adjacent(i) || !Number.isFinite(current)) return current;
+    const left = raw[i - 1], right = raw[i + 1];
+    if (!Number.isFinite(left) || !Number.isFinite(right)) return current;
+    const mid = (left + right) / 2;
+    const isolated = Math.abs(left - right) <= .25 && Math.abs(current - mid) > .4 &&
+      (current - Math.max(left, right) > .3 || Math.min(left, right) - current > .3);
+    return isolated ? mid : current;
+  });
+  const display = cleaned.map((current, i) => adjacent(i) &&
+    [current, cleaned[i - 1], cleaned[i + 1]].every(Number.isFinite)
+    ? (cleaned[i - 1] + 6 * current + cleaned[i + 1]) / 8 : current);
+  return { raw, display };
+}
+
+function buildModeIntervals(rows, interval) {
+  const intervals = [];
+  rows.forEach((row, i) => {
+    const mode = historicalMode(row[5]);
+    if (mode === 'normal') return;
+    // The timestamp is the start of the uptime slot containing the sample.
+    const startTime = row[0], endTime = Math.min(startTime + interval, rows[i + 1]?.[0] ?? Infinity);
+    const previous = intervals.at(-1);
+    if (previous?.mode === mode && previous.endTime === startTime) {
+      previous.endTime = endTime;
+      previous.sampleCount++;
     } else {
-      const h = graphInterval * graph.length / 3600;
-      T.setText(el, `24 ч · шаг 5 мин, из памяти · доступно ${h.toFixed(1)} ч`
-        + ' · наведите или проведите пальцем для точных значений');
+      intervals.push({ startTime, endTime, mode, sampleCount: 1 });
+    }
+  });
+  return intervals;
+}
+
+function renderModeIntervals(intervals, timeX, left, right, top, bottom, compact) {
+  if (!intervals.length) return '';
+  const clip = compact ? 'homeModeClip5' : 'historyModeClip5';
+  const shapes = intervals.map(({ startTime, endTime, mode }) => {
+    const x = timeX(startTime), width = Math.min(right, timeX(endTime)) - x;
+    return width > 0
+      ? `<rect class="mode5 ${mode}" x="${x}" y="${top}" width="${width}" height="${bottom - top}"/>`
+      : `<line class="mode5 ${mode}" x1="${x}" x2="${x}" y1="${top}" y2="${bottom}"
+        vector-effect="non-scaling-stroke" stroke-width="2"/>`;
+  }).join('');
+  return `<defs><clipPath id="${clip}"><rect x="${left}" y="${top}" width="${right - left}" height="${bottom - top}"/></clipPath></defs>
+    <g class="modes5" clip-path="url(#${clip})" aria-hidden="true">${shapes}</g>`;
+}
+
+function computeTemperatureDomain(temperatures, setpoints = []) {
+  let min = Infinity, max = -Infinity;
+  for (const series of [temperatures, setpoints]) {
+    for (const value of series) {
+      if (!Number.isFinite(value)) continue;
+      min = Math.min(min, value);
+      max = Math.max(max, value);
     }
   }
+  if (min === Infinity) return null;
 
-  function formatPointTime(xVal, useEpoch) {
-    if (!useEpoch) return range === '6d' ? `час #${Math.round(xVal / 3600)}` : hoursLabel(xVal);
-    const off = (T.state.clock.offsetMin || 0) * 60;
-    const utcEpoch = (range === '6d') ? (xVal - off) : xVal;
-    return `${T.dateStr(utcEpoch).slice(0, 5)} ${T.timeStr(utcEpoch).slice(0, 5)}`;
+  // Adjacent centidegrees can subtract to just below 0.01 in binary floating point.
+  const tolerance = Number.EPSILON * Math.max(1, Math.abs(min), Math.abs(max));
+  if (max - min < GRAPH_Y_MIN_THRESHOLD_C - tolerance) {
+    min -= GRAPH_Y_FLAT_MARGIN_C;
+    max += GRAPH_Y_FLAT_MARGIN_C;
   }
+  const padding = (max - min) * GRAPH_Y_PADDING_RATIO;
+  return { yMin: min - padding, yMax: max + padding };
+}
 
-  function draw() {
-    const cv = q('chart');
-    if (!cv) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = cv.clientWidth, h = cv.clientHeight;
-    if (!w || !h) return;
-    if (cv.width !== w * dpr || cv.height !== h * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
-    const g = cv.getContext('2d');
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, w, h);
-
-    const css = getComputedStyle(document.documentElement);
-    const C = (n) => css.getPropertyValue(n).trim();
-    const bleActive = bleActiveNow();
-    const padL = 40, padR = 24, padT = 16, padB = 24;
-    const iw = w - padL - padR, ih = h - padT - padB;
-    const tip = q('chartTip');
-    plotMeta = null;
-    if (tip) tip.classList.remove('show');
-    const s = T.state.last;
-    const fresh = T.hasFreshState();
-    const liveTemp = fresh && s?.temperatureValid && Number.isFinite(s.temperature)
-      ? Math.round(s.temperature * 100) : NO_TEMP;
-
-    let pts, useEpoch = false;
-    if (range === '6d') {
-      const valid = (hours || []).filter((a) => a[5] !== 0);
-      if (!valid.length) {
-        g.fillStyle = C('--muted'); g.font = '12px system-ui'; g.textAlign = 'center';
-        g.fillText('история ещё не накоплена (нужен 1 час работы)', w / 2, h / 2);
-        return;
-      }
-      const clk = (T.state.last && T.state.last.clock) || {};
-      const baseHour = clk.graphBaseEpochHour || 0;
-      useEpoch = !!(T.state.clock.valid && clk.graphTimeKnown && baseHour);
-      const toX = (idx) => (useEpoch ? (baseHour + idx) : idx) * 3600;
-      pts = [];
-      let prevIdx = null, prevX = null;
-      for (const a of valid) {
-        const idx = a[0];
-        const x = toX(idx);
-        if (prevIdx !== null && (useEpoch ? x - prevX > 3600 + 90 : idx - prevIdx > 1)) {
-          pts.push([toX(Math.floor((prevIdx + idx) / 2)), NO_TEMP, NO_TEMP, NO_TEMP, 0, 0]);
-        }
-        pts.push([x, a[1], NO_TEMP, NO_TEMP, 0, 0]);
-        prevIdx = idx;
-        prevX = x;
-      }
-      if (useEpoch && liveTemp !== NO_TEMP) {
-        const xNow = T.state.clock.epoch + (T.state.clock.offsetMin || 0) * 60;
-        const lastX = pts[pts.length - 1][0];
-        if (xNow > lastX) {
-          pts.push([xNow, liveTemp, NO_TEMP, NO_TEMP, 0, 2]);
-        }
-      }
-    } else {
-      const up = (T.state.last && T.state.last.system) ? T.state.last.system.uptimeSeconds : 0;
-      if (T.state.clock.valid && graph.length) {
-        useEpoch = true;
-        pts = graph.map((p) => [T.state.clock.epoch - (up - p[0]), p[1], p[2], p[3], p[4], p[5]]);
-      } else {
-        pts = graph.slice();
-      }
-      if (fresh && Number.isFinite(up)) {
-        const sp = T.activeSetpointOf(s) ?? s.setpoint;
-        const x = useEpoch ? T.state.clock.epoch : up;
-        if (x >= (pts[pts.length - 1]?.[0] ?? 0)) {
-          pts.push([x, liveTemp, NO_TEMP, Number.isFinite(sp) ? Math.round(sp * 100) : NO_TEMP,
-                    s.relay ? 1 : 0, 1]);
-        }
-      }
-    }
-    if (pts.length < 2) {
-      g.fillStyle = C('--muted'); g.font = '12px system-ui'; g.textAlign = 'center';
-      const fail = (range === '6d') ? hoursError : graphError;
-      g.fillText(fail ? 'не удалось получить график' : 'накопление данных…', w / 2, h / 2);
+function graphPath(rows, values, x, y, interval, step = false) {
+  let path = '', previous;
+  const isolated = [];
+  rows.forEach((row, i) => {
+    const value = values[i];
+    if (!Number.isFinite(value)) {
+      previous = undefined;
       return;
     }
-
-    let tmin = Infinity, tmax = -Infinity;
-    for (const p of pts) {
-      if (p[1] > -1000) { tmin = Math.min(tmin, p[1]); tmax = Math.max(tmax, p[1]); }
-      if (p[3] > -1000) { tmin = Math.min(tmin, p[3]); tmax = Math.max(tmax, p[3]); }
-    }
-    if (!isFinite(tmin) || !isFinite(tmax)) return;
-    if (tmax - tmin < 1) { tmax += 0.5; tmin -= 0.5; }
-    const pad = (tmax - tmin) * 0.14;
-    tmin -= pad; tmax += pad;
-
-    const t0 = pts[0][0], t1 = pts[pts.length - 1][0];
-    const span = Math.max(1, t1 - t0);
-    const X = (t) => padL + ((t - t0) / span) * iw;
-    const Y = (v) => padT + ih - ((v - tmin) / (tmax - tmin)) * ih;
-
-    plotMeta = { pts, X };
-
-    // Горизонтальная сетка
-    g.strokeStyle = C('--line'); g.lineWidth = 1;
-    g.fillStyle = C('--muted'); g.font = '10px system-ui'; g.textAlign = 'right'; g.textBaseline = 'middle';
-    const stepC = ((tmax - tmin) / 4) / 100;
-    const dec = stepC >= 0.1 ? 1 : 2;
-    for (let i = 0; i <= 4; i++) {
-      const v = tmin + (tmax - tmin) * i / 4;
-      const y = Y(v);
-      g.beginPath(); g.moveTo(padL, y); g.lineTo(w - padR, y); g.stroke();
-      g.fillText((v / 100).toFixed(dec) + '°', padL - 6, y);
-    }
-
-    // Ось времени [BUG-065]
-    g.textAlign = 'center'; g.textBaseline = 'top';
-    if (useEpoch) {
-      const off = (T.state.clock.offsetMin || 0) * 60;
-      const toLocal = (x) => (range === '6d' ? x : x + off);
-      const geoOf = (tl) => (range === '6d' ? tl : tl - off);
-      const fmtT = (tl) => T.timeStr(tl - off).slice(0, 5);
-      const fmtD = (tl) => T.dateStr(tl - off).slice(0, 5);
-      const DAY = 86400;
-      const l0 = toLocal(t0), l1 = toLocal(t1);
-      const STEPS = [900, 1800, 3600, 2 * 3600, 3 * 3600, 4 * 3600, 6 * 3600,
-                     8 * 3600, 12 * 3600, 24 * 3600];
-      const maxLabels = Math.max(2, Math.floor(iw / 54));
-      let step = STEPS[STEPS.length - 1];
-      for (const s of STEPS) if (span / s <= maxLabels) { step = s; break; }
-      const marks = [];
-      for (let tl = Math.ceil(l0 / step) * step; tl <= l1; tl += step) {
-        const day = tl % DAY === 0;
-        marks.push({ x: X(geoOf(tl)), text: day ? fmtD(tl) : fmtT(tl),
-                     prio: day ? 3 : 1, line: true, day });
-      }
-      marks.push({ x: padL, text: range === '6d' ? fmtD(l0) : fmtT(l0), prio: 2, line: false, day: false });
-      marks.push({ x: w - padR, text: fmtT(l1), prio: 2, line: false, day: false });
-      for (const m of marks) {
-        if (!m.line) continue;
-        g.strokeStyle = m.day ? C('--muted') : C('--line');
-        g.globalAlpha = m.day ? 0.35 : 0.7;
-        g.beginPath(); g.moveTo(m.x, padT); g.lineTo(m.x, padT + ih); g.stroke();
-      }
-      g.globalAlpha = 1;
-      const yLab = h - padB + 6;
-      const placed = [];
-      marks.sort((a, b) => b.prio - a.prio);
-      for (const m of marks) {
-        g.font = m.day ? '600 10px system-ui' : '10px system-ui';
-        g.fillStyle = m.day ? C('--fg') : C('--muted');
-        const wLab = g.measureText(m.text).width + 6;
-        const x0 = m.x - wLab / 2, x1 = m.x + wLab / 2;
-        let ok = true;
-        for (const r of placed) if (x0 < r[1] && x1 > r[0]) { ok = false; break; }
-        if (!ok) continue;
-        placed.push([x0, x1]);
-        g.fillText(m.text, m.x, yLab);
-      }
+    if (previous && row[0] - previous.time > interval * 1.5) previous = undefined;
+    const px = x(row), py = y(value);
+    if (!previous) {
+      path += `M${px} ${py} `;
+      if (!Number.isFinite(values[i + 1]) || rows[i + 1][0] - row[0] > interval * 1.5) isolated.push([px, py]);
+    } else if (step) {
+      path += `H${px} V${py} `;
     } else {
-      g.fillText(range === '6d' ? `${Math.round(span / 3600)} ч назад` : hoursLabel(t0), padL, h - padB + 6);
-      g.fillText(range === '6d' ? 'сейчас' : hoursLabel(t1), w - padR, h - padB + 6);
+      const dx = (px - previous.x) / 3, dy = (py - previous.y) * .15;
+      path += `C${previous.x + dx} ${previous.y + dy} ${px - dx} ${py - dy} ${px} ${py} `;
     }
+    previous = { time: row[0], x: px, y: py };
+  });
+  return { path, isolated };
+}
 
-    // Полосы нагрева
-    g.fillStyle = C('--heat'); g.globalAlpha = 0.13;
-    for (let i = 1; i < pts.length; i++) {
-      if (pts[i][4]) {
-        const x0 = X(pts[i - 1][0]), x1 = X(pts[i][0]);
-        g.fillRect(x0, padT, Math.max(1.2, x1 - x0), ih);
-      }
-    }
-    g.globalAlpha = 1;
-
-    // Мягкая градиентная заливка под сегментами кривой температуры
-    const mainColor = C((range === '6d' || bleActive) ? '--raw' : '--filt');
-    const areaGrad = g.createLinearGradient(0, padT, 0, padT + ih);
-    areaGrad.addColorStop(0, mainColor);
-    areaGrad.addColorStop(1, 'transparent');
-    g.save();
-    g.globalAlpha = 0.18;
-    g.fillStyle = areaGrad;
-    let segStart = -1;
-    const flushArea = (endIdx) => {
-      if (segStart < 0 || endIdx <= segStart) return;
-      g.beginPath();
-      for (let k = segStart; k <= endIdx; k++) {
-        const px = X(pts[k][0]), py = Y(pts[k][1]);
-        if (k === segStart) g.moveTo(px, py);
-        else g.lineTo(px, py);
-      }
-      g.lineTo(X(pts[endIdx][0]), padT + ih);
-      g.lineTo(X(pts[segStart][0]), padT + ih);
-      g.closePath();
-      g.fill();
+function graphPlot(source, long, compact = false) {
+  const rows = graphRows(long ? source?.hours : source?.points, long);
+  if (!rows.length) return;
+  const sampleInterval = source.intervalSec;
+  const interval = long ? 1 : Number.isFinite(sampleInterval) && sampleInterval > 0 ? sampleInterval : 300;
+  const { raw, display } = graphValues(rows, long, interval);
+  const targets = long ? [] : rows.map(row => centi(row[3]));
+  const domain = computeTemperatureDomain(display, targets);
+  const modeIntervals = long ? [] : buildModeIntervals(rows, interval);
+  const modes = [...new Set(modeIntervals.map(({ mode }) => mode))];
+  const [width, height, left, right, top, bottom, relayY, axisY, lines] =
+    compact ? [390, 143, 6, 376, 14, 105, 115, 137, 3] : [770, 290, 6, 756, 17, 230, 248, 280, 5];
+  const start = rows[0][0], span = rows.at(-1)[0] - start;
+  const timeX = time => span ? left + (time - start) / span * (right - left) : (left + right) / 2;
+  const x = row => timeX(row[0]);
+  let grid = '', axis = '', curves = '';
+  if (domain) {
+    const { yMin, yMax } = domain;
+    const range = yMax - yMin, intervals = lines - 1;
+    const y = value => top + (yMax - value) / range * (bottom - top);
+    const ticks = Array.from({ length: lines }, (_, i) => yMax - range * i / intervals);
+    const decimals = range / intervals >= 0.1 ? 1 : 2;
+    let labels = ticks.map(value => fmt(value, decimals));
+    if (new Set(labels).size < lines) labels = ticks.map(value => fmt(value, decimals + 1));
+    grid = ticks.map(value => `<path d="M${left} ${y(value)}H${right}" stroke="var(--line)"/>`).join('');
+    axis = labels.map((label, i) => `<span style="top:${y(ticks[i]) / height * 100}%">${label}°</span>`).join('');
+    const line = (data, color, step = false) => {
+      const { path, isolated } = graphPath(rows, data, x, y, interval, step);
+      if (!path) return '';
+      return `<path class="curve5" d="${path}" stroke="${color}" stroke-width="${step ? 1.25 : 1.35}"
+        ${step ? 'stroke-dasharray="6 4"' : ''} fill="none" stroke-linecap="round" stroke-linejoin="round"/>` +
+        isolated.map(([px, py]) => `<circle cx="${px}" cy="${py}" r="2.4" fill="${color}"/>`).join('');
     };
-    for (let i = 0; i < pts.length; i++) {
-      if (pts[i][5] === 2 || pts[i][1] <= -1000) {
-        flushArea(i - 1);
-        segStart = -1;
-      } else if (segStart < 0) {
-        segStart = i;
+    curves = line(display, 'var(--chart-temperature)') +
+      (long ? '' : line(targets, 'var(--chart-target)', true));
+  }
+  const relayWidth = Math.max(1, Math.min(span ? 40 : 10, (right - left) * interval / (span + interval) * .92));
+  const relay = rows.map(row => {
+    const state = row[4];
+    if (long ? !Number.isInteger(state) || state < 0 : state !== 0 && state !== 1) return '';
+    const opacity = long ? Math.min(1, state / 3600) : state === 1 ? .85 : .08;
+    return `<rect x="${x(row) - relayWidth / 2}" y="${relayY}" width="${relayWidth}" height="${compact ? 5 : 9}"
+      rx="1" fill="var(--chart-relay)" opacity="${opacity}"/>`;
+  }).join('');
+  const last = x(rows.at(-1));
+  const svg = `<svg ${compact ? '' : 'id="plot5"'} class="${compact ? 'graph' : 'graph5'}" viewBox="0 0 ${width} ${height}"
+    preserveAspectRatio="none"
+    role="img" aria-label="Температура${long ? '' : ', уставка'}, реле${modes.length ? ' и режимы работы' : ''}">
+    ${renderModeIntervals(modeIntervals, timeX, left, right, top, bottom, compact)}${grid}${curves}${relay}
+    ${compact ? '' : `<line id="cursor5" x1="${last}" x2="${last}" y1="${top}" y2="257"
+      stroke="var(--muted)" stroke-dasharray="3 5"/>`}
+    <text x="${left}" y="${axisY}" font-size="12" fill="var(--muted)">0</text>
+    <text x="${right}" y="${axisY}" text-anchor="end" font-size="12" fill="var(--muted)">${long ? span + ' ч' : span / 60 + ' мин'}</text>
+    </svg>`;
+  const chart = `<div class="graphframe5${compact ? ' compact' : ''}" style="aspect-ratio:${width}/${height}">
+    ${domain ? `<div class="graphaxis5" aria-hidden="true">${axis}</div>` : ''}
+    ${svg}${domain ? '' : '<p class="graphnodata5">Нет температурных данных</p>'}</div>`;
+  return { chart, rows, x, raw, width, left, right, interval, modes };
+}
+
+function graphLegend(long, modes) {
+  const modeKeys = modes.map(mode =>
+    `<span><i class="mode5 ${mode}"></i>${GRAPH_MODE_LABELS[mode]}</span>`).join('');
+  return `<div class="legend5 static-legend5"><span><i style="background:var(--chart-temperature)"></i>Температура</span>
+    ${long ? '' : '<span><i style="background:none;border-top:2px dashed var(--chart-target)"></i>Уставка</span>'}
+    <span><i style="background:var(--chart-relay)"></i>Реле</span>${modeKeys}</div>`;
+}
+
+const graphModeNote = 'Цвет отмечает режим в записанных слотах. Точное время переключения неизвестно.';
+
+function graphView() {
+  const long = graphRange === 'long';
+  const route = graphRoute(), source = required(route);
+  const heading = title('04', 'Графики', 'Записанная история терморегулирования.');
+  const tabs = `<div class="actions5">
+    <button class="btn5" data-range="short" aria-pressed="${!long}">До 24 часов</button>
+    <button class="btn5" data-range="long" aria-pressed="${long}">До 6 суток</button></div>`;
+  const plot = source && graphPlot(source, long);
+  const cursor = $('chartcursor5');
+  const selectedTime = cursor && cursor.value !== cursor.max &&
+    $('page5').querySelector(`[data-range="${graphRange}"][aria-pressed=true]`) ? Number(cursor.dataset.time) : NaN;
+  const bind = () => {
+    $('page5').querySelectorAll('[data-range]').forEach(button => button.onclick = () => {
+      if (graphRange === button.dataset.range) return;
+      graphRange = button.dataset.range;
+      pageGeneration++;
+      renderPage(true);
+      $('page5').querySelector('[aria-pressed=true]')?.focus();
+      void refreshPage();
+    });
+    if (plot) bindGraph(plot, long, selectedTime);
+  };
+  if (!plot) return { html: heading + tabs + (source ? '<p class="empty5">Нет данных для графика.</p>' : loadMessage(route)), bind };
+  const lows = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[2])) : plot.raw;
+  const highs = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[3])) : plot.raw;
+  const min = Math.min(...lows.filter(Number.isFinite)), max = Math.max(...highs.filter(Number.isFinite));
+  const relayTotals = graphRelayTotals(plot.rows, long, plot.interval);
+  const error = failures.get(route);
+  return {
+    html: heading + tabs + graphLegend(long, plot.modes) + `
+      <div class="plot5">${plot.chart}<input class="range5" id="chartcursor5" aria-label="Выбрать точку графика"
+      type="range" min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
+      <div id="pointinfo5" class="line5"></div></div>
+      <p class="note5">${escapeHTML(source.count)} записей из ${escapeHTML(source.capacity)} ·
+      ${long ? '1 час. Температура активного источника усреднена за час. Полоса — доля работы реле за час.' :
+        '5 минут. Температура активного источника слегка сглажена. Полоса — состояние реле в точках измерений.'}
+      Пропуски сохранены. ${long ? 'Итог реле суммирует сохранённые часы.' :
+        'Время реле оценено по состоянию между соседними сохранёнными точками.'} ${plot.modes.length ? graphModeNote : ''}</p>
+      ${error ? loadMessage(route) : ''}
+      <div class="split5 section5 compactstats5 graph-summary5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}
+      ${stat('Реле включено', graphRelayTime(relayTotals.on))}${stat('Реле выключено', graphRelayTime(relayTotals.off))}</div>`,
+    bind,
+  };
+}
+
+function bindGraph(plot, long, selectedTime) {
+  const cursor = $('chartcursor5'), svg = $('plot5');
+  const marker = $('cursor5'), info = $('pointinfo5');
+  const moveCursor = x => {
+    marker.setAttribute('x1', x);
+    marker.setAttribute('x2', x);
+  };
+  const select = () => {
+    const index = Number(cursor.value), sample = plot.rows[index], x = plot.x(sample);
+    cursor.dataset.time = sample[0];
+    moveCursor(x);
+    const s = liveStatus();
+    const epoch = long && s.clock.graphTimeKnown && s.clock.graphBaseEpochHour
+      ? (s.clock.graphBaseEpochHour + sample[0]) * 3600
+      : !long && s.clock.valid ? s.clock.epochUtc - (s.system.uptimeSeconds - sample[0]) : null;
+    const note = Number.isFinite(epoch) && epoch > 0 && s.clock.valid && fresh()
+      ? (long ? at(epoch, 0) : at(epoch, s.clock.utcOffsetMin)).slice(5, 16)
+      : long ? 'Час ' + sample[0] : '+' + (sample[0] - plot.rows[0][0]) / 60 + ' мин';
+    const measured = Number.isFinite(plot.raw[index]) ? deg(plot.raw[index]) : 'Нет данных';
+    const relay = long ? Number.isInteger(sample[4]) && sample[4] >= 0 ? fmt(sample[4] / 60, 1) + ' мин реле' : 'Реле — Нет данных'
+      : 'Уставка ' + deg(centi(sample[3])) + ' · реле ' +
+        (sample[4] === 1 ? 'вкл.' : sample[4] === 0 ? 'выкл.' : '— Нет данных');
+    const mode = long ? '' : `<small>Режим · ${GRAPH_MODE_LABELS[historicalMode(sample[5])]}</small>`;
+    info.innerHTML = `<span>${escapeHTML(note)}</span><strong>${measured} · ${relay}${mode}</strong>`;
+  };
+  cursor.oninput = select;
+  if (Number.isFinite(selectedTime)) {
+    const index = plot.rows.findIndex(row => row[0] >= selectedTime);
+    if (index >= 0) cursor.value = index;
+  }
+  select();
+  const selectPointer = event => {
+    if (event.pointerType !== 'mouse' && !event.buttons) return;
+    const bounds = svg.getBoundingClientRect();
+    const x = Math.max(plot.left, Math.min(plot.right, (event.clientX - bounds.left) / bounds.width * plot.width));
+    const rows = plot.rows;
+    const next = rows.findIndex(row => plot.x(row) > x);
+    let index = next < 0 ? rows.length - 1 : Math.max(0, next - 1);
+    if (next > 0) {
+      const start = plot.x(rows[index]), end = plot.x(rows[next]);
+      const gap = rows[next][0] - rows[index][0];
+      if (gap > plot.interval * 1.5 && x >= start + (end - start) * plot.interval / gap) {
+        moveCursor(x);
+        info.innerHTML = '<span>Пропуск истории</span><strong>Нет записи</strong>';
+        return;
       }
+      // A shaded slot owns its tooltip. Keep nearest-point selection within ordinary runs.
+      if (gap <= plot.interval * 1.5 &&
+          (long || [rows[index], rows[next]].every(row => historicalMode(row[5]) === 'normal')) &&
+          x - start > end - x) index = next;
     }
-    flushArea(pts.length - 1);
-    g.restore();
+    cursor.value = index;
+    select();
+  };
+  svg.onpointerdown = svg.onpointermove = selectPointer;
+}
 
-    const line = (idx, color, width, dashed) => {
-      g.save();
-      if (dashed) g.setLineDash([4, 4]);
-      g.strokeStyle = color; g.lineWidth = width; g.lineJoin = 'round';
-      g.beginPath();
-      let started = false;
-      for (const p of pts) {
-        if (p[5] === 2) continue;
-        if (p[idx] <= -1000) { started = false; continue; }
-        const x = X(p[0]), y = Y(p[idx]);
-        if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
-      }
-      g.stroke();
-      g.restore();
-    };
-    line(3, C('--setp'), 1.5, true);
-    line(1, mainColor, (range === '6d') ? 1.8 : 2.3, false);
-
-    syncLegend();
-
-    const liveP = pts[pts.length - 1];
-    if (range === '6d' && liveP[5] === 2) {
-      const prev = pts[pts.length - 2];
-      if (prev && prev[1] > -1000) {
-        g.strokeStyle = C('--raw'); g.lineWidth = 1.6;
-        if (liveP[0] - prev[0] > 3600 + 90) g.setLineDash([4, 4]);
-        g.beginPath();
-        g.moveTo(X(prev[0]), Y(prev[1]));
-        g.lineTo(X(liveP[0]), Y(liveP[1]));
-        g.stroke();
-        g.setLineDash([]);
-      }
-    }
-
-    const lastP = liveP[5] === 2 ? pts[pts.length - 2] : liveP;
-    const drawDot = (p) => {
-      if (p[1] <= -1000) return;
-      g.fillStyle = p[4] ? C('--heat') : mainColor;
-      g.beginPath(); g.arc(X(p[0]), Y(p[1]), 3.5, 0, Math.PI * 2); g.fill();
-    };
-    drawDot(lastP);
-    if (liveP !== lastP) drawDot(liveP);
-
-    // Интерактивный курсор-перекрестие
-    if (hoverIdx >= 0 && hoverIdx < pts.length && pts[hoverIdx][1] > -1000) {
-      const p = pts[hoverIdx];
-      const cx = X(p[0]), cy = Y(p[1]);
-      g.save();
-      g.strokeStyle = C('--fg'); g.globalAlpha = 0.3; g.lineWidth = 1;
-      g.beginPath(); g.moveTo(cx, padT); g.lineTo(cx, padT + ih); g.stroke();
-      g.globalAlpha = 1;
-      g.fillStyle = p[4] ? C('--heat') : mainColor;
-      g.beginPath(); g.arc(cx, cy, 5, 0, Math.PI * 2); g.fill();
-      g.strokeStyle = C('--bg'); g.lineWidth = 2; g.stroke();
-      g.restore();
-
-      if (tip) {
-        let html = `<div style="color:var(--muted)">${T.esc(formatPointTime(p[0], useEpoch))}</div>`
-          + `<div>Темп: <b style="color:var(--accent)">${(p[1] / 100).toFixed(2)}°C</b></div>`;
-        if (range === '24h' && p[3] > -1000) {
-          html += `<div>Уставка: <b>${(p[3] / 100).toFixed(2)}°C</b></div>`
-            + `<div style="color:${p[4] ? 'var(--heat)' : 'var(--muted)'}">${p[4] ? '● Нагрев ON' : '○ Ожидание'}</div>`;
-        }
-        tip.innerHTML = html;
-        tip.classList.add('show');
-        const width = tip.offsetWidth;
-        const left = cx + 12 + width <= w ? cx + 12 : cx - 12 - width;
-        tip.style.left = Math.max(4, Math.min(w - width - 4, left)) + 'px';
-      }
-    } else if (tip) {
-      tip.classList.remove('show');
-    }
-  }
-
-  function handlePointer(ev) {
-    if (!plotMeta || !plotMeta.pts.length) return;
-    const cv = q('chart');
-    if (!cv) return;
-    const rect = cv.getBoundingClientRect();
-    const clientX = ev.clientX;
-    const px = clientX - rect.left;
-    let best = -1, bestDist = Infinity;
-    for (let i = 0; i < plotMeta.pts.length; i++) {
-      if (plotMeta.pts[i][1] <= -1000) continue;
-      const d = Math.abs(plotMeta.X(plotMeta.pts[i][0]) - px);
-      if (d < bestDist) { bestDist = d; best = i; }
-    }
-    if (best !== hoverIdx) {
-      hoverIdx = best;
-      draw();
-    }
-  }
-
-  function clearPointer() {
-    if (hoverIdx === -1) return;
-    hoverIdx = -1;
-    draw();
-  }
-
-  function resizeChart() {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(draw, 80);
-  }
-
-  async function loadGraph() {
-    try {
-      const g = await T.getJSON('/api/graph');
-      graphInterval = g.intervalSec || 300;
-      graph = dropWrapped(g.points || []);
-      graphError = null;
-    } catch (e) {
-      graphError = (e && e.message) ? e.message : String(e);
-      console.warn('График: не удалось получить /api/graph —', graphError);
-    }
-    if (range === '6d') await loadGraphHistory();
-    else { updateHint(); draw(); }
-  }
-
-  async function loadGraphHistory() {
-    try {
-      const h = await T.getJSON('/api/graph/history');
-      hours = (h.hours || []).slice().sort((a, b) => a[0] - b[0]);
-      hoursError = null;
-    } catch (e) {
-      hours = [];
-      hoursError = (e && e.message) ? e.message : String(e);
-      console.warn('График: не удалось получить /api/graph/history —', hoursError);
-    }
-    updateHint(); draw();
-  }
-
-  function syncRangeUI() {
-    q('range24').classList.toggle('on', range === '24h');
-    q('range24').setAttribute('aria-pressed', range === '24h' ? 'true' : 'false');
-    q('range6d').classList.toggle('on', range === '6d');
-    q('range6d').setAttribute('aria-pressed', range === '6d' ? 'true' : 'false');
-    for (const id of ['legSetp', 'legRel']) {
-      const el = q(id);
-      if (el) el.hidden = (range === '6d');
-    }
-    syncLegend();
-  }
-
-  function setRange(r) {
-    range = r;
-    hoverIdx = -1;
-    syncRangeUI();
-    if (r === '6d') loadGraphHistory();
-    else { updateHint(); draw(); }
-  }
-
-  function mount(el) {
-    root = el;
-    hoverIdx = -1;
-    root.innerHTML = `
-      <div class="grid">
-        <section class="card span12">
-          <div class="card-header">
-            <h2 class="card-title">${T.icon('graph')}<span>График температуры</span></h2>
-            <div class="seg" role="group" aria-label="Период графика">
-              <button id="range24" class="segbtn on" type="button" aria-pressed="true">24 ч</button>
-              <button id="range6d" class="segbtn" type="button" aria-pressed="false">6 сут</button>
-            </div>
-          </div>
-          <div class="chart-wrap">
-            <canvas id="chart" role="img" aria-label="График температуры за выбранный период"></canvas>
-            <div class="chart-tip tabular" id="chartTip"></div>
-          </div>
-          <div class="legend">
-            <span id="legFilt"><i id="legFiltSw" class="l-filt"></i><span id="legFiltText">температура · источник DS18B20</span></span>
-            <span id="legSetp"><i class="l-setp"></i>уставка</span>
-            <span id="legRel"><i class="l-relay"></i>реле</span>
-          </div>
-          <div class="row small" id="graphHint" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted)">—</div>
-        </section>
-      </div>`;
-
-    q('range24').addEventListener('click', () => setRange('24h'));
-    q('range6d').addEventListener('click', () => setRange('6d'));
-
-    const cv = q('chart');
-    cv.addEventListener('pointermove', handlePointer);
-    cv.addEventListener('pointerdown', handlePointer);
-    for (const event of ['pointerleave', 'pointercancel']) cv.addEventListener(event, clearPointer);
-    cv.addEventListener('pointerup', (ev) => { if (ev.pointerType !== 'mouse') clearPointer(); });
-
-    syncRangeUI();
-    window.addEventListener('resize', resizeChart);
-    window.addEventListener('orientationchange', resizeChart);
-    if (window.ResizeObserver) {
-      resizeObserver = new ResizeObserver(resizeChart);
-      resizeObserver.observe(cv.parentElement);
-    }
-    updateHint();
-    loadGraph();
-    timer = setInterval(loadGraph, 30000);
-  }
-
-  function live() {
-    const now = Date.now();
-    if (now - lastDraw > 5000 && hoverIdx < 0) { lastDraw = now; draw(); }
-  }
-
-  function themeChanged() {
-    lastDraw = Date.now();
-    draw();
-  }
-
-  function unmount() {
-    clearInterval(timer); timer = null;
-    clearTimeout(resizeTimer);
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-    window.removeEventListener('resize', resizeChart);
-    window.removeEventListener('orientationchange', resizeChart);
-    hoverIdx = -1;
-    plotMeta = null;
-    root = null;
-  }
-
-  T.register('graph', { mount, unmount, live, themeChanged });
-})();
+function renderHomeGraph() {
+  const source = required('/api/graph');
+  const plot = source && graphPlot(source, false, true);
+  $('graphDetail').innerHTML = plot
+    ? `<div class="captionline"><strong>Температура</strong><span class="micro">${plot.rows.length} точек · 5 мин</span></div>
+       ${graphLegend(false, plot.modes)}
+       ${plot.chart}<p class="chartnote">Температура активного источника со сглаживанием. Пунктир — уставка.
+       Полоса — состояние реле в точках измерений. ${plot.modes.length ? graphModeNote : ''}</p>`
+    : `<p class="empty5">${escapeHTML(failures.get('/api/graph') || (source ? 'Нет данных.' : 'Запрашиваем данные…'))}</p>`;
+}
 
 // ---- history.js ----
 'use strict';
-// Страница «История» (UI 3.x): последние циклы, истории нагрева/остывания
-// и общий журнал. Данные — GET /api/history; живые поля (текущий и последние
-// циклы) приходят кадром WS через live(s), таблицы перечитываются раз в 60 с.
-// Циклы без endEpoch — честные: устройство работало без часов, и даты нет,
-// а не «01.01.1970» (прошивка такие поля просто не отдаёт).
-(function () {
-  const T = window.TH;
-  let root = null;
-  let timer = null;
-  const q = (id) => root && root.querySelector('#' + id);
 
-  function fillList(id, arr) {
-    const body = q(id);
-    if (!body) return;
-    if (!arr.length) { body.innerHTML = '<tr class="empty"><td colspan="2">нет данных</td></tr>'; return; }
-    body.innerHTML = arr.slice().reverse().map((c) => {
-      const hasTime = !!c.endEpoch;
-      const start = hasTime && c.startLocal ? c.startLocal.slice(11) : null;
-      const title = hasTime && c.startLocal ? `${c.startLocal} — ${T.fmtDur(c.seconds)}` : 'время неизвестно';
-      return `<tr title="${T.esc(title)}">
-        <td class="${hasTime && start ? 'tabular' : 'no-time'}">${start || '—'}</td>
-        <td class="ta-r tabular">${T.fmtDur(c.seconds)}</td>
-      </tr>`;
+function historyView() {
+  const route = '/api/history', history = required(route);
+  const heading = title('05', 'История', 'Завершённые циклы и оценки резервного алгоритма.');
+  if (!history || !Array.isArray(history.heating) || !Array.isArray(history.cooling)) return { html: heading + loadMessage(route) };
+  const currentCycle = fresh() ? liveStatus().currentCycleSeconds : history.currentCycleSeconds;
+  const max = Math.max(1, ...[...history.heating, ...history.cooling].map(cycle => Number(cycle.seconds) || 0));
+  function cycles(entries, color) {
+    if (!entries.length) return '<p class="empty5">Нет завершённых циклов.</p>';
+    return entries.slice().reverse().map((cycle, i) => {
+      const start = cycle.startEpoch > 0 ? cycle.startLocal : '';
+      const end = cycle.endEpoch > 0 ? cycle.endLocal : '';
+      const minutes = Math.round(cycle.seconds / 60);
+      const elapsed = Number.isFinite(cycle.seconds)
+        ? (minutes >= 60 ? Math.floor(minutes / 60) + ' ч ' : '') + minutes % 60 + ' мин'
+        : '—';
+      return `<div class="cycle5" title="${escapeHTML(start && end ? start + ' — ' + end : 'Время неизвестно')}">
+        <span>${escapeHTML(start ? start.slice(11, 16) : '#' + (i + 1))}</span>
+        <div class="bar5"><i style="width:${Number.isFinite(cycle.seconds) ? 100 * cycle.seconds / max : 0}%;background:${color}"></i></div>
+        <strong>${elapsed}</strong></div>`;
     }).join('');
   }
-
-  function fillCycleTable(h) {
-    const body = q('cycTableBody');
-    if (!body) return;
-    const rows = [];
-    const push = (c, type) => {
-      if (!c) return;
-      const hasTime = !!c.endEpoch;
-      // [D-07] Начало берётся ТОЛЬКО из startEpoch. Подставлять сюда конец
-      // нельзя: цикл охлаждения писался с началом, равным концу, и таблица
-      // показывала бы «одно и то же время» у нагрева и остывания. Нет начала
-      // (запись устаревшего образца, цикл начат до первой синхронизации) —
-      // прочерк, как в списках выше.
-      const startEpoch = c.startEpoch || 0;
-      rows.push({
-        epoch: c.endEpoch || 0,
-        date: hasTime ? T.dateStr(startEpoch || c.endEpoch) : '—',
-        start: hasTime && startEpoch ? T.timeStr(startEpoch).slice(0, 8) : '—',
-        type,
-        dur: c.seconds !== undefined ? T.fmtDur(c.seconds) : (c.duration || '—'),
-        cls: type === 'НАГРЕВ' ? 'typ-heat' : 'typ-cool',
-      });
-    };
-    (h.cooling || []).forEach((c) => push(c, 'ОСТЫВАНИЕ'));
-    (h.heating || []).forEach((c) => push(c, 'НАГРЕВ'));
-    rows.sort((a, b) => b.epoch - a.epoch);
-
-    if (!rows.length) {
-      body.innerHTML = '<tr class="empty"><td colspan="4">нет данных</td></tr>';
-      q('cycTableNote').hidden = true;
-      return;
-    }
-    body.innerHTML = rows.map((r) => `<tr>
-        <td class="tabular">${r.date}</td>
-        <td class="tabular">${r.start}</td>
-        <td class="${r.cls}" style="font-weight:700">${r.type}</td>
-        <td class="ta-r tabular" style="font-weight:600">${r.dur}</td>
-      </tr>`).join('');
-
-    const noStart = rows.filter((r) => r.start === '—').length;
-    const note = q('cycTableNote');
-    if (noStart > 0) {
-      note.hidden = false;
-      T.setText(note, `${noStart} из ${rows.length} циклов без даты начала: устройство работало `
-        + `без часов (ни RTC, ни сети) либо запись устаревшего образца. Длительность `
-        + `сохранена полностью — на неё опирается резервный режим.`);
-    } else note.hidden = true;
-  }
-
-  async function loadHistory() {
-    try {
-      const h = await T.getJSON('/api/history');
-      fillList('heatingList', h.heating || []);
-      fillList('coolingList', h.cooling || []);
-      T.state.cyc.heating = h.counts ? h.counts.heating : 0;
-      T.state.cyc.cooling = h.counts ? h.counts.cooling : 0;
-      T.state.cyc.weights = h.weights ? `[${h.weights.join(', ')}]` : '—';
-      T.state.clock.offsetMin = h.utcOffsetMin || T.state.clock.offsetMin;
-      fillCycleTable(h);
-      if (T.state.last) live(T.state.last);
-    } catch (e) { }
-  }
-
-  function live(s) {
-    if (!root) return;
-    T.setText(q('lastHeating'), s.lastHeating ? `${s.lastHeating} (${T.fmtMin(s.lastHeatingSeconds)})` : '—');
-    T.setText(q('lastCooling'), s.lastCooling ? `${s.lastCooling} (${T.fmtMin(s.lastCoolingSeconds)})` : '—');
-    T.setText(q('curCycle'), s.currentCycle || '--');
-
-    const intr = q('interrupted');
-    if (s.interruptedCycleSeconds > 0) {
-      intr.hidden = false;
-      T.setText(intr, `Предыдущая сессия закончилась незавершённым циклом (${T.fmtDur(s.interruptedCycleSeconds)}). `
-        + `В историю он не записан — только завершённые циклы попадают в статистику.`);
-    } else intr.hidden = true;
-
-    const lost = q('lostCycles');
-    if (s.lostCycleSeconds > 0) {
-      lost.hidden = false;
-      T.setText(lost, `Аварийные отключения отняли у отопления ${T.fmtDur(s.lostCycleSeconds)} `
-        + `за текущую сессию. В историю это не записано (только завершённые циклы), `
-        + `но время показано, чтобы потери не были молчаливыми.`);
-    } else lost.hidden = true;
-  }
-
-  function mount(el) {
-    root = el;
-    root.innerHTML = `
-      <div class="grid">
-        <section class="card span12">
-          <div class="card-header">
-            <h2 class="card-title">${T.icon('history')}<span>Последние циклы работы</span></h2>
-          </div>
-          <div class="history-tiles">
-            <div class="history-tile">
-              <div class="label">Последний нагрев</div>
-              <div class="value tabular" id="lastHeating" style="color:var(--heat)">--</div>
-            </div>
-            <div class="history-tile">
-              <div class="label">Последнее остывание</div>
-              <div class="value tabular" id="lastCooling" style="color:var(--cold)">--</div>
-            </div>
-            <div class="history-tile">
-              <div class="label">Текущий цикл</div>
-              <div class="value tabular" id="curCycle" style="color:var(--fg)">--</div>
-            </div>
-          </div>
-          <div class="banner warn" id="interrupted" hidden style="margin-top:0.75rem"></div>
-          <div class="banner bad" id="lostCycles" hidden style="margin-top:0.75rem"></div>
-        </section>
-
-        <section class="card span6">
-          <div class="card-header">
-            <h2 class="card-title" style="color:var(--heat)">${T.icon('flame')}<span>Циклы нагрева</span></h2>
-          </div>
-          <div class="tbl-wrap">
-            <table class="tbl">
-              <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
-              <tbody id="heatingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
-            </table>
-          </div>
-        </section>
-
-        <section class="card span6">
-          <div class="card-header">
-            <h2 class="card-title" style="color:var(--cold)">${T.icon('climate')}<span>Циклы остывания</span></h2>
-          </div>
-          <div class="tbl-wrap">
-            <table class="tbl">
-              <thead><tr><th>Начало</th><th class="ta-r">Длительность</th></tr></thead>
-              <tbody id="coolingList"><tr class="empty"><td colspan="2">нет данных</td></tr></tbody>
-            </table>
-          </div>
-        </section>
-
-        <section class="card span12">
-          <div class="card-header">
-            <h2 class="card-title">${T.icon('history')}<span>Журнал циклов</span></h2>
-          </div>
-          <div class="tbl-wrap">
-            <table class="tbl">
-              <thead><tr><th>Дата</th><th>Начало</th><th>Тип</th><th class="ta-r">Длительность</th></tr></thead>
-              <tbody id="cycTableBody"><tr class="empty"><td colspan="4">нет данных</td></tr></tbody>
-            </table>
-          </div>
-          <div class="row small" id="cycTableNote" hidden style="padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.75rem"></div>
-        </section>
-      </div>`;
-
-    if (T.state.last) live(T.state.last);
-    loadHistory();
-    timer = setInterval(loadHistory, 60000);
-  }
-
-  function unmount() { clearInterval(timer); timer = null; root = null; }
-
-  T.register('history', { mount, unmount, live });
-})();
+  return { html: heading + `<div class="split5">
+    ${stat('Расчётный нагрев', fmt(history.estimatedHeatingSeconds / 60, 1) + ' мин')}
+    ${stat('Расчётное охлаждение', fmt(history.estimatedCoolingSeconds / 60, 1) + ' мин')}</div>
+    <section class="section5"><h2>Нагрев · ${history.heating.length}</h2>${cycles(history.heating, '#d8a17b')}</section>
+    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>
+    <section class="section5"><h2>Резервное регулирование</h2>
+    ${row('Готовность', history.backupAvailable ? 'Доступно' : 'Недоступно')}
+    ${row('Минимум циклов', history.minCyclesForBackup)}
+    <div class="line5"><span>Текущий цикл</span><strong id="currentCycleLive">${escapeHTML(duration(currentCycle))}</strong></div>
+    ${row('Прерванный цикл', history.interruptedCycleSeconds > 0 ? duration(history.interruptedCycleSeconds) : 'Нет')}
+    ${row('Отклонённые циклы', history.rejected)}</section>
+    <p class="note5">Длительности резервного алгоритма рассчитаны по сохранённым циклам.</p>` };
+}
 
 // ---- schedule.js ----
 'use strict';
-// Страница «Расписание» (UI 4.0).
-// Тепловая суточная шкала с цветовым кодированием температуры и маркером «СЕЙЧАС».
-// Контракт: GET /api/schedule отдаёт уставки в сотых градуса, PUT принимает в градусах.
-(function () {
-  const T = window.TH;
-  let root = null;
-  let clockTimer = null;
-  const sched = { points: [], enabled: false, dirty: false, loaded: false };
-  const q = (id) => root && root.querySelector('#' + id);
 
-  function tempColor(t) {
-    const f = Math.min(1, Math.max(0, (t - 16) / 10));
-    const r = Math.round(68 + f * 187);
-    const g = Math.round(132 - f * 28);
-    const b = Math.round(212 - f * 174);
-    return `rgb(${r},${g},${b})`;
-  }
-
-  function syncNowMarker() {
-    const marker = q('schedNowMarker');
-    if (!marker) return;
-    if (T.hasFreshState() && T.state.clock.valid && T.state.clock.epoch) {
-      const m = T.nextPointMinute(T.state.clock.epoch);
-      marker.hidden = false;
-      const position = (m / 1440 * 100).toFixed(2) + '%';
-      marker.style.left = position;
-      q('schedNowLabel').style.setProperty('--sched-now-position', position);
-      q('schedNowLabel').hidden = false;
-    } else {
-      marker.hidden = true;
-      q('schedNowLabel').hidden = true;
-    }
-  }
-
-  function renderTimeline() {
-    const bar = q('schedTimeline');
-    if (!bar) return;
-    const validPoints = sched.points.filter((p) => Number.isInteger(p.minute) && Number.isFinite(p.setpoint));
-    if (!validPoints.length) {
-      bar.innerHTML = '<div style="padding:0.85rem;text-align:center;color:var(--faint);font-size:0.82rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line)">Расписание не задано — постоянная уставка 24 ч</div>';
-      return;
-    }
-    const sorted = validPoints.sort((a, b) => a.minute - b.minute);
-    let segs = '';
-    const lastSp = sorted[sorted.length - 1].setpoint / 100;
-
-    let prevMin = 0;
-    let prevSp = lastSp;
-
-    for (let i = 0; i < sorted.length; i++) {
-      const p = sorted[i];
-      const dur = p.minute - prevMin;
-      if (dur > 0) {
-        const pct = (dur / 1440 * 100).toFixed(2);
-        segs += `<div class="sched-seg" style="width:${pct}%;background:${tempColor(prevSp)}" title="${T.minStr(prevMin)}–${T.minStr(p.minute)}: ${prevSp.toFixed(1)}°C">${dur >= 110 ? prevSp.toFixed(1) + '°' : ''}</div>`;
+function climateView() {
+  const route = '/api/settings', settings = required(route);
+  const heading = title('02', 'Климат', 'Настройка терморегулирования.');
+  if (!settings?.limits) return { html: heading + loadMessage(route) };
+  const fields = [
+    ['setpoint', 'Ручная уставка', ' °C'], ['hysteresis', 'Гистерезис', ' °C'], ['k', 'Коэффициент k', ''],
+  ];
+  const limits = settings.limits;
+  const range = ([key, label, units]) => `<div class="edit5">
+    <label for="climate_${key}">${label}<output id="output_${key}">${fmt(settings[key])}${units}</output></label>
+    <input id="climate_${key}" type="range" min="${Number(limits[key + 'Min'])}" max="${Number(limits[key + 'Max'])}"
+      step=".01" value="${Number(settings[key])}">
+    <div class="captionline muted5"><span>${fmt(limits[key + 'Min'])}${units}</span><span>${fmt(limits[key + 'Max'])}${units}</span></div></div>`;
+  return {
+    html: heading + `<div class="split5">${stat('Активная уставка', '<span id="activeLive">' + deg(liveStatus().schedule.activeSetpoint) + '</span>')}
+      ${stat('Ручная уставка', deg(settings.setpoint))}</div>
+      <fieldset data-write="climate" disabled><form id="climateForm">${fields.map(range).join('')}
+      <label class="line5"><span>Режим регулирования</span><select id="autoMode">
+      <option value="true" ${settings.autoMode ? 'selected' : ''}>Автоматический</option>
+      <option value="false" ${settings.autoMode ? '' : 'selected'}>Отключен</option></select></label>
+      ${saveButton('Применить настройки')}</form></fieldset>
+      <p class="note5">Активная уставка может задаваться расписанием. Нагревом управляет термостат.</p>`,
+    bind() {
+      for (const [key, , units] of fields) {
+        $('climate_' + key).oninput = event => setText('output_' + key, fmt(event.target.valueAsNumber) + units);
       }
-      prevMin = p.minute;
-      prevSp = p.setpoint / 100;
-    }
-    const rem = 1440 - prevMin;
-    if (rem > 0) {
-      const pct = (rem / 1440 * 100).toFixed(2);
-      segs += `<div class="sched-seg" style="width:${pct}%;background:${tempColor(prevSp)}" title="${T.minStr(prevMin)}–24:00: ${prevSp.toFixed(1)}°C">${rem >= 110 ? prevSp.toFixed(1) + '°' : ''}</div>`;
-    }
+      $('climateForm').onsubmit = event => {
+        event.preventDefault();
+        const payload = {};
+        for (const [key] of fields) {
+          const value = $('climate_' + key).valueAsNumber;
+          if (!Number.isFinite(value) || value < limits[key + 'Min'] || value > limits[key + 'Max']) {
+            return setNotice('Значение вне диапазона устройства.');
+          }
+          if (!equals(value, settings[key])) payload[key] = value;
+        }
+        const autoMode = $('autoMode').value === 'true';
+        if (autoMode !== settings.autoMode) payload.autoMode = autoMode;
+        void save(route, payload, { climate: true, form: event.currentTarget });
+      };
+    },
+  };
+}
 
-    bar.innerHTML = `
-      <div class="sched-ribbon-wrap">
-        <div class="sched-now" id="schedNowMarker" hidden></div>
-        <span class="sched-now-label" id="schedNowLabel" hidden>Сейчас</span>
-        <div class="sched-ribbon">${segs}</div>
-        <div class="sched-axis tabular"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
-      </div>`;
-    syncNowMarker();
-  }
+const minutesLabel = minute => String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
 
-  function renderEditor() {
-    const box = q('schedPoints');
-    const cnt = q('schedPointCount');
-    if (cnt) T.setText(cnt, `${sched.points.length} / 8`);
-    renderTimeline();
-    if (!box) return;
-    if (!sched.points.length) {
-      box.innerHTML = '<div class="small" style="padding:1rem;text-align:center;color:var(--muted);background:var(--surface-hover);border-radius:var(--radius-sm);border:1px dashed var(--line)">'
-        + 'Точек нет. Добавьте первую — расписание станет суточным: уставка между точками постоянна.</div>';
-      return;
-    }
-    const limits = T.state.limits || { setpointMin: 10, setpointMax: 30 };
-    box.innerHTML = sched.points.map((p, i) => `
-      <div class="sched-pt" data-i="${i}">
-        <span class="tabular sched-pt-num">#${i + 1}</span>
-        <input type="time" class="sp-min tabular" value="${T.minStr(p.minute)}" step="60"
-               aria-label="Время точки ${i + 1}">
-        <input type="number" class="sp-val tabular" value="${Number.isFinite(p.setpoint) ? (p.setpoint / 100).toFixed(2) : ''}"
-               step="0.01" min="${limits.setpointMin}" max="${limits.setpointMax}" aria-label="Уставка точки ${i + 1}">
-        <span class="unit">°C</span>
-        <button type="button" class="sched-x" data-del="${i}"
-                aria-label="Удалить точку ${i + 1}" title="Удалить точку">×</button>
-      </div>`).join('');
-  }
+function scheduleChart(points) {
+  const sorted = points.filter(p => Number.isInteger(p.minute) && Number.isFinite(p.temperature))
+    .sort((a, b) => a.minute - b.minute);
+  if (!sorted.length) return '<p class="empty5">Нет точек расписания.</p>';
+  const values = sorted.map(p => p.temperature);
+  const low = Math.min(...values) - .5, high = Math.max(...values) + .5;
+  const x = minute => 40 + minute / 1440 * 690, y = temp => 15 + (high - temp) / (high - low) * 122;
+  let path = `M40 ${y(sorted.at(-1).temperature)}`;
+  sorted.forEach(p => { path += ` H${x(p.minute)} V${y(p.temperature)}`; });
+  path += ' H730';
+  return `<svg class="graph5" viewBox="0 0 750 170" role="img" aria-label="Суточный график уставки">
+    ${[0, 6, 12, 18, 24].map(h => `<path d="M${x(h * 60)} 12V140" stroke="var(--line)"/>
+      <text x="${x(h * 60)}" y="160" font-size="12" text-anchor="middle" fill="var(--muted)">${minutesLabel(h * 60)}</text>`).join('')}
+    <path d="${path} L730 140 H40 Z" fill="var(--accent)" opacity=".08"/>
+    <path d="${path}" stroke="var(--accent)" stroke-width="2.5" fill="none"/>
+    ${sorted.map(p => `<circle cx="${x(p.minute)}" cy="${y(p.temperature)}" r="3.5" fill="var(--accent)"/>
+      <text x="${Math.max(45, Math.min(710, x(p.minute) + 14))}" y="${y(p.temperature) - 8}" font-size="12"
+        fill="var(--muted)">${fmt(p.temperature)}</text>`).join('')}</svg>`;
+}
 
-  function markDirty() {
-    sched.dirty = true;
-    renderTimeline();
-    if (q('schedSaveState')) T.setText(q('schedSaveState'), 'Есть несохранённые правки. Нажмите «Сохранить».');
-  }
-
-  function renderLive(s) {
-    if (!root) return;
-    syncNowMarker();
-    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
-    const active = T.activeSetpointOf(s);
-    if (q('schedManual')) T.setText(q('schedManual'), (manual === null ? '—' : manual.toFixed(2) + ' °C'));
-    if (q('schedActive')) T.setText(q('schedActive'), (active === null ? '—' : active.toFixed(2) + ' °C'));
-    const sc = s.schedule || {};
-    if (q('schedState')) T.setText(q('schedState'), T.SCHED_STATE_TEXT[sc.state] || T.SCHED_STATE_TEXT.off);
-
-    const en = q('schedEnabled');
-    if (en && !sched.dirty && document.activeElement !== en) en.checked = !!sc.enabled;
-
-    const next = q('schedNext');
-    if (!next) return;
-    if (sc.state === 'active' && sc.nextChange) {
-      T.setText(next, `Следующая смена: ${T.dateTimeStr(sc.nextChange)} (${T.minStr(T.nextPointMinute(sc.nextChange))})`);
-    } else if (sc.state === 'no-time') T.setText(next, 'Следующая смена неизвестна: нет времени.');
-    else if (sc.state === 'unverified-time') T.setText(next, 'Следующая смена неизвестна: время не подтверждено.');
-    else T.setText(next, 'Следующая смена: расписание выключено.');
-  }
-
-  async function load(keepCheckbox) {
-    try {
-      const r = await T.getJSON('/api/schedule');
-      if (!sched.dirty) {
-        sched.points = (r.points || []).map((p) => ({ minute: p.minute, setpoint: p.setpoint }));
-        sched.enabled = !!r.enabled;
-        const en = q('schedEnabled');
-        if (en && !keepCheckbox && document.activeElement !== en) en.checked = !!r.enabled;
+function scheduleView() {
+  const route = '/api/schedule', settings = required(route);
+  const heading = title('03', 'Расписание', 'Один суточный профиль, до восьми точек переключения.');
+  if (!settings?.limits || !Array.isArray(settings.points)) return { html: heading + loadMessage(route) };
+  const points = settings.points.map(p => ({ minute: p.minute, temperature: p.setpoint / 100 }));
+  const { setpointMin: min, setpointMax: max, maxPoints: limit } = settings.limits;
+  const next = settings.state === 'active' && settings.nextChange && settings.nextChangeLocal ? settings.nextChangeLocal.slice(11, 16) : '—';
+  return {
+    html: heading + `<div class="split5 schedule-summary">${stat('Активная уставка', '<span id="activeLive">' + deg(settings.activeSetpoint) + '</span>')}
+      ${stat('Следующее переключение', escapeHTML(next))}</div>
+      <div id="scheduleChart"></div><fieldset data-write disabled><form id="scheduleForm">
+      <label class="line5"><span>Расписание</span><select id="scheduleOn">
+      <option value="true" ${settings.enabled ? 'selected' : ''}>Включено</option>
+      <option value="false" ${settings.enabled ? '' : 'selected'}>Отключено</option></select></label>
+      <div class="captionline" style="margin-top:20px"><strong>Точки переключения</strong><span class="muted5" id="pointCount"></span></div>
+      <div id="pointRows"></div><div class="actions5">
+      <button type="button" class="btn5" id="addPoint">＋ Точка</button><button type="submit" class="btn5 primary">Сохранить</button></div></form></fieldset>
+      <p class="note5">${escapeHTML(scheduleState(settings.state))} · ${settings.timeTrusted ? 'Время подтверждено' :
+        settings.timeKnown ? 'Время известно, ожидается проверка' : 'Время неизвестно'}.${settings.dirty ? ' Запись во flash ожидается.' : ''}</p>`,
+    bind() {
+      const preview = () => { $('scheduleChart').innerHTML = scheduleChart(points); };
+      function editors() {
+        $('pointRows').innerHTML = points.map((p, i) => `<div class="schedrow5">
+          <input type="time" aria-label="Время точки ${i + 1}" required value="${Number.isInteger(p.minute) ? minutesLabel(p.minute) : ''}">
+          <input type="number" aria-label="Уставка точки ${i + 1}, °C" min="${Number(min)}" max="${Number(max)}"
+            step=".01" required value="${Number.isFinite(p.temperature) ? p.temperature : ''}">
+          <button type="button" class="btn5 schedule-delete5" aria-label="Удалить точку ${i + 1}">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M6 6L18 18M18 6L6 18"/>
+            </svg></button></div>`).join('');
+        setText('pointCount', points.length + ' / ' + limit);
+        $('addPoint').disabled = points.length >= limit;
+        [...$('pointRows').children].forEach((editor, i) => {
+          const [time, temp, remove] = editor.children;
+          time.oninput = () => {
+            const [h, m] = time.value.split(':').map(Number);
+            points[i].minute = h * 60 + m;
+            preview();
+          };
+          temp.oninput = () => {
+            points[i].temperature = temp.valueAsNumber;
+            preview();
+          };
+          remove.onclick = () => {
+            points.splice(i, 1);
+            $('scheduleForm').dataset.edited = 'true';
+            pageDirty = true;
+            editors();
+            updateControls();
+            ($('pointRows').children[i]?.firstElementChild || $('addPoint')).focus();
+          };
+        });
+        preview();
       }
-      sched.loaded = true;
-      renderEditor();
-    } catch (e) {
-      console.warn('Расписание: не удалось получить /api/schedule —', e.message);
-    }
-  }
-
-  async function save() {
-    const minutes = [], setpoints = [];
-    const limits = T.state.limits || { setpointMin: 10, setpointMax: 30 };
-    for (const p of sched.points) {
-      if (!Number.isInteger(p.minute)) { T.toast('У одной из точек не задано время', 'error'); return; }
-      if (!Number.isFinite(p.setpoint) || p.setpoint / 100 < limits.setpointMin || p.setpoint / 100 > limits.setpointMax) {
-        T.toast('Проверьте уставку каждой точки расписания.', 'error');
-        return;
-      }
-      minutes.push(p.minute);
-      setpoints.push(p.setpoint / 100);
-    }
-    try {
-      const res = await T.putJSON('/api/schedule', {
-        enabled: q('schedEnabled').checked, minutes, setpoints,
-      });
-      sched.dirty = false;
-      await load(true);
-      setTimeout(() => T.refreshStatus(), 6500);
-      T.setText(q('schedSaveState'),
-        `Принято: точек ${res.count}. Устройство запишет во Flash через 5 с без изменений.`);
-      T.toast('Расписание сохранено', 'ok');
-    } catch (e) {
-      T.setText(q('schedSaveState'), 'Ошибка сохранения: ' + e.message);
-      T.toast('Ошибка сохранения расписания: ' + e.message, 'error');
-    }
-  }
-
-  function mount(el) {
-    root = el;
-    root.innerHTML = `
-      <div class="grid">
-        <section class="card span12">
-          <div class="card-header">
-            <h2 class="card-title">${T.icon('schedule')}<span>Суточное расписание</span></h2>
-            <span class="pill" id="schedPointCount">0 / 8</span>
-          </div>
-
-          <div class="ctrl switch" style="padding:0.65rem 0;border-bottom:1px solid var(--line-light)">
-            <div>
-              <label for="schedEnabled" style="font-weight:600;font-size:0.95rem">Расписание активно</label>
-              <div class="hint" style="margin-top:2px;font-size:0.8rem;color:var(--muted)">Автоматическая смена уставки по суточным точкам</div>
-            </div>
-            <input type="checkbox" id="schedEnabled" class="toggle" role="switch">
-          </div>
-
-          <div class="mini-grid">
-            <div class="mini-tile">
-              <div class="mt-k">Ручная уставка</div>
-              <div class="mt-v tabular" id="schedManual">—</div>
-            </div>
-            <div class="mini-tile">
-              <div class="mt-k">Действующая уставка</div>
-              <div class="mt-v tabular" id="schedActive" style="color:var(--accent)">—</div>
-            </div>
-          </div>
-
-          <div class="row small" id="schedState" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted)">—</div>
-          <div class="row small" id="schedNext" style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted)">—</div>
-
-          <div style="margin-top:0.25rem">
-            <h3 class="label" style="margin-bottom:0.45rem">Суточный профиль</h3>
-            <div id="schedTimeline"></div>
-          </div>
-
-          <div style="margin-top:0.5rem">
-            <h3 class="label" style="margin-bottom:0.45rem">Точки переключения</h3>
-            <div id="schedPoints" class="sched-pts"></div>
-          </div>
-
-          <div class="btnrow">
-            <button id="btnSchedAdd" class="btn" type="button">${T.icon('plus')} Добавить точку</button>
-            <button id="btnSchedSave" class="btn primary" type="button">Сохранить</button>
-          </div>
-
-          <div class="row small" id="schedSaveState" style="padding:0.72rem 0.95rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
-            Изменения применяются сразу и записываются во Flash через 5 с без изменений.
-          </div>
-        </section>
-      </div>`;
-
-    q('schedPoints').addEventListener('input', (ev) => {
-      const row = ev.target.closest('.sched-pt');
-      if (!row) return;
-      const i = parseInt(row.dataset.i, 10);
-      if (isNaN(i) || !sched.points[i]) return;
-      if (ev.target.classList.contains('sp-min')) sched.points[i].minute = T.parseMinStr(ev.target.value);
-      else if (ev.target.classList.contains('sp-val')) sched.points[i].setpoint = Math.round(parseFloat(ev.target.value) * 100);
-      markDirty();
-    });
-
-    q('schedPoints').addEventListener('click', async (ev) => {
-      const btn = ev.target.closest('[data-del]');
-      if (!btn) return;
-      const i = parseInt(btn.dataset.del, 10);
-      if (isNaN(i) || !sched.points[i]) return;
-      const p = sched.points[i];
-      const last = sched.points.length <= 1;
-      const ok = await T.askConfirm({
-        title: 'Удалить точку расписания?',
-        text: `${T.minStr(p.minute)} — уставка ${(p.setpoint / 100).toFixed(2)} °C. `
-          + (last
-              ? 'Это последняя точка: расписание станет пустым, и до нового сохранения действует ручная уставка.'
-              : 'Изменение попадёт на устройство только после нажатия «Сохранить».'),
-        okText: 'Удалить',
-      });
-      if (!ok) return;
-      sched.points.splice(i, 1);
-      markDirty();
-      renderEditor();
-    });
-
-    q('btnSchedAdd').addEventListener('click', () => {
-      if (sched.points.length >= 8) { T.toast('Больше восьми точек устройство не хранит', 'warn'); return; }
-      sched.points.push({ minute: 8 * 60, setpoint: 2100 });
-      markDirty();
-      renderEditor();
-    });
-    q('btnSchedSave').addEventListener('click', save);
-    q('schedEnabled').addEventListener('change', markDirty);
-
-    if (T.state.last) renderLive(T.state.last);
-    load();
-    clockTimer = setInterval(syncNowMarker, 2000);
-  }
-
-  function unmount() {
-    clearInterval(clockTimer);
-    root = null;
-  }
-
-  T.register('schedule', { mount, unmount, live: renderLive });
-})();
+      $('addPoint').onclick = () => {
+        let time = 0;
+        while (points.some(p => p.minute === time)) time += 30;
+        points.push({ minute: time, temperature: liveStatus().setpoint ?? min });
+        $('scheduleForm').dataset.edited = 'true';
+        pageDirty = true;
+        editors();
+        updateControls();
+        $('pointRows').lastElementChild.firstElementChild.focus();
+      };
+      $('scheduleForm').onsubmit = event => {
+        event.preventDefault();
+        const sorted = [...points].sort((a, b) => a.minute - b.minute);
+        if (sorted.length > limit || sorted.some((p, i) => !Number.isInteger(p.minute) || p.minute < 0 || p.minute > 1439 ||
+            sorted[i - 1]?.minute === p.minute || !Number.isFinite(p.temperature) || p.temperature < min || p.temperature > max)) {
+          return setNotice('Укажите разные времена и уставки в допустимом диапазоне.');
+        }
+        void save(route, { enabled: $('scheduleOn').value === 'true', minutes: sorted.map(p => p.minute), setpoints: sorted.map(p => p.temperature) },
+          { form: event.currentTarget });
+      };
+      editors();
+    },
+  };
+}
 
 // ---- sensors.js ----
 'use strict';
-// Страница «Датчики» (UI 3.x): оба DS18B20 подробно, карточки BLE и блок
-// SENSOR BACKUP. Вердикт карточки DS строится на самых свежих полях: занятость
-// канала (slot) приходит живым кадром (sl0/sl1), а ром-адрес — из 30-секундного
-// снимка и может отставать, но на вердикт не влияет (BUG-043: не смешивать
-// живое поле и поле снимка в одном выводе).
-(function () {
-  const T = window.TH;
-  let root = null;
-  let timer = null;
-  const q = (id) => root && root.querySelector('#' + id);
 
-  function paintSensor(idx, online, valid, raw, rom, fails, slot, absent, counts) {
-    const box = q(`sensor${idx}Box`);
-    if (!box) return;
-    const freeChannel = slot === -1;
-    const romKnown = rom !== undefined;
-    const romOk = romKnown && !!rom && !freeChannel;
+let sensorFilter = 'all';
+const isMac = value => typeof value === 'string' && /^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(value);
+const utf8 = value => new TextEncoder().encode(value).length;
+const sensorName = (item, index) => item.name || 'BLE · ' + (index + 1);
+const bleState = state => ({ live: 'На связи', stale: 'Устарели', new: 'Новый', restoring: 'Восстановление' })[state] || state;
+const sourceKind = kind => ({ ble: 'BLE', ds18b20: 'DS18B20', none: 'Нет доступного источника' })[kind] || 'Неизвестный источник';
+const sourceReason = reason => ({
+  none: 'Источник ещё не выбран',
+  ds18b20_preferred: 'Выбран по умолчанию',
+  ble_live: 'Выбран пользователем',
+  ble_fallback: 'BLE-датчик недоступен; используется DS18B20',
+  ble_restoring: 'Ожидается восстановление показаний BLE-датчика',
+  no_source: 'Нет доступных показаний датчиков',
+})[reason] || 'Причина выбора неизвестна';
 
-    box.classList.toggle('lost', !romOk || (!online && romOk));
-    T.setText(q(`sensor${idx}Temp`), (valid ? Number(raw).toFixed(2) : '--.--') + ' °C');
-    T.setText(q(`sensor${idx}Rom`), romOk ? T.esc(rom) : '—');
+function sensorDetailsKeys(items, keyFor) {
+  const keys = items.map(keyFor);
+  const duplicates = new Set(keys.filter((key, i) => keys.indexOf(key) !== i));
+  return keys.map(key => detailsKeys.sensors.test(key) && !duplicates.has(key) ? key : '');
+}
 
-    const p = q(`sensor${idx}State`);
-    if (!romKnown) { T.setText(p, 'нет связи'); p.className = 'pill'; }
-    else if (freeChannel) { T.setText(p, 'Проверьте датчик'); p.className = 'pill warn'; }
-    else if (!rom) { T.setText(p, 'нет адреса'); p.className = 'pill'; }
-    else if (online && valid) { T.setText(p, 'OK'); p.className = 'pill ok'; }
-    else if (absent > 0) { T.setText(p, `нет на шине, ждём (${absent})`); p.className = 'pill lost'; }
-    else if (online) { T.setText(p, 'нет данных'); p.className = 'pill'; }
-    else { T.setText(p, `ошибка (${fails || 0})`); p.className = 'pill lost'; }
+function sensorsView() {
+  const dsRoute = '/api/sensors', bleRoute = '/api/ble';
+  const ds = required(dsRoute), ble = esp8266UI ? null : required(bleRoute);
+  const heading = title('06', 'Датчики', 'Показания, источники и диагностика датчиков.');
+  if (!ds || !Array.isArray(ds.sensors)) return { html: heading + loadMessage(dsRoute) };
+  const wireless = ble?.supported === true && Array.isArray(ble.devices);
+  const devices = wireless ? ble.devices.filter(item => isMac(item.mac)) : [];
+  // The API's ROM format contains the family and serial bytes, without the CRC byte.
+  const wiredKeys = sensorDetailsKeys(ds.sensors, s => typeof s.rom === 'string' ? 'ds18b20:' + s.rom.toLowerCase() : '');
+  const bleKeys = sensorDetailsKeys(devices, s => 'ble:' + s.mac.toLowerCase());
+  const tabs = wireless ? `<div class="actions5">${[['all', 'Все'], ['ble', 'BLE'], ['ds', 'DS18B20']].map(([key, name]) =>
+    `<button class="btn5" data-sensor-filter="${key}" aria-pressed="${key === sensorFilter}">${name}</button>`).join('')}</div>` : '';
+  const wiredRows = ds.sensors.map((s, i) => `<details id="wired_${i}" data-details-key="${wiredKeys[i]}"><summary><div class="sensor5" style="flex:1">
+    <div>DS18B20 · ${i + 1}<small class="muted5" id="wiredState_${i}" style="display:block">${dsLabel(s)}</small></div>
+    <div class="value5" id="wiredTemp_${i}">${s.valid && s.online ? deg(s.raw) : '—'}</div></div></summary>
+    ${row('Адрес ROM', s.rom || '—')}${row('Медиана', s.valid ? deg(s.median) : '—')}${row('Фильтрованная', s.valid ? deg(s.filtered) : '—')}
+    ${row('Разрешение', unit(s.resolution, 'бит'))}${row('Ошибки чтения', s.failures)}${row('Место в реестре', s.slot === -1 ? 'Свободно' : s.slot)}
+    ${row('Отсутствовал при поиске', s.absentScans)}${row('Состояние', typeof s.state === 'boolean' ? binary(s.state) : s.state)}</details>`).join('');
+  const bleRows = devices.map((s, i) => `<details id="ble_${escapeHTML(s.mac)}" data-details-key="${bleKeys[i]}" ${s.act ? 'open' : ''}>
+    <summary><div class="sensor5" style="flex:1"><div>${escapeHTML(sensorName(s, i))}
+    <small class="muted5" style="display:block">${s.act ? 'Активный источник · ' : ''}${escapeHTML(bleState(s.state))}</small></div>
+    <div class="value5" data-ble-reading="${s.hasValue && s.state === 'live' ? deg(s.t / 100) : '—'}">
+      ${s.hasValue && s.state === 'live' ? deg(s.t / 100) : '—'}</div></div></summary>
+    ${row('MAC', s.mac)}
+    ${row('Влажность', s.hasValue && s.h >= 0 ? fmt(s.h / 100) + ' %' : '—')}
+    ${row('Батарея', s.b >= 0 ? unit(s.b, '%') : '—')}${row('Напряжение', s.mv >= 0 ? unit(s.mv, 'мВ') : '—')}
+    ${row('RSSI', unit(s.rssi, 'dBm'))}${row('Возраст данных', unit(s.ageS, 'с'))}${row('Предпочтительный источник', binary(s.pref))}
+    <div class="sensorconfig5 config5"><fieldset data-write disabled><form data-sensor-name="${i}">
+    <label class="line5"><span>Имя датчика</span><input type="text" value="${escapeHTML(s.name || '')}" maxlength="24" required autocomplete="off"></label>
+    ${saveButton('Сохранить имя')}</form></fieldset></div></details>`).join('');
+  const preference = wireless ? `<section class="section5 config5"><h2>Источник регулирования</h2>
+    ${row('Активный', sourceKind(ble.active?.kind))}${row('Причина выбора', sourceReason(ble.active?.reason))}${row('Пропущенные объявления BLE', ble.dropped)}
+    <fieldset data-write disabled><form id="sourceForm"><label class="line5"><span>Предпочтительный</span>
+    <select id="sourceChoice"><option value="ds18b20" ${ble.preferred?.kind !== 'ble' ? 'selected' : ''}>DS18B20</option>
+    ${ble.preferred?.kind === 'ble' && isMac(ble.preferred.mac) && !devices.some(s => s.mac === ble.preferred.mac)
+      ? `<option value="${escapeHTML(ble.preferred.mac)}" selected disabled>${escapeHTML(ble.preferred.mac)} · недоступен</option>` : ''}
+    ${devices.map((s, i) => `<option value="${escapeHTML(s.mac)}" ${s.mac === ble.preferred?.mac ? 'selected' : ''}>${escapeHTML(sensorName(s, i))}</option>`).join('')}
+    </select></label>${saveButton('Применить')}</form></fieldset>
+    <p class="note5">Термостат выбирает активный источник по доступности измерений.</p></section>` : '';
+  return {
+    html: heading + tabs + (wireless && sensorFilter !== 'ds' ? `<h2>Bluetooth LE · ${devices.length}</h2>${bleRows ||
+      '<p class="empty5">Датчики BLE пока не обнаружены.</p>'}` : '') +
+      (!wireless || sensorFilter !== 'ble' ? `<h2>Проводные датчики · ${escapeHTML(ds.count)}</h2>${wiredRows}` : '') +
+      (!esp8266UI && !ble ? loadMessage(bleRoute) : '') + (sensorFilter !== 'ble' ? `<details id="busDiagnostics"><summary>Диагностика шины</summary>
+      ${row('DS18B20 на связи', ds.onlineCount + ' / ' + ds.count)}${row('Известные слоты', ds.knownSlots)}
+      ${row('CRC', ds.crcErrors)}${row('Потери', ds.lossEvents)}${row('Ошибки чтения', ds.readGlitches)}
+      ${row('Перепривязки', ds.rebinds)}${row('Удаления из реестра', ds.registryEvictions)}
+      ${row('Перезапуски датчика', ds.powerOnResets)}${row('Проверка застывания', binary(ds.stuckVerifying))}
+      ${row('Восстановление', binary(ds.recovering))}${row('Измерения для восстановления', ds.recoverySamples)}</details>` : '') + preference,
+    bind() {
+      $('page5').querySelectorAll('[data-sensor-filter]').forEach(button => button.onclick = () => {
+        if (pageDirty || commandBusy) return setNotice('Сохраните изменения или отмените их перед сменой фильтра.');
+        sensorFilter = button.dataset.sensorFilter;
+        renderPage(true);
+        $('page5').querySelector('[aria-pressed=true]')?.focus();
+      });
+      if ($('sourceForm')) $('sourceForm').onsubmit = event => {
+        event.preventDefault();
+        const value = $('sourceChoice').value;
+        if (value !== 'ds18b20' && !devices.some(item => item.mac === value)) return setNotice('Выберите доступный датчик.');
+        void save('/api/ble/source', value === 'ds18b20' ? { source: value } : { source: 'ble', mac: value }, { form: event.currentTarget });
+      };
+      $('page5').querySelectorAll('[data-sensor-name]').forEach(form => form.onsubmit = event => {
+        event.preventDefault();
+        const name = form.querySelector('input').value.trim();
+        if (!name || utf8(name) > 24 || /[\x00-\x1f\x7f]/.test(name)) return setNotice('Имя должно занимать от 1 до 24 байт UTF‑8.');
+        void save('/api/ble/name', { name, mac: devices[Number(form.dataset.sensorName)].mac }, { form });
+      });
+    },
+  };
+}
 
-    const slotEl = q(`sensor${idx}Slot`);
-    if (slotEl) T.setText(slotEl, (slot === undefined) ? '—' : (freeChannel ? 'свободен' : String(slot + 1)));
-    const failEl = q(`sensor${idx}Fails`);
-    if (failEl) T.setText(failEl, (fails === undefined) ? '—' : String(fails));
+function dsLabel(sensor) {
+  return sensor.online ? sensor.valid ? 'Достоверные данные' : 'Недостоверные данные' : 'Нет связи';
+}
 
-    // «Подробно» карточки: те же поля снимка, что раньше показывала общая
-    // таблица. CRC и обрывы — по каналу (crc0/loss0, crc1/loss1).
-    const cnt = counts || {};
-    const setD = (id, v) => { const el = q(`sensor${idx}${id}`); if (el) T.setText(el, v); };
-    setD('RomD', romOk ? rom : '—');
-    setD('SlotD', (slot === undefined) ? '—'
-      : (freeChannel ? 'свободен — ждёт датчика' : String(slot + 1)));
-    setD('AbsentD', absent !== undefined ? String(absent) : '—');
-    setD('CrcD', cnt.crc !== undefined ? String(cnt.crc) : '—');
-    setD('LossD', cnt.loss !== undefined ? String(cnt.loss) : '—');
-    setD('FailsD', (fails === undefined) ? '—' : String(fails));
+function updateWired(frame, freshData) {
+  $('page5').querySelectorAll('[data-ble-reading]').forEach(element => {
+    const text = freshData ? element.dataset.bleReading : '—';
+    if (element.textContent !== text) element.textContent = text;
+  });
+  for (const i of [0, 1]) {
+    if (!freshData) {
+      setText('wiredTemp_' + i, '—');
+      setText('wiredState_' + i, 'Нет свежих данных');
+    } else if (frame && typeof frame['s' + i + 'o'] === 'boolean') {
+      const online = frame['s' + i + 'o'], valid = frame['s' + i];
+      setText('wiredTemp_' + i, online && valid ? deg(frame['s' + i + 't']) : '—');
+      setText('wiredState_' + i, dsLabel({ online, valid }));
+    }
   }
-
-  function live(s) {
-    if (!root) return;
-    const sen = s.sensors || {};
-    // Счётчики по каналу приходят живым кадром (crc0/loss0/crc1/loss1) и
-    // попадают в снимок через mergeLive; живые поля берутся из снимка, как
-    // и остальные данные карточки (BUG-043: не смешивать источники).
-    paintSensor(0, sen.online0, sen.valid0, sen.raw0, sen.rom0, sen.failures0, sen.slot0, sen.absentScans0,
-      { crc: sen.crc0, loss: sen.loss0 });
-    paintSensor(1, sen.online1, sen.valid1, sen.raw1, sen.rom1, sen.failures1, sen.slot1, sen.absentScans1,
-      { crc: sen.crc1, loss: sen.loss1 });
-
-    const avg = q('sensorsAvg');
-    const bleActive = !!s.sourceActiveBle;
-    T.setText(q('sensorsAvgLabel'), bleActive ? 'Регулятор (BLE)' : 'Средняя (регулятор)');
-    if (avg) T.setText(avg, s.temperatureValid ? s.temperature.toFixed(2) + ' °C' : '--.-- °C');
-    // [AUD-018] Прогрев фильтров: в первые секунды после загрузки (и после
-    // восстановления) регулятор работает по СЫРОМУ значению. Раньше признак
-    // был только в API, и в интерфейсе незаметно было, что температура
-    // «прыгает» — владелец искал причину в датчике.
-    const skipLine = q('skipFiltersLine');
-    if (skipLine) skipLine.hidden = !s.skipFilters;
-    const dsRow = q('sensorsDsRow');
-    if (dsRow) {
-      dsRow.hidden = !bleActive;
-      if (bleActive) {
-        const dsValid = !!(s.sensor0 || s.sensor1);
-        T.setText(q('sensorsDsAvg'), dsValid && s.filteredTemperature !== undefined
-          ? Number(s.filteredTemperature).toFixed(2) + ' °C' : '—');
-      }
-    }
-
-    // [находка владельца 19.10.2026] Системные счётчики неисправностей жили
-    // картой «Диагностика» на «Системе» и дублировали карточку датчика. Теперь
-    // они здесь: строка видна ТОЛЬКО когда что-то случилось — «исправно» уже
-    // говорят плашки OK. Поканальные счётчики — в «Подробно» карточки выше.
-    // lossEvents — СОБЫТИЯ потери канала; readGlitches — одиночные неудачные
-    // чтения, которые канал пережил; crcErrors — значения ВНЕ диапазона, а не
-    // ошибки CRC шины (библиотека отдаёт -127 и при обрыве, и при CRC).
-    const dg = (s.system && s.system.diagnostics) || {};
-    const dgParts = [];
-    if (dg.crcErrors) dgParts.push(`вне диапазона: ${dg.crcErrors}`);
-    if (dg.lossEvents) dgParts.push(`обрыв: ${dg.lossEvents}`);
-    if (dg.powerOnResets) dgParts.push(`перезапуск: ${dg.powerOnResets}`);
-    if (dg.stuckTrips) dgParts.push(`залипаний: ${dg.stuckTrips}`);
-    if (dg.stuckFalseAlarms) dgParts.push(`ложных тревог: ${dg.stuckFalseAlarms}`);
-    if (dg.readGlitches) dgParts.push(`сбоев чтения: ${dg.readGlitches}`);
-    const dgLine = q('sensorDiagLine');
-    if (dgLine) {
-      dgLine.hidden = dgParts.length === 0;
-      if (dgParts.length) {
-        T.setText(dgLine, 'Неисправности с перезагрузки — ' + dgParts.join(' · ')
-          + '. Подробно — в карточке датчика.');
-      }
-    }
-
-    const recSamples = s.recoverySamples !== undefined ? s.recoverySamples : sen.recoverySamples;
-    const recLine = q('recoveryLine');
-    if (recSamples !== undefined && recSamples > 0 && recSamples < 5) {
-      recLine.hidden = false; T.setText(q('recoverySamples'), String(recSamples));
-    } else if (recSamples >= 5 && (s.sensor0 || s.sensor1)) {
-      recLine.hidden = false; T.setText(q('recoverySamples'), String(recSamples));
-    } else recLine.hidden = true;
-
-    const dv = q('sensorDivergence');
-    if (dv) {
-      const ch = s.outlierChannel;
-      const excluded = ch === 0 || ch === 1;
-      const has = s.divergenceSeconds > 0 || excluded;
-      dv.hidden = !has;
-      if (has) {
-        T.setText(dv, ch === 0 ? 'датчик 1 отклонён'
-          : (ch === 1 ? 'датчик 2 отклонён' : 'расхождение датчиков'));
-        dv.className = 'pill warn';
-      }
-    }
-
-    const backupOn = s.mode === 'SENSOR BACKUP' || s.mode === 'SAFE MODE';
-    const card = q('backupCard');
-    card.hidden = !backupOn;
-    if (!backupOn) return;
-
-    // Подпись плашки строится по РЕЖИМУ, а не по одному шаблону: «оба датчика
-    // недоступны» неверно для залипших датчиков (они в сети, но показания
-    // заморожены), а «управление по таймеру» — для SAFE MODE, где реле просто
-    // выключено.
-    const banner = q('backupBanner');
-    if (banner) {
-      T.setText(banner, s.mode === 'SAFE MODE'
-        ? 'Датчиков нет, и надёжной истории циклов тоже. Реле выключено, управление отключено.'
-        : 'Обратной связи нет: достоверных измерений нет — датчики недоступны или залипли. Реле управляется по таймеру фаз.');
-    }
-
-    const b = s.backup || {};
-    T.setText(q('backupPhase'), b.phase || '—');
-    if (b.suspended) {
-      T.setText(q('backupElapsed'), 'нагрев приостановлен');
-      T.setText(q('backupRemaining'), 'регулирование выключено');
-      T.setText(q('backupDuration'), '');
-    } else {
-      T.setText(q('backupElapsed'), 'прошло ' + (b.phaseElapsed || '00:00:00'));
-      T.setText(q('backupRemaining'), b.phaseRemaining || '—');
-      T.setText(q('backupDuration'), 'из ' + (b.phaseDuration || '00:00:00'));
-    }
-
-    const reasonEl = q('backupReason');
-    if (b.coldStart) {
-      T.setText(reasonEl, 'Длительности фаз фиксированные: 30 мин нагрев, 30 мин остывание. '
-        + 'История циклов не использовалась — после загрузки не было ни одного измерения.');
-    } else if (b.lastTempValid) {
-      // bl из живого кадра — в МИНУТАХ (в резерве растёт сутками), а
-      // lastTempAgeSeconds из снимка — в секундах. Единицы разные осознанно.
-      const age = b.lastTempAgeMinutes !== undefined ? T.fmtDur(b.lastTempAgeMinutes * 60) : T.fmtDur(b.lastTempAgeSeconds);
-      T.setText(reasonEl, `Обратной связи нет. Последнее измерение ${b.lastTemperature !== undefined ? b.lastTemperature.toFixed(2) : '—'} °C `
-        + `было ${age} назад; фазы идут по взвешенной оценке длительностей циклов из истории.`);
-    } else {
-      T.setText(reasonEl, 'Обратной связи нет: ни одного достоверного измерения с загрузки. '
-        + 'Длительности фаз фиксированные.');
-    }
-
-    // «Расписание фаз» — это то, чем РЕАЛЬНО управляется реле: длительности с
-    // потолком [BUG-008] (scheduleHeatingSeconds/scheduleCoolingSeconds с
-    // устройства). Сырая оценка показывается рядом, только когда потолок её
-    // срезал, — иначе строка «Расписание фаз» противоречила бы полю «из …» выше.
-    //
-    // Счётчики циклов и веса живут в T.state.cyc и заполняются ТОЛЬКО страницей
-    // «История» (data32/history.js по /api/history). На свежей странице датчиков
-    // их ещё нет, и «по 0 циклам, веса —» было бы прямой ложью о том, из чего
-    // взято расписание. Поэтому суффикс со счётчиками добавляется, только когда
-    // они действительно известны; иначе — честная общая формулировка.
-    if (s.mode === 'SAFE MODE') {
-      // В SAFE MODE фазы не используются вовсе: истории циклов нет, реле
-      // выключено. Строка о расписании была бы утверждением о несуществующем.
-      T.setText(q('backupCycles'), '');
-      return;
-    }
-    const cyc = T.state.cyc || {};
-    const byCycles = cyc.heating
-      ? ` — взвешенная оценка по ${cyc.heating} циклам нагрева / ${cyc.cooling} остывания, веса ${cyc.weights}`
-      : ' — взвешенная оценка по истории завершённых циклов';
-    const schedH = b.scheduleHeatingSeconds !== undefined
-      ? T.fmtDur(b.scheduleHeatingSeconds) : (b.estimatedHeating || '—');
-    const schedC = b.scheduleCoolingSeconds !== undefined
-      ? T.fmtDur(b.scheduleCoolingSeconds) : (b.estimatedCooling || '—');
-    const cappedNote = (b.estimatedHeating && b.estimatedHeating !== schedH)
-      ? ` (оценка истории ${b.estimatedHeating} / ${b.estimatedCooling} ограничена потолком)`
-      : '';
-    T.setText(q('backupCycles'),
-      `Расписание фаз: нагрев ${schedH} · остывание ${schedC}${cappedNote}${byCycles}`);
-  }
-
-  function mount(el) {
-    root = el;
-    root.innerHTML = `
-      <div class="grid">
-        <section class="card span12">
-          <div class="card-header">
-            <h2 class="card-title">${T.icon('sensors')}<span>Датчики температуры DS18B20</span></h2>
-          </div>
-          <div class="sensor-grid">
-            <div class="sensor" id="sensor0Box">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <div class="sname">Датчик 1</div>
-                <span class="pill" id="sensor0State">unknown</span>
-              </div>
-              <div class="sval tabular" id="sensor0Temp">--.-- °C</div>
-              <div class="srom tabular" id="sensor0Rom">—</div>
-              <details class="ble-details" style="margin-top:0.5rem">
-                <summary>Подробно</summary>
-                <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor0RomD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Канал</span><b id="sensor0SlotD">—</b></div>
-                <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor0AbsentD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor0FailsD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor0CrcD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Обрыв</span><b id="sensor0LossD" class="tabular">—</b></div>
-              </details>
-            </div>
-            <div class="sensor" id="sensor1Box">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <div class="sname">Датчик 2</div>
-                <span class="pill" id="sensor1State">unknown</span>
-              </div>
-              <div class="sval tabular" id="sensor1Temp">--.-- °C</div>
-              <div class="srom tabular" id="sensor1Rom">—</div>
-              <details class="ble-details" style="margin-top:0.5rem">
-                <summary>Подробно</summary>
-                <div class="ble-detail-row"><span>Ром-адрес</span><b id="sensor1RomD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Канал</span><b id="sensor1SlotD">—</b></div>
-                <div class="ble-detail-row"><span>Отсутствует, ресканов</span><b id="sensor1AbsentD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Ошибок чтения</span><b id="sensor1FailsD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Значение вне диапазона</span><b id="sensor1CrcD" class="tabular">—</b></div>
-                <div class="ble-detail-row"><span>Обрыв</span><b id="sensor1LossD" class="tabular">—</b></div>
-              </details>
-            </div>
-          </div>
-          <div class="row small" id="sensorDiagLine" hidden style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem"></div>
-          <div class="row small" id="recoveryLine" hidden style="padding:0.65rem 0.85rem;background:var(--warn-soft);border-radius:var(--radius-xs);color:var(--warn);margin-top:0.5rem">
-            Восстановление: <b id="recoverySamples" class="tabular">0</b> / 5 валидных измерений
-          </div>
-          <div class="row small" id="skipFiltersLine" hidden style="padding:0.65rem 0.85rem;background:var(--surface-hover);border-radius:var(--radius-xs);color:var(--muted);margin-top:0.5rem">
-            Фильтры прогреваются: показывается сырое значение датчика
-          </div>
-          <div class="row" style="margin-top:0.5rem"><span class="pill warn" id="sensorDivergence" hidden></span></div>
-          <div class="stat-row" style="background:var(--surface-hover);padding:0.75rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin-top:0.75rem">
-            <span class="k" id="sensorsAvgLabel" style="font-weight:600">Средняя (регулятор)</span>
-            <span class="v tabular" id="sensorsAvg" style="font-weight:700;font-size:1.15rem;color:var(--fg)">—</span>
-          </div>
-          <div class="stat-row" id="sensorsDsRow" hidden style="background:var(--surface-hover);padding:0.65rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin-top:0.35rem">
-            <span class="k">Среднее DS18B20</span>
-            <span class="v tabular" id="sensorsDsAvg" style="font-weight:600">—</span>
-          </div>
-        </section>
-
-  
-        <section class="card backup span2" id="backupCard" hidden>
-          <div class="card-header">
-            <h2 class="card-title" style="color:var(--warn)">${T.icon('alert')}<span>Аварийный режим управления (Sensor backup)</span></h2>
-          </div>
-          <div class="banner warn" style="margin:0.25rem 0 0.75rem" id="backupBanner"></div>
-          <div class="grid" style="grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:1rem">
-            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
-              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Текущая фаза</div>
-              <div class="value tabular" id="backupPhase" style="font-size:1.35rem;font-weight:700;color:var(--fg);margin:0.25rem 0">—</div>
-              <div class="sub tabular" id="backupElapsed" style="font-size:0.82rem;color:var(--muted)">прошло 00:00:00</div>
-            </div>
-            <div style="background:var(--surface-hover);padding:0.85rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line)">
-              <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;font-weight:700">Осталось в фазе</div>
-              <div class="value tabular" id="backupRemaining" style="font-size:1.35rem;font-weight:700;color:var(--warn);margin:0.25rem 0">—</div>
-              <div class="sub tabular" id="backupDuration" style="font-size:0.82rem;color:var(--muted)">из 00:00:00</div>
-            </div>
-          </div>
-          <div class="row small" id="backupReason" style="margin-top:0.75rem;color:var(--muted);line-height:1.45">—</div>
-          <div class="row small" id="backupCycles" style="color:var(--faint);line-height:1.45;margin-top:0.25rem"></div>
-        </section>
-      </div>`;
-
-    if (T.state.last) live(T.state.last);
-    timer = setInterval(() => { if (T.state.last) live(T.state.last); }, 10000);
-
-  }
-
-  function unmount() {
-    clearInterval(timer); timer = null;
-    root = null;
-  }
-
-  T.register('sensors', { mount, unmount, live });
-})();
+}
 
 // ---- system.js ----
 'use strict';
-// Страница «Система» (UI 3.x): время, сеть, прошивка, OTA, опасная зона.
-// Диагностика датчиков со «Системы» убрана (дублировала карточку датчика) —
-// счётчики неисправностей показывает страница «Датчики».
-//
-// AP-флаг берём ТОЛЬКО из /api/wifi: снимок /api/status сообщает
-// apActive=false, когда STA подключён, хотя точка доступа при этом поднята
-// (проверено на стенде 07.10.2026). Карта настройки сети видна, только когда
-// страница открыта через точку доступа — иначе уйти из домашней сети в
-// настройку было бы нечем.
-(function () {
-  const T = window.TH;
-  let root = null;
-  let wifiPollTimer = null;
-  let wifiInfo = null;               // авторитетный источник AP-флага (/api/wifi)
-  const q = (id) => root && root.querySelector('#' + id);
 
-  // ------------------------------------------------------------------ время
-  function renderClock(s) {
-    const c = s.clock || {};
-    const liveValid = s.clockLiveValid;
-    const liveEpoch = s.clockLiveEpoch;
-    const valid = (liveValid !== undefined) ? liveValid : c.valid;
-    const epoch = (liveEpoch !== undefined) ? liveEpoch : c.epochUtc;
-    T.state.clock.valid = !!valid;
-    T.state.clock.epoch = valid ? (epoch || 0) : 0;
-    if (c.utcOffsetMin !== undefined) T.state.clock.offsetMin = c.utcOffsetMin || 0;
+let scanResult, otaFormat, otaChip, otaAttempted = false;
 
-    T.setText(q('clockNow'), T.state.clock.epoch ? T.dateTimeStr(T.state.clock.epoch) : '— время неизвестно —');
-    T.setText(q('clockSrcName'), T.CLOCK_SOURCE_NAME[c.source] || (c.source || '—'));
-    T.setText(q('clockLastNtp'), c.lastNtpSyncUtc ? T.dateTimeStr(c.lastNtpSyncUtc) : (c.source === 'sntp' ? 'сейчас' : 'не было'));
+const input = (id, label, value, type = 'text', attrs = '') =>
+  `<label class="line5"><span>${label}</span><input id="${id}" type="${type}" value="${escapeHTML(value ?? '')}" ${attrs}></label>`;
+const systemAction = (id, label, detail, caption, gate = '') =>
+  `<div class="system-action5"><span>${label}<small>${detail}</small></span>
+    <button type="button" id="${id}" class="btn5" ${gate ? 'data-maintenance="' + gate + '"' : ''}>${caption}</button></div>`;
 
-    let rtc = 'модуль не отвечает';
-    if (c.rtcPresent) {
-      if (c.rtcBadData) rtc = 'отвечает, но дата негодна';
-      else if (c.rtcOscStopped) rtc = 'отвечает, осциллятор останавливался';
-      else rtc = 'отвечает, время достоверно';
-      if (c.rtcDriftValid) rtc += `, расхождение ${c.rtcDriftSeconds > 0 ? '+' : ''}${c.rtcDriftSeconds} с`;
-      if (c.lastRtcCheckUtc) rtc += `, проверка ${T.timeStr(c.lastRtcCheckUtc)}`;
-    }
-    T.setText(q('clockRtc'), rtc);
-    T.setText(q('clockOffset'), T.offsetStr(c.utcOffsetMin || 0));
+function updateAuth() {
+  setText('authState', transport.hasToken() ? 'Ключ введён' : 'Только чтение');
+  setText('authButton', transport.hasToken() ? 'Удалить ключ' : 'Ввести ключ');
+}
 
-    const warn = q('clockWarn');
-    if (!c.valid) {
-      let why = '';
-      if (c.rtcBadData) why = 'RTC отвечает, но держит негодную дату';
-      else if (!c.rtcPresent) why = 'модуль RTC DS3231 не отвечает';
-      else if (c.source === 'none') why = 'нет ни RTC, ни сети';
-      else why = 'источник времени недоступен';
-      warn.hidden = false;
-      T.setText(warn, `Время неизвестно (${why}). Отопление и регулирование работают, но `
-        + `расписание не действует: вместо него применяется ручная уставка. Даты в журнале `
-        + `циклов и на графике недоступны.`);
-    } else warn.hidden = true;
+function shortDevice(device) {
+  const board = String(device || '').match(/\(([^)]+)\)/)?.[1];
+  const chip = (board || '').match(/^esp32(?:-[a-z]\d+)?\b/i) || String(device || '').match(/\besp32(?:-[a-z]\d+)?\b/i);
+  return chip ? chip[0].toUpperCase() : device || '—';
+}
+
+function wifiView(w) {
+  return `${row('Подключение', ({ CONNECTED: 'Подключено', CONNECTING: 'Подключается', IDLE: 'Нет подключения' })[w.state] || w.state)}
+    ${row('SSID', w.ssid || '—')}${row('IP', w.ip || '—')}${row('MAC', w.mac || '—')}${row('mDNS', w.mdnsUrl || w.mdns)}
+    ${row('RSSI', w.connected ? unit(w.rssi, 'dBm') : '—')}${row('Канал', w.staChannel)}
+    ${row('Ошибки подключения', w.fails)}${row('Интервал переподключения', unit(w.backoffSec, 'с'))}
+    ${row('Точка доступа', w.apActive ? 'Активна' : 'Выключена')}
+    ${w.apActive ? row('SSID точки доступа', w.apSsid) + row('Адрес точки доступа', w.apIp) + row('Клиенты', w.apClients) : ''}
+    <details class="config-inner5" id="wifiEdit"><summary>Настройки Wi-Fi</summary><div class="config5">
+    <fieldset data-write disabled><form id="wifiForm">
+    ${input('wifiSSID', 'SSID', w.ssid, 'text', 'required maxlength="32" autocomplete="off"')}
+    ${input('wifiHost', 'Имя mDNS', w.mdns, 'text', 'required maxlength="32" autocomplete="off"')}
+    ${input('wifiPass', 'Новый пароль', '', 'password', 'maxlength="64" autocomplete="new-password" placeholder="Не менять"')}
+    <label class="line5"><span>Показать новый пароль</span><input type="checkbox" id="wifiShow"></label>
+    <label class="line5"><span>Открытая сеть (сбросить пароль)</span><input type="checkbox" id="wifiOpen"></label>
+    <div class="actions5"><button type="button" id="scanBtn" class="btn5">Найти сети</button>
+    <button type="submit" class="btn5 primary">Сохранить</button></div>
+    <div id="scanResults" aria-live="polite"></div></form></fieldset>
+    <p class="note5">При смене сети соединение с термостатом может прерваться. Пустое поле пароля сохраняет текущий пароль.</p>
+    </div></details>`;
+}
+
+function mqttView(m) {
+  return `${row('Соединение', m.connected ? 'Подключено' : ({ connecting: 'Подключается', disabled: 'Отключено' })[m.state] || m.state)}
+    ${row('Публикации', m.published)}${row('Переподключения', m.reconnects)}${row('Потери', m.dropped)}
+    ${row('Идентификатор устройства', m.deviceId)}
+    <details class="config-inner5" id="mqttEdit"><summary>Настройки MQTT</summary><div class="config5">
+    <fieldset data-write disabled><form id="mqttForm"><label class="line5"><span>MQTT</span><select id="mqttEnabled">
+    <option value="true" ${m.enabled ? 'selected' : ''}>Включен</option><option value="false" ${m.enabled ? '' : 'selected'}>Отключен</option></select></label>
+    ${input('mqttHost', 'Брокер', m.host, 'text', 'maxlength="63" autocomplete="off"')}
+    ${input('mqttPort', 'Порт', m.port, 'number', 'min="1" max="65535" step="1" required')}
+    ${input('mqttUser', 'Пользователь', m.user, 'text', 'maxlength="27" autocomplete="off"')}
+    ${input('mqttPrefix', 'Префикс', m.prefix, 'text', 'maxlength="23" autocomplete="off"')}
+    ${input('mqttPass', 'Новый пароль', '', 'password', 'maxlength="51" placeholder="Не менять" autocomplete="new-password"')}
+    <label class="line5"><span>Показать новый пароль</span><input type="checkbox" id="mqttShow"></label>
+    <label class="line5"><span>Очистить сохранённый пароль</span><input type="checkbox" id="mqttClear"></label>
+    ${saveButton()}</form></fieldset><p class="note5">Пустой адрес брокера отключает MQTT.</p></div></details>`;
+}
+
+function systemView() {
+  const s = liveStatus(), w = required('/api/wifi'), settings = required('/api/settings');
+  const m = esp8266UI ? null : required('/api/mqtt');
+  const clock = s.clock, sys = s.system;
+  const diagnostics = `${row('Устройство', shortDevice(sys.device))}${row('Прошивка', sys.firmware)}${row('Web UI устройства', UI_VERSION)}
+    ${row('Сборка прошивки', sys.buildTime)}${row('Сокеты', sys.wsSlots === undefined ? '—' : sys.wsClients + ' / ' + sys.wsSlots)}
+    ${row('NVS', sys.nvsHealthy === true ? 'Исправна' : sys.nvsHealthy === false ? 'Ошибка' : '—')}
+    ${row('Записи NVS', sys.nvsWrites)}${row('Стирания NVS', sys.nvsErases)}${row('Потери NVS', sys.nvsDropped)}
+    ${row('Сохранения циклов', sys.cycleSaves)}${row('Настройки ожидают записи во flash', binary(settings?.dirty ?? sys.settingsDirty))}`;
+  return {
+    html: title('07', 'Система', 'Связь, время, память и обслуживание контроллера.') + `
+      <div class="split5">${stat('Свободная RAM', '<span id="heapLive">' + fmt(sys.freeHeap / 1024, 1) + '</span> <small>КиБ</small>', 'ram-extra5')}
+      ${stat('Время работы', '<span id="uptimeLive">' + duration(sys.uptimeSeconds, true) + '</span>', 'uptime-extra5')}</div>
+      <details id="deviceDetails" open><summary>Устройство и диагностика</summary>${diagnostics}</details>
+      <details id="wifiDetails"><summary>Wi-Fi</summary>${w ? wifiView(w) : loadMessage('/api/wifi')}</details>
+      ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
+      <details id="clockDetails"><summary>Часы и время</summary>
+      <div class="line5"><span>Локальное время</span><strong id="clockLive">${escapeHTML(clock.valid ? at(clock.epochUtc, clock.utcOffsetMin) : '—')}</strong></div>
+      ${row('Источник времени', clock.source)}${row('RTC обнаружен', binary(clock.rtcPresent))}
+      ${row('Ошибки RTC', clock.rtcErrors)}${row('Достоверность времени', binary(clock.valid))}
+      ${row('Останов RTC', binary(clock.rtcOscStopped))}${row('Дрейф RTC', clock.driftValid ? unit(clock.rtcDriftSeconds, 'с') : '—')}
+      ${row('Синхронизации SNTP', clock.sntpSets)}
+      ${row('Последняя синхронизация', at(clock.lastNtpSyncUtc, clock.utcOffsetMin))}
+      <details class="config-inner5" id="clockEdit"><summary>Настройка часового пояса</summary>
+      ${settings ? `<fieldset data-write disabled><form id="clockForm">
+      ${input('offset', 'Смещение UTC, минут', settings.utcOffsetMin, 'number', 'min="-720" max="840" step="1" required')}
+      ${saveButton('Применить')}</form></fieldset>` : loadMessage('/api/settings')}
+      <p class="note5">Фиксированное смещение UTC. Автоматический переход на летнее время не предусмотрен.</p></details></details>
+      <details id="maintenanceDetails"><summary>Обслуживание</summary>
+      ${systemAction('exportBtn', 'Экспорт', 'Настройки и статистика в JSON', 'Скачать')}
+      ${systemAction('apBtn', 'Точка доступа', 'Временное подключение к термостату', 'Включить', 'write')}
+      ${systemAction('otaBtn', 'Обновление', 'Прошивка или образ LittleFS', 'Открыть', 'write')}
+      ${systemAction('otaContinue', 'Файл обновления', 'Текущая сессия OTA', 'Выбрать')}
+      ${systemAction('otaObserve', 'Проверка связи', 'Чтение статуса после OTA', 'Проверить')}
+      ${systemAction('releaseBtn', 'Блокировка OTA', 'Вернуть управление реле термостату', 'Снять', 'release')}
+      ${systemAction('rebootBtn', 'Перезагрузка', 'Устройство временно потеряет связь', 'Перезапустить', 'write')}
+      ${systemAction('factoryBtn', 'Заводской сброс', 'Настройки и журнал будут стёрты', 'Сбросить', 'write')}
+      </details>
+      <details id="authDetails"><summary>Доступ</summary><div class="line5"><span>Ключ доступа</span><strong id="authState"></strong></div>
+      <div class="actions5"><button class="btn5" id="authButton"></button></div>
+      <p class="note5">Браузер запоминает ключ для этого адреса. Используйте HTTP в доверенной локальной сети.</p></details>`,
+    bind() {
+      if (w) bindWifi(w);
+      if (m?.supported) bindMqtt(m);
+      if ($('clockForm')) $('clockForm').onsubmit = event => {
+        event.preventDefault();
+        const offset = $('offset').valueAsNumber;
+        if (!Number.isInteger(offset) || offset < -720 || offset > 840) return setNotice('Смещение должно быть целым числом от −720 до 840 минут.');
+        void save('/api/settings', offset === settings.utcOffsetMin ? {} : { utcOffsetMin: offset }, { form: event.currentTarget });
+      };
+      bindMaintenance();
+      updateAuth();
+    },
+  };
+}
+
+function updateSystemControls() {
+  const active = transport.inOTA();
+  if (!$('otaContinue')) return;
+  $('otaContinue').parentElement.hidden = !active || !otaFormat || otaAttempted;
+  $('otaContinue').disabled = commandBusy || !transport.hasToken();
+  $('otaObserve').parentElement.hidden = !active;
+  $('otaObserve').disabled = commandBusy;
+  $('exportBtn').disabled = active || commandBusy;
+}
+
+function byteLimit(value, max, label, jsonLiteral = false) {
+  const encoded = jsonLiteral ? JSON.stringify(value).slice(1, -1) : value;
+  if (utf8(encoded) > max || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error(label + ' · допустимо до ' + max + ' байт, без управляющих символов.');
   }
+}
 
-  // --------------------------------------------------------------- система
-  function renderSystem(s) {
-    const sy = s.system || {};
-    const wf = s.wifi || {};
-    const wg = wifiInfo || wf;   // AP-флаг — только /api/wifi (см. шапку файла)
-    T.setText(q('firmware'), sy.firmware || '—');
-    T.setText(q('uptime'), T.fmtUptime(sy.uptimeSeconds || 0));
-
-    const heapBytes = s.liveHeapBytes !== undefined ? s.liveHeapBytes : sy.freeHeap;
-    T.setText(q('heap'), heapBytes ? `${(heapBytes / 1024).toFixed(1)} КБ` : '—');
-    T.setText(q('nvsInfo'), sy.nvsHealthy
-      ? `${sy.nvsWrites} записей / ${sy.nvsErases} стираний`
-      : 'NVS недоступна');
-    T.setText(q('buildTime'), sy.buildTime || '—');
-
-    const db = q('diagBadge');
-    if (db) {
-      if (!sy.nvsHealthy) {
-        db.className = 'badge safe';
-        T.setText(db, 'NVS СБОЙ');
-      } else {
-        db.className = 'badge normal';
-        T.setText(db, 'НОРМА');
-      }
-    }
-
-    // [UI 3.3.4/3.7.15] Ссылка .local — при реально включённом mDNS:
-    // mdnsUrl пуст при TH_MDNS_USE=0 (ESP8266), и строка не должна
-    // рекламировать адрес, который не резолвится. Поле имени скрыто
-    // по тому же признаку (wifiHostRow ниже).
-    // mdnsUrl есть в /api/wifi (wifiInfo), а имя хоста передаётся
-    // и в snapshot (wf.mdns / sy.mdns).
-    const host = wf.mdns || wg.mdns || (sy && sy.mdns) || '';
-    const hasMdns = wg.mdnsUrl !== undefined ? !!wg.mdnsUrl : (host !== '');
-    const mdns = (hasMdns && host) ? host : '';
-    T.setText(q('wifiNet'), wf.connected
-      ? `${wf.ip || '—'}${mdns ? ` · http://${mdns}.local` : ''}`
-      : '—');
-
-    const apRow = q('apRow');
-    if (apRow) {
-      apRow.hidden = !wg.apActive;
-      if (wg.apActive) T.setText(q('apInfo'), wg.apSsid + ' ' + String.fromCharCode(0x2192) + ' ' + wg.apIp);
-    }
-    const isAp = !!(wg.apActive && location.hostname === wg.apIp);
-    const wc = q('wifiCard');
-    if (wc) wc.hidden = !isAp;
-    const btnChange = q('btnChangeWifi');
-    if (btnChange && btnChange.parentElement) {
-      btnChange.parentElement.hidden = isAp;
-    }
-
-    const ns = q('netStatus'), nsText = q('netStatusText');
-    if (wf.connected) {
-      ns.dataset.state = 'ok';
-      T.setText(nsText, `подключено к «${wf.ssid}», IP ${wf.ip}` + (wg.apActive ? ' (точка доступа также доступна)' : ''));
-    } else if (wf.ssid) {
-      ns.dataset.state = 'bad';
-      T.setText(nsText, wf.wlStatus && wf.wlStatus !== 'IDLE' && wf.wlStatus !== 'подключено'
-        ? `не подключено к «${wf.ssid}»: ${wf.wlStatus}` + (wf.fails ? `, попыток: ${wf.fails}` : '')
-          + (wg.apActive ? ' · настройка доступна через точку доступа' : '')
-        : `не подключено к «${wf.ssid}»` + (wg.apActive ? ' · настройка доступна через точку доступа' : ''));
-    } else {
-      ns.dataset.state = 'warn';
-      T.setText(nsText, 'сеть не настроена');
-    }
-
-    // Диагностика датчиков со «Системы» УДАЛЕНА (находка владельца 19.10.2026:
-    // дублировала карточку датчика). Счётчики неисправностей показывает
-    // страница «Датчики»: поканальные — в «Подробно» карточки, системные —
-    // строкой-предупреждением, и только когда что-то случилось.
-  }
-
-  // ------------------------------------------------------------------ Wi-Fi
-  async function loadWifiForm() {
-    try {
-      const w = await T.getJSON('/api/wifi');
-      wifiInfo = w;                       // AP-флаг и mDNS — авторитетно отсюда
-      if (w.ssid) q('ssid').value = w.ssid;
-      q('wifiHost').value = w.mdns || 'thermostat';
-      // При TH_MDNS_USE=0 /api/wifi отдаёт пустой mdnsUrl — поле скрывается.
-      q('wifiHostRow').hidden = !w.mdnsUrl;
-      T.setText(q('passHint'), w.hasPassword
-        ? 'Пароль сохранён. Оставьте поле пустым, чтобы не менять его.'
-        : 'Пароль не задан. Введите его или отметьте «сеть без пароля».');
-      if (T.state.last) live(T.state.last);
-    } catch (e) { }
-  }
-
-  function fillNetworks(list) {
-    const box = q('ssidList');
-    const best = new Map();
-    for (const n of list) {
-      const prev = best.get(n.ssid);
-      if (!prev || n.rssi > prev.rssi) best.set(n.ssid, n);
-    }
-    const items = [...best.values()].sort((a, b) => b.rssi - a.rssi);
-    // Эмодзи замка и уровни сигнала — ТОЛЬКО по кодам (String.fromCodePoint /
-    // fromCharCode): буквальный символ в JS уже переживал перекодировку.
-    box.innerHTML = items.map((n) => {
-      const lock = n.secure ? String.fromCodePoint(0x1F512) : '';
-      const bars = n.rssi > -60 ? String.fromCharCode(0x2582, 0x2584, 0x2586) : (n.rssi > -75 ? String.fromCharCode(0x2582, 0x2584) : String.fromCharCode(0x2582));
-      return `<option value="${T.esc(n.ssid)}">${lock} ${bars} ${n.rssi} dBm, канал ${n.channel}</option>`;
-    }).join('');
-    wifiChannels = {};
-    for (const n of items) wifiChannels[n.ssid] = n.channel;
-    T.setText(q('scanState'), items.length
-      ? `Найдено сетей: ${items.length}. Имя можно ввести и вручную.`
-      : 'Сети не найдены (точка доступа может мешать скану). Введите имя сети вручную.');
-  }
-
-  let wifiChannels = {};
-  // Скан неблокирующий на устройстве: POST /api/wifi/scan отвечает
-  // {scanning:true}, пока чип перебирает каналы (на это время точка доступа
-  // почти не отвечает — отдельные таймауты опроса нормальны).
-  // [AUD-003] Запрос идёт методом POST с токеном: скан меняет состояние
-  // радио (останавливает ответы точки доступа, приостанавливает BLE-скан),
-  // поэтому он не может быть открытым для любого, кто видит HTTP-порт.
-  async function scanWifi() {
-    const box = q('scanState');
-    T.setText(box, 'Сканирование…');
-    let lastErr = '';
-    for (let attempt = 0; attempt < 20; attempt++) {
-      try {
-        const r = await T.post('/api/wifi/scan');
-        if (!r.scanning) {
-          fillNetworks(r.networks || []);
-          T.setText(box, r.error === 'scan failed'
-            ? 'Скан не удался (чип не ответил) — укажите имя сети вручную'
-            : (r.error ? 'Сеть не найдена: ' + r.error + ' (укажите имя вручную)' : 'Найдено: ' + (r.networks || []).length));
-          return;
-        }
-        lastErr = '';
-        T.setText(box, 'Сканирование…');
-      } catch (e) {
-        lastErr = e.message;
-        if (e.authCancelled || (e.message && e.message.includes('401'))) {
-          T.setText(box, 'Сканирование отменено: требуется ключ доступа');
-          return;
-        }
-        T.setText(box, 'Сканирование… (ожидание, сеть временно недоступна)');
-      }
-      await new Promise((res) => setTimeout(res, 1500));
-    }
-    T.setText(box, 'Сканирование не завершилось' + (lastErr ? ': ' + lastErr : '') + ' — укажите имя сети вручную');
-  }
-
-  function stopWifiPoll() { if (wifiPollTimer) { clearInterval(wifiPollTimer); wifiPollTimer = null; } }
-  function startWifiPoll() {
-    stopWifiPoll();
-    let waited = 0;
-    const box = q('wifiSaveState');
-    wifiPollTimer = setInterval(async () => {
-      waited += 2000;
-      try {
-        const w = await T.getJSON('/api/wifi');
-        if (w.connected) {
-          stopWifiPoll();
-          // Адрес берётся из ответа устройства, а не из константы: имя mDNS
-          // задаётся пользователем на этой же странице (BUG-061).
-          const mdnsUrl = w.mdns ? '<b>http://' + T.esc(w.mdns) + '.local</b> или ' : '';
-          box.innerHTML = '<b class="ok">Подключено.</b> IP: ' + w.ip
-            + '. Откройте ' + mdnsUrl + '<b>http://' + w.ip + '</b>.'
-            + (w.apActive ? ' Точка доступа ' + w.apSsid + ' остаётся доступна.' : '');
-          T.toast('Устройство подключилось к сети', 'ok');
-          loadWifiForm();
-          return;
-        }
-        T.setText(box, `Подключение к «${w.ssid}»… ${Math.round(waited / 1000)} с (${(w.state || '').toLowerCase()})`
-          + ((w.fails > 0 && w.wlStatus && w.wlStatus !== 'IDLE' && w.wlStatus !== 'скан завершён')
-              ? ` — последняя ошибка: ${w.wlStatus} (попыток: ${w.fails})` : ''));
-      } catch (e) {
-        if (waited > 20000) {
-          stopWifiPoll();
-          // Имя из поля формы: устройство уже ушло в домашнюю сеть, и фактическое
-          // имя у него прочитать нельзя — но в поле лежит сохранённое.
-          const host = q('wifiHost').value.trim() || 'thermostat';
-          box.innerHTML = 'Устройство перестало отвечать по адресу точки доступа. Скорее всего, оно '
-            + 'уже подключилось к роутеру: подключитесь к домашней сети и откройте '
-            + '<b>http://' + T.esc(host) + '.local</b> или найдите IP в списке клиентов роутера.';
-        }
-      }
-    }, 2000);
-  }
-
-  async function saveWifi() {
-    const ssid = q('ssid').value.trim();
-    const pass = q('wifiPass').value;
-    const host = q('wifiHost').value.trim() || 'thermostat';
-    const st = q('wifiSaveState');
-    if (!ssid) {
-      T.setText(st, 'Укажите имя сети (SSID). Если сеть открытая, нажмите «Сохранить» с пустым паролем.');
+function bindWifi(w) {
+  const form = $('wifiForm');
+  $('wifiShow').onchange = () => { $('wifiPass').type = $('wifiShow').checked ? 'text' : 'password'; };
+  function showScan() {
+    const button = $('scanBtn'), box = $('scanResults');
+    if (scanResult?.scanning) {
+      button.textContent = 'Проверить результат';
+      box.textContent = 'Сканирование запущено. Дождитесь результатов и нажмите «Проверить результат».';
       return;
     }
-    const body = { ssid, hostname: host };
-    if (wifiChannels && wifiChannels[ssid]) body.staChannel = wifiChannels[ssid];
-    if (pass) body.password = pass;
-    else if (q('wifiOpen').checked) body.password = '';
-    T.setText(st, 'Сохранение…');
-    try {
-      await T.putJSON('/api/settings', body);
-      st.innerHTML = '<b>Сохранено.</b> Подключение к сети… Состояние — в строке статуса выше.';
-      T.toast('Настройки сети сохранены, подключаемся…', 'ok');
-      startWifiPoll();
-    } catch (e) { T.setText(st, 'Ошибка сохранения: ' + e.message); }
+    button.textContent = 'Найти сети';
+    if (!scanResult?.networks) return;
+    box.innerHTML = scanResult.networks.map((net, i) => `<div class="line5"><span>${escapeHTML(net.ssid)}
+      <small>${escapeHTML(unit(net.rssi, 'dBm'))} · канал ${escapeHTML(net.channel)} · ${net.secure ? 'защищена' : 'открыта'}</small></span>
+      <button type="button" class="btn5" data-network="${i}">Выбрать</button></div>`).join('') || '<p>Сети не найдены.</p>';
+    box.querySelectorAll('[data-network]').forEach(item => item.onclick = () => {
+      $('wifiSSID').value = scanResult.networks[Number(item.dataset.network)].ssid;
+      form.dataset.edited = 'true';
+      pageDirty = true;
+      $('wifiSSID').focus();
+    });
   }
-
-  async function changeWifi() {
-    const st = q('changeWifiState');
-    st.hidden = false;
-    st.className = 'banner warn';
-    st.style.marginTop = '0.75rem';
-    T.setText(st, 'Поднимаем точку доступа…');
-    try {
-      const r = await T.post('/api/ap/enable');
-      if (!r.apActive) {
-        st.className = 'banner bad';
-        T.setText(st, 'Не удалось поднять точку доступа. Смотрите журнал в Serial.');
-        return;
+  showScan();
+  $('scanBtn').onclick = () => confirmAction('Сканирование Wi-Fi',
+    scanResult?.scanning ? 'Запрос вернёт готовый результат или запустит сканирование, если прежний результат больше недоступен.' :
+      esp8266UI ? 'Сканирование временно прерывает работу точки доступа.'
+        : 'Сканирование временно прерывает работу точки доступа и поиск датчиков BLE.',
+    $('scanBtn').textContent, async () => {
+      const reply = await service('/api/wifi/scan');
+      if (!reply || reply.error || (!reply.scanning && !Array.isArray(reply.networks))) {
+        throw new DeviceError('Устройство не завершило сканирование.');
       }
-      const ssid = r.apSsid || (wifiInfo && wifiInfo.apSsid) || 'устройства';
-      const ip = r.apIp || '192.168.4.1';
-      const pass = r.apPassword ? ' (пароль: <b>' + T.esc(r.apPassword) + '</b>)' : '';
-      st.innerHTML = 'Настройка сети доступна через точку доступа. Подключитесь к сети <b>«'
-        + T.esc(ssid) + '»</b>' + pass + ' и откройте адрес <b>http://' + ip + '</b>.';
-      T.toast('Точка доступа поднята: ' + ssid, 'ok');
-    } catch (e) {
-      st.className = 'banner bad';
-      T.setText(st, 'Ошибка: ' + e.message);
-    }
-  }
-
-  function togglePassVisibility() {
-    const inp = q('wifiPass'), btn = q('btnShowPass');
-    const show = inp.type === 'password';
-    inp.type = show ? 'text' : 'password';
-    T.setText(btn, show ? 'Скрыть' : 'Показать');
-    btn.setAttribute('aria-pressed', show ? 'true' : 'false');
-    inp.focus();
-    try { const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) { }
-  }
-
-  // ------------------------------------------------------------------- OTA
-  async function openOta() {
-    if (!T.getToken()) {
-      const v = await T.askToken();
-      if (!v) return;
-      T.setToken(v);
-    }
+      scanResult = reply;
+      showScan();
+    });
+  form.onsubmit = event => {
+    event.preventDefault();
+    const ssid = $('wifiSSID').value, hostname = $('wifiHost').value.trim();
+    const password = $('wifiPass').value, open = $('wifiOpen').checked;
     try {
-      // [AUD-014] 401 обрабатывается так же, как в остальных запросах: токен
-      // мог устареть (секрет сменился при обновлении прошивки) — тогда
-      // спрашиваем новый и повторяем. Раньше здесь был голый тост
-      // «Ошибка: HTTP 401», из-за которого кнопка выглядела нерабочей.
-      const r = await T.fetchAuth('/update', { cache: 'no-store' });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      T.openHtmlModal('', await r.text());
-    } catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
-  }
-
-  function live(s) {
-    if (!root) return;
-    renderClock(s);
-    renderSystem(s);
-  }
-
-  function mount(el) {
-    root = el;
-    root.innerHTML = `
-      <!-- [RA-008] Поля пароля живут вне <form> (сохранение — JS-обработчиками),
-           и браузер помечал это подсказкой в консоли. Форма-владелец скрыта и
-           ничего не отправляет: onsubmit всегда false, ассоциация — атрибутом
-           form= у самих полей. -->
-      <form id="pwForm" onsubmit="return false" hidden></form>
-      <div class="grid">
-      <section class="card span6">
-        <div class="card-header">
-          <div class="card-title">
-            <svg class="card-icon"><use href="#ic-system"></use></svg>
-            <span>Прошивка и диагностика</span>
-          </div>
-          <span class="badge normal" id="diagBadge">НОРМА</span>
-        </div>
-        <div class="kv"><span>Прошивка</span><b id="firmware">—</b></div>
-        <div class="kv"><span>Web UI</span><b id="uiVersion">—</b></div>
-        <div class="kv"><span>Сборка прошивки</span><b id="buildTime">—</b></div>
-        <div class="kv"><span>Uptime</span><b id="uptime">—</b></div>
-        <div class="kv"><span>Свободная память</span><b id="heap">—</b></div>
-        <div class="kv"><span>Записи в Flash</span><b id="nvsInfo">—</b></div>
-      </section>
-
-      <section class="card span6">
-        <div class="card-header">
-          <div class="card-title">
-            <svg class="card-icon"><use href="#ic-clock"></use></svg>
-            <span>Системное время</span>
-          </div>
-        </div>
-        <div class="value sm" id="clockNow" style="font-size: 1.5rem; margin: 0.25rem 0 0.75rem; color: var(--accent); font-family: monospace;">—</div>
-        <div class="kv"><span>Источник времени</span><b id="clockSrcName">—</b></div>
-        <div class="kv"><span>Последняя синхронизация NTP</span><b id="clockLastNtp">—</b></div>
-        <div class="kv"><span>RTC DS3231</span><b id="clockRtc">—</b></div>
-        <div class="kv"><span>Смещение относительно UTC</span><b id="clockOffset">—</b></div>
-        <div class="banner warn" id="clockWarn" hidden></div>
-      </section>
-
-      <section class="card span12">
-        <div class="card-header">
-          <div class="card-title">
-            <svg class="card-icon"><use href="#ic-wifi"></use></svg>
-            <span>Сеть Wi-Fi</span>
-          </div>
-        </div>
-        <div class="netstatus" id="netStatus" data-state="idle">
-          <span class="dot"></span><span id="netStatusText">состояние неизвестно</span>
-        </div>
-        <div class="kv"><span>IP / mDNS</span><b id="wifiNet">—</b></div>
-        <div class="kv" id="apRow" hidden><span>Резервная точка</span><b id="apInfo">—</b></div>
-
-        <div id="wifiCard" class="wifi-card-box" hidden>
-          <div class="ctrl">
-            <label for="ssid">Сеть (SSID)</label>
-            <div class="ctrl-row">
-              <input type="text" id="ssid" class="netinput" list="ssidList" autocomplete="off"
-                     placeholder="выберите или введите имя сети">
-              <datalist id="ssidList"></datalist>
-              <button id="btnScan" class="btn sm" type="button">Сканировать</button>
-            </div>
-            <div class="row small" id="scanState"></div>
-          </div>
-          <div class="ctrl">
-            <label for="wifiPass">Пароль сети</label>
-            <div class="ctrl-row">
-              <input type="password" id="wifiPass" class="netinput" autocomplete="off" form="pwForm"
-                     placeholder="оставьте пустым, чтобы не менять">
-              <button id="btnShowPass" class="btn sm" type="button" aria-pressed="false">Показать</button>
-            </div>
-            <label class="check"><input type="checkbox" id="wifiOpen"> сеть без пароля (стирает сохранённый)</label>
-            <div class="row small" id="passHint"></div>
-          </div>
-          <div class="ctrl" id="wifiHostRow" hidden>
-            <label for="wifiHost">Имя устройства (mDNS)</label>
-            <input type="text" id="wifiHost" class="netinput" autocomplete="off" placeholder="thermostat">
-          </div>
-          <div class="btnrow" style="margin-top:0.75rem"><button id="btnWifiSave" class="btn primary">Сохранить и подключиться</button></div>
-          <div class="row small" id="wifiSaveState">Настройки сети сохраняются в NVS. Устройство продолжит работать автономно, пока подключается.</div>
-        </div>
-
-        <div class="btnrow"><button id="btnChangeWifi" class="btn">Изменить сеть</button></div>
-        <div class="row small" id="changeWifiState" hidden></div>
-      </section>
-
-
-      <section class="card span6">
-        <div class="card-header">
-          <div class="card-title">
-            <svg class="card-icon"><use href="#ic-download"></use></svg>
-            <span>Обновление и сервис</span>
-          </div>
-        </div>
-        <div class="btnrow">
-          <button id="btnUpdate" class="btn" type="button">Обновить прошивку (OTA)</button>
-          <button id="btnExport" class="btn">Скачать данные (JSON)</button>
-        </div>
-        <div class="row small">Выгрузка содержит настройки, датчики, историю циклов и счётчики
-          износа Flash. При прошивке реле принудительно выключается; после установки устройство
-          перезагрузится и вернётся к работе само.</div>
-      </section>
-
-      <section class="card danger span6">
-        <div class="card-header">
-          <div class="card-title" style="color: var(--bad);">
-            <svg class="card-icon"><use href="#ic-alert"></use></svg>
-            <span>Опасная зона</span>
-          </div>
-        </div>
-        <div class="btnrow">
-          <button id="btnReboot" class="btn warn">Перезагрузить ESP</button>
-          <button id="btnFactory" class="btn bad">Заводские настройки</button>
-        </div>
-        <div class="row small">Reboot и factory reset выполняются ядром в следующем проходе цикла, а не обработчиком HTTP.</div>
-      </section>
-      </div>`;
-
-    T.setText(q('uiVersion'), 'v' + T.UI_VERSION);
-
-    q('btnScan').addEventListener('click', scanWifi);
-    q('btnWifiSave').addEventListener('click', saveWifi);
-    q('btnShowPass').addEventListener('click', togglePassVisibility);
-    q('btnChangeWifi').addEventListener('click', changeWifi);
-    q('btnUpdate').addEventListener('click', openOta);
-    q('btnReboot').addEventListener('click', reboot);
-    q('btnFactory').addEventListener('click', factory);
-    q('btnExport').addEventListener('click', () => {
-      const a = document.createElement('a');
-      a.href = '/api/export'; a.download = 'thermostat-export.json';
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      T.toast('Выгрузка началась');
+      byteLimit(ssid, 32, 'SSID');
+      byteLimit(password, 64, 'Пароль');
+      if (!ssid.length || !/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/i.test(hostname)) throw new Error('Укажите SSID и имя mDNS длиной до 32 знаков (латиница, цифры и дефис).');
+      if (open && password) throw new Error('Очистите поле нового пароля для открытой сети.');
+      if (password && (utf8(password) < 8 || (utf8(password) === 64 && !/^[0-9a-f]{64}$/i.test(password)))) {
+        throw new Error('Пароль Wi-Fi должен содержать 8–63 байта или 64 шестнадцатеричных знака.');
+      }
+    } catch (error) { return setNotice(error.message); }
+    const payload = {};
+    if (ssid !== w.ssid) payload.ssid = ssid;
+    if (hostname !== w.mdns) payload.hostname = hostname;
+    if (open) payload.password = '';
+    else if (password) payload.password = password;
+    if (!Object.keys(payload).length) return setNotice('Нет изменений.');
+    const found = scanResult?.networks?.find(net => net.ssid === ssid);
+    if (Number.isInteger(found?.channel) && found.channel >= 1 && found.channel <= 13) payload.staChannel = found.channel;
+    confirmAction('Сохранение Wi-Fi', open ?
+      'Сохранённый пароль будет удалён. Устройство переподключится, связь с этой вкладкой может прерваться.' :
+      'Термостат переподключится к Wi-Fi. Связь с этой вкладкой может прерваться.', 'Сохранить', async () => {
+      await save('/api/settings', payload, { form });
     });
+  };
+}
 
-    if (T.state.last) live(T.state.last);
-    loadWifiForm();
+function bindMqtt(m) {
+  const form = $('mqttForm');
+  $('mqttShow').onchange = () => { $('mqttPass').type = $('mqttShow').checked ? 'text' : 'password'; };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const values = {
+      enabled: $('mqttEnabled').value === 'true', host: $('mqttHost').value.trim(), port: $('mqttPort').valueAsNumber,
+      user: $('mqttUser').value, prefix: $('mqttPrefix').value || 'homeassistant', password: $('mqttPass').value,
+    };
+    try {
+      if (!values.host && values.enabled && m.host === '') throw new Error('Укажите брокер для включения MQTT.');
+      if (!values.host) values.enabled = false;
+      for (const [key, max, label] of [['host', 63, 'Брокер'], ['user', 27, 'Имя'], ['prefix', 23, 'Префикс'], ['password', 51, 'Пароль']]) {
+        byteLimit(values[key], max, label, true);
+      }
+      if (!Number.isInteger(values.port) || values.port < 1 || values.port > 65535) throw new Error('Укажите порт от 1 до 65535.');
+      if ($('mqttClear').checked && values.password) throw new Error('Очистите поле нового пароля перед сбросом.');
+    } catch (error) { return setNotice(error.message); }
+    const payload = Object.fromEntries(Object.entries(values).filter(([key, value]) =>
+      key === 'password' ? value.length > 0 : value !== m[key]));
+    if ($('mqttClear').checked) payload.password = '';
+    if ($('mqttClear').checked) {
+      confirmAction('Очистка пароля MQTT', 'Сохранённый пароль брокера будет удалён.', 'Очистить', async () => {
+        await save('/api/mqtt', payload, { form });
+      });
+    } else {
+      void save('/api/mqtt', payload, { form });
+    }
+  };
+}
+
+function modal(titleText, body, label, accept) {
+  const dialog = $('modal53');
+  const wasOpen = dialog.open;
+  const opener = wasOpen ? dialog.restoreFocus : document.activeElement;
+  const card = document.createElement('form');
+  dialog.restoreFocus = opener;
+  card.innerHTML = `<h2 id="modalTitle53">${escapeHTML(titleText)}</h2>${body}
+    <p class="error5" role="status"></p><div class="actions5">
+    ${accept ? '<button type="button" class="btn5" data-cancel>Отмена</button>' : ''}
+    <button type="submit" class="btn5 primary">${escapeHTML(label)}</button></div>`;
+  dialog.replaceChildren(card);
+  if (!wasOpen) dialog.showModal();
+  const submit = card.querySelector('button[type=submit]');
+  const cancel = card.querySelector('[data-cancel]');
+  (card.querySelector('[data-initial-focus]') || cancel || submit).focus();
+  if (cancel) cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (submit.disabled) event.preventDefault(); };
+  dialog.onclose = () => {
+    if (dialog.open) return;
+    dialog.replaceChildren();
+    if (opener?.isConnected && !opener.disabled) opener.focus();
+    else $('page5').focus({ preventScroll: true });
+  };
+  card.onsubmit = async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    if (cancel) cancel.disabled = true;
+    try {
+      if (!accept || await accept(card) !== false) {
+        if (card.isConnected && dialog.open) dialog.close();
+      }
+    } catch (error) {
+      if (card.isConnected) card.querySelector('.error5').textContent = errorText(error);
+    } finally {
+      submit.disabled = false;
+      if (cancel) cancel.disabled = false;
+    }
+  };
+}
+
+function confirmAction(titleText, description, label, accept) {
+  modal(titleText, '<p>' + escapeHTML(description) + '</p>', label, accept);
+}
+
+async function service(route) {
+  const releasing = route === '/api/update/confirm';
+  if (!(releasing ? otaLocked() && transport.hasToken() && !commandBusy : writeAllowed())) throw new DeviceError('Команда сейчас недоступна.');
+  commandBusy = true;
+  updateControls();
+  try {
+    return await transport.action(route, { confirmed: true });
+  } catch (error) {
+    if (error.uncertain && !otaLocked()) {
+      holdWrites = true;
+      void transport.sync();
+    }
+    throw error;
+  } finally {
+    commandBusy = false;
+    updateControls();
   }
+}
 
-  async function reboot() {
-    const ok = await T.askConfirm({
-      title: 'Перезагрузить ESP?',
-      text: 'Нагрев продолжится по логике прошивки сразу после загрузки; страница отстанет секунд на 20.',
-      okText: 'Перезагрузить',
-    });
-    if (!ok) return;
-    try { await T.post('/api/reboot'); T.toast('Перезагрузка…', 'warn'); }
-    catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
+async function restartDevice(factory) {
+  const uptime = liveStatus().system.uptimeSeconds;
+  let reply;
+  try {
+    reply = await service(factory ? '/api/factory-reset' : '/api/reboot');
+  } catch (error) {
+    if (factory && error.uncertain) transport.setToken();
+    throw error;
   }
-  async function factory() {
-    const ok = await T.askConfirm({
-      title: 'Заводские настройки?',
-      text: 'Будут стёрты ВСЕ настройки, адреса датчиков и история циклов. Действие необратимо.',
-      okText: 'Сбросить всё',
-    });
-    if (!ok) return;
-    const sure = await T.askConfirm({
-      title: 'Точно сбросить?',
-      text: 'Восстановить настройки после сброса будет нельзя.',
-      okText: 'Да, сбросить',
-    });
-    if (!sure) return;
-    try { await T.post('/api/factory-reset'); T.toast('Сброс выполнен, ожидается перезагрузка…', 'warn'); }
-    catch (e) { T.toast('Ошибка: ' + e.message, 'error'); }
+  if (!reply?.ok || !reply?.pending) throw new DeviceError('Устройство не подтвердило постановку команды в очередь.', 0, true);
+  if (factory) {
+    transport.setToken();
+    draftPages.clear();
+    pageDirty = false;
+    remoteChanged = false;
+    manualDraft = undefined;
+    scanResult = undefined;
+    resources.clear();
+    renderPage(true);
   }
+  waitingRestart = Number.isFinite(uptime) ? uptime : 0;
+  holdWrites = true;
+  setNotice(factory ? 'Принято · ожидается перезапуск. Для записи потребуется новый ключ из Serial.' :
+    'Принято · ожидается перезапуск.');
+  transport.stop();
+  transport.start();
+}
 
-  function unmount() { stopWifiPoll(); root = null; }
+function bindMaintenance() {
+  $('authButton').onclick = () => {
+    if (transport.hasToken()) return transport.setToken();
+    const group = start => '<div class="access-group">' + Array.from({ length: 8 }, (_, offset) => {
+      const i = start + offset;
+      return `<input type="password" aria-label="Знак ${i + 1} из 16" required maxlength="1" autocomplete="off"
+        autocapitalize="off" spellcheck="false" ${i === 0 ? 'data-initial-focus' : ''}>`;
+    }).join('') + '</div>';
+    modal('Ключ доступа', `<p class="access-description">Введите или вставьте ключ из Serial.</p>
+      <div class="access-meta"><span>16 знаков</span><span id="accessCount">0 / 16</span></div>
+      <div id="accessInput" role="group" aria-label="Ключ">${group(0)}${group(8)}</div>
+      <button type="button" class="btn5" id="accessReveal" aria-controls="accessInput" aria-pressed="false">Показать</button>`,
+    'Использовать ключ', () => {
+      const value = fields.map(field => field.value).join('');
+      transport.setToken(value);
+      fields.forEach(field => { field.value = ''; });
+      setNotice('Ключ принят вкладкой. Устройство проверит его при первой команде.');
+    });
+    const fields = [...$('accessInput').querySelectorAll('input')];
+    $('accessInput').closest('form').classList.add('access-card');
+    function updateCount() {
+      setText('accessCount', fields.filter(field => field.value).length + ' / 16');
+    }
+    function distribute(value, index) {
+      const clean = value.replace(/[\s\-\u2010-\u2015\u2212]/g, '');
+      if (!/^[a-f0-9]*$/i.test(clean) || clean.length > fields.length) return false;
+      if (clean.length === fields.length) index = 0;
+      for (const [offset, char] of [...clean].entries()) {
+        if (fields[index + offset]) fields[index + offset].value = char;
+      }
+      if (clean) fields[Math.min(index + clean.length, fields.length - 1)].focus();
+      updateCount();
+      return true;
+    }
+    fields.forEach((field, i) => {
+      field.onfocus = () => field.select();
+      field.oninput = () => {
+        const value = field.value;
+        field.value = '';
+        distribute(value, i);
+      };
+      field.onpaste = event => {
+        event.preventDefault();
+        distribute(event.clipboardData.getData('text'), i);
+      };
+      field.onkeydown = event => {
+        if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing) {
+          const char = /^[a-f0-9]$/i.test(event.key) ? event.key :
+            /^[а-яё]$/i.test(event.key) && /^Key[A-F]$/.test(event.code) ? event.code.slice(-1).toLowerCase() : '';
+          if (char) {
+            event.preventDefault();
+            distribute(char, i);
+            return;
+          }
+        }
+        const offset = event.key === 'ArrowLeft' || event.key === 'Backspace' && !field.value ? -1 :
+          event.key === 'ArrowRight' ? 1 : 0;
+        if (offset && fields[i + offset]) {
+          event.preventDefault();
+          fields[i + offset].focus();
+        }
+      };
+    });
+    $('accessReveal').onclick = () => {
+      const reveal = fields[0].type === 'password';
+      fields.forEach(field => { field.type = reveal ? 'text' : 'password'; });
+      $('accessReveal').setAttribute('aria-pressed', String(reveal));
+      setText('accessReveal', reveal ? 'Скрыть' : 'Показать');
+    };
+  };
+  $('exportBtn').onclick = async () => {
+    try {
+      const data = await transport.get('/api/export');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'thermostat-export.json';
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { setNotice(errorText(error)); }
+  };
+  $('apBtn').onclick = () => confirmAction('Включение точки доступа',
+    'Термостат запустит защищённую точку доступа. Пароль будет показан в следующем окне.', 'Включить', async () => {
+      const result = await service('/api/ap/enable');
+      if (!result?.ok || !result.apPassword) throw new DeviceError('Реквизиты точки доступа не получены.', 0, true);
+      modal('Реквизиты точки доступа', row('SSID', result.apSsid) + row('Адрес', result.apIp) +
+        row('Пароль', result.apPassword) + '<p>После закрытия пароль исчезнет из этой вкладки.</p>', 'Готово');
+      void refreshPage({ quiet: true });
+      return false;
+    });
+  $('rebootBtn').onclick = () => confirmAction('Перезагрузка', 'Устройство перезапустится, связь временно прервётся.',
+    'Перезапустить', () => restartDevice(false));
+  $('factoryBtn').onclick = () => confirmAction('Заводской сброс',
+    'Будут стёрты параметры климата и сети, MQTT, расписание, реестр датчиков, ключ доступа, циклы и архив графика в журнале. LittleFS с интерфейсом сохранится.',
+    'Продолжить', () => {
+      modal('Подтверждение сброса', '<p>Введите СБРОС, чтобы отправить команду.</p>' +
+        input('factoryWord', 'Подтверждение', '', 'text', 'required autocomplete="off"'), 'Сбросить настройки', async () => {
+        if ($('factoryWord').value !== 'СБРОС') throw new Error('Введите СБРОС.');
+        await restartDevice(true);
+      });
+      return false;
+    });
+  $('otaBtn').onclick = openOTA;
+  $('otaContinue').onclick = showUpload;
+  $('otaObserve').onclick = () => {
+    transport.observeOTA();
+    setNotice('Проверяем статус устройства. Команды обновления не отправляются.');
+    void transport.sync();
+  };
+  $('releaseBtn').onclick = () => confirmAction('Снять блокировку OTA',
+    'Термостат продолжит управлять реле согласно своему режиму. Во время записи устройство отклонит команду.',
+    'Снять блокировку', async () => {
+      const result = await service('/api/update/confirm');
+      if (!result?.relayRestored) throw new DeviceError('Устройство не подтвердило снятие блокировки.');
+      otaFormat = undefined;
+      otaAttempted = false;
+      setNotice('Снятие подтверждено устройством. Сверяем статус…');
+      updateControls();
+    });
+}
 
-  T.register('system', { mount, unmount, live });
-})();
+function openOTA() {
+  if (!writeAllowed()) return;
+  const device = esp8266UI ? 'ESP8266' : shortDevice(liveStatus().system.device);
+  otaChip = ({ ESP8266: 'esp8266', ESP32: 0, 'ESP32-C3': 5 })[device];
+  if (otaChip === undefined) return setNotice('Не удалось определить профиль платы для обновления.');
+  confirmAction('Обновление устройства', 'Вход в OTA принудительно выключит реле и закроет WebSocket. Подготовьте файл для ' + device + '.',
+    'Войти в режим OTA', async () => {
+      if (!writeAllowed()) throw new DeviceError('Состояние устройства изменилось.');
+      commandBusy = true;
+      updateControls();
+      try {
+        otaFormat = await transport.prepareOTA({ confirmed: true });
+        otaAttempted = false;
+        setNotice('Режим OTA открыт. Реле заблокировано.');
+      } finally {
+        commandBusy = false;
+        updateControls();
+        renderHome();
+      }
+      showUpload();
+      return false;
+    });
+}
+
+function showUpload() {
+  if (!otaFormat || otaAttempted || !transport.inOTA() || !transport.hasToken()) return;
+  const device = otaChip === 'esp8266' ? 'ESP8266' : otaChip === 5 ? 'ESP32-C3' : 'ESP32';
+  modal('Обновление · OTA', `<p>Выберите образ, собранный для ${device}. Образ LittleFS заменит существующий интерфейс.</p>
+    <label class="line5"><span>Тип образа</span><select id="imageType"><option value="fw">Прошивка</option>
+    <option value="fs">LittleFS</option></select></label>
+    <p><input id="imageFile" type="file" accept=".bin" required aria-label="Образ .bin"></p>
+    <label class="line5" id="fsAck" hidden><span>Подтверждаю профиль и резервную копию LittleFS</span><input type="checkbox" id="fsAckBox"></label>
+    <p role="status" id="imageStatus"></p>`, 'Загрузить образ', async () => {
+    if (otaAttempted) throw new Error('Запрос уже отправлялся. Проверьте состояние устройства.');
+    const file = $('imageFile').files[0], fs = $('imageType').value === 'fs';
+    if (fs && !$('fsAckBox').checked) throw new Error('Подтвердите профиль образа и резервную копию LittleFS.');
+    await validateOTAFile(file, fs, otaFormat, otaChip);
+    commandBusy = otaAttempted = true;
+    updateControls();
+    setText('imageStatus', 'Идёт передача и запись образа. Оставьте вкладку открытой.');
+    $('imageFile').disabled = $('imageType').disabled = true;
+    try {
+      await transport.uploadOTA(file, { confirmed: true, fs, format: otaFormat, chipId: otaChip });
+      setNotice('Устройство сообщило о записи образа. Ожидается перезапуск. Используйте «Проверить» для чтения статуса.');
+    } catch (error) {
+      setText('imageStatus', 'Проверьте состояние устройства в разделе обслуживания перед следующим действием.');
+      setNotice(errorText(error));
+      throw error;
+    } finally {
+      commandBusy = false;
+      updateControls();
+    }
+  });
+  $('imageType').onchange = () => { $('fsAck').hidden = $('imageType').value !== 'fs'; };
+}

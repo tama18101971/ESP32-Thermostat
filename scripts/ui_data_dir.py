@@ -3,11 +3,8 @@
 ui_data_dir.py — pre-build скрипт PlatformIO: выбирает каталог Web UI
 для образа LittleFS по целевой платформе.
 
-Почему существует: UI 2.x (data/) обкатан на эталонной ESP8266 и там не
-меняется, а UI 3.x (data32/) — новый интерфейс для ESP32 / ESP32-C3.
-Backend (src/web/web.cpp) раздаёт фиксированный белый список имён файлов,
-поэтому наборы различаются КАТАЛОГОМ, а имена внутри совпадают — и ни один
-обработчик прошивки об этом не узнает.
+Исходники Aura Orbit лежат в data32/ и используются напрямую на ESP32/C3.
+Для ESP8266 scripts/gzip_data.py генерирует адаптированный набор в data/.
 
 Механизм: PlatformIO собирает образ FS из $PROJECT_DATA_DIR (проверено по
 builder/main.py платформ espressif8266/espressif32 — в обеих образ littlefs
@@ -37,7 +34,7 @@ if env_name in ("esp32", "esp32-c3"):
         # Явная ошибка лучше, чем молча собранный образ со СТАРЫМ UI:
         # без каталога data32 у ESP32 уехал бы чужой интерфейс.
         raise SystemExit(
-            "ui_data_dir: каталог %s не найден — UI 3.x для ESP32 не создан" % UI_DIR_ESP32)
+            "ui_data_dir: каталог %s с ресурсами Aura Orbit не найден" % UI_DIR_ESP32)
     env.Replace(PROJECT_DATA_DIR=target_dir)
     print("ui_data_dir: %s -> LittleFS из %s" % (env_name, UI_DIR_ESP32))
 else:

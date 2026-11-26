@@ -1,5 +1,7 @@
 'use strict';
 
+const esp8266UI = globalThis.document?.documentElement?.dataset.platform === 'esp8266';
+
 // Same-origin device API. Read routes are intentionally separate from commands.
 function createTransport({
   onStatus = () => {}, onFrame = () => {}, onConnection = () => {},
@@ -11,12 +13,14 @@ function createTransport({
 } = {}) {
   const reads = new Set([
     '/api/ping', '/api/status', '/api/settings', '/api/schedule', '/api/sensors',
-    '/api/ble', '/api/graph', '/api/graph/history', '/api/history',
-    '/api/wifi', '/api/mqtt', '/api/export',
+    '/api/graph', '/api/graph/history', '/api/history', '/api/wifi', '/api/export',
+    ...(!esp8266UI ? ['/api/ble', '/api/mqtt'] : []),
   ]);
   const puts = new Map([
     ['/api/settings', '/api/settings'], ['/api/schedule', '/api/schedule'],
-    ['/api/mqtt', '/api/mqtt'], ['/api/ble/source', '/api/ble'], ['/api/ble/name', '/api/ble'],
+    ...(!esp8266UI ? [
+      ['/api/mqtt', '/api/mqtt'], ['/api/ble/source', '/api/ble'], ['/api/ble/name', '/api/ble'],
+    ] : []),
   ]);
   const actions = new Set([
     '/api/wifi/scan', '/api/reboot', '/api/ap/enable', '/api/factory-reset', '/api/update/confirm',
@@ -25,7 +29,7 @@ function createTransport({
   let generation = 0, revision = 0, bootEpoch = 0, lastSeq, lastUptime, socket, reconnect, tick;
   let lastFrame = -Infinity, lastGood = -Infinity, lastAttempt = -Infinity;
   let lastSync = -Infinity, opened = -Infinity, backoff = 1000, connection = '';
-  let syncJob, readTail = Promise.resolve();
+  let syncJob, readTail = Promise.resolve(), requestTail = Promise.resolve();
   const jobs = new Map();
   const tokenKey = 'th.auth.token';
   const validToken = value => /^[a-f0-9]{16}$/i.test(value) && !/^0{16}$/.test(value);
@@ -47,10 +51,18 @@ function createTransport({
     onAuth(Boolean(key));
   }
 
-  async function request(path, {
+  function request(path, options) {
+    if (!esp8266UI) return sendRequest(path, options);
+    const job = requestTail.then(() => sendRequest(path, options));
+    requestTail = job.catch(() => {});
+    return job;
+  }
+
+  async function sendRequest(path, {
     method = 'GET', body, command = false, html = false,
     timeout = timeoutMs, headers = {}, controller = new AbortController(),
   } = {}) {
+    if (controller.signal.aborted) throw new DeviceError('Запрос отменён.');
     if (command && !key) throw new DeviceError('Введите ключ доступа.', 401);
     if (command) headers['X-Auth-Token'] = key;
     const timer = setTimeout(() => controller.abort(), timeout);
@@ -364,18 +376,27 @@ function parseOTA(html) {
 
 async function validateOTAFile(file, fs, format, chipId) {
   if (!file || !/\.bin$/i.test(file.name)) throw new DeviceError('Выберите образ .bin.');
-  if (!format || !['raw', 'multipart'].includes(format.upload) || format.platform !== 'esp32' ||
-      format.fssize !== 917504 || ![0, 5].includes(chipId)) {
+  const esp8266 = chipId === 'esp8266';
+  const [minFirmware, maxFirmware, filesystemSize] = esp8266
+    ? [200000, 1100000, 2097152] : [300000, 1550000, 917504];
+  if (!format || !['raw', 'multipart'].includes(format.upload) ||
+      format.platform !== (esp8266 ? 'esp8266' : 'esp32') || format.fssize !== filesystemSize ||
+      (!esp8266 && ![0, 5].includes(chipId))) {
     throw new DeviceError('Профиль устройства не распознан.');
   }
-  if (fs ? file.size !== format.fssize : file.size < 300000 || file.size > 1550000) {
-    throw new DeviceError(fs ? 'LittleFS должен занимать ровно 917 504 байта.' : 'Размер прошивки должен быть от 300 000 до 1 550 000 байт.');
+  if (fs ? file.size !== filesystemSize : file.size < minFirmware || file.size > maxFirmware) {
+    throw new DeviceError(fs ? 'LittleFS должен занимать ровно ' + filesystemSize.toLocaleString('ru-RU') + ' байт.'
+      : 'Размер прошивки должен быть от ' + minFirmware.toLocaleString('ru-RU') + ' до ' + maxFirmware.toLocaleString('ru-RU') + ' байт.');
   }
   const header = new Uint8Array(await file.slice(0, fs ? 4096 : 24).arrayBuffer());
   if (fs) {
     const signature = new TextDecoder().decode(header).includes('littlefs');
     if (!signature) throw new DeviceError('В первом блоке отсутствует сигнатура LittleFS.');
-  } else if (header[0] !== 0xe9 || (header[12] | (header[13] << 8)) !== chipId) {
-    throw new DeviceError('Заголовок образа несовместим с чипом устройства.');
+  } else {
+    // ESP8266 has an 8-byte image header and no chip ID. Its entry point is in Xtensa IRAM.
+    const entry = new DataView(header.buffer).getUint32(4, true);
+    const compatible = esp8266 ? entry >= 0x40100000 && entry < 0x40110000
+      : (header[12] | (header[13] << 8)) === chipId && !(entry >= 0x40100000 && entry < 0x40110000);
+    if (header[0] !== 0xe9 || !compatible) throw new DeviceError('Заголовок образа несовместим с чипом устройства.');
   }
 }

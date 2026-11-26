@@ -23,7 +23,7 @@ function sensorDetailsKeys(items, keyFor) {
 
 function sensorsView() {
   const dsRoute = '/api/sensors', bleRoute = '/api/ble';
-  const ds = required(dsRoute), ble = required(bleRoute);
+  const ds = required(dsRoute), ble = esp8266UI ? null : required(bleRoute);
   const heading = title('06', 'Датчики', 'Показания, источники и диагностика датчиков.');
   if (!ds || !Array.isArray(ds.sensors)) return { html: heading + loadMessage(dsRoute) };
   const wireless = ble?.supported === true && Array.isArray(ble.devices);
@@ -64,7 +64,7 @@ function sensorsView() {
     html: heading + tabs + (wireless && sensorFilter !== 'ds' ? `<h2>Bluetooth LE · ${devices.length}</h2>${bleRows ||
       '<p class="empty5">Датчики BLE пока не обнаружены.</p>'}` : '') +
       (!wireless || sensorFilter !== 'ble' ? `<h2>Проводные датчики · ${escapeHTML(ds.count)}</h2>${wiredRows}` : '') +
-      (!ble ? loadMessage(bleRoute) : '') + (sensorFilter !== 'ble' ? `<details id="busDiagnostics"><summary>Диагностика шины</summary>
+      (!esp8266UI && !ble ? loadMessage(bleRoute) : '') + (sensorFilter !== 'ble' ? `<details id="busDiagnostics"><summary>Диагностика шины</summary>
       ${row('DS18B20 на связи', ds.onlineCount + ' / ' + ds.count)}${row('Известные слоты', ds.knownSlots)}
       ${row('CRC', ds.crcErrors)}${row('Потери', ds.lossEvents)}${row('Ошибки чтения', ds.readGlitches)}
       ${row('Перепривязки', ds.rebinds)}${row('Удаления из реестра', ds.registryEvictions)}

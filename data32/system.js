@@ -58,7 +58,8 @@ function mqttView(m) {
 }
 
 function systemView() {
-  const s = liveStatus(), w = required('/api/wifi'), m = required('/api/mqtt'), settings = required('/api/settings');
+  const s = liveStatus(), w = required('/api/wifi'), settings = required('/api/settings');
+  const m = esp8266UI ? null : required('/api/mqtt');
   const clock = s.clock, sys = s.system;
   const diagnostics = `${row('Устройство', shortDevice(sys.device))}${row('Прошивка', sys.firmware)}${row('Web UI устройства', UI_VERSION)}
     ${row('Сборка прошивки', sys.buildTime)}${row('Сокеты', sys.wsSlots === undefined ? '—' : sys.wsClients + ' / ' + sys.wsSlots)}
@@ -71,7 +72,7 @@ function systemView() {
       ${stat('Время работы', '<span id="uptimeLive">' + duration(sys.uptimeSeconds, true) + '</span>', 'uptime-extra5')}</div>
       <details id="deviceDetails" open><summary>Устройство и диагностика</summary>${diagnostics}</details>
       <details id="wifiDetails"><summary>Wi-Fi</summary>${w ? wifiView(w) : loadMessage('/api/wifi')}</details>
-      ${m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
+      ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
       <details id="clockDetails"><summary>Часы и время</summary>
       <div class="line5"><span>Локальное время</span><strong id="clockLive">${escapeHTML(clock.valid ? at(clock.epochUtc, clock.utcOffsetMin) : '—')}</strong></div>
       ${row('Источник времени', clock.source)}${row('RTC обнаружен', binary(clock.rtcPresent))}
@@ -154,7 +155,8 @@ function bindWifi(w) {
   showScan();
   $('scanBtn').onclick = () => confirmAction('Сканирование Wi-Fi',
     scanResult?.scanning ? 'Запрос вернёт готовый результат или запустит сканирование, если прежний результат больше недоступен.' :
-      'Сканирование временно прерывает работу точки доступа и поиск датчиков BLE.',
+      esp8266UI ? 'Сканирование временно прерывает работу точки доступа.'
+        : 'Сканирование временно прерывает работу точки доступа и поиск датчиков BLE.',
     $('scanBtn').textContent, async () => {
       const reply = await service('/api/wifi/scan');
       if (!reply || reply.error || (!reply.scanning && !Array.isArray(reply.networks))) {
@@ -437,8 +439,8 @@ function bindMaintenance() {
 
 function openOTA() {
   if (!writeAllowed()) return;
-  const device = shortDevice(liveStatus().system.device);
-  otaChip = ({ ESP32: 0, 'ESP32-C3': 5 })[device];
+  const device = esp8266UI ? 'ESP8266' : shortDevice(liveStatus().system.device);
+  otaChip = ({ ESP8266: 'esp8266', ESP32: 0, 'ESP32-C3': 5 })[device];
   if (otaChip === undefined) return setNotice('Не удалось определить профиль платы для обновления.');
   confirmAction('Обновление устройства', 'Вход в OTA принудительно выключит реле и закроет WebSocket. Подготовьте файл для ' + device + '.',
     'Войти в режим OTA', async () => {
@@ -461,7 +463,7 @@ function openOTA() {
 
 function showUpload() {
   if (!otaFormat || otaAttempted || !transport.inOTA() || !transport.hasToken()) return;
-  const device = otaChip === 5 ? 'ESP32-C3' : 'ESP32';
+  const device = otaChip === 'esp8266' ? 'ESP8266' : otaChip === 5 ? 'ESP32-C3' : 'ESP32';
   modal('Обновление · OTA', `<p>Выберите образ, собранный для ${device}. Образ LittleFS заменит существующий интерфейс.</p>
     <label class="line5"><span>Тип образа</span><select id="imageType"><option value="fw">Прошивка</option>
     <option value="fs">LittleFS</option></select></label>
