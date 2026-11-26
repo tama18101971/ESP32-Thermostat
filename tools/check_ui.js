@@ -1,21 +1,21 @@
 // Проверка целостности Web UI ESP8266 (data/) без браузера.
 // Запуск:  node tools/check_ui.js
 //
-// С 15.10.2026 data/ — это UI 3.4.x: ядро UI 3.3.3 из data32/ плюс
-// платформенная адаптация ESP8266 (L-01..L-04, BUG-064):
+// data/ — отдельная линия интерфейса для ESP8266. Её shell использует
+// сохранённые модули UI 4.2 из ui-legacy/esp32-4.2/ и адаптацию ESP8266:
 //   * _reqChain — один запрос к устройству за раз (шесть параллельных
 //     соединений браузера придавливали кучу за пол TH_HTTP_STREAM_HEAP_FLOOR
 //     и потоки рвались на середине с HTTP 200);
 //   * /pages.js — все шесть страниц-модулей ОДНИМ файлом (одно соединение
 //     вместо шести; SYN-бэклог lwIP — 5). Модули существуют в единственном
-//     экземпляре — data32/ (их охраняет tools/check_ui32.js), а бандл
+//     экземпляре — ui-legacy/esp32-4.2/ (их охраняет этот тест), а бандл
 //     собирается scripts/gzip_data.py при каждой сборке FS;
 //   * автоповтор OTA при обрыве/503 и otaBusy-сессия (BUG-064) — общие
 //     с data32, охраняются здесь тоже.
 //
 // Здесь проверяются: shell data/, платформенные адаптации, свежесть бандла
 // и ПРОШИВОЧНЫЕ инварианты (потоковая отдача, контракт API). Проверки
-// разметки страниц-модулей — в check_ui32.js (источник модулей — data32/).
+// разметки страниц-модулей — в check_ui32.js (он проверяет активный Aura UI).
 const fs = require('fs');
 const path = require('path');
 
@@ -29,6 +29,7 @@ const check = (name, cond) => {
 };
 
 const MODULES = ['climate', 'graph', 'history', 'schedule', 'sensors', 'system'];
+const LEGACY_UI = 'ui-legacy/esp32-4.2';
 
 // Правила сборки ESP8266-бандла (scripts/ui8266_strip.json) — тот же файл
 // читает scripts/gzip_data.py: правила живут в одном месте, чтобы генератор
@@ -71,10 +72,10 @@ const html = read('data/index.html');
 const css = read('data/style.css');
 const js = read('data/app.js');
 const pages = read('data/pages.js').replace(/\r\n/g, '\n');
-const js32 = read('data32/app.js');
-const css32 = read('data32/style.css');
-const modules32 = {};
-for (const m of MODULES) modules32[m] = read(`data32/${m}.js`);
+const legacyApp = read(`${LEGACY_UI}/app.js`);
+const legacyCss = read(`${LEGACY_UI}/style.css`);
+const legacyModules = {};
+for (const m of MODULES) legacyModules[m] = read(`${LEGACY_UI}/${m}.js`);
 const cssCode = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
 // --- 1. Кодировка ------------------------------------------------------------
@@ -106,7 +107,7 @@ check('bundle load retries with growing pause (BUG-064)',
 check('bundle resolved only after pages.js registers',
   /modulesLoaded\.pages = true; finish\(\)/.test(js));
 
-// Бандл обязан быть СВЕЖИМ слепком модулей data32/ ПОСЛЕ правил
+// Бандл обязан быть СВЕЖИМ слепком сохранённых модулей UI 4.2 ПОСЛЕ правил
 // ui8266_strip: его пересобирает gzip_data.py при сборке FS, а эта проверка
 // ловит «поправил data32, забыл пересобрать». Сравнение по содержимому
 // каждого модуля с применением тех же правил вырезания, заголовок
@@ -114,8 +115,8 @@ check('bundle resolved only after pages.js registers',
 // Python'ом в LF — сравнение нормализует окончания строк.
 check('pages.js carries the generated header', pages.includes('СОБИРАЕТСЯ АВТОМАТИЧЕСКИ'));
 for (const m of MODULES) {
-  const src = modules32[m].replace(/\r\n/g, '\n').trim();
-  check(`pages.js embeds current data32/${m}.js (после ui8266_strip)`,
+  const src = legacyModules[m].replace(/\r\n/g, '\n').trim();
+  check(`pages.js embeds ${LEGACY_UI}/${m}.js (после ui8266_strip)`,
     pages.includes(applyStripRules(src)) && pages.includes(`// ---- ${m}.js ----`));
 }
 // В ESP8266-бандле и стилях запрещены фичи без аппаратной поддержки (BLE)
@@ -123,7 +124,7 @@ for (const m of MODULES) {
 // scripts/ui8266_strip.json, применяет их build_pages_bundle (gzip_data.py).
 check('pages.js free of unsupported BLE/MQTT UI',
   (stripRules.forbidden || []).every((bad) => !pages.includes(bad)));
-// [AUD-015] Стили двух линий должны СОВПАДАТЬ: правила модальных окон нужны
+// [AUD-015] Стили ESP8266 shell и сохранённых UI 4.2 модулей должны совпадать:
 // и на ESP8266 (там окно «Ключ доступа» — единственный способ ввести новый
 // токен). Разъединение линий однажды оставило .109 без этих правил: окно
 // уезжало в конец длинной страницы, и кнопка «Изменить сеть» выглядела
@@ -132,7 +133,7 @@ check('pages.js free of unsupported BLE/MQTT UI',
 // используются, но держать два набора стилей — значит снова получить расхождение.
 for (const selector of ['.chart-wrap', '.chart-tip', '.sched-ribbon', '.sched-now', '.mini-tile']) {
   check('shared module styled on both platforms: ' + selector,
-    css.includes(selector + ' {') && css32.includes(selector + ' {'));
+    css.includes(selector + ' {') && legacyCss.includes(selector + ' {'));
 }
 check('gzip_data.py builds the bundle for data/',
   /def build_pages_bundle\(/.test(read('scripts/gzip_data.py'))
@@ -140,7 +141,7 @@ check('gzip_data.py builds the bundle for data/',
 check('gzip targets include pages.js',
   /GZIP_TARGETS = \([^)]*"pages\.js"/s.test(read('scripts/gzip_data.py')));
 
-// --- 4. Контракт WebSocket и API (ядро UI 3.x) --------------------------------
+// --- 4. Контракт WebSocket и API для ESP8266 -----------------------------------
 check('ws url is ws://<host>:81/', /new WebSocket\(`ws:\/\/\$\{location\.hostname\}:81\/`\)/.test(js));
 check('auth header is X-Auth-Token', js.includes("h['X-Auth-Token'] = t"));
 check('live merge: d.s0 -> sensor0', /merged\.sensor0 = !!d\.s0/.test(js));
@@ -212,8 +213,8 @@ if (mv) {
     html.includes(`/style.css?v=${v}`) && html.includes(`/app.js?v=${v}`));
   // Общие модули получают тот же ключ кэша на обеих платформах.
   check('ESP8266 UI line is 4.x', v.startsWith('4.'));
-  const mv32 = /const UI_VERSION\s*=\s*'([0-9A-Za-z.\-]+)'/.exec(js32);
-  check('data32/app.js carries the same UI_VERSION', !!mv32 && mv32[1] === v);
+  const legacyVersion = /const UI_VERSION\s*=\s*'([0-9A-Za-z.\-]+)'/.exec(legacyApp);
+  check('preserved page-module source is UI 4.2', !!legacyVersion && legacyVersion[1].startsWith('4.2.'));
 }
 check('dashboard is in the core (no extra request)', /register\('home', dashboard\)/.test(js));
 check('core does not fetch graph/history/schedule api',
@@ -302,8 +303,8 @@ check('OTA reject tears the connection down (BUG-064)', /rejectUpload/.test(web)
 const apiCpp = read('src/thermostat/api.cpp');
 check('firmware converts schedule setpoints from degrees to centi',
   apiCpp.includes('(int16_t)(setpoints[i] * 100.0f)'));
-check('schedule page (data32 source) sends setpoints in degrees',
-  /setpoints\.push\(p\.setpoint \/ 100\)/.test(modules32.schedule));
+check('saved schedule module sends setpoints in degrees',
+  /setpoints\.push\(p\.setpoint \/ 100\)/.test(legacyModules.schedule));
 check('unverified time is told apart from no-time',
   /SCHED_UNVERIFIED = 3/.test(read('src/schedule/schedule.h')) &&
   /timeTrusted\(\)/.test(read('src/schedule/schedule.cpp')));
@@ -346,12 +347,12 @@ check('graph stream applies the slot base (uptimeSec)',
 // канал. Глитчи без потери идут отдельным счётчиком readGlitches. Счётчики
 // переехали со «Системы» (карта-дубликат убрана) на страницу «Датчики».
 check('sensor diagnostics count loss events, not read attempts',
-  /dg\.lossEvents/.test(modules32.sensors) && !/busErrors/.test(modules32.sensors)
+  /dg\.lossEvents/.test(legacyModules.sensors) && !/busErrors/.test(legacyModules.sensors)
   && /lossEvents\(\)/.test(read('src/temperature/temperature.h'))
   && /readGlitches\(\)/.test(read('src/temperature/temperature.h')));
 check('system diagnostics card removed, counters live on sensors page',
-  !/sensorDiag/.test(modules32.system) && !/sensorDiagLine/.test(modules32.system)
-  && /sensorDiagLine/.test(modules32.sensors));
+  !/sensorDiag/.test(legacyModules.system) && !/sensorDiagLine/.test(legacyModules.system)
+  && /sensorDiagLine/.test(legacyModules.sensors));
 check('thermostat core still reads one setpoint value',
   /regulator_\.setpoint   = schedule\(\)\.activeSetpoint\(s\.setpoint\);/.test(read('src/thermostat/thermostat.cpp')));
 check('schedule never touches the relay pin',
@@ -381,8 +382,8 @@ check('MQTT PUT is behind auth and goes through the command queue',
   /static void handlePutMqtt\(\)[\s\S]{0,400}?requireAuth\(\)/.test(web) &&
   /kApplyMqtt/.test(web));
 check('MQTT card hides the password (placeholder, no value)',
-  /id="mqttPass"[\s\S]{0,200}?placeholder/.test(read('data32/system.js')) &&
-  !/mqttPass"[\s\S]{0,60}?value=/.test(read('data32/system.js')));
+  /id="mqttPass"[\s\S]{0,200}?placeholder/.test(legacyModules.system) &&
+  !/mqttPass"[\s\S]{0,60}?value=/.test(legacyModules.system));
 
 // --- 18. Секреты не хранятся в репозитории ------------------------------------
 // [AUD-008, ревью] Проход по секретам 20.10.2026 убрал пароль брокера MQTT и

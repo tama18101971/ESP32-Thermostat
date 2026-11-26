@@ -1,223 +1,381 @@
 'use strict';
-// Страница «Климат» (UI 3.x): ручная уставка, гистерезис, K, регулирование.
-// Показывает РУЧНУЮ и ДЕЙСТВУЮЩУЮ уставки раздельно: если расписание меняет
-// уставку, ползунок всё равно остаётся ручным, и это должно быть видно.
-// Контракт: PUT /api/settings {setpoint|hysteresis|k|autoMode} — частичный,
-// ответ содержит применённые значения; запись во Flash — через 5 с без правок.
-(function () {
-  const T = window.TH;
-  let root = null;
-  let saveTimer = null;
-  const localDirty = new Set();
-  let settingsDirtyLocal = false;
-  let limits = null;
 
-  const q = (id) => root && root.querySelector('#' + id);
+// Same-origin device API. Read routes are intentionally separate from commands.
+function createTransport({
+  onStatus = () => {}, onFrame = () => {}, onConnection = () => {},
+  onAuth = () => {}, onReset = () => {},
+  fetchImpl = globalThis.fetch.bind(globalThis),
+  WebSocketImpl = globalThis.WebSocket,
+  location = globalThis.location, now = () => performance.now(),
+  timeoutMs = 7000, tickMs = 1000,
+} = {}) {
+  const reads = new Set([
+    '/api/ping', '/api/status', '/api/settings', '/api/schedule', '/api/sensors',
+    '/api/ble', '/api/graph', '/api/graph/history', '/api/history',
+    '/api/wifi', '/api/mqtt', '/api/export',
+  ]);
+  const puts = new Map([
+    ['/api/settings', '/api/settings'], ['/api/schedule', '/api/schedule'],
+    ['/api/mqtt', '/api/mqtt'], ['/api/ble/source', '/api/ble'], ['/api/ble/name', '/api/ble'],
+  ]);
+  const actions = new Set([
+    '/api/wifi/scan', '/api/reboot', '/api/ap/enable', '/api/factory-reset', '/api/update/confirm',
+  ]);
+  let key = '', running = false, busy = false, ota = false, observing = false;
+  let generation = 0, revision = 0, bootEpoch = 0, lastSeq, lastUptime, socket, reconnect, tick;
+  let lastFrame = -Infinity, lastGood = -Infinity, lastAttempt = -Infinity;
+  let lastSync = -Infinity, opened = -Infinity, backoff = 1000, connection = '';
+  let syncJob, readTail = Promise.resolve();
+  const jobs = new Map();
+  const tokenKey = 'th.auth.token';
+  const validToken = value => /^[a-f0-9]{16}$/i.test(value) && !/^0{16}$/.test(value);
 
-  function setInput(name, value) {
-    const r = q(name), n = q(name + 'Num');
-    if (r && document.activeElement !== r) r.value = value;
-    if (n && document.activeElement !== n) n.value = Number(value).toFixed(2);
-  }
+  try {
+    const saved = globalThis.localStorage?.getItem(tokenKey);
+    if (saved && validToken(saved)) key = saved.toLowerCase();
+  } catch { /* Storage is optional. */ }
 
-  function markSave() {
-    settingsDirtyLocal = true;
-    if (q('saveState')) T.setText(q('saveState'), 'Изменение ожидает сохранения…');
-  }
-
-  function scheduleSave(field) {
-    localDirty.add(field);
-    markSave();
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(doSave, 500);
-  }
-
-  async function doSave() {
-    const body = {};
-    if (localDirty.has('setpoint')) body.setpoint = parseFloat(q('setpoint').value);
-    if (localDirty.has('hysteresis')) body.hysteresis = parseFloat(q('hysteresis').value);
-    if (localDirty.has('k')) body.k = parseFloat(q('k').value);
-    if (localDirty.has('autoMode')) body.autoMode = q('autoMode').checked;
-    if (!Object.keys(body).length) { settingsDirtyLocal = false; return; }
-    try {
-      const res = await T.putJSON('/api/settings', body);
-      settingsDirtyLocal = false;
-      localDirty.clear();
-      const cur = `${res.settings.setpoint} / ${res.settings.hysteresis} / ${res.settings.k}`;
-      T.setText(q('saveState'), `Применено (${cur}). Запись во Flash через 5 с…`);
-      setTimeout(async () => {
-        try {
-          // [находка владельца 19.10.2026] Снимок обновляется и в общем
-          // состоянии: иначе счётчик «Записи в Flash» на «Системе» ждал
-          // ближайший 30-секундный опрос или F5.
-          await T.refreshStatus();
-          const st = T.state.last || {};
-          if (!T.state.httpAlive) {
-            T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
-          } else if (st.system && st.system.settingsDirty) {
-            T.setText(q('saveState'), `Не записано во Flash (устройство сообщает об отказе; ${cur}). Смотрите журнал.`);
-          } else {
-            T.setText(q('saveState'), `Сохранено во Flash (${cur}).`);
-          }
-        } catch (e) {
-          T.setText(q('saveState'), `Применено (${cur}). Состояние записи проверить не удалось.`);
-        }
-      }, 6500);
-    } catch (e) {
-      T.setText(q('saveState'), 'Ошибка сохранения: ' + e.message);
+  function setToken(value = '') {
+    if (value && !validToken(value)) {
+      throw new Error('Проверьте 16 знаков ключа из Serial.');
     }
+    key = value.toLowerCase();
+    try {
+      if (key) globalThis.localStorage?.setItem(tokenKey, key);
+      else globalThis.localStorage?.removeItem(tokenKey);
+    } catch { /* The current tab can still use the key. */ }
+    onAuth(Boolean(key));
   }
 
-  function applyLimits() {
-    if (!limits) return;
-    T.setText(q('setpointHint'), `${limits.setpointMin} … ${limits.setpointMax} °C`);
-    T.setText(q('hysteresisHint'), `${limits.hysteresisMin} … ${limits.hysteresisMax} °C`);
-    T.setText(q('kHint'), `${limits.kMin.toFixed(2)} … ${limits.kMax.toFixed(2)}`);
-  }
-
-  function bindRange(name) {
-    const r = q(name), n = q(name + 'Num');
-    const onChange = (v) => {
-      const clamped = Math.min(parseFloat(r.max), Math.max(parseFloat(r.min), v));
-      if (!isNaN(clamped)) { r.value = clamped; n.value = clamped.toFixed(2); scheduleSave(name); }
-    };
-    r.addEventListener('input', () => { n.value = parseFloat(r.value).toFixed(2); scheduleSave(name); });
-    n.addEventListener('input', () => { const v = parseFloat(n.value); if (!isNaN(v)) { r.value = v; scheduleSave(name); } });
-    r.addEventListener('change', () => onChange(parseFloat(r.value)));
-    n.addEventListener('change', () => onChange(parseFloat(n.value)));
-  }
-
-  function activeNote(s) {
-    const manual = (typeof s.setpoint === 'number') ? s.setpoint : null;
-    const active = T.activeSetpointOf(s);
-    // Расписание ведёт уставку (sc = active) — ручная уставка не действует, и
-    // ползунок с полем выключаются, а причина объясняется под ними. Иначе
-    // ползунок двигается, значение в поле меняется, в ответ — тишина: ручная
-    // уставка применена, но её перебивает расписание.
-    const off = T.scheduleOverrides(s);
-    const note = q('setpointActiveNote');
-    if (note) {
-      if (off && manual !== null && active !== null) {
-        note.hidden = false;
-        note.className = 'climate-sched-note';
-        note.innerHTML = `<div class="climate-sched-info">${T.icon('schedule')}<span>Действует расписание (${active.toFixed(2)} °C) — ручная уставка (${manual.toFixed(2)} °C) заблокирована</span></div>`
-          + `<a class="climate-sched-link" href="#/schedule">Расписание →</a>`;
-      } else {
-        note.hidden = true;
+  async function request(path, {
+    method = 'GET', body, command = false, html = false,
+    timeout = timeoutMs, headers = {}, controller = new AbortController(),
+  } = {}) {
+    if (command && !key) throw new DeviceError('Введите ключ доступа.', 401);
+    if (command) headers['X-Auth-Token'] = key;
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetchImpl(path, {
+        method, body, headers, cache: 'no-store', redirect: 'error', signal: controller.signal,
+      });
+      if (response.status === 401 && command && headers['X-Auth-Token'] === key) setToken();
+      if (!response.ok) {
+        const kind = (response.headers.get('content-type') || '').includes('text/html') ? ' · HTML-ответ' : '';
+        const messages = {
+          400: 'Устройство отклонило параметры', 401: 'Ключ не принят. Введите его снова',
+          403: 'Источник запроса запрещён', 404: 'Маршрут недоступен',
+          409: 'На устройстве уже выполняется обновление', 413: 'Тело запроса слишком велико',
+          503: 'Устройство занято',
+        };
+        const uncertain = command && response.status >= 500 && response.status !== 503;
+        throw new DeviceError((messages[response.status] || 'Ошибка устройства') + ' (HTTP ' + response.status + ')' + kind, response.status, uncertain);
       }
+      if (html) return await response.text();
+      try {
+        return await response.json();
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        throw new DeviceError('Устройство вернуло неполный JSON или HTML вместо JSON.', response.status, command);
+      }
+    } catch (error) {
+      if (error instanceof DeviceError) throw error;
+      throw new DeviceError(controller.signal.aborted ? 'Истекло время ожидания.' : 'Соединение прервано.', 0, command);
+    } finally {
+      clearTimeout(timer);
     }
-    const r = q('setpoint'), n = q('setpointNum');
-    if (r) r.disabled = off;
-    if (n) n.disabled = off;
-    const ctrl = r ? r.closest('.ctrl') : null;
-    if (ctrl) ctrl.classList.toggle('is-disabled', off);
-    const act = q('activeSp');
-    if (act) T.setText(act, (active === null ? '—' : active.toFixed(2) + ' °C'));
   }
 
-  function mount(el) {
-    root = el;
-    root.innerHTML = `
-      <div class="grid">
-        <section class="card span12" id="climateCard">
-          <div class="card-header">
-            <h2 class="card-title">${T.icon('climate')}<span>Управление отоплением</span></h2>
-          </div>
-
-          <div class="ctrl switch" style="padding:0.75rem 0;border-bottom:1px solid var(--line-light)">
-            <div>
-              <label for="autoMode" style="font-weight:600;font-size:0.95rem">Автоматическое регулирование</label>
-              <div class="hint" style="margin-top:2px;font-size:0.8rem;color:var(--muted)">Управление нагревом по уставке и гистерезису</div>
-            </div>
-            <input type="checkbox" id="autoMode" class="toggle" role="switch" checked>
-          </div>
-          <div class="small" style="color:var(--faint);line-height:1.4">
-            Выкл — реле удерживается выключенным, фазы аварийного режима замораживаются. Это «ручной OFF», а не пауза одного цикла.
-          </div>
-
-          <div class="stat-row" style="background:var(--surface-hover);padding:0.75rem 1rem;border-radius:var(--radius-sm);border:1px solid var(--line);margin:0.5rem 0">
-            <span class="k" style="font-weight:600">Действующая уставка</span>
-            <span class="v tabular" id="activeSp" style="font-weight:700;font-size:1.15rem;color:var(--setp)">—</span>
-          </div>
-          <div class="climate-sched-note" id="setpointActiveNote" hidden></div>
-
-          <div class="ctrl" style="margin-top:0.5rem">
-            <label for="setpoint">
-              <span>Ручная уставка</span>
-              <span class="hint" id="setpointHint">10 … 30 °C</span>
-            </label>
-            <div class="ctrl-row">
-              <input type="range" id="setpoint" min="10" max="30" step="0.01" value="25" aria-label="Ручная уставка, ползунок">
-              <input type="number" id="setpointNum" min="10" max="30" step="0.01" value="25.00" aria-label="Ручная уставка, значение" style="width:110px">
-            </div>
-          </div>
-
-          <div class="ctrl" style="margin-top:0.75rem">
-            <label for="hysteresis">
-              <span>Гистерезис</span>
-              <span class="hint" id="hysteresisHint">0.10 … 2.00 °C</span>
-            </label>
-            <div class="ctrl-row">
-              <input type="range" id="hysteresis" min="0.1" max="2" step="0.01" value="0.5" aria-label="Гистерезис, ползунок">
-              <input type="number" id="hysteresisNum" min="0.1" max="2" step="0.01" value="0.50" aria-label="Гистерезис, значение" style="width:110px">
-            </div>
-            <span class="hint" style="color:var(--faint);font-size:0.75rem">Ширина окна переключения: реле включается ниже Sp - Hy/2 и выключается выше Sp + Hy/2</span>
-          </div>
-
-          <div class="ctrl" style="margin-top:0.75rem">
-            <label for="k">
-              <span>K — коэффициент предсказания</span>
-              <span class="hint" id="kHint">0.00 … 1.00</span>
-            </label>
-            <div class="ctrl-row">
-              <input type="range" id="k" min="0" max="1" step="0.01" value="0.5" aria-label="K, ползунок">
-              <input type="number" id="kNum" min="0" max="1" step="0.01" value="0.50" aria-label="K, значение" style="width:110px">
-            </div>
-            <span class="hint" style="color:var(--faint);font-size:0.75rem">Весовой коэффициент фильтра: больше значение — быстрее реакция, меньше — стабильнее при шумах</span>
-          </div>
-
-          <div class="row small" id="saveState" style="margin-top:1rem;padding:0.75rem 1rem;background:var(--surface-hover);border-radius:var(--radius-sm);border:1px solid var(--line);color:var(--muted)">
-            Изменения сохраняются в Flash через 5 с после последнего изменения.
-          </div>
-        </section>
-      </div>`;
-
-    bindRange('setpoint');
-    bindRange('hysteresis');
-    bindRange('k');
-    q('autoMode').addEventListener('change', () => scheduleSave('autoMode'));
-
-    if (T.state.last) live(T.state.last);
-    loadSettings();
+  function get(path) {
+    if (!reads.has(path)) throw new Error('Маршрут чтения недоступен.');
+    if (ota && !observing) return Promise.reject(new DeviceError('Чтение приостановлено на время OTA.'));
+    if (jobs.has(path)) return jobs.get(path).promise;
+    const controller = new AbortController();
+    const job = {};
+    job.cancel = () => controller.abort();
+    job.promise = readTail.then(async () => {
+      if (controller.signal.aborted) throw new DeviceError('Чтение отменено.');
+      try {
+        return await request(path, { controller });
+      } catch (error) {
+        if (error.status !== 503 || controller.signal.aborted) throw error;
+        await new Promise(resolve => setTimeout(resolve, 550));
+        if (controller.signal.aborted) throw new DeviceError('Чтение отменено.');
+        return request(path, { controller });
+      }
+    }).finally(() => {
+      if (jobs.get(path) === job) jobs.delete(path);
+    });
+    jobs.set(path, job);
+    readTail = job.promise.catch(() => {});
+    return job.promise;
   }
 
-  async function loadSettings() {
+  async function once(confirmed, operation) {
+    if (confirmed !== true) throw new DeviceError('Подтвердите действие.');
+    if (busy) throw new DeviceError('Другая команда выполняется.');
+    busy = true;
     try {
-      const s = await T.getJSON('/api/settings');
-      settingsDirtyLocal = false;
-      localDirty.clear();
-      setInput('setpoint', s.setpoint);
-      setInput('hysteresis', s.hysteresis);
-      setInput('k', s.k);
-      if (q('autoMode')) q('autoMode').checked = !!s.autoMode;
-      limits = s.limits || null;
-      T.state.limits = limits;
-      applyLimits();
-    } catch (e) { }
-  }
-
-  function live(s) {
-    if (!root) return;
-    activeNote(s);
-    if (!settingsDirtyLocal) {
-      setInput('setpoint', s.setpoint);
-      setInput('hysteresis', s.hysteresis);
-      setInput('k', s.k);
-      if (q('autoMode') && document.activeElement !== q('autoMode')) q('autoMode').checked = !!s.autoMode;
+      return await operation();
+    } finally {
+      busy = false;
     }
   }
 
-  function unmount() { clearTimeout(saveTimer); root = null; }
+  async function put(path, payload, { confirmed, matches, onAccepted = () => {} } = {}) {
+    if (!puts.has(path) || ota) throw new DeviceError('Запись сейчас недоступна.');
+    const body = JSON.stringify(payload);
+    if (new TextEncoder().encode(body).length > 1024) throw new DeviceError('Тело JSON превышает 1024 байта.', 413);
+    return once(confirmed, async () => {
+      const reply = await request(path, {
+        method: 'PUT', command: true, body, headers: { 'Content-Type': 'application/json' },
+      });
+      if (reply?.accepted !== true) throw new DeviceError('Нет подтверждения приёма команды.', 0, reply?.ok !== false);
+      onAccepted();
+      const wifi = path === '/api/settings' && ['ssid', 'hostname', 'password', 'staChannel'].some(field => field in payload);
+      const target = wifi ? '/api/wifi' : puts.get(path);
+      const started = now();
+      let snapshot;
+      // Only GETs repeat. A readback verifies visible state, not authorship or persistence.
+      for (const delay of [200, 500, 1100, 1900]) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        try {
+          snapshot = await get(target);
+          if (matches(snapshot)) return { target, snapshot, verified: true };
+        } catch (error) {
+          if (now() - started > timeoutMs) break;
+        }
+      }
+      return { target, snapshot, verified: false };
+    });
+  }
 
-  T.register('climate', { mount, unmount, live });
-})();
+  async function action(path, { confirmed } = {}) {
+    if (!actions.has(path) || (ota && path !== '/api/update/confirm')) throw new DeviceError('Команда сейчас недоступна.');
+    return once(confirmed, async () => {
+      const reply = await request(path, { method: 'POST', command: true });
+      if (path === '/api/update/confirm' && reply?.ok && reply?.relayRestored) {
+        ota = observing = false;
+        stop();
+        start();
+      }
+      return reply;
+    });
+  }
+
+  function publish() {
+    const time = now();
+    const kind = !running ? 'paused' : !observing && time - lastFrame < 10000 ? 'ws' :
+      time - lastGood < 15000 ? 'poll' : 'offline';
+    if (kind !== connection) {
+      connection = kind;
+      onConnection(kind);
+    }
+  }
+
+  function sync() {
+    if (!running) return Promise.resolve();
+    if (syncJob) return syncJob;
+    const gen = generation, marker = revision, boot = bootEpoch;
+    lastAttempt = now();
+    const job = get('/api/status').then(snapshot => {
+      if (!running || gen !== generation || boot !== bootEpoch) return;
+      if (typeof snapshot?.mode !== 'string' || typeof snapshot.temperatureValid !== 'boolean') return;
+      lastSync = lastGood = now();
+      onStatus(snapshot, marker !== revision && now() - lastFrame < 10000);
+      publish();
+      return snapshot;
+    }).catch(() => publish()).finally(() => {
+      if (syncJob === job) syncJob = undefined;
+    });
+    syncJob = job;
+    return job;
+  }
+
+  function scheduleReconnect(gen) {
+    if (reconnect !== undefined || gen !== generation || !running || observing) return;
+    reconnect = setTimeout(() => {
+      reconnect = undefined;
+      connect(gen);
+    }, backoff);
+    backoff = Math.min(10000, backoff * 2);
+  }
+
+  function connect(gen) {
+    if (!WebSocketImpl || !running || observing || gen !== generation) return;
+    let ws;
+    try {
+      ws = new WebSocketImpl('ws://' + location.hostname + ':81/');
+    } catch {
+      scheduleReconnect(gen);
+      return;
+    }
+    socket = ws;
+    opened = now();
+    ws.onmessage = event => {
+      if (socket !== ws || gen !== generation) return;
+      let frame;
+      try { frame = JSON.parse(event.data); } catch { return; }
+      if (frame?.snap || frame?.refetch) {
+        void sync();
+        return;
+      }
+      if (!Number.isInteger(frame?.seq) || !Number.isInteger(frame.bt) ||
+          typeof frame.tv !== 'boolean' || typeof frame.m !== 'string' || typeof frame.r !== 'boolean') return;
+      const rebooted = lastUptime !== undefined && (frame.bt < lastUptime ||
+        lastFrame < opened && frame.seq < lastSeq && lastSeq - frame.seq < 0x80000000);
+      if (!rebooted && lastSeq !== undefined && frame.seq <= lastSeq) {
+        if (frame.seq === lastSeq || lastSeq - frame.seq < 0x80000000) return;
+      }
+      if (rebooted) {
+        bootEpoch++;
+        onReset();
+        if (syncJob) void syncJob.then(() => sync());
+        else void sync();
+      }
+      lastSeq = frame.seq;
+      lastUptime = frame.bt;
+      lastFrame = lastGood = now();
+      revision++;
+      backoff = 1000;
+      onFrame(frame);
+      publish();
+    };
+    ws.onclose = () => {
+      if (socket === ws) socket = undefined;
+      scheduleReconnect(gen);
+    };
+    ws.onerror = () => ws.close();
+  }
+
+  function stop() {
+    running = false;
+    generation++;
+    clearInterval(tick);
+    clearTimeout(reconnect);
+    reconnect = undefined;
+    const previous = socket;
+    socket = undefined;
+    if (previous) previous.close();
+    for (const job of jobs.values()) job.cancel();
+    jobs.clear();
+    syncJob = undefined;
+    lastFrame = lastGood = lastAttempt = lastSync = -Infinity;
+    lastSeq = lastUptime = undefined;
+    publish();
+  }
+
+  function start() {
+    if (running || (ota && !observing)) return;
+    running = true;
+    const gen = ++generation;
+    backoff = 1000;
+    void sync();
+    connect(gen);
+    tick = setInterval(() => {
+      const time = now();
+      if (time - lastAttempt >= 5000 &&
+          (time - lastSync >= 30000 || (time - lastFrame >= 10000 && time - lastSync >= 5000))) void sync();
+      if (socket && time - Math.max(opened, lastFrame) > 15000) socket.close();
+      publish();
+    }, tickMs);
+  }
+
+  function prepareOTA({ confirmed } = {}) {
+    if (ota) throw new DeviceError('Сессия OTA уже открыта.');
+    if (!key) throw new DeviceError('Введите ключ доступа.', 401);
+    return once(confirmed, async () => {
+      ota = true;
+      stop();
+      try {
+        const html = await request('/update', { command: true, html: true });
+        return parseOTA(html);
+      } catch (error) {
+        if ([401, 403, 404].includes(error.status)) {
+          ota = false;
+          start();
+        }
+        throw error;
+      }
+    });
+  }
+
+  function uploadOTA(file, { confirmed, fs, format, chipId }) {
+    if (!ota || observing) throw new DeviceError('Сначала откройте режим OTA.');
+    return once(confirmed, async () => {
+      await validateOTAFile(file, fs, format, chipId);
+      const headers = {};
+      let body = file;
+      if (format.upload === 'raw') {
+        headers['Content-Type'] = 'application/octet-stream';
+        headers['X-File-Name'] = file.name.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(-100);
+      } else {
+        body = new FormData();
+        body.append('firmware', file);
+      }
+      const html = await request('/api/update' + (fs ? '?fs=1' : ''), {
+        method: 'POST', command: true, html: true, body, headers, timeout: 180000,
+      });
+      const expected = fs ? 'Файловая система обновлена.' : 'Прошивка установлена.';
+      if (!html.includes('<h3>' + expected + ' Перезагрузка...</h3>')) {
+        throw new DeviceError('Ответ сервера не подтвердил завершение загрузки.', 200, true);
+      }
+    });
+  }
+
+  function observeOTA() {
+    if (!ota || busy || observing) return;
+    observing = true;
+    start();
+  }
+
+  function resumeAfterOTA(snapshot) {
+    if (!ota || !observing || snapshot?.otaLocked !== false) return false;
+    ota = observing = false;
+    stop();
+    start();
+    return true;
+  }
+
+  return {
+    get, put, action, sync, start, stop, setToken, prepareOTA, uploadOTA, observeOTA, resumeAfterOTA,
+    hasToken: () => Boolean(key), inOTA: () => ota, refreshConnection: publish,
+  };
+}
+
+class DeviceError extends Error {
+  constructor(message, status = 0, uncertain = false) {
+    super(message);
+    this.status = status;
+    this.uncertain = uncertain;
+  }
+}
+
+function parseOTA(html) {
+  // The device emits dataset assignments as source text. Nothing in this response is executed.
+  const platform = html.match(/f\.dataset\.platform='(esp32|esp8266)'/)?.[1];
+  const fssize = Number(html.match(/f\.dataset\.fssize='([0-9]+)'/)?.[1]);
+  const upload = html.match(/f\.dataset\.upload='(raw|multipart)'/)?.[1];
+  const budgets = { esp32: 917504, esp8266: 2097152 };
+  if (!platform || !upload || fssize !== budgets[platform]) {
+    throw new DeviceError('Прошивка вернула неизвестный формат OTA. Проверьте состояние блокировки.', 200, true);
+  }
+  return { platform, fssize, upload };
+}
+
+async function validateOTAFile(file, fs, format, chipId) {
+  if (!file || !/\.bin$/i.test(file.name)) throw new DeviceError('Выберите образ .bin.');
+  if (!format || !['raw', 'multipart'].includes(format.upload) || format.platform !== 'esp32' ||
+      format.fssize !== 917504 || ![0, 5].includes(chipId)) {
+    throw new DeviceError('Профиль устройства не распознан.');
+  }
+  if (fs ? file.size !== format.fssize : file.size < 300000 || file.size > 1550000) {
+    throw new DeviceError(fs ? 'LittleFS должен занимать ровно 917 504 байта.' : 'Размер прошивки должен быть от 300 000 до 1 550 000 байт.');
+  }
+  const header = new Uint8Array(await file.slice(0, fs ? 4096 : 24).arrayBuffer());
+  if (fs) {
+    const signature = new TextDecoder().decode(header).includes('littlefs');
+    if (!signature) throw new DeviceError('В первом блоке отсутствует сигнатура LittleFS.');
+  } else if (header[0] !== 0xe9 || (header[12] | (header[13] << 8)) !== chipId) {
+    throw new DeviceError('Заголовок образа несовместим с чипом устройства.');
+  }
+}

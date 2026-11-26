@@ -1,0 +1,1 @@
+{"setpoint":21.0,"hysteresis":0.5,"k":0.0,"autoMode":true,"utcOffsetMin":180,"dirty":false,"limits":{"setpointMin":10.0,"setpointMax":30.0,"hysteresisMin":0.1,"hysteresisMax":2.0,"kMin":0.0,"kMax":1.0}}

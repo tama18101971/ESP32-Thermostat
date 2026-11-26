@@ -1,0 +1,21 @@
+{
+  "connected": true,
+  "ssid": "[REDACTED_NETWORK]",
+  "ip": "192.0.2.1",
+  "mac": "02:00:00:00:00:00",
+  "mdns": "device-redacted",
+  "mdnsUrl": "http://device-redacted.local",
+  "rssi": -40,
+  "state": "CONNECTED",
+  "apActive": false,
+  "apSsid": "[REDACTED_NETWORK]",
+  "apIp": "192.0.2.1",
+  "wlStatus": "подключено",
+  "wlStatusCode": 3,
+  "hasPassword": true,
+  "fails": 0,
+  "backoffSec": 10,
+  "apClients": 0,
+  "staChannel": 8,
+  "apChannel": 8
+}

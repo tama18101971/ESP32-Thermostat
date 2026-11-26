@@ -1,0 +1,15 @@
+{
+  "host": "[REDACTED]",
+  "port": 1883,
+  "user": "[REDACTED]",
+  "prefix": "[REDACTED]",
+  "enabled": true,
+  "hasPassword": true,
+  "supported": true,
+  "deviceId": "[REDACTED]",
+  "state": "online",
+  "connected": true,
+  "published": 4208,
+  "reconnects": 1,
+  "dropped": 0
+}

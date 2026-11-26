@@ -1,0 +1,6 @@
+import assert from 'node:assert/strict';
+import {createTransport} from '../transport/real-transport.mjs';
+let calls=[];let result={ok:true,accepted:true};const fake=async(path,opts)=>{calls.push([path,opts]);return {ok:true,status:200,json:async()=>path==='/api/settings'&&opts.method==='GET'?{setpoint:22}:result,text:async()=>'<form></form>'}};
+let t=createTransport({fetchImpl:fake,WebSocketImpl:null,location:{protocol:'http:',hostname:'thermostat.local'}});
+assert.throws(()=>t.get('/update'));assert.throws(()=>t.get('/api/wifi/scan'));await assert.rejects(t.put('/api/settings',{setpoint:22}));await assert.rejects(t.action('/api/reboot',{confirmed:true}));assert.equal(calls.length,0);
+t.setToken('1234567890abcdef');let r=await t.put('/api/settings',{setpoint:22},{confirmed:true,matches:v=>v.setpoint===22});assert.equal(r.state,'verified-readback');assert.equal(calls[0][1].headers['X-Auth-Token'],'1234567890abcdef');assert.equal(calls[1][1].headers['X-Auth-Token'],undefined);await t.action('/api/reboot',{confirmed:true});assert.equal(calls.at(-1)[0],'/api/reboot');assert.equal(calls.at(-1)[1].method,'POST');t.forgetToken();await assert.rejects(t.prepareOTA({confirmed:true}));console.log('PASS: safe-read allowlist, confirmation, auth, one PUT/readback, one POST, token removal');

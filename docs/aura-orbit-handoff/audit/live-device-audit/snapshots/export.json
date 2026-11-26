@@ -1,0 +1,89 @@
+{
+  "firmware": "2.2.8",
+  "device": "ESP32 Wi-Fi Thermostat (esp32-c3-devkitm-1)",
+  "uptimeSeconds": 7151,
+  "settings": {
+    "setpoint": 23.5,
+    "hysteresis": 0.85,
+    "k": 0.5,
+    "autoMode": true,
+    "limits": {
+      "setpoint": [
+        10.0,
+        30.0
+      ],
+      "hysteresis": [
+        0.1,
+        2.0
+      ],
+      "k": [
+        0.0,
+        1.0
+      ]
+    }
+  },
+  "sensors": [
+    {
+      "index": 0,
+      "rom": "28-000000000000",
+      "online": true,
+      "valid": true,
+      "raw": 23.31,
+      "failures": 0
+    },
+    {
+      "index": 1,
+      "rom": "28-000000000000",
+      "online": true,
+      "valid": true,
+      "raw": 23.5,
+      "failures": 0
+    }
+  ],
+  "cycles": {
+    "heating": [
+      1570,
+      3580,
+      2120,
+      1840,
+      1810
+    ],
+    "cooling": [
+      2540,
+      1340,
+      1530,
+      337,
+      1800
+    ],
+    "weights": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "estimatedHeating": 2100,
+    "estimatedCooling": 1344
+  },
+  "system": {
+    "nvsWrites": 38,
+    "nvsErases": 1,
+    "nvsRotations": 1,
+    "nvsEraseMsLast": 21,
+    "nvsEraseMsMax": 21,
+    "settingsSaves": 0,
+    "cycleSaves": 4,
+    "graphSaves": 0,
+    "crcErrors": 0,
+    "lossEvents": 0,
+    "readGlitches": 0,
+    "freeHeap": 101180
+  },
+  "sensorsDiverged": {
+    "seconds": 0,
+    "outlierChannel": -1
+  },
+  "otaLocked": false,
+  "mode": "NORMAL",
+  "relay": false
+}

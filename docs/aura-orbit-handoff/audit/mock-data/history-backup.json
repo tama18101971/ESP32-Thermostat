@@ -1,0 +1,78 @@
+{
+  "heating": [
+    {
+      "seconds": 1740,
+      "duration": "29 min",
+      "endEpoch": 1795532400,
+      "endLocal": "2026-11-24 18:00:00",
+      "startEpoch": 1795530660,
+      "startLocal": "2026-11-24 17:31:00"
+    },
+    {
+      "seconds": 1800,
+      "duration": "30 min",
+      "endEpoch": 1795536000,
+      "endLocal": "2026-11-24 19:00:00",
+      "startEpoch": 1795534200,
+      "startLocal": "2026-11-24 18:30:00"
+    },
+    {
+      "seconds": 1860,
+      "duration": "31 min",
+      "endEpoch": 1795539600,
+      "endLocal": "2026-11-24 20:00:00",
+      "startEpoch": 1795537740,
+      "startLocal": "2026-11-24 19:29:00"
+    }
+  ],
+  "cooling": [
+    {
+      "seconds": 2340,
+      "duration": "39 min",
+      "endEpoch": 1795534200,
+      "endLocal": "2026-11-24 18:30:00",
+      "startEpoch": 1795531860,
+      "startLocal": "2026-11-24 17:51:00"
+    },
+    {
+      "seconds": 2400,
+      "duration": "40 min",
+      "endEpoch": 1795537200,
+      "endLocal": "2026-11-24 19:20:00",
+      "startEpoch": 1795534800,
+      "startLocal": "2026-11-24 18:40:00"
+    },
+    {
+      "seconds": 2460,
+      "duration": "41 min",
+      "endEpoch": 1795540860,
+      "endLocal": "2026-11-24 20:21:00",
+      "startEpoch": 1795538400,
+      "startLocal": "2026-11-24 19:40:00"
+    }
+  ],
+  "counts": {
+    "heating": 3,
+    "cooling": 3
+  },
+  "lastHeating": "00:31:00",
+  "lastCooling": "00:41:00",
+  "estimatedHeating": "00:30:00",
+  "estimatedCooling": "00:40:00",
+  "estimatedHeatingSeconds": 1800,
+  "estimatedCoolingSeconds": 2400,
+  "backupAvailable": true,
+  "minCyclesForBackup": 2,
+  "weights": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "currentCycleSeconds": 900,
+  "interruptedCycleSeconds": 0,
+  "rejected": 0,
+  "timeKnown": true,
+  "utcOffsetMin": 180
+}

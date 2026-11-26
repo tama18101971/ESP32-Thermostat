@@ -1,0 +1,80 @@
+{
+  "supported": true,
+  "preferred": {
+    "kind": "ble",
+    "mac": "02:00:00:00:00:00"
+  },
+  "active": {
+    "kind": "ble",
+    "mac": "02:00:00:00:00:00",
+    "reason": "ble_live"
+  },
+  "bleAvailable": true,
+  "dropped": 0,
+  "devices": [
+    {
+      "mac": "02:00:00:00:00:00",
+      "fmt": "custom",
+      "name": "[REDACTED]",
+      "named": true,
+      "hasValue": true,
+      "t": 2402,
+      "h": 2996,
+      "mv": 2938,
+      "b": 100,
+      "rssi": -90,
+      "state": "live",
+      "ageS": 0,
+      "pref": false,
+      "act": false
+    },
+    {
+      "mac": "02:00:00:00:00:00",
+      "fmt": "custom",
+      "name": "[REDACTED]",
+      "named": true,
+      "hasValue": true,
+      "t": 2390,
+      "h": 3081,
+      "mv": 2837,
+      "b": 91,
+      "rssi": -69,
+      "state": "live",
+      "ageS": 9,
+      "pref": false,
+      "act": false
+    },
+    {
+      "mac": "02:00:00:00:00:00",
+      "fmt": "custom",
+      "name": "[REDACTED]",
+      "named": true,
+      "hasValue": true,
+      "t": 2339,
+      "h": 3052,
+      "mv": 2884,
+      "b": 97,
+      "rssi": -73,
+      "state": "live",
+      "ageS": 24,
+      "pref": true,
+      "act": true
+    },
+    {
+      "mac": "02:00:00:00:00:00",
+      "fmt": "custom",
+      "name": "[REDACTED]",
+      "named": true,
+      "hasValue": true,
+      "t": 2322,
+      "h": 3219,
+      "mv": 2883,
+      "b": 97,
+      "rssi": -90,
+      "state": "live",
+      "ageS": 41,
+      "pref": false,
+      "act": false
+    }
+  ]
+}

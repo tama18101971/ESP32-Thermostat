@@ -1,0 +1,47 @@
+{
+  "count": 2,
+  "onlineCount": 2,
+  "sensors": [
+    {
+      "index": 0,
+      "rom": "28-000000000000",
+      "online": true,
+      "valid": true,
+      "raw": 23.38,
+      "median": 23.38,
+      "filtered": 23.39,
+      "failures": 0,
+      "resolution": 12,
+      "state": true,
+      "slot": 0,
+      "absentScans": 0
+    },
+    {
+      "index": 1,
+      "rom": "28-000000000000",
+      "online": true,
+      "valid": true,
+      "raw": 23.5,
+      "median": 23.5,
+      "filtered": 23.54,
+      "failures": 0,
+      "resolution": 12,
+      "state": true,
+      "slot": 1,
+      "absentScans": 0
+    }
+  ],
+  "recoverySamples": 0,
+  "recovering": false,
+  "skipFilters": false,
+  "crcErrors": 0,
+  "lossEvents": 0,
+  "readGlitches": 0,
+  "powerOnResets": 0,
+  "knownSlots": 2,
+  "rebinds": 2,
+  "registryEvictions": 0,
+  "stuckTrips": 0,
+  "stuckFalseAlarms": 0,
+  "stuckVerifying": false
+}

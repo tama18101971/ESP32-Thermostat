@@ -1,0 +1,1 @@
+{"connected":true,"ssid":"HomeNet","ip":"192.168.1.42","mac":"02:00:00:00:00:42","mdns":"thermostat","mdnsUrl":"http://thermostat.local","rssi":-58,"state":"CONNECTED","apActive":false,"apSsid":"Thermostat-setup","apIp":"192.168.4.1","wlStatus":"подключено","wlStatusCode":3,"hasPassword":true,"fails":0,"backoffSec":0,"apClients":0,"staChannel":6,"apChannel":1}
