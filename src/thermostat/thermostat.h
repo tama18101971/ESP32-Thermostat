@@ -475,8 +475,6 @@ private:
     uint32_t phaseElapsed_    = 0;
     uint32_t phaseStartMs_    = 0;
     bool phaseRunning_        = false;
-    uint32_t relayOffMs_      = 0;
-    bool relayEverOff_        = false;
     uint32_t backupCycles_    = 0;
     // [C-02] Расписание фаз, выбранное ОДИН раз при входе в резерв: сколько
     // длится нагрев и сколько охлаждение. Оба числа уже с потолком [BUG-008].
@@ -554,6 +552,8 @@ private:
     xfer::State xferState_;
     bool       bleNewTick_ = false;        // новое измерение BLE на этом тике
     bool       blePreferredLive_ = false;  // предпочтительный BLE жив
+    uint32_t   lastXferTickMs_ = 0;
+    bool       xferTickSet_ = false;
     uint8_t    blePrefVersion_ = 0;        // версия выбора в ble-службе
     uint8_t    bleMac_[6] = {0};           // MAC прошлого тика
     bool       bleMacValid_ = false;

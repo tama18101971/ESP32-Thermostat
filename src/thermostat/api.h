@@ -89,10 +89,10 @@ struct StatusSnapshot {
     uint8_t     sensor0AbsentScans = 0;
     uint8_t     sensor1AbsentScans = 0;
     uint8_t     knownSlots = 0;
-    // [UI 3.7.2] Ошибки по каналу для «Подробно» карточки датчика: CRC
-    // (повреждённые данные/значение вне диапазона) и обрывы (события потери).
-    uint32_t    sensor0CrcErrors = 0;
-    uint32_t    sensor1CrcErrors = 0;
+    // Ошибки по каналу для «Подробно» карточки датчика: значение вне
+    // допустимого диапазона и обрывы (события потери).
+    uint32_t    sensor0OutOfRangeErrors = 0;
+    uint32_t    sensor1OutOfRangeErrors = 0;
     uint32_t    sensor0LossEvents = 0;
     uint32_t    sensor1LossEvents = 0;
     uint32_t    sensorRebinds = 0;
@@ -172,7 +172,7 @@ struct StatusSnapshot {
     bool        settingsDirty    = false;
     uint32_t    settingsSaveCount= 0;
     uint32_t    cycleSaveCount   = 0;
-    uint32_t    crcErrors        = 0;
+    uint32_t    outOfRangeErrors = 0;
     // [A-L12] ОБРЫВ — событие потери канала (переход online -> lost), по одному
     // на канал, а не каждое неудачное чтение: дебаунс потери иначе превращал
     // один обрыв шины в «обрыв: TH_SENSOR_FAIL_THRESHOLD» на канал.

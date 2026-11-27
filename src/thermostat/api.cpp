@@ -78,8 +78,8 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.sensor1AbsentScans = sensors().absentScans(1);
     o.knownSlots         = sensors().knownSlots();
     // [UI 3.7.2] Ошибки по каналу — для «Подробно» в карточке датчика.
-    o.sensor0CrcErrors   = sensors().crcErrors(0);
-    o.sensor1CrcErrors   = sensors().crcErrors(1);
+    o.sensor0OutOfRangeErrors = sensors().outOfRangeErrors(0);
+    o.sensor1OutOfRangeErrors = sensors().outOfRangeErrors(1);
     o.sensor0LossEvents  = sensors().lossEvents(0);
     o.sensor1LossEvents  = sensors().lossEvents(1);
     o.sensorRebinds      = sensors().rebinds();
@@ -159,7 +159,7 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.settingsDirty  = settings().dirty();
     o.settingsSaveCount = settings().saveCount();
     o.cycleSaveCount    = h.saveCount();
-    o.crcErrors         = sensors().crcErrors();
+    o.outOfRangeErrors  = sensors().outOfRangeErrors();
     o.lossEvents        = sensors().lossEvents();
     o.readGlitches      = sensors().readGlitches();
     o.powerOnResets     = sensors().powerOnResets();   // [8.3 п.4]

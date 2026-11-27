@@ -164,7 +164,7 @@ struct RecordHeader {       // 20 байт
 struct SlotHeader {         // 16 байт
     uint32_t magic;         // 'SLS1' = 0x314C4C53
     uint32_t baseSeq;       // sequence первой записи слота
-    uint32_t reserved;      // всегда 0
+    uint32_t reserved;      // TH_FLASH_LAYOUT_ID; 0 = legacy untagged slot
     uint32_t crc;           // CRC32 первых трёх полей
 };
 

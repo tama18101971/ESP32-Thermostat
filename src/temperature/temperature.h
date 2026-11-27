@@ -128,14 +128,16 @@ public:
     uint32_t lastRescanMs() const { return lastRescanMs_; }
     // [A-L12] Два счётчика вместо одного: повреждение данных (CRC, значение
     // вне диапазона) и обрыв/отсутствие ответа — разные неисправности.
-    uint32_t crcErrors()  const { return crcErrors_[0] + crcErrors_[1]; }
+    uint32_t outOfRangeErrors() const {
+        return outOfRangeErrors_[0] + outOfRangeErrors_[1];
+    }
     uint32_t lossEvents()   const { return lossEvents_[0] + lossEvents_[1]; }
     uint32_t readGlitches() const { return readGlitches_; }
-    // [UI 3.7.2] Те же счётчики, но по каналу: карточка датчика показывает
-    // ошибки конкретного датчика, а не общий итог двух. crcErrors упавший
-    // канал инкрементирует до handleFailure, поэтому там CRC — по каналу.
-    uint32_t crcErrors(uint8_t idx) const {
-        return (idx & 1) ? crcErrors_[1] : crcErrors_[0];
+    // То же число недопустимых температур по каналу. DallasTemperature не
+    // сообщает отдельно CRC failure и отсутствие ответа, поэтому не называем
+    // этот счётчик CRC-ошибками.
+    uint32_t outOfRangeErrors(uint8_t idx) const {
+        return (idx & 1) ? outOfRangeErrors_[1] : outOfRangeErrors_[0];
     }
     uint32_t lossEvents(uint8_t idx) const {
         return (idx & 1) ? lossEvents_[1] : lossEvents_[0];
@@ -211,6 +213,10 @@ private:
         // засчитывается повторно, пока канал не прочитается успешно (тогда
         // флаг снимается и следующая потеря снова считается событием).
         bool       lossCounted_    = false;
+        // 85 C вне startup window подтверждается тремя чтениями подряд;
+        // после подтверждения это допустимая температура DS18B20.
+        uint8_t    powerOn85Streak_ = 0;
+        bool       powerOn85Confirmed_ = false;
     };
 
     OneWire          oneWire_;
@@ -229,7 +235,7 @@ private:
     bool      skipFilters_ = true;      // [ORIGINAL] boolean skip_filters = true;
     uint32_t  rescanDueMs_ = 0;
     uint32_t  lastRescanMs_ = 0;
-    uint32_t  crcErrors_[2] = {0, 0};
+    uint32_t  outOfRangeErrors_[2] = {0, 0};
     // [A-L12] ОБРЫВ — это СОБЫТИЕ потери канала, а не каждое неудачное чтение.
     // Дебаунс потери (TH_SENSOR_FAIL_THRESHOLD неудачных чтений) давал на один
     // физический обрыв шины «обрыв: 3» на канал (то есть 6 при двух датчиках),
@@ -243,7 +249,7 @@ private:
     uint32_t  readGlitches_ = 0;
     // [8.3 п.4] Сколько раз датчик отдал 85 °C ВНЕ стартового окна, то есть
     // перезапустился (просадка питания). Отдельный счётчик: по OPEN_ISSUES §8.4
-    // это третья неисправность, не crcErrors и не lossEvents.
+    // это третья неисправность, не outOfRangeErrors и не lossEvents.
     uint32_t  powerOnResets_ = 0;
     bool      conversionPending_ = false;
     uint32_t  conversionStartMs_ = 0;

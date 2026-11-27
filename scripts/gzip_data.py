@@ -10,9 +10,10 @@ ESP8266, data32/ для ESP32/C3 — выбирает scripts/ui_data_dir.py) с
 и ~26 КБ в gzip — на канале 2.4 ГГц с окном отправки TCP ~1 КБ это разница
 между «страница грузится раза с двадцатого» и «грузится всегда».
 
-Пересжатие выполняется, только если исходник новее .gz. Заголовок gzip
-пишется с mtime=0 и без имени файла, чтобы образ LittleFS оставался
-воспроизводимым и не менялся от одной сборки к другой без причины.
+Перед пропуском пересжатия распакованный .gz сравнивается с исходником:
+время файлов может совпасть или быть выставлено неверно, поэтому mtime не
+считает содержимое актуальным. Заголовок gzip пишется с mtime=0 и без имени
+файла, чтобы образ LittleFS оставался воспроизводимым.
 
 Подключён в platformio.ini ([env:esp8266], extra_scripts = pre:...),
 поэтому .gz всегда свежие и при сборке прошивки, и при uploadfs.
@@ -36,6 +37,7 @@ data32/. Для ESP8266 шесть модулей объединяются в pa
 import gzip
 import os
 import re
+import zlib
 
 # Список соответствует маршрутам статических файлов в web::begin().
 PAGE_MODULES = ("climate.js", "graph.js", "history.js",
@@ -86,6 +88,12 @@ def build_esp8266_ui(source, target):
         parts.append(read_asset(name).rstrip() + "\n")
     write_ui_asset(os.path.join(target, "pages.js"), "'use strict';\n" + "".join(parts))
     write_ui_asset(os.path.join(target, "index.html"), html)
+    # Keep a readable profile marker in the filesystem for diagnostics. The
+    # OTA receiver validates platform/layout from the LittleFS superblock:
+    # ESP8266 root-directory metadata may be beyond the first 8 KiB, which is
+    # too much image data to stage in the small heap before erasing live FS.
+    write_ui_asset(os.path.join(target, "000_THFS_ESP8266_L2.marker"),
+                   "THERMOSTAT_FS=esp8266;layout=2\n")
     for name in ("app.js", "style.css"):
         write_ui_asset(os.path.join(target, name), read_asset(name))
 
@@ -138,10 +146,16 @@ def gzip_data(src_dir, project_dir):
         dst = src + ".gz"
         if not os.path.exists(src):
             continue
-        if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
-            continue
         with open(src, "rb") as fin:
             payload = fin.read()
+        if os.path.exists(dst):
+            try:
+                with gzip.open(dst, "rb") as existing:
+                    if existing.read() == payload:
+                        continue
+            except (OSError, EOFError, zlib.error):
+                # Повреждённый или незавершённый gzip всегда пересобираем.
+                pass
         with open(dst, "wb") as raw:
             with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
                                compresslevel=9, mtime=0) as fout:

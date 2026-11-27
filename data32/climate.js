@@ -39,6 +39,18 @@ function createTransport({
     if (saved && validToken(saved)) key = saved.toLowerCase();
   } catch { /* Storage is optional. */ }
 
+  // Keep every open tab in step when another tab enters or revokes the key.
+  // The storage event is not fired in the tab that made the change, so its
+  // existing setToken() path remains the single-tab notification.
+  globalThis.addEventListener?.('storage', event => {
+    if (event.key !== tokenKey && event.key !== null) return;
+    const next = event.newValue && validToken(event.newValue)
+      ? event.newValue.toLowerCase() : '';
+    if (next === key) return;
+    key = next;
+    onAuth(Boolean(key));
+  });
+
   function setToken(value = '') {
     if (value && !validToken(value)) {
       throw new Error('Проверьте 16 знаков ключа из Serial.');

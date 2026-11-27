@@ -100,16 +100,22 @@ public:
      * расписанию, молча.
      *
      * Поэтому доверие отдельное от наличия времени:
-     *   * SNTP подтвердил время — доверяем, независимо от RTC;
+     *   * SNTP подтвердил время недавно — доверяем, независимо от RTC;
      *   * RTC без признака остановки — доверяем (часы шли на батарейке);
      *   * RTC с признаком остановки — НЕ доверяем до первой синхронизации.
      *
-     * Как только приходит SNTP-время, расхождение с протухшим RTC превышает
-     * порог и модуль переписывает RTC вместе со снятием OSF — доверие
-     * восстанавливается само, без вмешательства.
+     * SNTP подтверждение доверено не дольше TH_SNTP_TRUST_MAX_AGE_SEC.
+     * После этого расписание ждёт нового подтверждения, даже если часы
+     * продолжают идти и остаются пригодны для отображения.
      */
     bool timeTrusted() const {
-        return valid_ && (source_ == ClockSource::kSntp || !rtcOscStopped_);
+        if (!valid_) return false;
+        if (source_ == ClockSource::kSntp) {
+            if (lastNtpSyncUtc_ == 0u) return false;
+            const uint32_t age = epochUtc_ - lastNtpSyncUtc_;
+            return age <= TH_SNTP_TRUST_MAX_AGE_SEC;
+        }
+        return source_ == ClockSource::kRtc && !rtcOscStopped_;
     }
 
     uint32_t epochUtc() const { return valid_ ? epochUtc_ : 0u; }

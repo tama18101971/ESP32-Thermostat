@@ -82,6 +82,11 @@ void boardInit();
  *  выключения» — этим занимается Thermostat::applyLatch(). */
 void boardSetRelay(bool on);
 
+/** Временная аппаратная защёлка реле для OTA. Включение защёлки и запись OFF
+ *  сериализованы с boardSetRelay(), поэтому уже выполняющийся цикл регулятора
+ *  не сможет выставить GPIO обратно в ON после OTA-команды. */
+void boardSetRelayInhibited(bool inhibited);
+
 // Timer runs in the platform system task, outside the thermostat loop.
 void boardArmRelayWatchdog(uint32_t timeoutMs);
 void boardFeedRelayWatchdog();

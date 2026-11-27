@@ -14,6 +14,7 @@
 #include "clock/clock.h"
 #include "schedule/schedule.h"
 #include "port/board.h"
+#include "port/atomic.h"
 #include "port/http.h"
 #include "port/sys.h"
 // WebSocket — тоже через порт, и на двух платформах это РАЗНЫЕ реализации:
@@ -55,7 +56,7 @@ namespace web {
 // port/net_headers.h - но теперь им пользуется только сам порт.
 static port::Server   g_server;
 static port::WsServer g_ws;
-static bool           g_fsMounted = false;
+static port::Atomic<bool> g_fsMounted{false};
 
 // --- OTA-обновление по локальной сети [SPEC §25: без облака] --------------
 //
@@ -76,15 +77,26 @@ static bool           g_fsMounted = false;
 // Маршруты OTA собраны вручную (см. ниже), а не готовой формой
 // ESP8266HTTPUpdateServer: нужен русский интерфейс и обязательное
 // принудительное отключение реле ДО записи во Flash.
-static bool g_otaActive   = false;   // идёт прошивка
-static bool g_otaRelayOff = false;   // реле принудительно отключено на время OTA
+static port::Atomic<bool> g_otaActive{false}; // идёт прошивка
+static port::Atomic<bool> g_otaRelayOff{false}; // реле принудительно отключено на время OTA
 // [AUD-012] Метка последнего прогресса OTA-сессии. Обновляется на каждой
 // порции загрузки (otaUploadProgress). Если сессия оборвалась без kEnd
 // (закрытая вкладка, обрыв связи), прогресс прекращается — и петля снимает
 // зависший g_otaActive по этому таймауту. Раньше флаг оставался в true
 // навсегда: port::setOtaBusy(true) глушил WebSocket, и живые кадры не шли
 // до перезагрузки.
-static uint32_t g_otaLastProgressMs = 0;
+static port::Atomic<uint32_t> g_otaLastProgressMs{0};
+// Единственный владелец всех стадий одной OTA-загрузки. На ESP32 значение
+// равно адресу AsyncWebServerRequest; ESP8266 обслуживает запросы последовательно.
+static port::Atomic<uintptr_t> g_otaOwnerRequest{0};
+static port::Atomic<bool> g_otaFsUnmounted{false};
+static port::Atomic<bool> g_otaUnlockPending{false};
+// До первого стирания принимаем 32-байтовый префикс FS-образа в статический
+// буфер и сверяем сигнатуру и геометрию LittleFS superblock с профилем этой
+// платы. Root-directory маркер ESP8266 расположен за пределами этого префикса.
+static uint8_t g_otaFsPreflight[32] = {0};
+static port::Atomic<size_t> g_otaFsPreflightUsed{0};
+static port::Atomic<bool> g_otaFsStarted{false};
 // Сколько байт образа принято загрузчику — port::otaWritten() [шаг 7 плана
 // порта, п. 4]. Счётчик живёт в шве и обновляется otaWrite(): «принято»
 // означает «передано загрузчику», а не «получено по сети». Раньше считалось
@@ -96,7 +108,25 @@ static uint32_t g_otaLastProgressMs = 0;
 // аргумента — прошивка. Влияние: вызывается otaBeginFs() вместо otaBegin(),
 // порог размера — TH_OTA_FS_*, а после успешного end() НЕ требуется
 // подтверждение рестартом — рестарт нужен в обоих случаях.
-static bool g_otaIsFs = false;
+static port::Atomic<bool> g_otaIsFs{false};
+
+static bool otaFsPreflightValid() {
+    static const uint8_t kLittleFsMagic[8] = {
+        'l', 'i', 't', 't', 'l', 'e', 'f', 's'
+    };
+    const size_t used = g_otaFsPreflightUsed.load();
+    if (used < sizeof(kLittleFsMagic)) return false;
+    bool hasLittleFsMagic = false;
+    for (size_t i = 0; i + sizeof(kLittleFsMagic) <= used; ++i) {
+        if (memcmp(g_otaFsPreflight + i, kLittleFsMagic,
+                   sizeof(kLittleFsMagic)) == 0) {
+            hasLittleFsMagic = true;
+            break;
+        }
+    }
+    if (!hasLittleFsMagic) return false;
+    return port::otaFsProfileMatches(g_otaFsPreflight, used);
+}
 
 // --- Wi-Fi автомат ---------------------------------------------------------
 enum WifiState : uint8_t { WST_IDLE = 0, WST_CONNECTING, WST_CONNECTED };
@@ -399,7 +429,7 @@ enum StatusStep : uint8_t {
     ST_SYS_A,      // system{ firmware..mdns
     ST_SYS_B,      //         uptimeSeconds..nvsEraseMsMax (+chipTemp на ESP32/C3)
     ST_SYS_C,      //         settingsDirty..cycleSaves
-    ST_DIAG,       // diagnostics{ crcErrors..stuckFalseAlarms
+    ST_DIAG,       // diagnostics{ outOfRangeErrors..stuckFalseAlarms
 #if TH_HTTP_STREAM_DIAG
     // [AUD-07 14.10] Член enum ЗДЕСЬ обязан быть под тем же #if, что и case
     // в streamStatusStep(): при TH_HTTP_STREAM_DIAG=0 case скомпилирован
@@ -1558,11 +1588,11 @@ static void streamExportStep() {
             txAdd("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
                   "\"nvsEraseMsLast\":%u,\"nvsEraseMsMax\":%u,"
                   "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
-                  "\"crcErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"freeHeap\":%u},",
+                  "\"outOfRangeErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"freeHeap\":%u},",
                   (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
                   (unsigned)s.nvsEraseMsLast, (unsigned)s.nvsEraseMsMax,
                   (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
-                  (unsigned)graphHistory().persistCount(), (unsigned)s.crcErrors,
+                  (unsigned)graphHistory().persistCount(), (unsigned)s.outOfRangeErrors,
                   (unsigned)s.lossEvents, (unsigned)s.readGlitches, (unsigned)s.freeHeap);
             break;
 
@@ -2023,10 +2053,10 @@ static void streamStatusStep() {
             txAdd(",\"recoverySamples\":%u", (unsigned)s.recoverySamples);
             txAdd(s.recovering ? ",\"recovering\":true" : ",\"recovering\":false");
             txAdd(s.skipFilters ? ",\"skipFilters\":true" : ",\"skipFilters\":false");
-            txAdd(",\"crcErrors\":%u,\"lossEvents\":%u,\"crc0\":%u,\"loss0\":%u,\"crc1\":%u,\"loss1\":%u}",
-                  (unsigned)s.crcErrors, (unsigned)s.lossEvents,
-                  (unsigned)s.sensor0CrcErrors, (unsigned)s.sensor0LossEvents,
-                  (unsigned)s.sensor1CrcErrors, (unsigned)s.sensor1LossEvents);
+            txAdd(",\"outOfRangeErrors\":%u,\"lossEvents\":%u,\"oor0\":%u,\"loss0\":%u,\"oor1\":%u,\"loss1\":%u}",
+                  (unsigned)s.outOfRangeErrors, (unsigned)s.lossEvents,
+                  (unsigned)s.sensor0OutOfRangeErrors, (unsigned)s.sensor0LossEvents,
+                  (unsigned)s.sensor1OutOfRangeErrors, (unsigned)s.sensor1LossEvents);
             break;
 
         case ST_BACKUP_A:
@@ -2118,9 +2148,9 @@ static void streamStatusStep() {
         case ST_DIAG:
             // ~135 байт; блок закроет ST_SYS_END
             if (!streamRoomFor(STREAM_ITEM_MAX)) return;
-            txAdd(",\"diagnostics\":{\"crcErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"powerOnResets\":%u,"
+            txAdd(",\"diagnostics\":{\"outOfRangeErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"powerOnResets\":%u,"
                   "\"stuckTrips\":%u,\"stuckFalseAlarms\":%u",
-                  (unsigned)s.crcErrors, (unsigned)s.lossEvents, (unsigned)s.readGlitches,
+                  (unsigned)s.outOfRangeErrors, (unsigned)s.lossEvents, (unsigned)s.readGlitches,
                   (unsigned)s.powerOnResets,
                   (unsigned)s.stuckTrips, (unsigned)s.stuckFalseAlarms);
             break;
@@ -3138,13 +3168,13 @@ static bool buildWsMessage(char* buf, size_t cap) {
     j.add(",\"s0f\":%u", (unsigned)s.sensor0Failures);
     j.add(",\"s1f\":%u", (unsigned)s.sensor1Failures);
     // [AUD-017] Счётчики по каналу в ЖИВОМ кадре. Интерфейс ждёт их именно
-    // живыми (mergeLive в data32/app.js разбирает crc0/loss0/crc1/loss1), но
+    // живыми (mergeLive разбирает oor0/loss0/oor1/loss1), но
     // прошивка присылала их только в 30-секундном снимке: карточка датчика
     // обновлялась раз в полминуты, хотя остальные её поля — каждый кадр.
     // Четыре числа занимают ~40 байт из 1024 (худший расчётный кадр ~620).
-    j.add(",\"crc0\":%u", (unsigned)s.sensor0CrcErrors);
+    j.add(",\"oor0\":%u", (unsigned)s.sensor0OutOfRangeErrors);
     j.add(",\"loss0\":%u", (unsigned)s.sensor0LossEvents);
-    j.add(",\"crc1\":%u", (unsigned)s.sensor1CrcErrors);
+    j.add(",\"oor1\":%u", (unsigned)s.sensor1OutOfRangeErrors);
     j.add(",\"loss1\":%u", (unsigned)s.sensor1LossEvents);
     // [BUG-043] Занятость канала в живом кадре. Раньше слот приходил только из
     // 30-секундного снимка /api/status, а температуры и «достоверность» — из
@@ -3923,33 +3953,11 @@ static void handleGetSettings() {
 
 // --- PUT /api/settings ---
 //
-// [A-M8] ТЕЛО БУФЕРИЗУЕТСЯ ЯДРОМ ДО ВЫЗОВА ОБРАБОТЧИКА.
-//
-// Проверено по исходникам ядра 3.1.2 (ESP8266WebServer/src/Parsing-impl.h,
-// _parseRequest): для POST/PUT тело целиком читается в кучевую String
-// (readBytesWithTimeout -> sendSize) ВНУТРИ разбора запроса, а обработчик
-// маршрута вызывается после. Значит проверка «длина > 1024 -> 413» ниже
-// срабатывает после того, как память уже израсходована, и не защищает heap.
-//
-// Ранний отказ по Content-Length средствами этого модуля НЕВОЗМОЖЕН:
-//   * хук addHook() вызывается ДО разбора заголовков, поэтому длину тела он
-//     не видит вовсе;
-//   * переопределить разбор запроса нельзя, не патча ядро;
-//   * собственный обработчик тоже бесполезен — тело к нему уже пришло.
-//
-// Что всё же сделано в доступных границах:
-//   * объявленный Content-Length читается (добавлен в prepareRequestHeaders())
-//     и попадает в журнал вместе с реально принятым размером — то есть
-//     факт попытки крупной выгрузки виден сразу;
-//   * при превышении лимита клиент получает 413, а тело не разбирается;
-//   * HTTP_MAX_POST_WAIT ядра (5000 мс) ограничивает время чтения тела, то
-//     есть клиент не может держать петлю дольше этого времени.
-//
-// Остаточный риск: тело до 1 МБ (предел _maxUriLength/памяти) может исчерпать
-// heap. Устранение требует правки ядра ESP8266WebServer, то есть патча
-// платформы. Способ проверки на стенде: curl -X PUT --data-binary @10mb.bin
-// http://<ip>/api/settings — ожидаемый результат теперь «устройство перезагружается
-// (abort при нехватке памяти)», а не «устройство отвечает 413».
+// [A-M8] Upstream ESP8266WebServer reads non-multipart bodies into a String
+// before dispatching a route. The vendored parser in src/port/vendor now
+// rejects Content-Length above WEBSERVER_MAX_PLAIN_BODY before that read;
+// keep it equal to TH_HTTP_MAX_BODY (1024). This handler's length check is a
+// second guard for requests that reach application code.
 static void handlePutSettings() {
     // [BUG-003] Авторизация ДО logRequest и разбора тела:
     // неауторизованный запрос не должен ни доходить
@@ -4102,7 +4110,7 @@ static void handleSensors() {
     j.add("],\"recoverySamples\":%u", (unsigned)thermostat().recoverySamples());
     j.kvB("recovering", thermostat().recoveryInProgress());
     j.kvB("skipFilters", sensors().skipFilters());
-    j.kvU("crcErrors", sensors().crcErrors());
+    j.kvU("outOfRangeErrors", sensors().outOfRangeErrors());
     // [A-L12] Обрыв шины отделён от повреждения данных. Это СОБЫТИЯ потери
     // канала (online -> lost), а не каждое неудачное чтение; одиночные
     // неудачные чтения без потери — в readGlitches.
@@ -4745,6 +4753,10 @@ static void handleGraphHistory() {
 // без контроля. Поэтому на время OTA реле принудительно OFF, а флаг
 // снимается только явным действием пользователя.
 static void otaPrepare() {
+    // Stop WS traffic immediately; OTA callbacks and ESP32 broadcasts may run
+    // on different tasks, so waiting for the next web::loop() leaves a race.
+    port::setOtaBusy(true);
+
     // [BUG-064] КЛИЕНТЫ WS ОТДАЮТСЯ КУЧЕ СРАЗУ — при открытии окна, а не в
     // kStart. Замер 14.10 (COM10): closeClients() прямо в kStart возвращал
     // куче лишь ~72 Б «в момент вызова» — память pcb/pbuf уходит после
@@ -4756,19 +4768,17 @@ static void otaPrepare() {
     // запас, которого не хватало записи 2 МБ: kStart видел free=1760..2856 B
     // при поле 3072, и запись, начатая на грани, ловила Exception 29 (blob
     // 212 Б без сплошного блока — mem:esp8266_slow_client_crash).
-    const uint8_t wsBefore = (uint8_t)g_ws.clientCount();
-    g_ws.closeClients();
-    if (wsBefore) {
-        LOG_W("OTA", "WS clients closed for OTA session (was=%u)",
-              (unsigned)wsBefore);
+    // [A-H2] Сверяемся с safety, а не только со своим флагом: защёлка
+    // охватывает физический выход реле и снимается только после очистки OTA.
+    if (g_otaRelayOff && safety::otaLocked()) {
+        // Повторное открытие страницы не должно полагаться на то, что
+        // applyLatch уже успел пройти в основном loop().
+        port::boardSetRelay(false);
+        return;
     }
-
-    // [A-H2] Сверяемся с safety, а не только со своим флагом. Блокировка
-    // могла быть уже снята по таймауту, и прежняя проверка `if
-    // (g_otaRelayOff) return;` навсегда оставила бы второе открытие
-    // /update без блокировки: страница открыта, а реле управляется.
-    if (g_otaRelayOff && safety::otaLocked()) return;
     g_otaRelayOff = true;
+    port::setOtaBusy(true);
+    g_otaUnlockPending.store(false);
 
     // [BUG-002] Ставим блокировку OTA в safety, а не только «гасим реле».
     //
@@ -4778,30 +4788,34 @@ static void otaPrepare() {
     // практически сразу. Нагрев возобновлялся прямо во время записи во
     // Flash, несмотря на все обещания в комментариях ниже.
     //
-    // safety::otaLock() держится, пока её явно не снимут через
-    // POST /api/update/confirm, не истечёт TH_OTA_LOCK_TIMEOUT_MS
-    // и не будет успешно прошита прошивка.
+    // safety::otaLock() держится до успешного reboot или до отмены OTA и
+    // попытки remount; снятие после ошибки выполняется основным loop().
     safety::otaLock(true);
+    // Погасить GPIO до Update.begin()/первой записи. applyLatch() синхронизирует
+    // relay_ с этим физическим OFF при следующем проходе основного loop().
+    port::boardSetRelay(false);
     settings().flush();          // не потерять правки, ждущие debounce
-    LOG_W("OTA", "relay LOCKED until user confirms (firmware update)");
+    LOG_W("OTA", "relay LOCKED during OTA (firmware update)");
+
+    // Закрываем WS после физического OFF: закрытие клиента может занять время,
+    // поэтому оно не должно отодвигать релейную защёлку.
+    const uint8_t wsBefore = (uint8_t)g_ws.clientCount();
+    g_ws.closeClients();
+    if (wsBefore) {
+        LOG_W("OTA", "WS clients closed for OTA session (was=%u)",
+              (unsigned)wsBefore);
+    }
 }
 
-// [A-H2] Продление срока OTA-блокировки во время загрузки файла.
-//
-// Вызывается из обработчика потока загрузки на каждой порции. Пока файл
-// идёт, снять блокировку нельзя: loop() на устройстве занят записью во
-// Flash, и возврат управления нагревателем пришёлся бы именно на этот
-// момент. Если связь оборвётся, port upload прекратится, продление
-// прекратится тоже, и блокировка снимется по таймауту.
-//
-// [AUD-012] Здесь же обновляется метка последнего прогресса сессии: по ней
-// петля снимает ЗАВИСШУЮ сессию, оборванную без kEnd (закрытая вкладка).
+// [AUD-012] Обновляет метку последнего прогресса. Если сессия оборвётся без
+// kEnd (закрытая вкладка), основной loop после таймаута отменит Update,
+// попробует смонтировать LittleFS и только затем поставит запрос на снятие
+// блокировки.
 // Раньше такой сессии не было — флаг g_otaActive оставался в true навсегда,
 // port::setOtaBusy(true) глушил WebSocket, и живые кадры не шли до
 // перезагрузки.
 void otaUploadProgress() {
-    safety::otaTouch();
-    g_otaLastProgressMs = (uint32_t)millis();
+    g_otaLastProgressMs.store((uint32_t)millis());
 
     // [OTA-8266] Кормим аппаратный watchdog реле на КАЖДОЙ порции приёма.
     //
@@ -4959,6 +4973,12 @@ static void handleUpdatePage() {
 }
 
 static void handleUpdatePost() {
+    const uintptr_t requestId = g_server.req().identity();
+    // Post-обработчик может прийти и для отказанного параллельного запроса.
+    // Он не владеет Update и не имеет права завершать или разблокировать чужую
+    // загрузку.
+    if (requestId == 0 || requestId != g_otaOwnerRequest.load()) return;
+
     logRequest(g_server.req().uri().c_str());
 
     // [BUG-005] Условие успеха — результат Update.end(), а не отсутствие
@@ -5089,13 +5109,25 @@ static void handleUpdatePost() {
     // это был прямой путь к «отопление выключено навсегда».
     // При успехе снимать не нужно — ESP.restart() обнуляет флаг в
     // safety::begin().
+    const String err = port::otaErrorString();
+    port::otaAbort();
+    g_otaActive.store(false);
+    if (g_otaFsUnmounted.exchange(false)) {
+        g_fsMounted = port::fsBegin();
+        LOG_W("OTA", "filesystem remount after failed upload: %s",
+              g_fsMounted ? "ok" : "failed");
+    }
+    g_otaFsStarted = false;
+    g_otaFsPreflightUsed = 0;
+    g_otaIsFs = false;
+    g_otaOwnerRequest.store(0);
     g_otaRelayOff = false;
-    g_otaActive   = false;
-    safety::otaLock(false);
-    LOG_W("OTA", "relay lock released after failed update");
+    // Release is serviced by web::loop() after the main loop has had one
+    // applyLatch() pass to reconcile the logical relay state with GPIO OFF.
+    g_otaUnlockPending.store(true);
+    LOG_W("OTA", "relay lock release queued after failed update");
 
     LOG_E("OTA", "update failed");
-    const String err = port::otaErrorString();
     // [BUG-059] Код 500, а не 200: страница отказа с HTTP 200 вводила в
     // обман ЛЮБОГО клиента — браузерный интерфейс показывал «Файловая
     // система принята, устройство перезагружается» при загрузке образа
@@ -5125,17 +5157,18 @@ static void handleUpdateConfirm() {
     // линии) до kEnd не доходит, и g_otaActive остаётся истинным до
     // таймаута. Раньше (до 409) пользователь мог снять блокировку сразу, а
     // теперь получил бы отказ — и нагрев остался бы выключенным на минуты.
-    // Поэтому зависшая сессия (нет прогресса дольше срока блокировки) больше
-    // не мешает: её можно подтвердить.
+    // Поэтому зависшая сессия (нет прогресса дольше 5 минут) сначала
+    // отменяется; после её очистки блокировка снимается основным loop().
     //
     // [AUD-012, регрессия 20.10.2026] Разность ЗНАКОВАЯ: отметку прогресса
     // обновляет задача AsyncTCP, и между чтением millis() и чтением отметки
     // отметка успевает уехать вперёд на пару миллисекунд. Беззнаковая
     // разность переполнялась и считала это «простоем 4294967294 мс» — то есть
     // и здесь, и в петле, живая загрузка объявлялась зависшей.
-    const int32_t idleMs = (int32_t)((uint32_t)millis() - g_otaLastProgressMs);
-    const bool stale = g_otaActive && idleMs > (int32_t)TH_OTA_LOCK_TIMEOUT_MS;
-    if (g_otaActive && !stale) {
+    const int32_t idleMs = (int32_t)((uint32_t)millis() - g_otaLastProgressMs.load());
+    const bool hasSession = g_otaOwnerRequest.load() != 0;
+    const bool stale = hasSession && idleMs > (int32_t)TH_OTA_LOCK_TIMEOUT_MS;
+    if (hasSession && !stale) {
         g_server.res().send(409, "application/json",
                             "{\"ok\":false,\"error\":\"update in progress\"}");
         return;
@@ -5143,10 +5176,20 @@ static void handleUpdateConfirm() {
     if (stale) {
         LOG_W("OTA", "confirm: stale session (no progress for %u ms) - releasing lock",
               (unsigned)idleMs);
+        port::otaAbort();
+        if (g_otaFsUnmounted.exchange(false)) {
+            g_fsMounted = port::fsBegin();
+            LOG_W("OTA", "filesystem remount after stale upload: %s",
+                  g_fsMounted ? "ok" : "failed");
+        }
+        g_otaOwnerRequest.store(0);
+        g_otaFsStarted = false;
+        g_otaFsPreflightUsed = 0;
+        g_otaIsFs = false;
     }
 
     g_otaRelayOff = false;
-    g_otaActive   = false;
+    g_otaActive.store(false);
 
     // [BUG-002] Снимаем ИМЕННО блокировку OTA в safety.
     //
@@ -5157,10 +5200,11 @@ static void handleUpdateConfirm() {
     // «на время прошивки» слетала сама, и нагрев возобновлялся прямо во
     // время записи во Flash.
     //
-    // Теперь снять блокировку OTA может только это явное действие
-    // пользователя — точно так же, как её ставит только явное открытие
-    // страницы обновления.
-    safety::otaLock(false);
+    // Снятие блокировки откладывается до основного loop(), чтобы applyLatch()
+    // синхронизировал физический и логический выход реле перед повторным ON.
+    // The callback may run in AsyncTCP. Let the main loop reconcile the relay
+    // before removing the output inhibit.
+    g_otaUnlockPending.store(true);
 
     LOG_W("OTA", "relay control restored by user");
     sendJson("{\"ok\":true,\"relayRestored\":true}");
@@ -5678,10 +5722,8 @@ bool begin() {
     g_server.on("/update", port::Method::kGet, []() {
         // [A-H2] Сначала токен, потом блокировка. Обратный порядок позволял
         // отключить отопление без токена: requireAuth() отвечал 401, но
-        // otaPrepare() уже успевал заблокировать реле. Появление срока
-        // TH_OTA_LOCK_TIMEOUT_MS ограничило ущерб пятью минутами, но идти
-        // по сети без пароля не должно быть достаточно для блокировки
-        // нагревателя.
+        // otaPrepare() уже успевал заблокировать реле. Авторизация должна
+        // пройти раньше, чем запрос затронет состояние реле.
         if (!requireAuth()) return;
         otaPrepare();
         handleUpdatePage();
@@ -5699,11 +5741,6 @@ bool begin() {
                 // злоумышленник успевает начать запись в Flash до того, как
                 // основной обработчик что-то проверит.
                 if (res.uploadStage() == port::UploadStage::kStart) {
-                    // [BUG-058] Тип образа берём из аргумента ?fs=1 ОДИН раз на
-                    // kStart: аргумент читается из заголовка запроса, который
-                    // живёт весь приём.
-                    g_otaIsFs = g_server.req().hasArg("fs");
-
                     // [BUG-054] Полуоткрытое соединение вешает приём тела
                     // ядерной петлёй _uploadReadByte навсегда (см. config.h).
                     // TCP keep-alive обеспечивает выход: probe на неответ —
@@ -5726,6 +5763,16 @@ bool begin() {
                         return;
                     }
 
+                    // Сначала авторизуем запрос, и только затем читаем его тип.
+                    // До захвата владельца этот признак остаётся локальным:
+                    // отклонённый параллельный POST не может изменить сессию.
+                    const uintptr_t requestId = g_server.req().identity();
+                    const bool requestIsFs = g_server.req().hasArg("fs");
+                    if (requestId == 0) {
+                        rejectUpload(res, 400, "invalid upload request");
+                        return;
+                    }
+
                     // [AUD-11 14.10] ОДНА сессия OTA за раз. Подтверждено на
                     // стенде (COM7, два одновременных POST /api/update): оба
                     // дошли до kStart, оба получили «receiving firmware» —
@@ -5735,14 +5782,13 @@ bool begin() {
                     // (в прогоне первая упала в «write failed», и её байты
                     // перестали писаться вовсе).
                     //
-                    // Условие со связкой со safety::otaLocked(): приём держит
-                    // блокировку живой (otaUploadProgress продлевает срок), а
-                    // если сессия оборвалась без kEnd (закрытая вкладка), то
-                    // по истечении TH_OTA_LOCK_TIMEOUT_MS защёлка сама
-                    // снимается — и повторная загрузка проходит, а не упирается
-                    // в 409 навсегда. Ответ ДО otaPrepare(): для отвергнутого
-                    // клиента реле не блокируется и WS не рвётся.
-                    if (g_otaActive && safety::otaLocked()) {
+                    // Условие со связкой с владельцем: единственную сессию
+                    // держим до завершения или stale-session cleanup; прогресс
+                    // обновляет дедлайн, а cleanup сначала отменяет Update и
+                    // только потом разрешает повторную загрузку. Ответ ДО
+                    // otaPrepare(): отказанный клиент не блокирует реле и WS.
+                    if (g_otaOwnerRequest.load() != 0 ||
+                        (g_otaActive.load() && safety::otaLocked())) {
                         LOG_W("OTA", "second upload while session active - refused");
                         rejectUpload(res, 409, "update already in progress");
                         return;
@@ -5780,14 +5826,14 @@ bool begin() {
                     // FS_MAX + 512 (запас на оверхед); точная сверка файла
                     // остаётся на kEnd и остаётся строгой (ровно FS_MAX).
                     const size_t slop    = res.uploadSizeExact() ? 0u : 512u;
-                    const size_t startMax = g_otaIsFs ? (TH_OTA_FS_MAX_SIZE + slop)
-                                                      : TH_OTA_MAX_SIZE;
-                    const size_t minSize = g_otaIsFs ? TH_OTA_FS_MIN_SIZE
-                                                     : TH_OTA_MIN_SIZE;
+                    const size_t startMax = requestIsFs ? (TH_OTA_FS_MAX_SIZE + slop)
+                                                        : TH_OTA_MAX_SIZE;
+                    const size_t minSize = requestIsFs ? TH_OTA_FS_MIN_SIZE
+                                                       : TH_OTA_MIN_SIZE;
                     if (total < minSize || total > startMax) {
                         LOG_E("OTA",
                               "rejected %s size %u bytes (expected %u..%u)",
-                              g_otaIsFs ? "filesystem image" : "firmware",
+                              requestIsFs ? "filesystem image" : "firmware",
                               (unsigned)total, (unsigned)minSize,
                               (unsigned)startMax);
                         // [BUG-064] Обрыв вместо добивки тела: см. rejectUpload().
@@ -5842,60 +5888,117 @@ bool begin() {
                         return;
                     }
 
-    otaPrepare();
-    g_otaActive = true;
-    g_otaLastProgressMs = (uint32_t)millis();   // [AUD-012] метка прогресса сессии
+                    uintptr_t noOwner = 0;
+                    if (!g_otaOwnerRequest.compare_exchange_strong(noOwner, requestId)) {
+                        rejectUpload(res, 409, "update already in progress");
+                        return;
+                    }
+                    g_otaIsFs = requestIsFs;
+                    g_otaFsPreflightUsed = 0;
+                    g_otaFsStarted = false;
+                    otaPrepare();
+                    g_otaActive.store(true);
+                    g_otaLastProgressMs.store((uint32_t)millis());
                     // Счётчик принятого обнуляет otaBegin()/otaBeginFs() ниже
                     // (port::otaWritten()); держать второй — значит разъехаться.
-                    otaUploadProgress();   // [A-H2] старт передачи — продлеваем срок
+                    otaUploadProgress();   // [A-H2] зафиксировать старт передачи
 
                     if (g_otaIsFs) {
-                        // [BUG-058] ОБРАЗ ФАЙЛОВОЙ СИСТЕМЫ. На ESP8266 ядро
-                        // пишет ПРЯМО В ЖИВУЮ FS-область (ATOMIC_FS_UPDATE
-                        // выключен): LittleFS обязана быть отмонтирована ДО
-                        // первого стирания, иначе смонтированная FS пишет в
-                        // стёртые секторы посреди приёма и раздел остаётся
-                        // битым даже при обрыве. Отмонтирование здесь; после
-                        // успеха мост обратно — только рестарт (fsBegin()
-                        // вызывается заново из begin()).
-                        LittleFS.end();
-                        LOG_W("OTA", "filesystem image incoming - FS unmounted");
-                    }
-
-                    const bool okBegin = g_otaIsFs ? port::otaBeginFs(total)
-                                                   : port::otaBegin(total);
-                    if (!okBegin) {
-                        // [BUG-005] Раньше здесь был только logError без return.
-                        // Запись при неудачном begin() идёт «в никуда», а
-                        // Update.end(true) рапортует об успехе.
-                        LOG_E("OTA", "Update.begin failed: %s",
-                              port::otaErrorString());
-                        g_otaActive = false;
-                        return;
+                        // Сначала принимаем и проверяем профильный маркер
+                        // образа в небольшом статическом буфере. LittleFS
+                        // остаётся смонтированной до конца preflight, так что
+                        // чужой layout не может стереть живой UI.
+                        LOG_W("OTA", "filesystem image incoming - preflight pending");
+                    } else {
+                        const bool okBegin = port::otaBegin(total);
+                        if (!okBegin) {
+                            LOG_E("OTA", "Update.begin failed: %s",
+                                  port::otaErrorString());
+                            g_otaActive = false;
+                            return;
+                        }
                     }
 
                     LOG_W("OTA", "receiving %s %s (%u bytes)",
                           g_otaIsFs ? "filesystem image" : "firmware",
                           res.uploadName().c_str(), (unsigned)total);
                 } else if (res.uploadStage() == port::UploadStage::kWrite) {
-                // [A-H2] Продлеваем срок блокировки: идёт загрузка, значит
-                // пользователь на месте и снимать её рано.
+                if (g_server.req().identity() != g_otaOwnerRequest.load()) return;
+                // Обновляем отметку прогресса для поиска оборванной сессии;
+                // сама блокировка не снимается до abort/remount.
                 otaUploadProgress();
                 // Запись только если begin() прошёл и клиент авторизован.
                 if (!g_otaActive) return;
                 const size_t chunk = res.uploadCurrentSize();
+                uint8_t* data = res.uploadBuffer();
+                size_t offset = 0;
+
+                if (g_otaIsFs && !g_otaFsStarted) {
+                    const size_t used = g_otaFsPreflightUsed.load();
+                    const size_t need = sizeof(g_otaFsPreflight) -
+                                        used;
+                    const size_t take = (chunk < need) ? chunk : need;
+                    if (take > 0) {
+                        memcpy(g_otaFsPreflight + used,
+                               data, take);
+                        g_otaFsPreflightUsed.store(used + take);
+                        offset = take;
+                    }
+                    if (g_otaFsPreflightUsed.load() < sizeof(g_otaFsPreflight)) return;
+
+                    if (!otaFsPreflightValid()) {
+                        LOG_E("OTA", "filesystem preflight rejected (magic/platform/layout)");
+                        g_otaActive = false;
+                        return;
+                    }
+
+                    LittleFS.end();
+                    g_otaFsUnmounted.store(true);
+                    g_fsMounted = false;
+                    LOG_W("OTA", "filesystem preflight passed - FS unmounted");
+                    if (!port::otaBeginFs(TH_OTA_FS_MAX_SIZE)) {
+                        LOG_E("OTA", "filesystem Update.begin failed: %s",
+                              port::otaErrorString());
+                        if (g_otaFsUnmounted.exchange(false)) {
+                            g_fsMounted = port::fsBegin();
+                            LOG_W("OTA", "filesystem remount after begin failure: %s",
+                                  g_fsMounted ? "ok" : "failed");
+                        }
+                        g_otaActive = false;
+                        return;
+                    }
+                    g_otaFsStarted = true;
+                    const size_t prefixWrote =
+                        port::otaWrite(g_otaFsPreflight, sizeof(g_otaFsPreflight));
+                    if (prefixWrote != sizeof(g_otaFsPreflight)) {
+                        LOG_E("OTA", "filesystem prefix write failed: %s",
+                              port::otaErrorString());
+                        port::otaAbort();
+                        g_otaActive = false;
+                        return;
+                    }
+                }
+
                 // [шаг 7] Запись через шов: счётчик принятого растёт тем же
                 // вызовом (port::otaWritten()), и «принято» = «передано
                 // загрузчику», а не «получено по сети».
-                const size_t wrote = port::otaWrite(res.uploadBuffer(), chunk);
-                if (wrote != chunk) {
+                const size_t remaining = chunk - offset;
+                const size_t wrote = remaining
+                    ? port::otaWrite(data + offset, remaining) : 0;
+                if (wrote != remaining) {
                     LOG_E("OTA", "write failed: %s",
                           port::otaErrorString());
                     port::otaAbort();
                     g_otaActive = false;
                 }
             } else if (res.uploadStage() == port::UploadStage::kEnd) {
+                if (g_server.req().identity() != g_otaOwnerRequest.load()) return;
                 if (!g_otaActive) return;
+                if (g_otaIsFs && !g_otaFsStarted) {
+                    LOG_E("OTA", "filesystem image ended before preflight completed");
+                    g_otaActive = false;
+                    return;
+                }
                 // [BUG-053b] Точная сверка размера ФАЙЛА по факту приёма —
                 // замена прежней строгой Update.end(false): точный размер на
                 // multipart-пути известен только сейчас (port::otaWritten() —
@@ -6242,26 +6345,36 @@ void serviceCommands() {
 void loop() {
     const uint32_t now = millis();
 
+    // OTA callbacks can run outside the thermostat loop. Unlock only here,
+    // after the preceding main-loop applyLatch() has synchronized relay_.
+    // Require an empty session as well, so a newly accepted upload cannot
+    // inherit a stale release request.
+    if (g_otaUnlockPending.load() && g_otaOwnerRequest.load() == 0 &&
+        !g_otaActive.load()) {
+        bool pending = true;
+        if (g_otaUnlockPending.compare_exchange_strong(pending, false)) {
+            g_otaRelayOff = false;
+            safety::otaLock(false);
+            LOG_W("OTA", "relay lock released after main-loop reconciliation");
+        }
+    }
+
     // [AUD-030] Обслуживание аварийного резерва кучи: освободить резерв, если
     // куча провалилась, вернуть его, когда восстановилась. Стоит в начале
     // петли, чтобы решение принималось до того, как этот проход нальёт новые
     // данные в очереди отправки. На ESP32 — пустой вызов.
     port::heapGuardTick();
 
-    // [BUG-064] Порт WS должен знать, идёт ли приём OTA: пока g_otaActive,
-    // broadcastText() не шлёт НИЧЕГО — ни кадров, ни keepalive [L-02]. Приём
-    // 443 КБ самый голодный по куче процесс на плате, и каждый pbuf там —
-    // риск вернуться в доказанный крэш blob'а. Флаг переносится здесь, а не
-    // пишется по месту изменения: g_otaActive меняется в девяти ветках
-    // OTA-обработчика, одна синхронизация в петле не оставит расхождений.
+    // [BUG-064] Порт WS должен знать о защищённой OTA-сессии: пока передаётся
+    // образ или активна OTA-защёлка реле, broadcastText() не шлёт ни кадры,
+    // ни keepalive [L-02]. Приём образа голоден по куче, а защёлка держит
+    // ресурсы освобождёнными, пока пользователь выбирает файл. otaPrepare()
+    // выставляет флаг немедленно, эта синхронизация страхует пути выхода.
     //
-    // [AUD-012] Снятие ЗАВИСШЕЙ сессии: если с последнего прогресса прошло
-    // больше срока OTA-блокировки, загрузки больше нет (обрыв, закрытая
-    // вкладка), а флаг остался в true. Такой флаг навсегда глушил WebSocket.
-    // Срок блокировки здесь уместен: он и есть ограничение на «зависшую»
-    // сессию, а пользователь всё равно может подтвердить снятие блокировки
-    // через POST /api/update/confirm.
-    if (g_otaActive) {
+    // [AUD-012] Зависшая сессия (нет прогресса 5 минут) отменяется здесь.
+    // Abort и remount выполняются до отложенного снятия блокировки, чтобы не
+    // включить реле во время записи во Flash.
+    if (g_otaActive.load() || g_otaOwnerRequest.load() != 0) {
         // [AUD-012, регрессия 20.10.2026] Разность ЗНАКОВАЯ.
         //
         // Отметку прогресса обновляет задача AsyncTCP (otaUploadProgress() на
@@ -6276,14 +6389,27 @@ void loop() {
         // millis()) означает «прогресс был только что» — и зависанием не
         // считается. Переполнение самого millis() через 49,7 сут знак тоже
         // переживает: срок блокировки заведомо меньше 2^31 мс.
-        const int32_t idleMs = (int32_t)((uint32_t)millis() - g_otaLastProgressMs);
+        const int32_t idleMs = (int32_t)((uint32_t)millis() -
+                                          g_otaLastProgressMs.load());
         if (idleMs > (int32_t)TH_OTA_LOCK_TIMEOUT_MS) {
             LOG_W("OTA", "stale session cleared (no progress for %u ms)",
                   (unsigned)idleMs);
-            g_otaActive = false;
+            port::otaAbort();
+            if (g_otaFsUnmounted.exchange(false)) {
+                g_fsMounted = port::fsBegin();
+                LOG_W("OTA", "filesystem remount after stale upload: %s",
+                      g_fsMounted ? "ok" : "failed");
+            }
+            g_otaOwnerRequest.store(0);
+            g_otaFsStarted = false;
+            g_otaFsPreflightUsed = 0;
+            g_otaIsFs = false;
+            g_otaActive.store(false);
+            g_otaRelayOff = false;
+            g_otaUnlockPending.store(true);
         }
     }
-    port::setOtaBusy(g_otaActive);
+    port::setOtaBusy(g_otaActive.load() || g_otaRelayOff.load());
 
     // [AUD-030] ТРЕТИЙ ЭШЕЛОН: аварийный провал (резерв отдан, куча была ниже
     // TH_HEAP_CRITICAL). Мягкой паузы недостаточно — уже налитая очередь TCP TX

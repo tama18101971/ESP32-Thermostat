@@ -465,10 +465,10 @@ try {
   await waitFor('!!document.querySelector("#climateForm")');
   await js(`const slider = document.querySelector('#climate_k'); slider.value = '.91'; slider.dispatchEvent(new Event('input', {bubbles:true}));`);
   settings.k = .14;
-  await poll(() => js('refreshPage({force:true}).then(() => document.querySelector("#pageLink").textContent.includes("Проверьте черновик"))'),
+  await poll(() => js('refreshPage({force:true}).then(() => document.querySelector("#pageLink").textContent.includes("Устройство изменило данные. Проверьте изменения перед сохранением."))'),
     'remote configuration change arrives without replacing draft');
   assert.equal(await js('document.querySelector("#climate_k").value'), '0.91');
-  assert.match(await js('document.querySelector("#pageLink").textContent'), /Проверьте черновик/);
+  assert.match(await js('document.querySelector("#pageLink").textContent'), /Устройство изменило данные\. Проверьте изменения перед сохранением\./);
   await openPage('home', true);
   await openPage('climate', true);
   assert.equal(await js('document.querySelector("#climate_k").value'), '0.91');

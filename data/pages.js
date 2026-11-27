@@ -43,6 +43,18 @@ function createTransport({
     if (saved && validToken(saved)) key = saved.toLowerCase();
   } catch { /* Storage is optional. */ }
 
+  // Keep every open tab in step when another tab enters or revokes the key.
+  // The storage event is not fired in the tab that made the change, so its
+  // existing setToken() path remains the single-tab notification.
+  globalThis.addEventListener?.('storage', event => {
+    if (event.key !== tokenKey && event.key !== null) return;
+    const next = event.newValue && validToken(event.newValue)
+      ? event.newValue.toLowerCase() : '';
+    if (next === key) return;
+    key = next;
+    onAuth(Boolean(key));
+  });
+
   function setToken(value = '') {
     if (value && !validToken(value)) {
       throw new Error('Проверьте 16 знаков ключа из Serial.');
@@ -1015,9 +1027,9 @@ function sensorsView() {
       (!wireless || sensorFilter !== 'ble' ? `<h2>Проводные датчики · ${escapeHTML(ds.count)}</h2>${wiredRows}` : '') +
       (!esp8266UI && !ble ? loadMessage(bleRoute) : '') + (sensorFilter !== 'ble' ? `<details id="busDiagnostics"><summary>Диагностика шины</summary>
       ${row('DS18B20 на связи', ds.onlineCount + ' / ' + ds.count)}${row('Известные слоты', ds.knownSlots)}
-      ${row('CRC', ds.crcErrors)}${row('Потери', ds.lossEvents)}${row('Ошибки чтения', ds.readGlitches)}
+      ${row('Вне диапазона', ds.outOfRangeErrors)}${row('Потери', ds.lossEvents)}${row('Ошибки чтения', ds.readGlitches)}
       ${row('Перепривязки', ds.rebinds)}${row('Удаления из реестра', ds.registryEvictions)}
-      ${row('Перезапуски датчика', ds.powerOnResets)}${row('Проверка застывания', binary(ds.stuckVerifying))}
+      ${row('Эпизоды 85 °C', ds.powerOnResets)}${row('Проверка застывания', binary(ds.stuckVerifying))}
       ${row('Восстановление', binary(ds.recovering))}${row('Измерения для восстановления', ds.recoverySamples)}</details>` : '') + preference,
     bind() {
       $('page5').querySelectorAll('[data-sensor-filter]').forEach(button => button.onclick = () => {

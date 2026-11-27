@@ -26,7 +26,7 @@ const STATUS = {
     rom1: '28-FF0000000002', online1: true, valid1: true, raw1: 23.49,
     filtered1: 23.49, failures1: 0,
     onlineCount: 2, recoverySamples: 0, recovering: false, skipFilters: false,
-    crcErrors: 0, lossEvents: 0, crc0: 0, loss0: 0, crc1: 0, loss1: 0,
+    outOfRangeErrors: 0, lossEvents: 0, oor0: 0, loss0: 0, oor1: 0, loss1: 0,
     slot0: 0, slot1: 1, absentScans0: 0, absentScans1: 0,
   },
   backup: {
@@ -236,8 +236,20 @@ const ROUTES = {
     intervalSec: 3600, count: hours.length, capacity: 144, saves: 3, hours,
   },
   '/api/sensors': {
-    count: 2, onlineCount: 2, sensors: [], recoverySamples: 0,
-    recovering: false, skipFilters: false, crcErrors: 0,
+    count: 2, onlineCount: 2,
+    sensors: [
+      { index: 0, rom: '28-FF0000000001', online: true, valid: true,
+        raw: 23.45, filtered: 23.45, failures: 0, resolution: 12,
+        state: true, slot: 0, absentScans: 0 },
+      { index: 1, rom: '28-FF0000000002', online: true, valid: true,
+        raw: 23.49, filtered: 23.49, failures: 0, resolution: 12,
+        state: true, slot: 1, absentScans: 0 },
+    ],
+    recoverySamples: 0, recovering: false, skipFilters: false,
+    outOfRangeErrors: 0, lossEvents: 0, oor0: 0, loss0: 0,
+    oor1: 0, loss1: 0, readGlitches: 0, powerOnResets: 0,
+    knownSlots: 2, rebinds: 2, registryEvictions: 0,
+    stuckTrips: 0, stuckFalseAlarms: 0, stuckVerifying: false,
   },
   '/api/ping': { pong: true, uptime: 86400, mode: 3, ip: '192.168.1.50' },
   '/api/ble': {

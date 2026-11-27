@@ -39,6 +39,7 @@
 // и без config.h он не виден — блок молча выпадает, а http.cpp падает
 // «StreamDiag does not name a type».
 #include "config.h"
+#include <stdint.h>
 
 #if !defined(TH_PLATFORM_ESP8266)
 // Включается ЗДЕСЬ, а не только в http.cpp: член Server ниже объявлен как
@@ -150,6 +151,9 @@ bool otaEnd();
  *  точного размера области/раздела. */
 bool otaBeginFs(size_t sizeHint);
 
+/** Проверить платформу и layout FS-образа по геометрии LittleFS superblock. */
+bool otaFsProfileMatches(const uint8_t* imagePrefix, size_t size);
+
 /** [BUG-058] Завершение записи образа FS (после успешного otaEnd()).
  *  Точка расширения: на ESP8266 дописывания остатка области не требуется
  *  (LittleFS размечает пустое место сама), на ESP32 запись покрывает
@@ -233,6 +237,9 @@ public:
 
     String uri() const;
     Method method() const;
+    /** Идентификатор запроса, стабильный между upload callback и post handler.
+     *  Нужен для привязки OTA-сессии к одному HTTP-запросу. */
+    uintptr_t identity() const;
 };
 
 /** Стадия multipart-загрузки текущего запроса (только OTA). */

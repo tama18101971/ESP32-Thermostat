@@ -154,6 +154,17 @@ bool Storage::scanSlot(uint32_t slot, SlotInfo& info) {
     SlotHeader sh;
     if (!flashRead(slotAddr(slot), &sh, sizeof(sh))) return false;
     if (sh.magic != SLOT_MAGIC) return false;
+    if (sh.reserved != 0u && sh.reserved != (uint32_t)TH_FLASH_LAYOUT_ID) {
+        LOG_W("NVS", "slot %u has layout=%u, expected=%u - ignored",
+              (unsigned)slot, (unsigned)sh.reserved,
+              (unsigned)TH_FLASH_LAYOUT_ID);
+        return false;
+    }
+    if (sh.reserved == 0u) {
+        // Existing firmware wrote zero here. Keep those records readable for
+        // in-place upgrades; all newly created slots carry an explicit ID.
+        LOG_D("NVS", "slot %u has legacy untagged layout", (unsigned)slot);
+    }
 
     uint32_t c = crcBegin();
     c = crcFeed(c, &sh.magic,    4);
@@ -233,7 +244,7 @@ bool Storage::writeSlotHeader(uint32_t slot, uint32_t baseSeq) {
     SlotHeader sh;
     sh.magic    = SLOT_MAGIC;
     sh.baseSeq  = baseSeq;
-    sh.reserved = 0;
+    sh.reserved = (uint32_t)TH_FLASH_LAYOUT_ID;
 
     uint32_t c = crcBegin();
     c = crcFeed(c, &sh.magic,    4);
@@ -546,71 +557,52 @@ bool Storage::readUncached(uint16_t type, void* out, size_t len, int16_t preferS
     // и cache_[t] заполняется в appendRecord() при каждой записи. Именно
     // поэтому дефект дожил незамеченным — заражён был только некешируемый путь.
     //
-    // Активный слот содержит самое свежее значение каждого типа по построению
-    // (rotate() переносит последнее значение каждого типа), поэтому проход по
-    // нему первому даёт правильный ответ; остальные слоты — запасной путь на
-    // случай, если в активном нужного типа нет.
-    for (uint32_t pass = 0; pass < 2; pass++) {
-        for (uint32_t i = 0; i < TH_NVS_SLOT_COUNT; i++) {
-            uint32_t slot;
-            if (pass == 0) {
-                // Первый проход: preferSlot (или активный слот, если он не
-                // задан). Там запись типа лежит последней.
-                const int16_t first = (preferSlot >= 0) ? preferSlot : active_;
-                if (first < 0) return false;
-                slot = (uint32_t)first;
-            } else {
-                slot = i;
-                const int16_t first = (preferSlot >= 0) ? preferSlot : active_;
-                if (first >= 0 && slot == (uint32_t)first) continue;
-            }
-            if (!slots_[slot].headerValid) continue;
+    const int16_t preferred = (preferSlot >= 0) ? preferSlot : active_;
+    const uint32_t start = (preferred >= 0 &&
+                            (uint32_t)preferred < TH_NVS_SLOT_COUNT)
+                               ? (uint32_t)preferred : 0u;
+    bool found = false;
+    uint32_t bestSequence = 0;
+    uint8_t candidate[STORAGE_MAX_PAYLOAD];
 
-            // [M-02] Ищем ПОСЛЕДНЮЮ запись нужного типа, то есть с максимальным
-            // sequence. Обход остаётся прежним (проверки magic/commit/границ не
-            // трогаем), меняется только решение «какая найденная запись свежая» —
-            // и оно вынесено в чистый заголовок record_pick.h, чтобы правило
-            // проверялось нативным тестом: на стенде проверить нечем, графика на
-            // устройстве ещё нет.
-            stg::Freshest freshest;
+    // Проверяем все совпадающие записи, а не только последнюю запись в
+    // первом слоте. Если самая новая страница повреждена, выбирается
+    // следующая CRC-валидная страница по глобальному sequence.
+    for (uint32_t step = 0; step < TH_NVS_SLOT_COUNT; ++step) {
+        const uint32_t slot = (start + step) % TH_NVS_SLOT_COUNT;
+        if (!slots_[slot].headerValid) continue;
 
-            uint32_t off = STORAGE_SLOT_HDR_SIZE;
-            while (off + sizeof(RecordHeader) <= TH_NVS_SECTOR_SIZE) {
-                RecordHeader rh;
-                if (!flashRead(slotAddr(slot) + off, &rh, sizeof(rh))) break;
-                if (rh.magic != REC_MAGIC) break;
-                if (rh.type == REC_INVALID || rh.type > REC_TYPE_MAX) break;
-                if (rh.commit != (COMMIT_MARK ^ rh.sequence)) break;
-                if (rh.length > STORAGE_MAX_PAYLOAD) break;
-
-                const uint32_t recSize = sizeof(RecordHeader) + align4(rh.length);
-                if (off + recSize > TH_NVS_SECTOR_SIZE) break;
-
-                if (rh.type == type && rh.length == len) {
-                    freshest.offer(off, rh.sequence);
-                }
-                off += recSize;
-            }
-
-            if (!freshest.found) continue;
-
-            // Читаем найденное и проверяем CRC, чтобы не отдать повреждённые
-            // данные. Повторное чтение заголовка здесь же, поэтому смещение
-            // округления не полагаемся ни на что, кроме того, что оно записано
-            // самим обходом.
+        uint32_t off = STORAGE_SLOT_HDR_SIZE;
+        while (off + sizeof(RecordHeader) <= TH_NVS_SECTOR_SIZE) {
             RecordHeader rh;
-            if (!flashRead(slotAddr(slot) + freshest.offset, &rh, sizeof(rh))) continue;
+            if (!flashRead(slotAddr(slot) + off, &rh, sizeof(rh))) break;
+            if (rh.magic != REC_MAGIC) break;
+            if (rh.type == REC_INVALID || rh.type > REC_TYPE_MAX) break;
+            if (rh.commit != (COMMIT_MARK ^ rh.sequence)) break;
+            if (rh.length > STORAGE_MAX_PAYLOAD) break;
 
-            uint32_t cc = crcBegin();
-            cc = crcFeed(cc, &rh.type, 2);
-            cc = crcFeed(cc, &rh.length, 2);
-            if (!flashRead(slotAddr(slot) + freshest.offset + sizeof(RecordHeader),
-                           out, len)) continue;
-            cc = crcFeed(cc, out, len);
-            if (crcEnd(cc) == rh.crc) return true;
+            const uint32_t recSize = sizeof(RecordHeader) + align4(rh.length);
+            if (off + recSize > TH_NVS_SECTOR_SIZE) break;
+
+            if (rh.type == type && rh.length == len && len <= sizeof(candidate)) {
+                uint32_t cc = crcBegin();
+                cc = crcFeed(cc, &rh.type, 2);
+                cc = crcFeed(cc, &rh.length, 2);
+                if (flashRead(slotAddr(slot) + off + sizeof(RecordHeader),
+                              candidate, len)) {
+                    cc = crcFeed(cc, candidate, len);
+                    if (crcEnd(cc) == rh.crc &&
+                        (!found || rh.sequence >= bestSequence)) {
+                        memcpy(out, candidate, len);
+                        bestSequence = rh.sequence;
+                        found = true;
+                    }
+                }
+            }
+            off += recSize;
         }
     }
-    return false;
+    return found;
 }
 
 bool Storage::read(uint16_t type, void* out, size_t len) {

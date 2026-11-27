@@ -196,6 +196,8 @@ void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t n
         c.info.lastReadValid = false;
         c.info.failCount  = 0;
         c.lossCounted_    = false;
+        c.powerOn85Streak_ = 0;
+        c.powerOn85Confirmed_ = false;
         c.hasValue_       = false;
         c.presentOnBus_   = false;
         c.successStreak_  = 0;
@@ -223,6 +225,8 @@ void TemperatureSensors::applyPoolAction(uint8_t idx, sp::Action act, uint32_t n
     c.needsSeed_ = true;
     c.info.failCount     = 0;
     c.lossCounted_       = false;
+    c.powerOn85Streak_   = 0;
+    c.powerOn85Confirmed_ = false;
     c.info.lastReadValid = false;
     c.info.online        = true;   // оптимизм до первого чтения
     c.info.state         = SENSOR_ONLINE;
@@ -336,24 +340,28 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     const bool inPowerOnWindow = (int32_t)(nowMs - powerOnWindowEndMs_[idx]) < 0;
     if (rawC == TH_DS18B20_POWER_ON_C) {
         if (inPowerOnWindow) {
+            c.powerOn85Streak_ = 0;
+            c.powerOn85Confirmed_ = false;
             c.info.lastReadValid = false;
             c.hasValue_          = false;
             LOG_D("SENSOR",
                   "sensor %u: power-on value %.0f C discarded (startup window)",
                   (unsigned)idx, (double)rawC);
-        } else {
-            // Вне окна старта 85 °C — это НЕ измерение, а перезапуск датчика
-            // (просадка питания). Ни crcErrors_, ни lossEvents_ здесь: по
-            // OPEN_ISSUES §8.4 это третья, отдельная неисправность. Канал
-            // уводится в отказ, чтобы датчик, вечно залипший на 85, был
-            // объявлен потерянным, а не молчал в графике.
+        } else if (!c.powerOn85Confirmed_) {
+            if (c.powerOn85Streak_ < 3) c.powerOn85Streak_++;
+            if (c.powerOn85Streak_ < 3) {
+                handleFailure(idx, nowMs);
+                return;
+            }
+            c.powerOn85Confirmed_ = true;
             powerOnResets_++;
             LOG_W("SENSOR",
-                  "sensor %u: restarted (85 C outside startup window), count %lu",
+                  "sensor %u: confirmed 85 C outside startup window, count %lu",
                   (unsigned)idx, (unsigned long)powerOnResets_);
-            handleFailure(idx, nowMs);
         }
-        return;
+    } else {
+        c.powerOn85Streak_ = 0;
+        c.powerOn85Confirmed_ = false;
     }
 
     if (rawC == static_cast<float>(TH_DS18B20_DISCONNECTED_C)) {
@@ -374,7 +382,7 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     // Дополнительная защита: значение вне физического диапазона DS18B20
     // считается повреждённым (CRC прошёл, но данные бессмысленны).
     if (rawC < TH_DS18B20_MIN_VALID || rawC > TH_DS18B20_MAX_VALID || rawC != rawC) {
-        crcErrors_[idx & 1]++;
+        outOfRangeErrors_[idx & 1]++;
         handleFailure(idx, nowMs);
         return;
     }

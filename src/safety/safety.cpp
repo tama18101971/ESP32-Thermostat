@@ -5,6 +5,7 @@
 #include "log.h"
 #include "port/board.h"
 #include <Arduino.h>
+#include <atomic>
 
 namespace th {
 namespace safety {
@@ -12,23 +13,26 @@ namespace safety {
 static uint32_t s_lastFeedMs   = 0;
 static bool     s_armed        = false;
 static bool     s_forcedOff    = false;   // блокировка по watchdog
-static bool     s_otaLock      = false;   // блокировка на время прошивки [BUG-002]
-// [A-H2] Момент, когда блокировка прошивки истекает сама. 0 = блокировки нет.
-static uint32_t s_otaLockUntil = 0;
+static std::atomic<bool> s_otaLock{false}; // блокировка на время прошивки [BUG-002]
 static uint32_t s_forcedCount  = 0;
-static bool     s_nvsHealthy   = true;
+// До результата storage().begin() реле остаётся заблокированным: настройки
+// по умолчанию нельзя принимать за сохранённую политику отопления.
+static std::atomic<bool> s_nvsHealthy{false};
 
 bool relayForcedOff()   { return s_forcedOff; }
-bool otaLocked()        { return s_otaLock; }
+bool otaLocked()        { return s_otaLock.load(); }
 uint32_t forcedOffCount() { return s_forcedCount; }
-bool nvsHealthy()       { return s_nvsHealthy; }
+bool nvsHealthy()       { return s_nvsHealthy.load(); }
 
 /**
  * Единая проверка блокировки. Её использует Thermostat::setRelay() перед
  * включением реле — это единственный барьер между аварийным состоянием и
  * нагревом.
  */
-bool locked() { return s_forcedOff || s_otaLock || port::boardRelayWatchdogTripped(); }
+bool locked() {
+    return s_forcedOff || s_otaLock.load() || !s_nvsHealthy.load() ||
+           port::boardRelayWatchdogTripped();
+}
 
 bool begin() {
     // ---- ШАГ 0 БЕЗОПАСНОСТИ: реле выключено, ДО всего остального ----
@@ -44,12 +48,13 @@ bool begin() {
     // список страпингов платформы, поэтому та же гарантия выполняется и на
     // ESP32, и на ESP32-C3 — но по их собственным спискам.
     port::boardInit();
+    port::boardSetRelayInhibited(false);
 
     s_lastFeedMs  = millis();
     s_armed       = true;
     s_forcedOff   = false;
     s_otaLock     = false;
-    s_otaLockUntil = 0;
+    s_nvsHealthy.store(false);
     s_forcedCount = 0;
 #if defined(TH_RELAY2_PIN) && TH_RELAY2_PIN >= 0
 LOG_I("SAFE", "relay forced OFF at boot (GPIO%d + mirror GPIO%d, %s)",
@@ -73,31 +78,23 @@ void relayOff() {
 }
 
 void rearm() {
-    // Блокировку OTA rearm() НЕ снимает: её снимает только явное
-    // подтверждение пользователя (otaLock(false)) [BUG-002].
+    // Блокировку OTA rearm() НЕ снимает: её снимает только OTA-cleanup после
+    // abort/remount или явное подтверждение пользователя.
     if (!s_forcedOff) return;
     s_forcedOff = false;
     LOG_W("SAFE", "relay re-armed (main loop alive)");
 }
 
 void otaLock(bool on) {
-    // [A-H2] Ставим срок ДО проверки на неизменность: повторный вызов
-    // otaLock(true) (например, второе открытие /update) должен продлить
-    // блокировку, а не молча проигнорироваться.
-    if (on) s_otaLockUntil = millis() + TH_OTA_LOCK_TIMEOUT_MS;
-    if (s_otaLock == on) return;
-    s_otaLock = on;
-    if (!on) s_otaLockUntil = 0;
+    if (s_otaLock.load() == on) return;
+    // GPIO-защёлка сериализует физический выход с уже выполняющимся
+    // boardSetRelay(true) на ESP32. Сначала запрещаем GPIO, затем публикуем
+    // lock в логике; при снятии порядок обратный по смыслу — основной флаг
+    // остаётся поднятым, пока аппаратный запрет уже снят.
+    port::boardSetRelayInhibited(on);
+    s_otaLock.store(on);
     LOG_W("SAFE", "OTA relay lock %s",
           on ? "ENGAGED" : "released");
-}
-
-void otaTouch() {
-    // [A-H2] Идёт загрузка прошивки — блокировку продлеваем. Иначе долгая
-    // передача (медленный канал) упёрлась бы в таймаут и вернула управление
-    // реле ровно в тот момент, когда идёт запись во Flash.
-    if (!s_otaLock) return;
-    s_otaLockUntil = millis() + TH_OTA_LOCK_TIMEOUT_MS;
 }
 
 void feed() {
@@ -105,7 +102,7 @@ void feed() {
     port::boardFeedRelayWatchdog();
 }
 
-void setNvsHealthy(bool v) { s_nvsHealthy = v; }
+void setNvsHealthy(bool v) { s_nvsHealthy.store(v); }
 
 void tick() {
     if (!s_armed) return;
@@ -118,15 +115,6 @@ void tick() {
         s_lastFeedMs = now;   // чтобы не срабатывать каждый проход
     }
 
-    // [A-H2] Истечение срока OTA-блокировки. Проверка через знаковую разность
-    // (int32_t), а не «now >= until»: millis() переполняется каждые 49,7
-    // суток, и простое сравнение перестало бы работать после переполнения.
-    // Событие не повторяется: срок обнуляется вместе с флагом.
-    if (s_otaLock && (int32_t)(now - s_otaLockUntil) >= 0) {
-        s_otaLock      = false;
-        s_otaLockUntil = 0;
-        LOG_W("SAFE", "OTA lock released (timeout)");
-    }
 }
 
 } // namespace safety

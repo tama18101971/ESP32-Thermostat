@@ -433,7 +433,7 @@ void Clock::rtcService(uint32_t nowMs) {
             }
             if (rtcBusAttempts_ < TH_RTC_MAX_BUS_ATTEMPTS) ++rtcBusAttempts_;
             nextRtcMs_ = nowMs + (rtcBusAttempts_ == TH_RTC_MAX_BUS_ATTEMPTS
-                                  ? TH_RTC_POLL_MS * 10UL : TH_RTC_RETRY_MS);
+                                  ? TH_RTC_POLL_MS : TH_RTC_RETRY_MS);
         } else {
             // Модуль отвечает — шина исправна, счётчик неудач не его дело.
             rtcBusAttempts_ = 0;

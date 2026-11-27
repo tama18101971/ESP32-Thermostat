@@ -19,6 +19,7 @@
 #include "sys.h"   // sysFreeHeap() — ради TH_HTTP_STREAM_DIAG
 
 #include <LittleFS.h>
+#include <atomic>
 
 #if !defined(TH_PLATFORM_ESP8266)
 #include <ESPAsyncWebServer.h>
@@ -220,6 +221,31 @@ bool otaBeginFs(size_t sizeHint) {
 #endif
 }
 
+bool otaFsProfileMatches(const uint8_t* imagePrefix, size_t size) {
+    // LittleFS stores block_size and block_count at byte offsets 24 and 28
+    // in the superblock. Those fields are in the first 32 bytes, unlike the
+    // root-directory filename marker: on the ESP8266 image its metadata is
+    // in the second 8 KiB block (offset 8392), too late to stage safely in
+    // the small ESP8266 heap before erasing the live filesystem.
+    if (!imagePrefix || size < 32) return false;
+    const auto readLe32 = [](const uint8_t* p) -> uint32_t {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+               ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    };
+    const uint32_t blockSize = readLe32(imagePrefix + 24);
+    const uint32_t blockCount = readLe32(imagePrefix + 28);
+#if defined(TH_PLATFORM_ESP8266) && TH_FLASH_LAYOUT_ID == 2
+    constexpr uint32_t kExpectedBlockSize = 8192;
+#elif defined(TH_PLATFORM_ESP32) && TH_FLASH_LAYOUT_ID == 1
+    constexpr uint32_t kExpectedBlockSize = 4096;
+#else
+    return false;
+#endif
+    return blockSize == kExpectedBlockSize &&
+           blockCount == (TH_OTA_FS_MAX_SIZE / kExpectedBlockSize) &&
+           (TH_OTA_FS_MAX_SIZE % kExpectedBlockSize) == 0;
+}
+
 bool otaEnd() {
 #if defined(TH_PLATFORM_ESP8266)
     // [BUG-053b] true = «размер считать по фактически принятому», как в
@@ -321,19 +347,19 @@ namespace {
 
 // [BUG-064] Флаг «приём OTA идёт». Живёт в порту, а не в web-слое, потому
 // что спрашивает его порт WS (src/port/ws.cpp): слои ходят только в одну
-// сторону — web -> port. web::loop() синхронизирует его со своим
-// g_otaActive каждым проходом.
+// сторону — web -> port. web::loop() синхронизирует его со стадией OTA и
+// защёлкой реле; otaPrepare() выставляет флаг до закрытия WS-клиентов.
 //
 // Определение ЗДЕСЬ, в общей секции до раздела «2) ESP32»: код ниже
 // #if !defined(TH_PLATFORM_ESP8266) на ESP8266 не компилируется вовсе,
 // и определения, перенесённые туда «рядом с ответчиком», дали undefined
 // reference при линковке esp8266 (поймано этой же правкой на pio run).
-bool s_otaBusy = false;
+std::atomic<bool> s_otaBusy{false};
 
 } // namespace
 
-void setOtaBusy(bool busy) { s_otaBusy = busy; }
-bool otaBusy() { return s_otaBusy; }
+void setOtaBusy(bool busy) { s_otaBusy.store(busy); }
+bool otaBusy() { return s_otaBusy.load(); }
 
 // ===========================================================================
 //  2) ESP32 — ESPAsyncWebServer
@@ -504,6 +530,10 @@ String Request::arg(const char* name) const {
 
 String Request::uri() const {
     return s_req ? s_req->url() : String();
+}
+
+uintptr_t Request::identity() const {
+    return reinterpret_cast<uintptr_t>(s_req);
 }
 
 Method Request::method() const {
@@ -1202,6 +1232,15 @@ String Request::arg(const char* name) const {
 
 String Request::uri() const {
     return s_server ? s_server->raw().uri() : String();
+}
+
+uintptr_t Request::identity() const {
+    // ESP8266WebServer serializes request handling in loop(). The remote port
+    // identifies the active connection across the upload and post callbacks.
+    if (!s_server) return 0;
+    WiFiClient& client = s_server->raw().client();
+    if (!client.connected()) return 0;
+    return (uintptr_t)client.remotePort() + 1u;
 }
 
 Method Request::method() const {

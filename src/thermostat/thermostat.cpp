@@ -188,18 +188,23 @@ void Thermostat::loadRuntimeState() {    RuntimePayload rp;
 // ===========================================================================
 void Thermostat::update(uint32_t nowMs) {
     // --- тик датчиков: 1 с [ORIGINAL timer1000] ---
-    if ((uint32_t)(nowMs - lastSensorTickMs_) >= TH_TICK_SENSOR_MS) {
-        // Компенсация дрейфа: += вместо "= now", чтобы не накапливать ошибку.
-        lastSensorTickMs_ += TH_TICK_SENSOR_MS;
-        if ((uint32_t)(nowMs - lastSensorTickMs_) >= TH_TICK_SENSOR_MS) lastSensorTickMs_ = nowMs;
+    const uint32_t sensorElapsedMs = (uint32_t)(nowMs - lastSensorTickMs_);
+    if (sensorElapsedMs >= TH_TICK_SENSOR_MS) {
+        // Сохраняем фазу периодического тика и учитываем все прошедшие
+        // секунды. Сам опрос шины остаётся одним вызовом: повторять чтение
+        // датчика задним числом нельзя, а длительности должны идти по millis.
+        const uint32_t elapsedTicks = sensorElapsedMs / TH_TICK_SENSOR_MS;
+        lastSensorTickMs_ += elapsedTicks * TH_TICK_SENSOR_MS;
 
-        // [ORIGINAL] seconds++ — счётчик длительности текущего состояния реле.
-        if (seconds_ < 0xFFFFFFFFUL) seconds_++;
+        // [ORIGINAL] Секунды длительности реле и uptime наверстывают паузу.
+        seconds_ = (elapsedTicks > 0xFFFFFFFFUL - seconds_)
+                       ? 0xFFFFFFFFUL : seconds_ + elapsedTicks;
 
         // [A-L11] Накопительный uptime, растущий на том же тике. Раньше он
         // считался как (millis() - bootMs_) / 1000, то есть обнулялся при
         // переполнении millis() — на 49,7 сутках непрерывной работы.
-        if (uptimeSeconds_ < 0xFFFFFFFFUL) uptimeSeconds_++;
+        uptimeSeconds_ = (elapsedTicks > 0xFFFFFFFFUL - uptimeSeconds_)
+                             ? 0xFFFFFFFFUL : uptimeSeconds_ + elapsedTicks;
 
         // [BUG-023] Периодически сохраняем состояние незавершённого цикла.
         // Раньше REC_RUNTIME писался только в POST /api/reboot, поэтому при
@@ -347,8 +352,17 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         bleMacValid_ = false;
     }
 
+    const uint32_t rawXferDt = xferTickSet_
+        ? (uint32_t)(nowMs - lastXferTickMs_)
+        : (uint32_t)TH_TICK_SENSOR_MS;
+    lastXferTickMs_ = nowMs;
+    xferTickSet_ = true;
+    // После блокировки loop не переносим весь долгий разрыв в один шаг
+    // ограничения скорости: допускаем не больше двух обычных интервалов.
+    const uint32_t maxXferDt = 2UL * (uint32_t)TH_TICK_SENSOR_MS;
+    const uint32_t xferDt = rawXferDt > maxXferDt ? maxXferDt : rawXferDt;
     const xfer::Output xout = xfer::step(xferState_, sout.active, activeValid,
-                                         activeTarget, (uint32_t)TH_TICK_SENSOR_MS);
+                                         activeTarget, xferDt);
     if (sout.switched) {
         // Смена источника: память производной lookahead относится к прежнему
         // источнику. Иначе линейный переход дал бы ложный rate × горизонт.
@@ -821,14 +835,7 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
 
     if (relay_ == on) return;
 
-    if (on && !la::regSwitchAllowed(relayEverOff_, nowMs, relayOffMs_,
-                                   TH_MIN_RELAY_INTERVAL_S)) return;
-
     const bool wasOn = relay_;
-    if (!on) {
-        relayOffMs_ = nowMs;
-        relayEverOff_ = true;
-    }
     relay_ = on;
     port::boardSetRelay(on);
     relayChanges_++;
@@ -1332,7 +1339,7 @@ void Thermostat::handleFreezeTick(uint32_t nowMs) {
 // ЧТО БЫЛО СЛОМАНО (подтверждено владельцем 30.09.2026)
 // ---------------------------------------------------------------------------
 // Сбой происходил РОВНО на 15-й минуте непрерывного нагрева, то есть по
-// TH_STUCK_CHECK_MS. Датчики были исправны: failCount, crcErrors и lossEvents
+// TH_STUCK_CHECK_MS. Датчики были исправны: failCount, outOfRangeErrors и lossEvents
 // не росли, показания обновлялись. Три независимых дефекта:
 //
 //   1. РОСТ СЧИТАЛСЯ ПО СРЕДНЕМ (filteredAvg_), а не по каналам. Залипший

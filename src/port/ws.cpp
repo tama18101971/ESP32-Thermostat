@@ -905,6 +905,10 @@ bool WsServer::broadcastText(const char* text) {
     const size_t len = strlen(text);
     if (len == 0 || len >= 65536) return false;
 
+    // AsyncWebSocket callbacks and the OTA handler can run on different
+    // tasks. Suppress new frames as soon as OTA preparation starts.
+    if (port::otaBusy()) return false;
+
     // Возвращаемое значение — единственный честный признак доставки:
     // DISCARDED означает «не клиенту», и тогда вызывающий знает, что кадр не
     // ушёл. Никакой проверки «окна отправки» здесь нет и не нужно: библиотека

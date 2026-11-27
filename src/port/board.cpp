@@ -25,6 +25,7 @@
 #  include <WiFi.h>
 #  include <esp_mac.h>
 #  include <esp_err.h>
+#  include <freertos/FreeRTOS.h>
 #endif
 
 namespace port {
@@ -52,12 +53,12 @@ void boardInit() {
     // Это единственное место, где пин реле пишется напрямую: Thermostat ещё
     // не существует. Сразу после этого его relay_ тоже выставляется в false
     // в Thermostat::begin(), так что состояния согласованы.
-    pinMode(TH_RELAY_PIN, OUTPUT);
     digitalWrite(TH_RELAY_PIN, TH_RELAY_OFF_LEVEL);
+    pinMode(TH_RELAY_PIN, OUTPUT);
 #if defined(TH_RELAY2_PIN) && TH_RELAY2_PIN >= 0
     // Зеркало реле (второй котёл): гасим тем же «ШАГ 0», что и основной пин.
-    pinMode(TH_RELAY2_PIN, OUTPUT);
     digitalWrite(TH_RELAY2_PIN, TH_RELAY_OFF_LEVEL);
+    pinMode(TH_RELAY2_PIN, OUTPUT);
 #endif
 
 #if TH_STATUS_LED_USE
@@ -73,6 +74,15 @@ namespace {
 Ticker relayWatchdog;
 std::atomic<uint32_t> relayHeartbeatMs{0};
 std::atomic<bool> relayWatchdogTripped{false};
+bool relayInhibited = false;
+#if defined(TH_PLATFORM_ESP32)
+portMUX_TYPE relayMux = portMUX_INITIALIZER_UNLOCKED;
+void relayLock()   { portENTER_CRITICAL(&relayMux); }
+void relayUnlock() { portEXIT_CRITICAL(&relayMux); }
+#else
+void relayLock()   { noInterrupts(); }
+void relayUnlock() { interrupts(); }
+#endif
 }
 
 bool boardRelayWatchdogTripped() {
@@ -92,9 +102,16 @@ static void writeRelay(bool on) {
 }
 
 void boardSetRelay(bool on) {
-    writeRelay(on && !boardRelayWatchdogTripped());
-    // A timer callback on the other core may have tripped during the write.
-    if (on && boardRelayWatchdogTripped()) writeRelay(false);
+    relayLock();
+    writeRelay(on && !relayInhibited && !boardRelayWatchdogTripped());
+    relayUnlock();
+}
+
+void boardSetRelayInhibited(bool inhibited) {
+    relayLock();
+    relayInhibited = inhibited;
+    if (inhibited || boardRelayWatchdogTripped()) writeRelay(false);
+    relayUnlock();
 }
 
 void boardArmRelayWatchdog(uint32_t timeoutMs) {
@@ -103,7 +120,7 @@ void boardArmRelayWatchdog(uint32_t timeoutMs) {
         const uint32_t last = relayHeartbeatMs.load();
         if ((uint32_t)(millis() - last) < timeout) return;
         relayWatchdogTripped.store(true);
-        writeRelay(false);
+        boardSetRelay(false);
         ESP.restart();
     }, timeoutMs);
 }
