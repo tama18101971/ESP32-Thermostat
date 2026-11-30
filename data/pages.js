@@ -484,6 +484,17 @@ function graphRelayTime(seconds) {
   return hours + ' ч' + (remainder ? ' ' + remainder + ' мин' : '');
 }
 
+function graphRelayUsage(source) {
+  const { onMinutes, offMinutes } = source?.relayUsage ?? {};
+  if (!Number.isInteger(onMinutes) || onMinutes < 0 ||
+      !Number.isInteger(offMinutes) || offMinutes < 0 || onMinutes + offMinutes > 1440) return undefined;
+  return { on: onMinutes * 60, off: offMinutes * 60 };
+}
+
+function graphRelayCards({ on, off }) {
+  return stat('Реле включено', graphRelayTime(on)) + stat('Реле выключено', graphRelayTime(off));
+}
+
 const centi = value => Number.isInteger(value) && value > -32767 && value <= 32767 &&
   value !== GRAPH_DISCONNECTED_CENTI ? value / 100 : NaN;
 
@@ -680,11 +691,18 @@ function graphView() {
     });
     if (plot) bindGraph(plot, long, selectedTime);
   };
-  if (!plot) return { html: heading + tabs + (source ? '<p class="empty5">Нет данных для графика.</p>' : loadMessage(route)), bind };
+  const measuredRelay = long ? undefined : graphRelayUsage(source);
+  const relayNote = 'Время реле рассчитано по переключениям с запуска, максимум за последние 24 часа. После суток итог обновляется раз в минуту.';
+  if (!plot) {
+    const empty = source ? '<p class="empty5">Нет данных для графика.</p>' : loadMessage(route);
+    const summaries = measuredRelay
+      ? `<p class="note5">${relayNote}</p><div class="split5 section5 compactstats5 graph-summary5">${graphRelayCards(measuredRelay)}</div>` : '';
+    return { html: heading + tabs + empty + summaries, bind };
+  }
   const lows = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[2])) : plot.raw;
   const highs = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[3])) : plot.raw;
   const min = Math.min(...lows.filter(Number.isFinite)), max = Math.max(...highs.filter(Number.isFinite));
-  const relayTotals = graphRelayTotals(plot.rows, long, plot.interval);
+  const relayTotals = measuredRelay ?? graphRelayTotals(plot.rows, long, plot.interval);
   const error = failures.get(route);
   return {
     html: heading + tabs + graphLegend(long, plot.modes) + `
@@ -695,10 +713,10 @@ function graphView() {
       ${long ? '1 час. Температура активного источника усреднена за час. Полоса — доля работы реле за час.' :
         '5 минут. Температура активного источника слегка сглажена. Полоса — состояние реле в точках измерений.'}
       Пропуски сохранены. ${long ? 'Итог реле суммирует сохранённые часы.' :
-        'Время реле оценено по состоянию между соседними сохранёнными точками.'} ${plot.modes.length ? graphModeNote : ''}</p>
+        measuredRelay ? relayNote : 'Время реле оценено по состоянию между соседними сохранёнными точками.'} ${plot.modes.length ? graphModeNote : ''}</p>
       ${error ? loadMessage(route) : ''}
       <div class="split5 section5 compactstats5 graph-summary5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}
-      ${stat('Реле включено', graphRelayTime(relayTotals.on))}${stat('Реле выключено', graphRelayTime(relayTotals.off))}</div>`,
+      ${graphRelayCards(relayTotals)}</div>`,
     bind,
   };
 }

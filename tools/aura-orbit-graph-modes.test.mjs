@@ -13,6 +13,20 @@ const plot = (points, compact = false) => current.graphPlot({ intervalSec: 300, 
 const interval = (startTime, endTime, mode, sampleCount = 1) => ({ startTime, endTime, mode, sampleCount });
 const curve = (chart, name) => chart.match(new RegExp(`class="curve5" d="([^"]*)" stroke="var\\(--chart-${name}\\)"`))?.[1];
 
+test('relay cards use firmware totals even when there are no temperature points', () => {
+  const render = vm.runInNewContext(
+    readFileSync(new URL('../data32/graph.js', import.meta.url), 'utf8') + '\n graphView().html',
+    {
+      required: () => ({ points: [], relayUsage: { onMinutes: 955, offMinutes: 485 } }),
+      title: () => '', $: () => null,
+      stat: (label, value) => `${label} ${value}`,
+    },
+  );
+  assert.match(render, /Нет данных для графика/);
+  assert.match(render, /Реле включено 15 ч 55 мин/);
+  assert.match(render, /Реле выключено 8 ч 5 мин/);
+});
+
 test('modes use fixed numeric firmware codes; unexpected values are neutral', () => {
   assert.deepEqual([0, 1, 2, 3].map(historicalMode), ['boot', 'normal', 'backup', 'safe']);
   for (const mode of [97, -1, null, NaN, undefined, '2']) assert.equal(historicalMode(mode), 'unknown');

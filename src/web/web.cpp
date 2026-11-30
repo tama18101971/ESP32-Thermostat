@@ -4476,8 +4476,11 @@ static void handleGraph() {
     // Целочисленные сотые градуса экономят ~40% трафика.
     Json j;
     j.begin(g_jsonBuf, sizeof(g_jsonBuf));
-    j.add("{\"intervalSec\":%u,\"count\":%u,\"capacity\":%u,\"points\":[",
-          (unsigned)(TH_GRAPH_SAMPLE_MS / 1000UL), (unsigned)g.count(), (unsigned)g.capacity());
+    const auto usage = thermostat().relayUsageMinutes();
+    j.add("{\"intervalSec\":%u,\"count\":%u,\"capacity\":%u,"
+          "\"relayUsage\":{\"onMinutes\":%u,\"offMinutes\":%u},\"points\":[",
+          (unsigned)TH_GRAPH_SLOT_SEC, (unsigned)g.count(), (unsigned)g.capacity(),
+          (unsigned)usage.on, (unsigned)usage.off);
     if (j.overflow()) {
         LOG_E("API", "graph: head overflow");
         g_server.res().send(500, "application/json", "{\"error\":\"buffer\"}");

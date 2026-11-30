@@ -39,7 +39,17 @@
 #include "port/sys.h"   // sysChipTempC: кристалл как последний источник комнатной
 #endif
 
+#include "port/atomic.h"
+
 namespace th {
+
+// The web task reads both durations from a single snapshot.
+static port::Atomic<uint32_t> s_relayUsageMinutes{0};
+
+RelayUsageMinutes Thermostat::relayUsageMinutes() const {
+    const uint32_t packed = s_relayUsageMinutes.load();
+    return {static_cast<uint16_t>(packed), static_cast<uint16_t>(packed >> 16)};
+}
 
 Thermostat& thermostat() {
     static Thermostat instance;
@@ -69,6 +79,8 @@ bool Thermostat::begin(uint32_t nowMs) {
     // begin(), здесь состояние лишь подтверждается.
     relay_ = false;
     port::boardSetRelay(false);
+    relayUsage_.begin(millis());
+    s_relayUsageMinutes.store(0);
 
     // ШАГ 2: параметры регулятора из NVS.
     //
@@ -205,6 +217,10 @@ void Thermostat::update(uint32_t nowMs) {
         // переполнении millis() — на 49,7 сутках непрерывной работы.
         uptimeSeconds_ = (elapsedTicks > 0xFFFFFFFFUL - uptimeSeconds_)
                              ? 0xFFFFFFFFUL : uptimeSeconds_ + elapsedTicks;
+
+        relayUsage_.advance(millis());
+        const auto usage = relayUsage_.minutes();
+        s_relayUsageMinutes.store((uint32_t{usage.off} << 16) | usage.on);
 
         // [BUG-023] Периодически сохраняем состояние незавершённого цикла.
         // Раньше REC_RUNTIME писался только в POST /api/reboot, поэтому при
@@ -836,6 +852,7 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     const bool wasOn = relay_;
     relay_ = on;
     port::boardSetRelay(on);
+    relayUsage_.setRelay(on, millis());
     relayChanges_++;
 
     // [D-07] Метка начала принадлежит ФАЗЕ, а не реле: у цикла две фазы

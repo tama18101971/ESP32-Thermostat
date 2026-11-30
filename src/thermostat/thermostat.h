@@ -50,6 +50,7 @@
 
 #include <Arduino.h>
 #include "config.h"
+#include "history/relay_usage.h"
 #include "divergence.h"
 #include "mode_debounce.h"
 #include "stuck.h"
@@ -259,6 +260,7 @@ public:
     float    measured()        const { return meassured_; }
     float    filtered()        const { return filteredAvg_; }
     uint32_t currentCycleSeconds() const { return seconds_; }
+    RelayUsageMinutes relayUsageMinutes() const;
     // [A-L11] Накопительный счётчик, а не (millis() - bootMs_)/1000.
     // millis() переполняется каждые 49,7 суток, и на переходе через
     // переполнение uptime уезжал в ноль: ось X графика ломалась, а в
@@ -473,6 +475,7 @@ private:
     bool     backupHeating_   = false;
     uint32_t phaseDuration_   = 0;
     uint32_t phaseElapsed_    = 0;
+    RelayUsage relayUsage_;
     uint32_t phaseStartMs_    = 0;
     bool phaseRunning_        = false;
     uint32_t backupCycles_    = 0;
