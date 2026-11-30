@@ -15,10 +15,22 @@ static void test_partial_startup_counts_current_phase() {
     expectMinutes(relay, 0, 0);
     relay.setRelay(true, 30010);
     relay.advance(120010);
-    expectMinutes(relay, 2, 0);
+    expectMinutes(relay, 1, 1);
     relay.setRelay(false, 120010);
     relay.advance(180010);
-    expectMinutes(relay, 2, 1);
+    expectMinutes(relay, 1, 2);
+}
+
+static void test_off_minutes_stay_constant_during_heating() {
+    RelayUsage relay;
+    relay.begin(0);
+    relay.setRelay(true, 330000);
+    relay.advance(750000);
+    expectMinutes(relay, 7, 6);
+    relay.advance(789000);
+    expectMinutes(relay, 8, 6);
+    relay.advance(86400000);
+    expectMinutes(relay, 1434, 6);
 }
 
 static void test_full_day_changes_only_at_minute_boundaries() {
@@ -67,6 +79,7 @@ void tearDown() {}
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_partial_startup_counts_current_phase);
+    RUN_TEST(test_off_minutes_stay_constant_during_heating);
     RUN_TEST(test_full_day_changes_only_at_minute_boundaries);
     RUN_TEST(test_seconds_are_carried_across_minutes);
     RUN_TEST(test_millis_wrap_and_long_constant_interval);

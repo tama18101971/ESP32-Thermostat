@@ -49,9 +49,12 @@ public:
         const uint32_t coveredMs = count_ * kMinuteMs + (full ? 0 : minuteMs_);
         const uint32_t onMs = closedOnSec_ * 1000u +
             (full ? 0 : minuteOnMs_ + carryOnMs_);
-        const uint16_t covered = (coveredMs + kMinuteMs / 2) / kMinuteMs;
-        const uint16_t on = (onMs + kMinuteMs / 2) / kMinuteMs;
-        return {on, static_cast<uint16_t>(covered - on)};
+        const uint32_t offMs = coveredMs - onMs;
+        // Round each duration independently. Opposite half-minute ties
+        // keep the sum at exactly 1440 minutes for a full day.
+        const uint16_t on = (onMs + kMinuteMs / 2 - 1) / kMinuteMs;
+        const uint16_t off = (offMs + kMinuteMs / 2) / kMinuteMs;
+        return {on, off};
     }
 
 private:
