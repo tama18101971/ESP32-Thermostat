@@ -248,6 +248,11 @@ public:
     /** idx = 0 — самая старая точка в кольце, count()-1 — самая свежая. */
     bool get(uint16_t idx, GraphPoint& out) const;
 
+    /** Слот остаётся доступен для записи до первого достоверного измерения. */
+    bool needsSample(uint32_t uptimeSec) const {
+        return count_ == 0 || uptimeSec / TH_GRAPH_SLOT_SEC > lastSlot_;
+    }
+
     /** Абсолютный uptime точки в секундах: (база переполнений + слот) * слот.
      *
      *  База растёт на 65536 при каждом переполнении uint16-слота (раз в
@@ -255,18 +260,12 @@ public:
      *  накопительным uptimeSeconds термостата: клиент считает возраст точки
      *  как `uptimeSeconds - ts` (data32/graph.js) и после переполнения не
      *  уезжает на 227 суток в прошлое. Формат ответа не меняется — это те же
-     *  секунды uptime. См. sample() в history.cpp. */
+     *  секунды uptime. */
     uint32_t uptimeSec(const GraphPoint& p) const {
-        return (slotBase_ + (uint32_t)p.ts) * TH_GRAPH_SLOT_SEC;
+        return ((lastSlot_ & kSlotBaseMask) + (uint32_t)p.ts) * TH_GRAPH_SLOT_SEC;
     }
 
-    /** Проверяет, что пора снять точку графика.
-     *  Интервал — TH_GRAPH_SAMPLE_MS. Сбрасывает таймер при срабатывании. */
-    bool isDue(uint32_t nowMs);
-
-    void clear() { count_ = 0; head_ = 0; }
-
-    uint32_t lastSampleMs() const { return lastSampleMs_; }
+    void clear() { count_ = 0; head_ = 0; lastSlot_ = 0; }
 
     // ------------------------------------------------------------------
     //  Часовые агрегаты в Flash [SPEC §13]
@@ -380,12 +379,11 @@ private:
     // поэтому здесь достаточно uint16_t, а не полного size_t.
     uint16_t   head_         = 0;   // индекс следующей записи
     uint16_t   count_        = 0;
-    uint32_t   lastSampleMs_ = 0;
 
-    // База переполнений uint16-слота: растёт на 65536 при каждом обнулении
-    // слота (~227 суток). Держит uptimeSec() непрерывным через переполнение;
-    // сбрасывается вместе с uptime при перезагрузке (кольцо в ОЗУ тоже пусто).
-    uint32_t   slotBase_     = 0;
+    // Полный номер последнего сохранённого слота. Старшие биты общие для
+    // всех точек кольца и восстанавливают время из 16-битной метки.
+    static constexpr uint32_t kSlotBaseMask = 0xFFFF0000u;
+    uint32_t   lastSlot_     = 0;
 
     // --- накопление текущего часа ---
     // Логика накопления вынесена в graph_agg.h, чтобы её проверял

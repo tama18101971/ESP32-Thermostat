@@ -307,73 +307,6 @@ GraphHistory& graphHistory() {
     return instance;
 }
 
-static inline int16_t toCenti(float v) {
-    // Ограничение ±327.67 °C покрывает весь диапазон DS18B20.
-    float s = v * 100.0f;
-    if (s >  32767.0f) s =  32767.0f;
-    if (s < -32767.0f) s = -32767.0f;
-    return (int16_t)s;
-}
-
-void GraphHistory::sample(uint32_t uptimeSec, float raw, float filt, float setp,
-                          bool relay, uint8_t mode) {
-    // Время хранится НОМЕРОМ пятиминутного слота (uint16), а не секундами —
-    // см. GraphPoint в history.h. uptimeSec приходит от НАКОПИТЕЛЬНОГО
-    // счётчика термостата (thermostat.cpp, [A-L11]), который переживает
-    // переполнение millis(): иначе предел кольца остался бы 49.7 суток
-    // независимо от типа поля.
-    const uint16_t slot = (uint16_t)(uptimeSec / TH_GRAPH_SLOT_SEC);
-
-    if (count_ > 0) {
-        const uint16_t prev =
-            ring_[(uint16_t)((head_ + TH_GRAPH_RING_SIZE - 1) % TH_GRAPH_RING_SIZE)].ts;
-        if (slot < prev) {
-            // Переполнение uint16-слота (65535 * 300 с = ~227 суток). Кольцо
-            // сбрасывается: все его точки обязаны принадлежать ОДНОЙ эпохе,
-            // иначе uptimeSec() посчитал бы старой части не ту базу. База при
-            // этом сдвигается на 65536, поэтому отдаваемое время остаётся
-            // непрерывным, а не «переезжает» на 227 суток назад.
-            slotBase_ += 65536UL;
-            head_  = 0;
-            count_ = 0;
-        } else if (slot == prev) {
-            // uptimeSeconds_ отстал от millis-таймера сэмплирования (тик
-            // ловит пропуски при подвисаниях петли), и этот слот уже занят.
-            // Пропуск точки держит слоты СТРОГО растущими. «Дотянуть» до
-            // prev + 1 нельзя: тогда ts ушёл бы в будущее относительно
-            // uptimeSeconds_, и клиент нарисовал бы точку в будущем.
-            return;
-        }
-    }
-
-    GraphPoint& p = ring_[head_];
-    p.ts    = slot;
-    p.raw   = toCenti(raw);
-    p.filt  = toCenti(filt);
-    p.setp  = toCenti(setp);
-    p.relay = relay ? 1 : 0;
-    p.mode  = mode;
-
-    head_ = (uint16_t)((head_ + 1) % TH_GRAPH_RING_SIZE);
-    if (count_ < (uint16_t)TH_GRAPH_RING_SIZE) count_++;
-}
-
-bool GraphHistory::get(uint16_t idx, GraphPoint& out) const {
-    if (idx >= count_) return false;
-    const uint16_t start = (uint16_t)((head_ + TH_GRAPH_RING_SIZE - count_) % TH_GRAPH_RING_SIZE);
-    out = ring_[(start + idx) % TH_GRAPH_RING_SIZE];
-    return true;
-}
-
-bool GraphHistory::isDue(uint32_t nowMs) {
-    if (lastSampleMs_ != 0 &&
-        (uint32_t)(nowMs - lastSampleMs_) < TH_GRAPH_SAMPLE_MS) {
-        return false;
-    }
-    lastSampleMs_ = nowMs;
-    return true;
-}
-
 // ===========================================================================
 //  Часовые агрегаты [SPEC §13]
 // ===========================================================================
@@ -385,7 +318,6 @@ bool GraphHistory::isDue(uint32_t nowMs) {
 
 void GraphHistory::begin() {
     clear();
-    lastSampleMs_ = 0;
 
     accum_       = gagg::Accum();
     lastAccumMs_ = 0;

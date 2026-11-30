@@ -503,7 +503,9 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // skipFilters(), а не результат averageSensors(): цепочка успевает
     // вернуть 0.00, и haveFilters при этом истинно. Ориентироваться надо
     // на skipFilters — он прямо означает «пока сырые значения».
-    if (graphHistory().isDue(nowMs) && measuredFresh_) {
+    // Запись и метка используют один слот накопительного uptime. Если на
+    // границе нет достоверной температуры, слот можно заполнить позднее.
+    if (measuredFresh_ && graphHistory().needsSample(uptimeSeconds_)) {
         // [A-M3] Отдельной страховки «не писать 85 °C в первые 3 с» здесь
         // сознательно нет. Значение 85 °C отбрасывается на входе, в
         // readChannel(): при недоказанном преобразовании канал помечается
@@ -518,10 +520,6 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         // работал регулятор, и переход по расписанию на графике выглядел бы
         // как скачок температуры.
         //
-        // Время точки берётся от НАКОПИТЕЛЬНОГО uptimeSeconds_, а НЕ от
-        // nowMs / 1000: millis() переполняется на 49.7 сутках, и сырые секунды
-        // обнулили бы ось X. График хранит номер 5-минутного слота
-        // (GraphPoint::ts), поэтому его предел — 227 суток.
         graphHistory().sample(uptimeSeconds_,
                               meassured_, filtForGraph,
                               schedule().activeSetpoint(settings().setpoint()),
