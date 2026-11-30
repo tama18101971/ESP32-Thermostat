@@ -1111,7 +1111,8 @@ function updateAuth() {
 
 function shortDevice(device) {
   const board = String(device || '').match(/\(([^)]+)\)/)?.[1];
-  const chip = (board || '').match(/^esp32(?:-[a-z]\d+)?\b/i) || String(device || '').match(/\besp32(?:-[a-z]\d+)?\b/i);
+  const chip = (board || '').match(/^esp32(?:-[a-z]\d+)?\b/i) ||
+    String(device || '').match(/\besp(?:8266|32(?:-[a-z]\d+)?)\b/i);
   return chip ? chip[0].toUpperCase() : device || '—';
 }
 

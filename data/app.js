@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.18';
+const UI_VERSION = '5.4.19';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -220,6 +220,8 @@ const transport = createTransport({
     if (snapshot && status.system?.uptimeSeconds < snapshot.system?.uptimeSeconds && !hasLaterFrame) onDeviceReset();
     if (waitingRestart !== undefined && status.system?.uptimeSeconds < waitingRestart) waitingRestart = undefined;
     snapshot = status;
+    const device = status.system?.device;
+    setText('brand-device', device ? ' · ' + shortDevice(device) : '');
     if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
     if (transport.resumeAfterOTA(status)) {
       setNotice('Устройство доступно. Блокировка OTA снята по данным статуса.');
