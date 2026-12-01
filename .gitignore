@@ -1,4 +1,27 @@
+# Project docs (should not be committed)
 AGENTS.md
 GLOSSARY.md
 docs/adr/
 docs/agents/
+
+# PlatformIO build artifacts (source of thousands of untracked files)
+.pio/
+.cache/
+
+# VS Code user settings
+.vscode/
+
+# Playwright MCP cache
+.playwright-mcp/
+
+# Serena AI cache
+.serena/cache/
+
+# Working / temporary directory
+work/
+
+# Compile commands database
+compile_commands.json
+
+# Generated gzipped LittleFS assets (scripts/gzip_data.py)
+data/*.gz
