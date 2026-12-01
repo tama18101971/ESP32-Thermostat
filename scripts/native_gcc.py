@@ -1,207 +1,61 @@
-"""
-native_gcc.py — готовит компилятор MinGW для нативных тестов.
+"""Select the GCC pair for the PlatformIO native environment."""
 
-Зачем окружению `native` нужен этот скрипт
-------------------------------------------
-1) На Windows компиляторов `gcc`/`g++` обычно нет в PATH, и `pio test -e native`
-   падает с "'g++' is not recognized". PlatformIO уже положил MinGW
-   (toolchain-gccmingw32) в ~/.platformio/packages — достаточно его подключить.
-
-2) ГЛАВНОЕ. Если MinGW установлен под не-ASCII путём (типично: имя пользователя
-   Windows на русском, плюс пробел), сборка падает на ЛИНКОВКЕ:
-
-       ld.exe: cannot find C:/Users/<не-ASCII байты пути>: No such file or directory
-
-   GCC экранирует каждый не-ASCII байт как последовательность вида "\\x" + hex
-   (двухсимвольный литерал обратного слэша в этом комментарии — чтобы Python
-   не съел его как escape).
-
-   Причина в том, что префикс установки GCC зашит в его spec-файл при сборке
-   самого компилятора. Ни PATH, ни `-B`, ни `--sysroot`, ни junction
-   (mklink /J) этого не исправляют: драйвер подставляет собственные абсолютные
-   пути к ld.exe, start-файлам и default-manifest.o, а линковщик получает
-   экранированную строку, которую не может разобрать.
-
-   Единственное надёжное средство — РЕАЛЬНАЯ КОПИЯ тулчейна в чисто ASCII-путь.
-   Префикс копии тоже ASCII, поэтому spec-пути становятся валидными.
-
-Скрипт ничего не ломает, если тулчейн уже в чисто ASCII-пути: тогда копия не
-делается и используется исходный каталог.
-
-Запуск:  pio test -e native
-"""
-
+import atexit
 import os
+from pathlib import Path
 import shutil
-import subprocess
+import tempfile
 
-Import("env")  # noqa: F821  (переменная добавляется SCons)
-
-# Куда копировать. Обязан быть коротким, чисто ASCII и вне %USERPROFILE%,
-# иначе копия снова окажется под кириллическим путём.
-ASCII_TOOLCHAIN_DIR = os.path.join("C:\\", "pio-native-toolchain")
-
-# Маркер копии: без него нельзя отличить «уже скопировано» от «каталог пуст».
-_STAMP = "toolchain-stamp.txt"
+Import("env")  # Provided by SCons.
 
 
-def _is_ascii_path(path):
-    try:
-        path.encode("ascii")
-        return True
-    except UnicodeEncodeError:
-        return False
-
-
-def _find_mingw():
-    """Каталог с g++/gcc: сначала PATH, затем toolchain PlatformIO."""
-    gxx = shutil.which("g++")
-    if gxx:
-        bin_dir = os.path.dirname(os.path.abspath(gxx))
-        if os.path.isfile(os.path.join(bin_dir, "g++.exe")):
-            return bin_dir
-    try:
-        gxx = shutil.which("gcc")
-    except Exception:
-        gxx = None
-    if gxx:
-        bin_dir = os.path.dirname(os.path.abspath(gxx))
-        if os.path.isfile(os.path.join(bin_dir, "g++.exe")):
-            return bin_dir
-
-    candidates = []
-    try:
-        core = env.GetProjectOption("platformio", "core_dir")
-        if core:
-            candidates.append(core)
-    except Exception:
-        pass
-    candidates.append(os.path.join(os.path.expanduser("~"), ".platformio"))
-
-    for base in candidates:
-        path = os.path.join(base, "packages", "toolchain-gccmingw32", "bin")
-        if os.path.isfile(os.path.join(path, "g++.exe")):
-            return path
-    return None
-
-
-def _root_of(bin_dir):
-    """.../mingw64 из .../mingw64/bin."""
-    return os.path.dirname(os.path.normpath(bin_dir))
-
-
-def _fingerprint(root):
-    """Отпечаток исходного тулчейна: чтобы перекопировать при обновлении."""
-    out = []
-    for sub in ("bin/g++.exe", "bin/gcc.exe", "bin/ld.exe"):
-        p = os.path.join(root, *sub.split("/"))
-        try:
-            st = os.stat(p)
-            out.append("%s:%d" % (sub, st.st_size))
-        except OSError:
-            out.append("%s:-" % sub)
-    return "|".join(out)
-
-
-def _copy_to_ascii(root):
-    """Скопировать префикс MinGW в ASCII_TOOLCHAIN_DIR. Вернуть bin/ или None."""
-    src_bin = os.path.join(root, "bin")
-    if not os.path.isfile(os.path.join(src_bin, "g++.exe")):
-        return None
-
-    want = _fingerprint(root)
-    stamp = os.path.join(ASCII_TOOLCHAIN_DIR, _STAMP)
-    dst_bin = os.path.join(ASCII_TOOLCHAIN_DIR, "bin")
-
-    # Уже скопировано и исходник не менялся — просто используем копию.
-    if os.path.isfile(os.path.join(dst_bin, "g++.exe")) and os.path.isfile(stamp):
-        try:
-            with open(stamp, "r") as f:
-                if f.read().strip() == want:
-                    return dst_bin
-        except OSError:
-            pass
-
-    try:
-        if os.path.isdir(ASCII_TOOLCHAIN_DIR):
-            shutil.rmtree(ASCII_TOOLCHAIN_DIR, ignore_errors=True)
-        os.makedirs(ASCII_TOOLCHAIN_DIR, exist_ok=True)
-        shutil.copytree(root, ASCII_TOOLCHAIN_DIR, symlinks=True, dirs_exist_ok=True)
-        with open(stamp, "w") as f:
-            f.write(want)
-    except (OSError, shutil.Error) as e:
-        print("native_gcc: cannot copy toolchain to %s (%s)" % (ASCII_TOOLCHAIN_DIR, e))
-        return None
-
-    if os.path.isfile(os.path.join(dst_bin, "g++.exe")):
-        print("native_gcc: copied MinGW -> %s" % ASCII_TOOLCHAIN_DIR)
-        return dst_bin
-    return None
-
-
-def _resolve_toolchain():
-    """Вернуть (bin_dir, needs_ascii_copy).
-
-    Порядок именно такой: сначала используем как есть, если путь чисто
-    ASCII (ничего не копируем); иначе копируем префикс в ASCII-путь. Обратный
-    порядок здесь означал бы «если путь НЕ ASCII — сдаться», то есть ровно
-    тот случай, ради которого всё и написано, проходил бы мимо копии.
-    """
-    bin_dir = _find_mingw()
-    if not bin_dir:
-        return None, False
-    if _is_ascii_path(bin_dir):
-        return bin_dir, False
-
-    root = _root_of(bin_dir)
-    copied = _copy_to_ascii(root)
-    if copied:
-        return copied, True
-
-    # Копирование не удалось (нет прав, занят файл, ...). Возвращаем исходный
-    # каталог: main() напечатает предупреждение, и сборка упадёт с понятным
-    # сообщением линковщика, а не молча соберёт неправильный бинарник.
-    return bin_dir, False
-
-
-def main():
-    mingw, _ = _resolve_toolchain()
-    if not mingw:
-        print("native_gcc: MinGW not found, relying on system gcc/g++ in PATH")
-        return
-
-    if not _is_ascii_path(mingw):
-        print("native_gcc: WARNING - toolchain path is not ASCII: %s" % mingw)
-        print("native_gcc:          linking will fail on non-ASCII usernames")
+def resolve(variable, name):
+    override = os.environ.get(variable)
+    if override is None:
+        compiler = shutil.which(name)
     else:
-        print("native_gcc: using MinGW from %s" % mingw)
-
-    # ВАЖНО, почему именно PATH, а не env.Replace(CXX=...):
-    # платформа `native` в PlatformIO берёт компилятор как строку "g++"/"gcc"
-    # и подставляет её в команду сам. env["CXX"]=... в pre-хуке она либо
-    # игнорирует, либо перезаписывает позже, и в итоговое описание сборки
-    # попадает голое "g++". Порядок PATH — единственный рычаг, который до
-    # этой строки доходит гарантированно.
-    env.PrependENVPath("PATH", mingw)
-
-    # Подстраховка для случая, когда команда всё же окажется абсолютной.
-    exe = ".exe" if os.name == "nt" else ""
-    gxx = os.path.join(mingw, "g++" + exe)
-    cc = os.path.join(mingw, "gcc" + exe)
-    if os.path.isfile(gxx):
-        env.Replace(CXX=gxx)
-    if os.path.isfile(cc):
-        env.Replace(CC=cc)
-
-    # Статическая линковка: program.exe не должен зависеть от DLL MinGW
-    # (libwinpthread-1.dll, libstdc++-6.dll, ...). Иначе тест падает с
-    # 0xC0000135 (STATUS_DLL_NOT_FOUND), потому что эти DLL не обязаны
-    # лежать рядом с program.exe. Флаг задаётся именно в LINKFLAGS:
-    # build_flags не всегда доходят до команды линковки.
-    linkflags = list(env.get("LINKFLAGS", []))
-    if "-static" not in linkflags:
-        linkflags.append("-static")
-    env.Replace(LINKFLAGS=linkflags)
+        compiler = shutil.which(override) if Path(override).is_file() else None
+    if not compiler:
+        if override is not None:
+            raise SystemExit(f"{variable} must name a GCC executable: {override!r}")
+        raise SystemExit(f"{name} not found; set {variable} or add GCC to PATH")
+    return Path(compiler).resolve()
 
 
-main()
+cc = resolve("HOST_CC", "gcc")
+cxx = resolve("HOST_CXX", "g++")
+if cc.parent != cxx.parent:
+    raise SystemExit("native_gcc: gcc and g++ must come from the same toolchain bin directory")
+
+mingw = cc.parent
+if os.name == "nt" and not str(mingw).isascii():
+    # MinGW's linker can fail to read startup files from a non-ASCII prefix.
+    # Use a temporary ASCII copy without replacing any installed toolchain.
+    roots = [Path(tempfile.gettempdir()), Path(env.subst("$PROJECT_BUILD_DIR"))]
+    root = next((path for path in roots if str(path).isascii()), None)
+    if root is None:
+        raise SystemExit("native_gcc: set TEMP to a writable ASCII path for the MinGW copy")
+    root.mkdir(parents=True, exist_ok=True)
+    scratch = tempfile.TemporaryDirectory(prefix="pio-native-", dir=root)
+    # SCons executes compilation after this script returns.
+    atexit.register(scratch.cleanup)
+    copied = Path(scratch.name) / "toolchain"
+    shutil.copytree(mingw.parent, copied, symlinks=True)
+    mingw = copied / "bin"
+
+cc, cxx = mingw / cc.name, mingw / cxx.name
+print(f"native_gcc: CC={cc}, CXX={cxx}")
+env.PrependENVPath("PATH", str(mingw))
+build_program = env.BuildProgram
+
+
+def build_with_host_gcc(build_env):
+    # Native resets CC/CXX before calling BuildProgram. Set them here, before
+    # PlatformIO clones the environment for individual compilation units.
+    build_env.Replace(CC=str(cc), CXX=str(cxx))
+    if os.name == "nt":
+        build_env.AppendUnique(LINKFLAGS=["-static"])
+    return build_program()
+
+
+env.AddMethod(build_with_host_gcc, "BuildProgram")
