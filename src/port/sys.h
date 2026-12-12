@@ -44,6 +44,14 @@ uint32_t sysMaxFreeBlock();
  *
  *  ESP8266: внутреннего сенсора нет — возвращает false, outC не трогает. */
 bool sysChipTempC(float& outC);
+// FREEZE читает TSENS из loop(), а HTTP использует опубликованное значение.
+#if TH_FREEZE_PROTECT
+int32_t sysSampleChipTempCentiC();  // INT32_MIN при ошибке
+int32_t sysLoadFreezeOffset();
+bool sysSaveFreezeOffset(int16_t centiC);
+#endif
+// Системная NVS отделена от журнала настроек. Сброс очищает только ключ K.
+bool sysClearFreezeOffset();
 
 /** Перезагрузка чипа.
  *

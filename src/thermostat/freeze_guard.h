@@ -1,101 +1,290 @@
 #ifndef TH_THERMOSTAT_FREEZE_GUARD_H
 #define TH_THERMOSTAT_FREEZE_GUARD_H
 
-/**
- * freeze_guard.h — ЧИСТАЯ арифметика антизаморозки [FREEZE].
- *
- * Зачем отдельный файл: те же причины, что у cycle_estimate.h, mode_rule.h,
- * mode_debounce.h — арифметика решает, включит ли прошивка нагрев вслепую
- * при потере всех датчиков, и живёт в чистом заголовке, который нативный
- * тест проверяет тем же кодом, что работает в прошивке.
- *
- * ===========================================================================
- * ИДЕЯ: комнатную температуру даёт кристалл, но не напрямую
- * ===========================================================================
- * Внутренний сенсор ESP32-C3 измеряет температуру die, а она выше комнатной
- * на собственный нагрев (замер .168 21.11.2026: die 63.1 °C при комнате
- * 23.75 °C). При этом дельта K = die − комната СТАБИЛЬНА при неизменном
- * профиле нагрузки: выход платы — оптопара без катушки, нагрев котла не
- * меняет потребление чипа, остаётся только дрожь Wi-Fi ±2 °C.
- *
- * Пока датчики живы (NORMAL), прошивка одновременно видит и комнатную
- * (активный источник), и die — Offset копит дельты и выдаёт медиану.
- * Медиана, а не среднее: одиночный Wi-Fi-бёрст или сработка компилятора
- * не сдвинут оценку (тот же принцип, что [AUD-07] в cycle_estimate.h).
- *
- * Триггер антизаморозки — «расчётная комнатная ниже TH_FREEZE_TRIGGER»:
- *     die − K < 5 °C   <=>   комната < 5 °C
- * Абсолютный порог на самом die НЕ работает: при дельте 39 °C кристалл
- * опустился бы до 5 °C только при комнате −34 °C.
- *
- * Вес берётся по позиции в кольце, как в [AUD-07] — вытеснение старых
- * выборок не меняет статистику задним числом. Все величины в сотых градуса
- * (int16/int32), как в настройках проекта, чтобы float-ноли не портили
- * сравнения порогов.
- */
-
 #include <stdint.h>
+#include "config.h"
 
 namespace th {
 namespace fz {
 
-#ifndef TH_FREEZE_K_SAMPLES
-#define TH_FREEZE_K_SAMPLES      32  // глубина копилки дельт (тиков датчика, ~1 с)
-#endif
-#ifndef TH_FREEZE_K_MIN_SAMPLES
-#define TH_FREEZE_K_MIN_SAMPLES  8   // меньше — медиана ещё шумная, K не выдаём
-#endif
+constexpr uint8_t sampleLimit = 32;
+constexpr uint8_t minSamples = 8;
+constexpr int32_t missing = INT32_MIN;
+constexpr uint32_t pulseMs = TH_FREEZE_HEAT_PULSE_S * 1000UL;
+constexpr uint32_t pauseMs = TH_FREEZE_PAUSE_S * 1000UL;
 
-/** Копилка дельт «die − комната» в сотых градуса с медианой. */
+inline void countEvent(uint32_t& count) {
+    if (count < UINT32_MAX) ++count;
+}
+
 class Offset {
 public:
-    /** Одна выборка: delta = (dieC − roomC) * 100, уже округлённая вызывающим. */
     void add(int16_t deltaCentiC) {
         buf_[idx_] = deltaCentiC;
-        idx_ = (uint8_t)((idx_ + 1) % TH_FREEZE_K_SAMPLES);
-        if (count_ < TH_FREEZE_K_SAMPLES) count_++;
+        idx_ = (idx_ + 1) % sampleLimit;
+        if (count_ < sampleLimit) ++count_;
     }
 
-    /** Калибровка готова: набрано достаточно выборок для устойчивой медианы. */
-    bool valid() const { return count_ >= TH_FREEZE_K_MIN_SAMPLES; }
-
-    /** Медиана копилки, сотые градуса. При count_ == 0 возвращает 0. */
+    uint8_t count() const { return count_; }
+    bool valid() const { return count_ >= minSamples; }
     int32_t median() const {
-        int16_t s[TH_FREEZE_K_SAMPLES];
-        uint8_t m = 0;
-        for (uint8_t i = 0; i < count_; i++) s[m++] = buf_[i];
-        // Сортировка вставками — как cycleMedian(): массив крошечный,
-        // буфер на стеке, никакой кучи.
-        for (uint8_t i = 1; i < m; i++) {
-            const int16_t x = s[i];
-            uint8_t j = i;
-            while (j > 0 && s[j - 1] > x) { s[j] = s[j - 1]; j--; }
-            s[j] = x;
-        }
-        return s[(m - 1) / 2];
+        int16_t sorted[sampleLimit];
+        sort(sorted);
+        return count_ ? sorted[(count_ - 1) / 2] : 0;
     }
 
-    /** Полный сброс: после него нужен новый набор выборок. */
-    void reset() { count_ = 0; idx_ = 0; }
+    void summarize(int32_t& median, int32_t& spread) const {
+        if (!valid()) {
+            median = spread = missing;
+            return;
+        }
+        int16_t sorted[sampleLimit];
+        sort(sorted);
+        median = sorted[(count_ - 1) / 2];
+        spread = sorted[count_ - 2] - sorted[1];
+    }
+
+    void reset() { count_ = idx_ = 0; }
 
 private:
-    int16_t  buf_[TH_FREEZE_K_SAMPLES] = {0};
-    uint8_t  count_ = 0;
-    uint8_t  idx_   = 0;
+    void sort(int16_t* sorted) const {
+        for (uint8_t i = 0; i < count_; ++i) {
+            uint8_t j = i;
+            while (j > 0 && sorted[j - 1] > buf_[i]) {
+                sorted[j] = sorted[j - 1];
+                --j;
+            }
+            sorted[j] = buf_[i];
+        }
+    }
+
+    int16_t buf_[sampleLimit] = {};
+    uint8_t count_ = 0;
+    uint8_t idx_ = 0;
 };
 
-/** Триггер входа: расчётная комнатная (die − K) ниже порога. */
-inline bool triggered(int32_t dieCentiC, int32_t kCentiC, int32_t triggerCentiC) {
-    return (dieCentiC - kCentiC) < triggerCentiC;
+inline bool triggered(int32_t die, int32_t k, int32_t trigger) {
+    return die - k < trigger;
+}
+inline bool released(int32_t die, int32_t k, int32_t trigger, int32_t margin) {
+    return die - k >= trigger + margin;
+}
+inline bool validOffset(int32_t k) {
+    return k >= 0 && k <= TH_FREEZE_K_MAX_CENTI_C;
 }
 
-/** Условие снятия: расчётная комнатная поднялась выше порога + гистерезис. */
-inline bool released(int32_t dieCentiC, int32_t kCentiC,
-                     int32_t triggerCentiC, int32_t marginCentiC) {
-    return (dieCentiC - kCentiC) >= (triggerCentiC + marginCentiC);
+enum class Source : uint8_t { None, Ds18b20, Ble };
+inline Source referenceSource(uint8_t dsMask, bool bleLive) {
+    if (dsMask) return Source::Ds18b20;
+    return bleLive ? Source::Ble : Source::None;
 }
+// Для обучения проверяем согласие даже при остановленном детекторе DS в режиме BLE.
+inline bool consistentReference(uint8_t mask, float a, float b, bool live, float ble) {
+    const auto agree = [](float x, float y) {
+        return x - y <= TH_SENSOR_MAX_DIVERGENCE_C && y - x <= TH_SENSOR_MAX_DIVERGENCE_C;
+    };
+    return (mask != 3 || agree(a, b)) &&
+           (!live || ((!(mask & 1) || agree(a, ble)) && (!(mask & 2) || agree(b, ble))));
+}
+
+struct Reference {
+    Source source = Source::None;
+    uint8_t dsMask = 0;
+    uint8_t address[16] = {};
+    bool operator==(const Reference& other) const {
+        if (source != other.source || dsMask != other.dsMask) return false;
+        for (uint8_t i = 0; i < sizeof(address); ++i) {
+            if (address[i] != other.address[i]) return false;
+        }
+        return true;
+    }
+};
+
+struct Pair {
+    uint32_t seq = 0;
+    uint32_t uptimeSeconds = 0;
+    int32_t chip = missing;
+    int32_t reference = missing;
+};
+
+struct Calibration {
+    Reference reference;
+    Offset window;
+    Pair lastPair;
+    uint32_t windowId = 0;
+    uint32_t accepted = 0;
+    uint32_t rejected = 0;
+    int32_t candidate = missing;
+    int32_t spread = missing;
+    int32_t active = missing;
+    int32_t saved = missing;
+    bool learned = false;
+    enum class Save : uint8_t { Idle, Ok, Error };
+    Save lastSave = Save::Idle;
+    uint32_t saveErrors = 0;
+
+    void load(int32_t k) {
+        active = saved = validOffset(k) ? k : missing;
+        learned = false;
+    }
+
+    void select(const Reference& ref) {
+        if (reference == ref) return;
+        reference = ref;
+        window.reset();
+        lastPair = {};
+        candidate = spread = missing;
+        countEvent(windowId);
+    }
+
+    void observe(uint32_t nowMs, uint32_t uptime, int32_t chip, int32_t room) {
+        if (uptime < TH_FREEZE_WARMUP_S || reference.source == Source::None ||
+            (lastPair.seq && nowMs - lastPairMs_ < TH_FREEZE_PAIR_INTERVAL_MS)) return;
+        if (chip == missing || room == missing || !validOffset(chip - room)) {
+            countEvent(rejected);
+            return;
+        }
+        window.add(static_cast<int16_t>(chip - room));
+        lastPairMs_ = nowMs;
+        countEvent(accepted);
+        lastPair = {accepted, uptime, chip, room};
+        window.summarize(candidate, spread);
+        if (candidate != missing && spread <= TH_FREEZE_K_SPREAD_CENTI_C) {
+            active = candidate;
+            learned = true;
+        }
+    }
+
+    int32_t usableOffset(uint32_t uptime) const {
+        return uptime >= TH_FREEZE_WARMUP_S ? active : missing;
+    }
+    bool pending() const {
+        if (!learned) return false;
+        return saved == missing || active - saved >= TH_FREEZE_SAVE_DELTA_CENTI_C ||
+               saved - active >= TH_FREEZE_SAVE_DELTA_CENTI_C;
+    }
+    bool shouldSave(uint32_t uptime) const {
+        return pending() &&
+               (lastSave != Save::Error || uptime - lastAttemptS_ >= TH_FREEZE_SAVE_RETRY_S) &&
+               (!written_ || uptime - lastWriteS_ >= TH_FREEZE_SAVE_INTERVAL_S);
+    }
+    void saveResult(uint32_t uptime, bool ok) {
+        lastAttemptS_ = uptime;
+        lastSave = ok ? Save::Ok : Save::Error;
+        if (ok) {
+            saved = active;
+            written_ = true;
+            lastWriteS_ = uptime;
+        } else {
+            countEvent(saveErrors);
+        }
+    }
+
+private:
+    uint32_t lastPairMs_ = 0;
+    uint32_t lastAttemptS_ = 0;
+    uint32_t lastWriteS_ = 0;
+    bool written_ = false;
+};
+
+enum class Action : uint8_t { None, Enter, Heat, Warm, Invalid, Safe, Backup };
+
+// Управление запросами FREEZE. Время импульса идёт от подтверждения ON.
+class Control {
+public:
+    void resetCold() { coldTicks = 0; }
+
+    void interlock(uint32_t now, bool blocked, bool active) {
+        if (blocked) {
+            resetCold();
+            if (active || pauseRemaining(now)) held_ = true;
+        } else if (held_) {
+            held_ = false;
+            pause(now);
+        }
+        if (paused_ && !pauseRemaining(now)) paused_ = false;
+    }
+
+    Action sample(uint32_t now, bool active, bool relay, bool blocked,
+                  int32_t estimatedRoom) {
+        if (active) {
+            if (estimatedRoom == missing) return Action::Invalid;
+            if (estimatedRoom >= TH_FREEZE_TRIGGER_CENTI_C + TH_FREEZE_EXIT_MARGIN_CENTI_C) {
+                return Action::Warm;
+            }
+            return !blocked && !relay && !heating && !pauseRemaining(now) ?
+                       Action::Heat : Action::None;
+        }
+        if (blocked || estimatedRoom == missing || estimatedRoom >= TH_FREEZE_TRIGGER_CENTI_C) {
+            resetCold();
+            return Action::None;
+        }
+        if (coldTicks < TH_FREEZE_ENTRY_TICKS) ++coldTicks;
+        return coldTicks == TH_FREEZE_ENTRY_TICKS && !relay && !pauseRemaining(now) ?
+                   Action::Enter : Action::None;
+    }
+
+    Action transition(uint32_t now, bool active, bool relay, bool blocked,
+                      int32_t estimate, bool history) {
+        const auto request = sample(now, active, relay, blocked, estimate);
+        if (request != Action::Warm && request != Action::Invalid) return request;
+        pause(now);
+        resetCold();
+        return history ? Action::Backup : Action::Safe;
+    }
+
+    void relayOn(uint32_t now) {
+        heating = true;
+        startMs_ = now;
+        countEvent(starts);
+    }
+    void relayOff(uint32_t now, bool backup = false) {
+        if (!heating) {
+            if (backup) pause(now);
+            return;
+        }
+        const uint32_t elapsed = now - startMs_;
+        if (elapsed < pulseMs) countEvent(aborts);
+        const uint64_t total = uint64_t{onSeconds} * 1000 + onFractionMs_ + elapsed;
+        onSeconds = total / 1000 > UINT32_MAX ? UINT32_MAX : total / 1000;
+        onFractionMs_ = total % 1000;
+        heating = false;
+        pause(now);
+    }
+    void pause(uint32_t now) {
+        paused_ = true;
+        offMs_ = now;
+    }
+    uint32_t pauseRemaining(uint32_t now) const {
+        if (!paused_) return 0;
+        // Метка начала прохода может предшествовать команде разблокировки.
+        const uint32_t elapsed = now - offMs_;
+        if (elapsed > INT32_MAX) return pauseMs;
+        return elapsed < pauseMs ? pauseMs - elapsed : 0;
+    }
+    uint32_t heatRemaining(uint32_t now) const {
+        return heating && now - startMs_ < pulseMs ? pulseMs - (now - startMs_) : 0;
+    }
+    uint32_t heatingSeconds(uint32_t now) const {
+        const uint32_t pending = heating ? (now - startMs_ + onFractionMs_) / 1000 : 0;
+        return pending <= UINT32_MAX - onSeconds ? onSeconds + pending : UINT32_MAX;
+    }
+
+    uint8_t coldTicks = 0;
+    bool heating = false;
+    uint32_t starts = 0;
+    uint32_t aborts = 0;
+    uint32_t onSeconds = 0;
+
+private:
+    bool held_ = false;
+    bool paused_ = false;
+    uint32_t startMs_ = 0;
+    uint32_t offMs_ = 0;
+    uint16_t onFractionMs_ = 0;
+};
 
 } // namespace fz
 } // namespace th
 
-#endif // TH_THERMOSTAT_FREEZE_GUARD_H
+#endif

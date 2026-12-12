@@ -357,7 +357,8 @@ void loop() {
     // TH_BLE_DRAIN_PER_PASS элементов — петля не блокируется.
     th::ble::service().pump(now);
 #endif
-    th::thermostat().update(now);
+    // Команда autoMode уже могла поставить паузу с более свежей меткой millis().
+    th::thermostat().update(millis());
     // Leave a pending OTA image unconfirmed until its core and storage are usable.
     static bool otaChecked = !port::otaPendingVerify();
     if (!otaChecked && th::thermostat().mode() != th::THERMOSTAT_MODE_BOOT &&
@@ -381,6 +382,9 @@ void loop() {
     // 3) Отложенные записи в Flash (debounce 5 с, циклы — по факту).
     s_loopStage = "запись Flash";
     th::settings().tick(now);
+#if TH_FREEZE_PROTECT
+    th::thermostat().saveFreezeCalibration();
+#endif
     th::cycleHistory().tick(now);
     // Закрытие часа и запись страницы агрегатов графика: 1 запись в Flash
     // на 18 часов, износ пренебрежимо мал [SPEC §13, §17].

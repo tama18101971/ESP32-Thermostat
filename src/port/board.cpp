@@ -101,10 +101,12 @@ static void writeRelay(bool on) {
 #endif
 }
 
-void boardSetRelay(bool on) {
+bool boardSetRelay(bool on) {
     relayLock();
-    writeRelay(on && !relayInhibited && !boardRelayWatchdogTripped());
+    const bool allowed = !on || (!relayInhibited && !boardRelayWatchdogTripped());
+    writeRelay(on && allowed);
     relayUnlock();
+    return allowed;
 }
 
 void boardSetRelayInhibited(bool inhibited) {

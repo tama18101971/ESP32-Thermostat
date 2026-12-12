@@ -173,6 +173,7 @@ struct LatchInput {
     bool haveFiltered;   ///< отфильтрованное среднее по каналам есть
     bool filteredFinite; ///< ...и оно конечно (не NaN, не ±inf)
     bool backupMode;     ///< режим работает по истории (SENSOR_BACKUP)
+    bool freezeReady = false;  ///< SAFE или FREEZE с подтверждённой оценкой
 };
 
 /**
@@ -185,7 +186,7 @@ inline bool shouldRearm(const LatchInput& in) {
     if (in.measuredValid) return true; // обычное основание: есть температура
     // Основание по живости петли: тик дошёл до этой строки, значит loop()
     // жив, а защёлка — хвост от прошлого зависания.
-    if (in.backupMode) return true;
+    if (in.backupMode || in.freezeReady) return true;
     return in.haveFiltered && in.filteredFinite;
 }
 

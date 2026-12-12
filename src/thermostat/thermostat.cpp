@@ -37,6 +37,7 @@
 #endif
 #if TH_FREEZE_PROTECT
 #include "port/sys.h"   // sysChipTempC: кристалл как последний источник комнатной
+#include "port/crypto.h"
 #endif
 
 #include "port/atomic.h"
@@ -103,6 +104,15 @@ bool Thermostat::begin(uint32_t nowMs) {
 
     // ШАГ 3: состояние реле и незавершённого цикла из прошлой сессии.
     loadRuntimeState();
+#if TH_FREEZE_PROTECT
+    freezeCalibration_.load(port::sysLoadFreezeOffset());
+    uint8_t bootId[8];
+    port::randomBytes(bootId, sizeof(bootId));
+    for (size_t i = 0; i < sizeof(bootId); ++i) {
+        snprintf(freezeBootId_ + 2 * i, 3, "%02x", static_cast<unsigned>(bootId[i]));
+    }
+    publishFreezeSnapshot(nowMs);
+#endif
 
     // ШАГ 4: обнаружение датчиков.
     bool anyDevice = sensors().begin(nowMs);
@@ -199,6 +209,9 @@ void Thermostat::loadRuntimeState() {    RuntimePayload rp;
 //  Основной цикл
 // ===========================================================================
 void Thermostat::update(uint32_t nowMs) {
+#if TH_FREEZE_PROTECT
+    serviceFreezeRelay(nowMs);
+#endif
     // --- тик датчиков: 1 с [ORIGINAL timer1000] ---
     const uint32_t sensorElapsedMs = (uint32_t)(nowMs - lastSensorTickMs_);
     if (sensorElapsedMs >= TH_TICK_SENSOR_MS) {
@@ -206,6 +219,9 @@ void Thermostat::update(uint32_t nowMs) {
         // секунды. Сам опрос шины остаётся одним вызовом: повторять чтение
         // датчика задним числом нельзя, а длительности должны идти по millis.
         const uint32_t elapsedTicks = sensorElapsedMs / TH_TICK_SENSOR_MS;
+#if TH_FREEZE_PROTECT
+        if (elapsedTicks > 1) freezeControl_.resetCold();
+#endif
         lastSensorTickMs_ += elapsedTicks * TH_TICK_SENSOR_MS;
 
         // [ORIGINAL] Секунды длительности реле и uptime наверстывают паузу.
@@ -237,6 +253,9 @@ void Thermostat::update(uint32_t nowMs) {
         }
 
         handleSensorTick(nowMs);
+#if TH_FREEZE_PROTECT
+        publishFreezeSnapshot(nowMs);
+#endif
     }
 
     // --- тик регулятора: 10 с [ORIGINAL timer10000] ---
@@ -252,6 +271,11 @@ void Thermostat::update(uint32_t nowMs) {
 //  Тик датчиков
 // ===========================================================================
 void Thermostat::handleSensorTick(uint32_t nowMs) {
+#if TH_FREEZE_PROTECT
+    freezeChip_ = port::sysSampleChipTempCentiC();
+    freezeReference_ = fz::missing;
+    if (freezeChip_ == fz::missing) fz::countEvent(freezeChipErrors_);
+#endif
     sensors().tick(nowMs);
 
     const bool ok0 = sensors().channelOnline(0) && sensors().info(0).lastReadValid;
@@ -467,7 +491,16 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         li.haveFiltered   = haveFiltered;
         li.filteredFinite = haveFiltered && flt::isFiniteValue(fAvg);
         li.backupMode     = (mode_ == THERMOSTAT_MODE_SENSOR_BACKUP);
-        if (mrl::shouldRearm(li)) safety::rearm();
+#if TH_FREEZE_PROTECT
+        li.freezeReady = (mode_ == THERMOSTAT_MODE_FREEZE || mode_ == THERMOSTAT_MODE_SAFE) &&
+                         freezeEstimate() != fz::missing;
+#endif
+        if (mrl::shouldRearm(li)) {
+#if TH_FREEZE_PROTECT
+            if (li.freezeReady) freezeControl_.pause(nowMs);
+#endif
+            safety::rearm();
+        }
     }
 
     // [BUG-009] Детекция зависшего датчика: реле включено, идёт нагрев,
@@ -613,6 +646,9 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
         // Восстановление начинаем только по реальным измерениям и только
         // если режим НЕ сменился на этом тике вердиктом залипания [AUD-01].
         if (measuredFresh_) {
+#if TH_FREEZE_PROTECT
+            freezeControl_.resetCold();
+#endif
             handleRecovery(nowMs);
             return;
         }
@@ -625,18 +661,10 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     }
 
 #if TH_FREEZE_PROTECT
-    // --- [FREEZE] Калибровка дельты «кристалл − комната» ---
-    // Пока датчики живы, оба значения приходят на одном тике: die из
-    // внутреннего сенсора, комнатная — от активного источника (meassured_).
-    // Копилка дельт (freeze_guard.h) даст медиану K, по которой die потом
-    // пересчитывается в комнатную после потери всех датчиков. Выборки копятся
-    // ТОЛЬКО в NORMAL: в резерве/SAFE комнатной нет, а die после включения
-    // нагрева сместился бы на собственный обогрев и соврал бы в оценке.
-    if (mode_ == THERMOSTAT_MODE_NORMAL && measuredFresh_) {
-        float dieC = 0.0f;
-        if (port::sysChipTempC(dieC)) {
-            freezeK_.add((int16_t)((dieC - meassured_) * 100.0f));
-        }
+    if (mode_ == THERMOSTAT_MODE_NORMAL) {
+        calibrateFreeze(nowMs, use0, use1, fAvg);
+    } else if (handleFreezeTick(nowMs)) {
+        return;
     }
 #endif
 
@@ -646,18 +674,7 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     } else if (mode_ == THERMOSTAT_MODE_SAFE) {
         // SAFE MODE: реле всегда выключено.
         setRelay(false, nowMs);
-#if TH_FREEZE_PROTECT
-        // [FREEZE] SAFE не обязан быть пассивным до бесконечности: если
-        // кристалл говорит «расчётная комната ниже порога», уходим в
-        // ограниченные импульсы нагрева вместо размороженной системы.
-        handleFreezeWatch(nowMs);
-#endif
     }
-#if TH_FREEZE_PROTECT
-    else if (mode_ == THERMOSTAT_MODE_FREEZE) {
-        handleFreezeTick(nowMs);
-    }
-#endif
 }
 
 // ===========================================================================
@@ -832,6 +849,9 @@ void Thermostat::handleRegulatorTick(uint32_t nowMs) {
 // safety::otaLock), а применить её обязан applyLatch() — он вызывает
 // setRelay(false) и тем самым проходит через общий путь обновления.
 void Thermostat::applyLatch(uint32_t nowMs) {
+#if TH_FREEZE_PROTECT
+    serviceFreezeRelay(nowMs);
+#endif
     // Ничего делать не надо, если реле уже согласовано с блокировкой.
     if (!safety::locked() || !relay_) return;
 
@@ -850,8 +870,12 @@ void Thermostat::setRelay(bool on, uint32_t nowMs) {
     if (relay_ == on) return;
 
     const bool wasOn = relay_;
+    if (!port::boardSetRelay(on)) return;
     relay_ = on;
-    port::boardSetRelay(on);
+#if TH_FREEZE_PROTECT
+    if (!on) freezeControl_.relayOff(nowMs, mode_ == THERMOSTAT_MODE_SENSOR_BACKUP);
+    else if (mode_ == THERMOSTAT_MODE_FREEZE) freezeControl_.relayOn(nowMs);
+#endif
     relayUsage_.setRelay(on, millis());
     relayChanges_++;
 
@@ -1005,6 +1029,7 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
         }
     }
 
+    const bool fromFreeze = mode_ == THERMOSTAT_MODE_FREEZE;
     mode_ = mode;
     recovering_      = false;
     recoverySamples_ = 0;
@@ -1015,6 +1040,10 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
 
     switch (mode) {
         case THERMOSTAT_MODE_NORMAL: {
+#if TH_FREEZE_PROTECT
+            freezeCalibration_.select({});
+            freezeControl_.resetCold();
+#endif
             // Возврат к датчикам: память производной регулятора могла
             // устареть за время работы без датчиков.
             if (flt::isFiniteValue(meassured_)) regulator_.syncInput(meassured_);
@@ -1105,22 +1134,25 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // Холодный старт отличается: там о фазе сказать нечего вовсе
             // (реле выключено принудительно), поэтому решение принимает
             // backupEntryPhaseHeating() — фиксированный нагрев 30 мин.
-            backupHeating_ = mrl::backupEntryPhaseHeating(relay_, lastTempValid_);
+            backupHeating_ = !fromFreeze && mrl::backupEntryPhaseHeating(relay_, lastTempValid_);
 
             const uint32_t entrySeconds = backupHeating_ ? backupHeatSeconds_
                                                         : backupCoolSeconds_;
+            phaseDuration_ = fromFreeze && entrySeconds < TH_FREEZE_PAUSE_S
+                                 ? TH_FREEZE_PAUSE_S : entrySeconds;
             LOG_I("SENSOR",
                   "relay was %s at loss -> entry phase %s for %u min %u s",
                   relay_ ? "ON (heating)" : "OFF (cooling)",
                   backupHeating_ ? "HEATING" : "COOLING",
-                  (unsigned)(entrySeconds / 60), (unsigned)(entrySeconds % 60));
+                  (unsigned)(phaseDuration_ / 60), (unsigned)(phaseDuration_ % 60));
 
             // elapsedInPhase здесь НЕ засчитывается: отработанное время
             // относится к фазе, которая только что закончилась, а расписание
             // новой фазы начинается с нуля.
-            phaseDuration_ = backupHeating_ ? backupHeatSeconds_ : backupCoolSeconds_;
             phaseElapsed_  = 0;
-            phaseRunning_  = false;
+            phaseStartMs_  = nowMs;
+            phaseRunning_  = fromFreeze;
+            backupSuspended_ = false;
             backupCycles_  = 0;
             cycleTrackingArmed_ = true;
             break;
@@ -1128,21 +1160,9 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
 
 #if TH_FREEZE_PROTECT
         case THERMOSTAT_MODE_FREEZE: {
-            // [FREEZE] Вход из SAFE: расчётная по кристаллу комната ниже
-            // порога. Нагрев идёт ОГРАНИЧЕННЫМИ импульсами (импульс/пауза,
-            // оба потолка в config.h) — это не регулирование, а защита
-            // системы от размораживания, поэтому в историю циклов не пишем
-            // и уставку не читаем (её источники мертвы, что и привело сюда).
-            LOG_E("FREEZE", "room estimate below %u.%02u C - freeze protect",
-                  (unsigned)(TH_FREEZE_TRIGGER_CENTI_C / 100),
-                  (unsigned)(TH_FREEZE_TRIGGER_CENTI_C % 100));
-            LOG_W("FREEZE", "pulses: %u s heat / %u s pause, K %s",
-                  (unsigned)TH_FREEZE_HEAT_PULSE_S, (unsigned)TH_FREEZE_PAUSE_S,
-                  freezeK_.valid() ? "calibrated" : "DEFAULT (uncalibrated)");
-            freezeRunning_    = false;
-            freezeSuspended_  = false;
-            freezeFirstPulse_ = true;    // первый импульс — немедленно
-            freezeEntryTicks_ = 0;
+            LOG_W("FREEZE", "entered, room estimate %.2f C", freezeEstimate() / 100.0);
+            fz::countEvent(freezeEntries_);
+            freezeControl_.resetCold();
             cycleTrackingArmed_ = false;
             break;
         }
@@ -1201,6 +1221,13 @@ void Thermostat::handleBackupTick(uint32_t nowMs) {
         backupCycles_++;
     }
 
+#if TH_FREEZE_PROTECT
+    if (backupHeating_ && freezeControl_.pauseRemaining(nowMs)) {
+        phaseRunning_ = false;
+        backupSuspended_ = true;
+        return;
+    }
+#endif
     setRelay(backupHeating_, nowMs);
     // Start timing only after the requested phase has actually begun.
     phaseRunning_ = relay_ == backupHeating_;
@@ -1209,126 +1236,192 @@ void Thermostat::handleBackupTick(uint32_t nowMs) {
     phaseStartMs_ = nowMs;
 }
 
-// ===========================================================================
-//  [FREEZE] Антизаморозка (только TH_FREEZE_PROTECT=1, env:esp32-c3)
-// ===========================================================================
-//
-// SAFE пассивен: без датчиков и истории реле OFF неограниченно долго, и
-// зимой это сценарий разморозки системы. FREEZE — последний рубеж: комнатная
-// оценивается по кристаллу (die − K, K калибруется сама в NORMAL — см.
-// freeze_guard.h), и при «комнатной» ниже порога SAFE превращается в
-// ограниченные импульсы нагрева. Это НЕ регулирование: уставки нет, фазы
-// фиксированы потолками config.h, история циклов не пишется, реле не имеет
-// права обойти ни один существующий гард (locked/manual/watchdog).
 #if TH_FREEZE_PROTECT
 
-void Thermostat::handleFreezeWatch(uint32_t nowMs) {
-    float dieC = 0.0f;
-    if (!port::sysChipTempC(dieC)) {
-        freezeEntryTicks_ = 0;
-        return;
-    }
+void Thermostat::calibrateFreeze(uint32_t nowMs, bool use0, bool use1, float filtered) {
+    // Маска совпадает с агрегатом filtered этого тика. Вердикт или перепривязка
+    // после расчёта агрегата могут сделать его непригодным для калибровки.
+    if ((use0 && !channelUsable(0)) || (use1 && !channelUsable(1))) return;
 
-    // Калибровка важнее константы. Без калибровки работает fallback
-    // TH_FREEZE_K_DEFAULT_CENTI_C: при ЗАВЫШЕННОЙ реальной дельте сработает
-    // позже (комната уже ниже нуля — импульсы всё равно ограничены), при
-    // ЗАНИЖЕННОЙ — раньше (безвредный лишний нагрев). Предупреждение —
-    // один раз, не каждый тик.
-    if (!freezeK_.valid() && !freezeKFallbackWarned_) {
-        freezeKFallbackWarned_ = true;
-        LOG_W("FREEZE",
-              "no calibration this session, using default offset %d.%02u C",
-              (int)(TH_FREEZE_K_DEFAULT_CENTI_C / 100),
-              (unsigned)(TH_FREEZE_K_DEFAULT_CENTI_C % 100));
+    fz::Reference ref;
+    ref.dsMask = flt::isFiniteValue(filtered) ? (use0 ? 1 : 0) | (use1 ? 2 : 0) : 0;
+#if TH_BLE_USE
+    ref.source = fz::referenceSource(ref.dsMask, blePreferredLive_);
+#else
+    ref.source = fz::referenceSource(ref.dsMask, false);
+#endif
+    bool fresh = false;
+    float room = NAN;
+    if (ref.source == fz::Source::Ds18b20) {
+        const auto& s0 = sensors().info(0);
+        const auto& s1 = sensors().info(1);
+        bool live = false;
+        float bleRoom = 0;
+#if TH_BLE_USE
+        live = blePreferredLive_;
+        if (live) bleRoom = ble::service().preferredValue();
+#endif
+        if (!fz::consistentReference(ref.dsMask, s0.filtered, s1.filtered, live, bleRoom)) {
+            freezeCalibration_.select({});
+            fz::countEvent(freezeCalibration_.rejected);
+            return;
+        }
+        if (use0) memcpy(ref.address, s0.rom, sizeof(s0.rom));
+        if (use1) memcpy(ref.address + sizeof(s0.rom), s1.rom, sizeof(s1.rom));
+        fresh = (!use0 || s0.lastOkMs == nowMs) && (!use1 || s1.lastOkMs == nowMs);
+        room = filtered;
     }
-    const int32_t k = freezeK_.valid() ? freezeK_.median()
-                                       : TH_FREEZE_K_DEFAULT_CENTI_C;
-    const int32_t dieCenti = (int32_t)(dieC * 100.0f);
-
-    // Дебаунс: порог должен держаться TH_FREEZE_ENTRY_TICKS подряд —
-    // одиночный Wi-Fi-бёрст или скачок чтения сенсора не переключает режим.
-    if (!fz::triggered(dieCenti, k, TH_FREEZE_TRIGGER_CENTI_C)) {
-        freezeEntryTicks_ = 0;
-        return;
+#if TH_BLE_USE
+    else if (ref.source == fz::Source::Ble) {
+        ble::service().preferredMacCopy(ref.address);
+        fresh = bleNewTick_;
+        room = ble::service().preferredValue();
     }
-    if (freezeEntryTicks_ < TH_FREEZE_ENTRY_TICKS) {
-        freezeEntryTicks_++;
-        return;
+#endif
+    freezeCalibration_.select(ref);
+    if (!fresh) return;
+    if (flt::isFiniteValue(room)) freezeReference_ = static_cast<int32_t>(lroundf(room * 100.0f));
+    if (!safety::locked()) {
+        freezeCalibration_.observe(nowMs, uptimeSeconds_, freezeChip_, freezeReference_);
     }
-    freezeEntryTicks_ = 0;
-    enterMode(THERMOSTAT_MODE_FREEZE, nowMs,
-              F("room estimate below freeze threshold"), MODE_REASON_FREEZE);
 }
 
-void Thermostat::handleFreezeTick(uint32_t nowMs) {
-    // Ручной режим или любая блокировка — импульс невозможен. Реле OFF,
-    // пауза с сохранением состояния: при снятии причины счёт начнётся заново
-    // с паузы (как в SENSOR_BACKUP [BUG-044]).
-    if (!settings().autoMode() || safety::locked()) {
+int32_t Thermostat::freezeEstimate() const {
+    const int32_t k = freezeCalibration_.usableOffset(uptimeSeconds_);
+    return freezeChip_ != fz::missing && k != fz::missing ? freezeChip_ - k : fz::missing;
+}
+
+void Thermostat::serviceFreezeRelay(uint32_t nowMs) {
+    const bool active = mode_ == THERMOSTAT_MODE_FREEZE;
+    const bool blocked = !settings().autoMode() || safety::locked();
+    freezeControl_.interlock(nowMs, blocked, active);
+    if (active && relay_ && (blocked || !freezeControl_.heatRemaining(nowMs))) {
         setRelay(false, nowMs);
-        freezeRunning_ = false;
-        freezeSuspended_ = true;
-        return;
-    }
-    freezeSuspended_ = false;
-
-    // Выход по гистерезису: расчётная комната поднялась выше порога + margin.
-    // Дифференциал die — единственный доступный признак «тепло дошло»:
-    // после включения нагрева die растёт быстрее комнаты, поэтому порог
-    // выхода проверяется по ТОЙ ЖЕ оценке die − K, что и вход.
-    float dieC = 0.0f;
-    if (port::sysChipTempC(dieC)) {
-        const int32_t k = freezeK_.valid() ? freezeK_.median()
-                                           : TH_FREEZE_K_DEFAULT_CENTI_C;
-        if (fz::released((int32_t)(dieC * 100.0f), k,
-                         TH_FREEZE_TRIGGER_CENTI_C, TH_FREEZE_EXIT_MARGIN_CENTI_C)) {
-            if (relay_) setRelay(false, nowMs);
-            freezeRunning_ = false;
-            freezePauseStartMs_ = nowMs;
-            return;
-        }
-    }
-    // die не читается — импульс всё равно безопасен: длительность ограничена.
-
-    if (freezeRunning_) {
-        if (relay_) {
-            if ((uint32_t)(nowMs - freezeStartMs_) / 1000UL >= TH_FREEZE_HEAT_PULSE_S) {
-                setRelay(false, nowMs);
-                freezeRunning_ = false;
-                freezePauseStartMs_ = nowMs;
-                LOG_I("FREEZE", "heat pulse done, pausing %u s",
-                      (unsigned)TH_FREEZE_PAUSE_S);
-            }
-            return;
-        }
-        // Импульс «назначен», но реле так и не включилось (минимальный
-        // интервал реле и т.п.) — импульс не начался, ждём в паузе.
-        freezeRunning_ = false;
-        freezePauseStartMs_ = nowMs;
-        return;
-    }
-
-    // Пауза. Первый импульс после входа в режим — без ожидания: система
-    // уже холодная, пауза только оттянула бы защиту.
-    if (!freezeFirstPulse_ &&
-        (uint32_t)(nowMs - freezePauseStartMs_) < TH_FREEZE_PAUSE_S * 1000UL) {
-        return;
-    }
-    freezeFirstPulse_ = false;
-
-    setRelay(true, nowMs);
-    if (relay_) {
-        freezeRunning_ = true;
-        freezeStartMs_ = nowMs;
-        LOG_W("FREEZE", "heat pulse started (%u s max)",
-              (unsigned)TH_FREEZE_HEAT_PULSE_S);
-    } else {
-        // Включить не дали (гард, интервал реле) — попробуем на следующем тике.
-        freezePauseStartMs_ = nowMs;
     }
 }
 
-#endif // TH_FREEZE_PROTECT
+bool Thermostat::handleFreezeTick(uint32_t nowMs) {
+    const bool active = mode_ == THERMOSTAT_MODE_FREEZE;
+    const bool blocked = !settings().autoMode() || safety::locked();
+    const auto estimate = freezeEstimate();
+    const auto action = freezeControl_.transition(nowMs, active, relay_, blocked, estimate,
+                                                  active && cycleHistory().hasEnoughForBackup());
+    switch (action) {
+        case fz::Action::Enter:
+            enterMode(THERMOSTAT_MODE_FREEZE, nowMs, F("room estimate below freeze threshold"),
+                      MODE_REASON_FREEZE);
+            setRelay(true, nowMs);
+            return true;
+        case fz::Action::Heat:
+            setRelay(true, nowMs);
+            return true;
+        case fz::Action::Safe:
+        case fz::Action::Backup: {
+            setRelay(false, nowMs);
+            const auto* reason = estimate != fz::missing ?
+                                 F("room estimate reached exit threshold") :
+                                 F("chip temperature unavailable");
+            LOG_W("FREEZE", "leaving: %s", reason);
+            if (action == fz::Action::Backup) {
+                enterMode(THERMOSTAT_MODE_SENSOR_BACKUP, nowMs, reason, MODE_REASON_READINGS_LOST);
+            } else {
+                enterMode(THERMOSTAT_MODE_SAFE, nowMs, reason, MODE_REASON_NO_HISTORY);
+            }
+            return true;
+        }
+        case fz::Action::Warm:
+        case fz::Action::Invalid:
+        case fz::Action::None:
+            return active;
+    }
+    return active;
+}
+
+void Thermostat::saveFreezeCalibration() {
+    if (mode_ != THERMOSTAT_MODE_NORMAL || safety::locked() ||
+        !freezeCalibration_.shouldSave(uptimeSeconds_)) return;
+    const bool saved = port::sysSaveFreezeOffset(static_cast<int16_t>(freezeCalibration_.active));
+    freezeCalibration_.saveResult(uptimeSeconds_, saved);
+    if (!saved) LOG_W("FREEZE", "NVS calibration save failed");
+}
+
+void Thermostat::publishFreezeSnapshot(uint32_t nowMs) {
+    fz::Snapshot out;
+    memcpy(out.bootId, freezeBootId_, sizeof(out.bootId));
+    out.uptimeSeconds = uptimeSeconds_;
+    out.mode = thermostatModeName(mode_);
+    out.relay = relay_;
+    out.autoMode = settings().autoMode();
+    out.safetyLocked = safety::locked();
+    out.coldTicks = freezeControl_.coldTicks;
+    out.chip = freezeChip_;
+    out.reference = freezeReference_;
+    out.estimatedRoom = freezeEstimate();
+    const bool warmup = uptimeSeconds_ < TH_FREEZE_WARMUP_S;
+    const auto& cal = freezeCalibration_;
+    out.source = cal.reference.source;
+    out.dsMask = cal.reference.dsMask;
+    out.windowId = cal.windowId;
+    out.sampleCount = cal.window.count();
+    out.candidate = cal.candidate;
+    out.spread = cal.spread;
+    out.active = cal.usableOffset(uptimeSeconds_);
+    out.saved = cal.saved;
+    if (out.active != fz::missing) out.origin = cal.learned ? "learned" : "nvs";
+    if (cal.lastSave == fz::Calibration::Save::Error) out.saveStatus = "error";
+    else if (cal.pending()) out.saveStatus = "pending";
+    else if (cal.lastSave == fz::Calibration::Save::Ok) out.saveStatus = "ok";
+    if (!warmup) {
+        if (mode_ != THERMOSTAT_MODE_NORMAL) out.calibrationState = "inactive";
+        else if (cal.reference.source == fz::Source::None) out.calibrationState = "waiting_reference";
+        else if (!cal.window.valid()) out.calibrationState = "collecting";
+        else if (cal.spread > TH_FREEZE_K_SPREAD_CENTI_C) out.calibrationState = "unstable";
+        else out.calibrationState = "qualified";
+    }
+    out.lastPair = cal.lastPair;
+    out.acceptedPairs = cal.accepted;
+    out.rejectedPairs = cal.rejected;
+    out.chipReadErrors = freezeChipErrors_;
+    out.nvsSaveErrors = cal.saveErrors;
+    out.freezeEntries = freezeEntries_;
+    out.pulseStarts = freezeControl_.starts;
+    out.pulseAborts = freezeControl_.aborts;
+    out.relayOnSeconds = freezeControl_.heatingSeconds(nowMs);
+
+    out.reason = nullptr;
+    const bool active = mode_ == THERMOSTAT_MODE_FREEZE;
+    const bool watching = mode_ == THERMOSTAT_MODE_SAFE || mode_ == THERMOSTAT_MODE_SENSOR_BACKUP;
+    const uint32_t pause = freezeControl_.pauseRemaining(nowMs);
+    if (active || watching) {
+        out.phase = watching ? "watch" : "pause";
+        if (!out.autoMode) out.reason = "manual";
+        else if (out.safetyLocked) out.reason = "safety_lock";
+        else if (recovering_) out.reason = "recovery";
+        else if (warmup) out.reason = "warmup";
+        else if (out.active == fz::missing) out.reason = "no_calibration";
+        else if (out.chip == fz::missing) out.reason = "invalid_chip";
+        else if (pause) out.reason = "cooldown";
+        else if (watching && relay_) out.reason = "backup_heating";
+        else if (watching && out.estimatedRoom >= TH_FREEZE_TRIGGER_CENTI_C) out.reason = "above_trigger";
+        else if (watching) out.reason = "confirming_cold";
+
+        if (active && (!out.autoMode || out.safetyLocked || recovering_)) out.phase = "suspended";
+        else if (active && freezeControl_.heating) out.phase = "heating";
+        const uint32_t remaining = active && freezeControl_.heating ?
+                                   freezeControl_.heatRemaining(nowMs) : pause;
+        if (remaining) out.remainingSeconds = (remaining + 999) / 1000;
+    } else if (warmup) {
+        out.reason = "warmup";
+    }
+    port::LockGuard guard;
+    freezeSnapshot_ = out;
+}
+
+void Thermostat::freezeSnapshot(fz::Snapshot& out) const {
+    port::LockGuard guard;
+    out = freezeSnapshot_;
+}
+#endif
 
 // ===========================================================================
 //  Детекция зависшего датчика  [BUG-009]

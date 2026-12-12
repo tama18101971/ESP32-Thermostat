@@ -3,7 +3,7 @@
  * [FREEZE] (src/thermostat/freeze_guard.h).
  *
  * Что проверяется:
- *   1. Копилка Offset: валидность после TH_FREEZE_K_MIN_SAMPLES, медиана,
+ *   1. Копилка Offset: валидность после th::fz::minSamples, медиана,
  *      устойчивость к выбросу (Wi-Fi-бёрст), вытеснение старых выборок.
  *   2. Триггер входа и гистерезис выхода: расчётная комнатная (die − K)
  *      ниже порога -> нагрев; выше порога + margin -> снятие. Границы
@@ -18,26 +18,27 @@
  */
 
 #include <unity.h>
+#include "thermostat/mode_rule.h"
+#include <stdlib.h>
+#include <string.h>
 #include "thermostat/freeze_guard.h"
+#include "web/freeze_json.h"
+#include "web/json_scan.h"
 
 void setUp(void) {}
 void tearDown(void) {}
 
 // --- Offset: валидность и медиана -----------------------------------------
 
-// ВАЖНО: TH_FREEZE_K_SAMPLES / TH_FREEZE_K_MIN_SAMPLES — ОБЫЧНЫЕ #define из
-// freeze_guard.h, а не члены namespace: препроцессор заменяет их везде,
-// поэтому через th::fz:: их квалифицировать нельзя.
-
 void test_offset_not_valid_below_min_samples(void) {
     th::fz::Offset k;
-    for (int i = 0; i < TH_FREEZE_K_MIN_SAMPLES - 1; i++) k.add(3900);
+    for (int i = 0; i < th::fz::minSamples - 1; i++) k.add(3900);
     TEST_ASSERT_FALSE(k.valid());
 }
 
 void test_offset_valid_at_min_samples(void) {
     th::fz::Offset k;
-    for (int i = 0; i < TH_FREEZE_K_MIN_SAMPLES; i++) k.add(3900);
+    for (int i = 0; i < th::fz::minSamples; i++) k.add(3900);
     TEST_ASSERT_TRUE(k.valid());
     TEST_ASSERT_EQUAL_INT32(3900, k.median());
 }
@@ -52,7 +53,7 @@ void test_offset_median_ignores_single_outlier(void) {
 }
 
 void test_offset_ring_evicts_oldest(void) {
-    // Кольцо на TH_FREEZE_K_SAMPLES выборок: после 40 добавок остались
+    // Кольцо на 32 выборок: после 40 добавок остались
     // последние 32 (значения 1008..1039), и медиана отражает их, а не
     // первоначальные 1000..1007.
     th::fz::Offset k;
@@ -63,7 +64,7 @@ void test_offset_ring_evicts_oldest(void) {
 
 void test_offset_reset_requires_new_samples(void) {
     th::fz::Offset k;
-    for (int i = 0; i < TH_FREEZE_K_MIN_SAMPLES; i++) k.add(3900);
+    for (int i = 0; i < th::fz::minSamples; i++) k.add(3900);
     k.reset();
     TEST_ASSERT_FALSE(k.valid());
 }
@@ -96,7 +97,7 @@ void test_end_to_end_calibrate_trigger_release(void) {
     th::fz::Offset k;
 
     // NORMAL: die 63.1, комната 23.75 -> дельта 3935.
-    for (int i = 0; i < TH_FREEZE_K_MIN_SAMPLES; i++) k.add(3935);
+    for (int i = 0; i < th::fz::minSamples; i++) k.add(3935);
     TEST_ASSERT_TRUE(k.valid());
 
     // Датчики умерли, комната остывает: die 45.0 -> комната 5.65 °C (не триггер).
@@ -118,8 +119,272 @@ void test_end_to_end_calibrate_trigger_release(void) {
     TEST_ASSERT_FALSE(th::fz::released(die, k.median(), 500, 200));
 }
 
+namespace fz = th::fz;
+
+static void test_calibration_prefers_wired_and_separates_sources() {
+    TEST_ASSERT_TRUE(fz::referenceSource(3, true) == fz::Source::Ds18b20);
+    TEST_ASSERT_TRUE(fz::referenceSource(1, true) == fz::Source::Ds18b20);
+    TEST_ASSERT_TRUE(fz::referenceSource(0, true) == fz::Source::Ble);
+    TEST_ASSERT_TRUE(fz::referenceSource(0, false) == fz::Source::None);
+
+    fz::Calibration calibration;
+    fz::Reference wired{fz::Source::Ds18b20, 3};
+    calibration.select(wired);
+    calibration.observe(599000, 599, 6310, 2375);
+    TEST_ASSERT_EQUAL_UINT8(0, calibration.window.count());
+    calibration.observe(600000, 600, 6310, 2375);
+    calibration.observe(614999, 614, 6310, 2375);
+    TEST_ASSERT_EQUAL_UINT8(1, calibration.window.count());
+    wired.dsMask = 1;
+    calibration.select(wired);
+    TEST_ASSERT_EQUAL_UINT8(0, calibration.window.count());
+    TEST_ASSERT_EQUAL_UINT32(2, calibration.windowId);
+    calibration.observe(615000, 615, 6310, 2375);
+    wired.address[0] = 0x28;
+    calibration.select(wired);
+    TEST_ASSERT_EQUAL_UINT8(0, calibration.window.count());
+    calibration.select({fz::Source::Ble, 0});
+    calibration.observe(630000, 630, 6400, 2500);
+    TEST_ASSERT_EQUAL_UINT32(3, calibration.lastPair.seq);
+    TEST_ASSERT_EQUAL_INT32(2500, calibration.lastPair.reference);
+}
+
+static void test_calibration_rejects_unstable_window_and_preserves_saved_k() {
+    fz::Calibration calibration;
+    calibration.load(3935);
+    TEST_ASSERT_EQUAL_INT32(fz::missing, calibration.usableOffset(599));
+    TEST_ASSERT_EQUAL_INT32(3935, calibration.usableOffset(600));
+    calibration.select({fz::Source::Ds18b20, 1});
+    for (uint32_t i = 0; i < 8; ++i) {
+        calibration.observe(600000 + i * 15000, 600 + i * 15, i < 4 ? 6000 : 5500, 2200);
+    }
+    TEST_ASSERT_EQUAL_INT32(500, calibration.spread);
+    TEST_ASSERT_EQUAL_INT32(3935, calibration.active);
+    TEST_ASSERT_FALSE(calibration.shouldSave(800));
+    calibration.observe(800000, 800, 900, 2200);
+    TEST_ASSERT_EQUAL_UINT32(1, calibration.rejected);
+    calibration.load(6001);
+    TEST_ASSERT_EQUAL_INT32(fz::missing, calibration.usableOffset(800));
+}
+
+static void test_calibration_save_retry_threshold_and_rate_limit() {
+    fz::Calibration calibration;
+    calibration.select({fz::Source::Ble, 0});
+    for (uint32_t i = 0; i < 8; ++i) {
+        calibration.observe(600000 + i * 15000, 600 + i * 15, i == 7 ? 7000 : 6200, 2300);
+    }
+    TEST_ASSERT_EQUAL_INT32(3900, calibration.active);
+    TEST_ASSERT_EQUAL_INT32(0, calibration.spread);
+    TEST_ASSERT_TRUE(calibration.shouldSave(705));
+    calibration.saveResult(705, false);
+    TEST_ASSERT_EQUAL_UINT32(1, calibration.saveErrors);
+    TEST_ASSERT_EQUAL_INT32(fz::missing, calibration.saved);
+    TEST_ASSERT_FALSE(calibration.shouldSave(1004));
+    TEST_ASSERT_TRUE(calibration.shouldSave(1005));
+    calibration.saveResult(1005, true);
+    TEST_ASSERT_EQUAL_INT32(3900, calibration.saved);
+    TEST_ASSERT_FALSE(calibration.shouldSave(4605));
+    for (uint32_t i = 0; i < 32; ++i) {
+        calibration.observe(1050000 + i * 15000, 1050 + i * 15, 6400, 2300);
+    }
+    TEST_ASSERT_EQUAL_INT32(4100, calibration.active);
+    TEST_ASSERT_FALSE(calibration.shouldSave(4604));
+    TEST_ASSERT_TRUE(calibration.shouldSave(4605));
+}
+
+static void test_control_entry_on_tenth_sample_and_backup_takeover_only_when_off() {
+    fz::Control control;
+    for (uint32_t i = 1; i < 10; ++i) {
+        TEST_ASSERT_TRUE(control.sample(i * 1000, false, false, false, 499) == fz::Action::None);
+    }
+    TEST_ASSERT_TRUE(control.sample(10000, false, false, false, 499) == fz::Action::Enter);
+    TEST_ASSERT_TRUE(control.sample(11000, false, false, false, 500) == fz::Action::None);
+    for (uint32_t i = 12; i <= 21; ++i) {
+        TEST_ASSERT_TRUE(control.sample(i * 1000, false, true, false, 499) == fz::Action::None);
+    }
+    TEST_ASSERT_TRUE(control.sample(22000, false, false, false, 499) == fz::Action::Enter);
+    TEST_ASSERT_TRUE(control.sample(23000, false, false, false, fz::missing) == fz::Action::None);
+    TEST_ASSERT_EQUAL_UINT8(0, control.coldTicks);
+}
+
+static void test_control_warm_exit_and_invalid_estimate_during_pulse_or_pause() {
+    fz::Control control;
+    control.relayOn(1000);
+    TEST_ASSERT_TRUE(control.sample(2000, true, true, false, 699) == fz::Action::None);
+    TEST_ASSERT_TRUE(control.sample(2000, true, true, false, 700) == fz::Action::Warm);
+    TEST_ASSERT_TRUE(control.sample(2000, true, true, false, fz::missing) == fz::Action::Invalid);
+    control.relayOff(2000);
+    TEST_ASSERT_TRUE(control.sample(3000, true, false, false, fz::missing) == fz::Action::Invalid);
+    TEST_ASSERT_TRUE(control.sample(603000, false, false, false, 600) == fz::Action::None);
+    TEST_ASSERT_EQUAL_UINT32(1, control.aborts);
+}
+
+static void test_control_starts_timer_on_confirmed_on_and_survives_millis_wrap() {
+    fz::Control control;
+    const uint32_t start = UINT32_MAX - 1000;
+    TEST_ASSERT_TRUE(control.sample(start, true, false, false, 400) == fz::Action::Heat);
+    TEST_ASSERT_TRUE(control.sample(start + 1, true, false, false, 400) == fz::Action::Heat);
+    TEST_ASSERT_EQUAL_UINT32(0, control.starts);
+    control.relayOn(start);
+    TEST_ASSERT_EQUAL_UINT32(1, control.heatRemaining(start + fz::pulseMs - 1));
+    TEST_ASSERT_EQUAL_UINT32(0, control.heatRemaining(start + fz::pulseMs));
+    control.relayOff(start + fz::pulseMs);
+    TEST_ASSERT_EQUAL_UINT32(1800, control.heatingSeconds(start + fz::pulseMs));
+    TEST_ASSERT_TRUE(control.sample(start + fz::pulseMs + fz::pauseMs - 1,
+                                   true, false, false, 400) == fz::Action::None);
+    TEST_ASSERT_TRUE(control.sample(start + fz::pulseMs + fz::pauseMs,
+                                   true, false, false, 400) == fz::Action::Heat);
+}
+
+static void test_control_starts_full_pause_at_unlock() {
+    fz::Control control;
+    control.relayOn(1000);
+    control.interlock(2000, true, true);
+    control.relayOff(2000);
+    control.interlock(900000, true, true);
+    control.interlock(901000, false, true);
+    TEST_ASSERT_EQUAL_UINT32(600000, control.pauseRemaining(901000));
+    TEST_ASSERT_TRUE(control.sample(1500999, true, false, false, 400) == fz::Action::None);
+    TEST_ASSERT_TRUE(control.sample(1501000, true, false, false, 400) == fz::Action::Heat);
+}
+
+static void test_freeze_json_allows_agent_to_reconstruct_calibration() {
+    fz::Snapshot snapshot;
+    char json[TH_JSON_BUF_SIZE];
+    TEST_ASSERT_TRUE(th::web::encodeFreezeSnapshot(snapshot, json, sizeof(json)));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"chipCentiC\":null"));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"lastPair\":null"));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"acceptedPairs\":0"));
+
+    fz::Calibration calibration;
+    calibration.select({fz::Source::Ds18b20, 3});
+    memcpy(snapshot.bootId, "0000000000000001", sizeof(snapshot.bootId));
+    uint32_t lastSeq = 0;
+    unsigned uniquePairs = 0;
+    using th::web::jscan::findKey;
+    for (uint32_t i = 0; i < 8; ++i) {
+        calibration.observe(600000 + i * 15000, 600 + i * 15, 6310, 2375);
+        snapshot.lastPair = calibration.lastPair;
+        snapshot.acceptedPairs = calibration.accepted;
+        snapshot.active = calibration.active;
+        for (int poll = 0; poll < 2; ++poll) {
+            TEST_ASSERT_TRUE(th::web::encodeFreezeSnapshot(snapshot, json, sizeof(json)));
+            const char* calJson = findKey(json, strlen(json), "calibration");
+            TEST_ASSERT_NOT_NULL(calJson);
+            const char* pairJson = findKey(calJson, strlen(calJson), "lastPair");
+            TEST_ASSERT_NOT_NULL(pairJson);
+            const char* seqJson = findKey(pairJson, strlen(pairJson), "seq");
+            TEST_ASSERT_NOT_NULL(seqJson);
+            const uint32_t seq = strtoul(seqJson, nullptr, 10);
+            if (seq == lastSeq) continue;
+            TEST_ASSERT_EQUAL_UINT32(lastSeq + 1, seq);
+            lastSeq = seq;
+            ++uniquePairs;
+            TEST_ASSERT_NOT_NULL(strstr(pairJson, "\"deltaCentiC\":3935"));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(8, uniquePairs);
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"activeKCentiC\":3935"));
+
+    fz::Snapshot restarted;
+    memcpy(restarted.bootId, "0000000000000002", sizeof(restarted.bootId));
+    restarted.saved = snapshot.active;
+    TEST_ASSERT_TRUE(th::web::encodeFreezeSnapshot(restarted, json, sizeof(json)));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"bootId\":\"0000000000000002\""));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"acceptedPairs\":0"));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"savedKCentiC\":3935"));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"activeKCentiC\":null"));
+}
+
+static void test_freeze_json_fits_bounded_buffer() {
+    fz::Snapshot snapshot;
+    memcpy(snapshot.bootId, "ffffffffffffffff", sizeof(snapshot.bootId));
+    snapshot.uptimeSeconds = snapshot.windowId = UINT32_MAX;
+    snapshot.mode = "SENSOR BACKUP";
+    snapshot.phase = "suspended";
+    snapshot.reason = "confirming_cold";
+    snapshot.remainingSeconds = 1800;
+    snapshot.coldTicks = 10;
+    snapshot.chip = -1000;
+    snapshot.reference = 12500;
+    snapshot.estimatedRoom = -7000;
+    snapshot.source = fz::Source::Ds18b20;
+    snapshot.calibrationState = "waiting_reference";
+    snapshot.dsMask = 3;
+    snapshot.sampleCount = 32;
+    snapshot.candidate = snapshot.spread = snapshot.active = snapshot.saved = 6000;
+    snapshot.origin = "learned";
+    snapshot.saveStatus = "pending";
+    snapshot.lastPair = {UINT32_MAX, UINT32_MAX, 8000, 2000};
+    snapshot.acceptedPairs = snapshot.rejectedPairs = snapshot.chipReadErrors =
+        snapshot.nvsSaveErrors = snapshot.freezeEntries = snapshot.pulseStarts =
+        snapshot.pulseAborts = snapshot.relayOnSeconds = UINT32_MAX;
+    char json[TH_JSON_BUF_SIZE];
+    TEST_ASSERT_TRUE(th::web::encodeFreezeSnapshot(snapshot, json, sizeof(json)));
+    TEST_ASSERT_EQUAL_CHAR('}', json[strlen(json) - 1]);
+    TEST_ASSERT_FALSE(th::web::encodeFreezeSnapshot(snapshot, json, strlen(json)));
+}
+
+static void test_reference_disagreement() {
+    TEST_ASSERT_FALSE(fz::consistentReference(3, 20, 0, true, 20));
+    TEST_ASSERT_FALSE(fz::consistentReference(1, 0, 0, true, 20));
+    TEST_ASSERT_TRUE(fz::consistentReference(3, 20, 21, true, 20));
+    TEST_ASSERT_FALSE(fz::consistentReference(3, 20, 0, false, 0));
+}
+
+static void test_watchdog_recovery_requires_estimate() {
+    th::mrl::LatchInput in{};
+    in.forcedOff = true;
+    TEST_ASSERT_FALSE(th::mrl::shouldRearm(in));
+    in.freezeReady = true;
+    TEST_ASSERT_TRUE(th::mrl::shouldRearm(in));
+}
+
+static void test_unlock_with_previous_loop_timestamp() {
+    fz::Control c;
+    c.interlock(1000, true, true);
+    c.interlock(2001, false, true);
+    c.interlock(2000, false, true);
+    TEST_ASSERT_TRUE(c.sample(2000, true, false, false, 400) == fz::Action::None);
+    TEST_ASSERT_EQUAL_UINT32(600000, c.pauseRemaining(2001));
+}
+
+static void test_backup_off_before_freeze() {
+    fz::Control c;
+    for (unsigned i=1; i<=10; ++i)
+        TEST_ASSERT_TRUE(c.sample(i*1000, false, true, false, 400) == fz::Action::None);
+    c.relayOff(10000, true);
+    TEST_ASSERT_TRUE(c.sample(11000, false, false, false, 400) == fz::Action::None);
+    TEST_ASSERT_TRUE(c.sample(609999, false, false, false, 400) == fz::Action::None);
+    TEST_ASSERT_TRUE(c.sample(610000, false, false, false, 400) == fz::Action::Enter);
+    TEST_ASSERT_EQUAL_UINT32(0, c.aborts);
+}
+
+static void test_freeze_exit_matrix() {
+    for (int history = 0; history <= 1; ++history)
+    for (int paused = 0; paused <= 1; ++paused)
+    for (int invalid = 0; invalid <= 1; ++invalid) {
+        fz::Control c;
+        c.relayOn(1000);
+        if (paused) c.relayOff(1801000);
+        const uint32_t now = paused ? 1802000 : 2000;
+        const auto action = c.transition(now, true, c.heating, false,
+                                         invalid ? fz::missing : 700, history);
+        TEST_ASSERT_TRUE(action == (history ? fz::Action::Backup : fz::Action::Safe));
+        c.relayOff(now);
+        TEST_ASSERT_EQUAL_UINT32(600000, c.pauseRemaining(now));
+        TEST_ASSERT_FALSE(c.heating);
+        TEST_ASSERT_EQUAL_UINT32(0, c.coldTicks);
+    }
+}
+
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(test_freeze_exit_matrix);
+    RUN_TEST(test_backup_off_before_freeze);
+    RUN_TEST(test_unlock_with_previous_loop_timestamp);
+    RUN_TEST(test_watchdog_recovery_requires_estimate);
+    RUN_TEST(test_reference_disagreement);
     RUN_TEST(test_offset_not_valid_below_min_samples);
     RUN_TEST(test_offset_valid_at_min_samples);
     RUN_TEST(test_offset_median_ignores_single_outlier);
@@ -129,5 +394,14 @@ int main() {
     RUN_TEST(test_trigger_at_and_above_threshold);
     RUN_TEST(test_release_requires_full_margin);
     RUN_TEST(test_end_to_end_calibrate_trigger_release);
+    RUN_TEST(test_calibration_prefers_wired_and_separates_sources);
+    RUN_TEST(test_calibration_rejects_unstable_window_and_preserves_saved_k);
+    RUN_TEST(test_calibration_save_retry_threshold_and_rate_limit);
+    RUN_TEST(test_control_entry_on_tenth_sample_and_backup_takeover_only_when_off);
+    RUN_TEST(test_control_warm_exit_and_invalid_estimate_during_pulse_or_pause);
+    RUN_TEST(test_control_starts_timer_on_confirmed_on_and_survives_millis_wrap);
+    RUN_TEST(test_control_starts_full_pause_at_unlock);
+    RUN_TEST(test_freeze_json_allows_agent_to_reconstruct_calibration);
+    RUN_TEST(test_freeze_json_fits_bounded_buffer);
     return UNITY_END();
 }

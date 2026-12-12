@@ -227,6 +227,9 @@ void ThermostatApi::setHysteresis(float v) { settings().setHysteresis(v); }
 void ThermostatApi::setK(float v)          { settings().setK(v); }
 void ThermostatApi::setAutoMode(bool on) {
     settings().setAutoMode(on);
+#if TH_FREEZE_PROTECT
+    thermostat().applyLatch(millis());
+#endif
     if (!on) thermostat().setRelay(false, millis());
 }
 void ThermostatApi::setUtcOffsetMin(int32_t minutes) { settings().setUtcOffsetMin(minutes); }
@@ -275,7 +278,7 @@ void ThermostatApi::service() {
         // storage().eraseAll() стирал все сектора — то есть только что
         // записанное затиралось, а счётчики износа (statErases_) и лимит
         // циклов стирания Flash расходовались впустую.
-        if (!storage().eraseAll()) {
+        if (!port::sysClearFreezeOffset() || !storage().eraseAll()) {
             LOG_E("API", "factory reset interrupted by a flash error");
             return;
         }

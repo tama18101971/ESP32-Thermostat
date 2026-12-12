@@ -19,8 +19,99 @@
 #  include <mutex>
 #  include <math.h>
 #endif
+#if defined(TH_PLATFORM_ESP32)
+#  include <nvs.h>
+#endif
+#if TH_FREEZE_PROTECT
+#  include <atomic>
+#  if defined(CONFIG_IDF_TARGET_ESP32C3)
+#    include <driver/temp_sensor.h>
+#  elif !defined(CONFIG_IDF_TARGET_ESP32)
+#    error "FREEZE requires ESP32 or ESP32-C3"
+#  endif
+#endif
 
 namespace port {
+
+#if defined(TH_PLATFORM_ESP32)
+namespace {
+constexpr char freezeNamespace[] = "th_freeze";
+constexpr char freezeKey[] = "cal";
+}
+#endif
+
+bool sysClearFreezeOffset() {
+#if defined(TH_PLATFORM_ESP32)
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(freezeNamespace, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err != ESP_OK) return false;
+    nvs_close(handle);
+    if (nvs_open(freezeNamespace, NVS_READWRITE, &handle) != ESP_OK) return false;
+    err = nvs_erase_key(handle, freezeKey);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
+#else
+    return true;
+#endif
+}
+
+#if TH_FREEZE_PROTECT
+namespace {
+std::atomic<int32_t> chipTempCentiC{INT32_MIN};
+struct FreezeOffsetRecord {
+    uint16_t version;
+    int16_t centiC;
+};
+constexpr uint16_t freezeRecordVersion = 1;
+static_assert(sizeof(FreezeOffsetRecord) == 4, "freeze NVS record layout");
+}
+
+int32_t sysSampleChipTempCentiC() {
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+    const temp_sensor_config_t config = TSENS_CONFIG_DEFAULT();
+    int32_t sample = INT32_MIN;
+    if (temp_sensor_set_config(config) == ESP_OK && temp_sensor_start() == ESP_OK) {
+        float c = NAN;
+        const esp_err_t read = temp_sensor_read_celsius(&c);
+        const esp_err_t stop = temp_sensor_stop();
+        if (read == ESP_OK && stop == ESP_OK && c >= -10.0f && c <= 80.0f) {
+            sample = static_cast<int32_t>(lroundf(c * 100.0f));
+        }
+    }
+#else
+    // Используем то же чтение Arduino, что и в системном статусе ESP32.
+    const float c = temperatureRead();
+    const int32_t sample = isfinite(c) ? static_cast<int32_t>(lroundf(c * 100.0f)) : INT32_MIN;
+#endif
+    chipTempCentiC.store(sample);
+    return sample;
+}
+
+int32_t sysLoadFreezeOffset() {
+    nvs_handle_t handle;
+    if (nvs_open(freezeNamespace, NVS_READONLY, &handle) != ESP_OK) return INT32_MIN;
+    FreezeOffsetRecord record{};
+    size_t size = sizeof(record);
+    const esp_err_t err = nvs_get_blob(handle, freezeKey, &record, &size);
+    nvs_close(handle);
+    if (err != ESP_OK || size != sizeof(record) || record.version != freezeRecordVersion) {
+        return INT32_MIN;
+    }
+    return record.centiC;
+}
+
+bool sysSaveFreezeOffset(int16_t centiC) {
+    nvs_handle_t handle;
+    if (nvs_open(freezeNamespace, NVS_READWRITE, &handle) != ESP_OK) return false;
+    const FreezeOffsetRecord record{freezeRecordVersion, centiC};
+    esp_err_t err = nvs_set_blob(handle, freezeKey, &record, sizeof(record));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err == ESP_OK;
+}
+#endif
 
 #if defined(TH_PLATFORM_ESP8266)
 
@@ -157,12 +248,18 @@ uint32_t sysFreeHeap() { return (uint32_t)esp_get_free_heap_size(); }
 uint32_t sysMaxFreeBlock() { return UINT32_MAX; }   // см. sys.h: ESP32 порог не применяется
 
 bool sysChipTempC(float& outC) {
+#if TH_FREEZE_PROTECT
+    const int32_t centi = chipTempCentiC.load();
+    if (centi == INT32_MIN) return false;
+    outC = centi / 100.0f;
+#else
     // temperatureRead() — Arduino-обёртка над TSEN: на ESP32-C3 калиброванный
     // сенсор (±~1 °C), на классическом ESP32 — сырой, годится для трендов.
     // NaN означает «драйвер сенсора недоступен» — тогда и поле не отдаём.
     const float t = temperatureRead();
     if (isnan(t)) return false;
     outC = t;
+#endif
     return true;
 }
 
