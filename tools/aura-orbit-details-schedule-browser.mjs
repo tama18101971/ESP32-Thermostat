@@ -203,7 +203,7 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   const cleaned = await js(stored);
   assert.deepEqual(cleaned.home, { regulationDetails: false });
   assert.deepEqual(cleaned.system, {});
-  assert.deepEqual(Object.keys(cleaned), ['home', 'wifi', 'system', 'sensors']);
+  assert.deepEqual(Object.keys(cleaned), ['climate', 'home', 'wifi', 'system', 'sensors']);
   assert.equal(Object.keys(cleaned.sensors).length, 129);
   assert.equal(cleaned.sensors['ds18b20:28-000000000001'], undefined);
   assert.equal(cleaned.sensors.busDiagnostics, true);
@@ -232,6 +232,16 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   await reload();
   console.log('PASS defaults, explicit false, redraw, reload, reopened tab, browser and mock device restart, theme, nested sections, OTA, drafts, sensors, bounded storage, storage errors and graph request deduplication');
 
+  for (const open of [true, false]) {
+    await openPage('climate', true);
+    await waitFor('!!document.querySelector("#climateAdvanced")');
+    await toggle('#climateAdvanced', open);
+    await reload();
+    await openPage('climate', true);
+    await waitFor('!!document.querySelector("#climateAdvanced")');
+    assert.equal(await js('$("climateAdvanced").open'), open);
+    await openPage('home', true);
+  }
   await openPage('history', true);
   await waitFor("!!document.querySelector('#page5 .section5:nth-of-type(3) .bar5 i')");
   assert.equal(await js("getComputedStyle(document.querySelector('#page5 .section5:nth-of-type(3) .bar5 i')).backgroundColor"), 'rgb(191, 115, 63)');

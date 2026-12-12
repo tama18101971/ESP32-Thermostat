@@ -144,6 +144,7 @@ private:
     ClockSource source_    = ClockSource::kNone;
     uint32_t epochUtc_     = 0;
 
+    bool     rtcEverDetected_ = false;  // После первого ответа сохраняем восстановление связи.
     bool     rtcPresent_   = false;
     bool     rtcOscStopped_ = false;
     bool     rtcBadData_   = false;    // модуль отвечает, но дата негодна

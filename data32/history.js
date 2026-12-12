@@ -54,10 +54,5 @@ function historyView() {
       '<p class="note5">Для расчёта недостаточно завершённых циклов.</p>'}
     <div id="backupLive"></div></section>
     <section class="section5"><h2>Нагрев · ${history.heating.length}</h2>${cycles(history.heating, '#d8a17b')}</section>
-    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>
-    <section class="section5"><h2>Резервное регулирование</h2>
-    ${row('Готовность', history.backupAvailable ? 'Доступно' : 'Недоступно')}
-    ${row('Минимум циклов', history.minCyclesForBackup)}
-    ${row('Прерванный цикл', history.interruptedCycleSeconds > 0 ? duration(history.interruptedCycleSeconds) : 'Нет')}
-    ${row('Отклонённые циклы', history.rejected)}</section>` };
+    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>` };
 }

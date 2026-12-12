@@ -25,8 +25,11 @@ check('HTML uses versioned shared assets and one page bundle',
   version && ['style.css', 'pages.js', 'app.js'].every(name => html.includes('/' + name + '?v=' + version)) &&
   Object.keys(modules).every(name => !html.includes('/' + name + '.js')) &&
   html.indexOf('/pages.js?') < html.indexOf('/app.js?'));
+const shared = text => normalize(text).replace(/^[ \t]*\/\* ESP32 only \*\/[^]*?\/\* end ESP32 only \*\/\n/gm, '');
 check('app and CSS match shared Aura Orbit sources',
-  ['app.js', 'style.css'].every(name => normalize(read('data/' + name)) === normalize(read('data32/' + name))));
+  ['app.js', 'style.css'].every(name => normalize(read('data/' + name)) === shared(read('data32/' + name))));
+check('ESP8266 receives no winter markup, styles or scripts',
+  !/winter|garland|snowcap|ESP32 only/i.test([html, js, pages, read('data/style.css')].join('\n')));
 check('page bundle matches shared Aura Orbit modules in load order',
   normalize(pages).endsWith(Object.entries(modules).map(([name, content]) => '\n// ---- ' + name + '.js ----\n' + content + '\n').join('')));
 const assets = ['index.html', 'style.css', 'app.js', 'pages.js'];

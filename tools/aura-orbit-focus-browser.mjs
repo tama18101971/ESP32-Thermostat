@@ -261,7 +261,8 @@ export async function checkFocus({
       overflow: document.documentElement.scrollWidth,
       height: dial.height,
       buttons: Math.min(rect('plus').width, rect('plus').height, rect('minus').width, rect('minus').height),
-      labelsFit: a.left >= dial.left && b.right <= dial.right && a.bottom <= dial.bottom && b.bottom <= dial.bottom && a.right < b.left,
+      labelsFit: a.right < b.left && [a, b].every(label => [label.left, label.right].every(x =>
+        Math.hypot(x - dial.left - dial.width / 2, label.bottom - dial.top - dial.height / 2) < dial.width * .485)),
       numbersFit: number.left >= dial.left && number.right <= dial.right && !overlap(number, marker),
     };
   })()`;

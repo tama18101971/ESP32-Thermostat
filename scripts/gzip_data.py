@@ -65,7 +65,13 @@ def write_ui_asset(path, content):
 def build_esp8266_ui(source, target):
     def read_asset(name):
         with open(os.path.join(source, name), "r", encoding="utf-8") as asset:
-            return asset.read()
+            content = asset.read()
+        # Исключаем оформление ESP32/C3 из исходников и gzip ещё до упаковки LittleFS.
+        content = re.sub(r"^[ \t]*/\* ESP32 only \*/.*?/\* end ESP32 only \*/\n",
+                         "", content, flags=re.MULTILINE | re.DOTALL)
+        if "ESP32 only" in content:
+            raise SystemExit("gzip_data: непарный маркер ESP32 only в " + name)
+        return content
 
     html = read_asset("index.html").replace('<html lang="ru">', '<html lang="ru" data-platform="esp8266">')
     html = html.replace("Obsidian X · ESP32", "Obsidian X · ESP8266")

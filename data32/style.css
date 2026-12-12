@@ -28,7 +28,7 @@ button,select,input { font: inherit; color: inherit; accent-color: var(--accent)
 button { min-height: 44px; cursor: pointer; border: 0; background: none; padding: 0 }
 button,summary { touch-action: manipulation }
 button:disabled { opacity: .46; cursor: default }
-:focus-visible { outline: 2px solid var(--ice); outline-offset: 3px }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px }
 main:focus { outline: none }
 b,strong { font-weight: 500 }
 .hot,.value5.hot { color: var(--heat) }
@@ -62,6 +62,7 @@ b,strong { font-weight: 500 }
 .dial { position: relative; isolation: isolate; margin: auto; width: min(100%,clamp(355px,47vh,482px)); aspect-ratio: 1 }
 .dial::before { content: ''; position: absolute; inset: 3%; border-radius: 50%; box-shadow: 0 15px 40px var(--shadow); z-index: -1 }
 .dial>svg { display: block; width: 100%; height: 100%; overflow: visible }
+.light #focus-ticks { stroke: var(--muted); opacity: .92; stroke-width: 1.15; vector-effect: non-scaling-stroke }
 .dial[data-mode=freeze] .focus-track { stroke: var(--accent); stroke-dasharray: .002 .014 }
 .focus-boundary,.focus-outside { font-size: 14px; text-anchor: middle; fill: var(--muted) }
 .focus-outside { fill: var(--text); font-size: 12px }
@@ -84,7 +85,6 @@ b,strong { font-weight: 500 }
 .dial:not([data-mode=normal]) #filtered { font-size: clamp(10px,3.55cqi,16px) }
 .read.long { font-size: 17cqi }
 #pointinfo5 span { flex-shrink: 0 }
-#pointinfo5 strong { text-wrap: balance }
 .room { min-width: 0 }
 .source { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; text-align: left }
 #source { font: 400 clamp(24px,2.7vw,36px)/1.24 var(--display); letter-spacing: -.04em; overflow-wrap: anywhere }
@@ -111,14 +111,13 @@ b,strong { font-weight: 500 }
 .hint { margin: 8px 0 0 }
 .hint:empty { display: none }
 .info { position: relative }
-.info details { border-top: 1px solid var(--line) }
+.info details,.page5 .advanced { border-top: 1px solid var(--line) }
 #graphdetails summary { padding-right: 54px; font-size: 20px; letter-spacing: -.025em; color: var(--text); justify-content: flex-start; min-height: 60px }
 #graphdetails summary::after { font-size: 16px; color: var(--muted) }
 .expand { position: absolute; top: 8px; right: 0; color: var(--muted); display: grid; place-items: center }
 #graphDetail { position: relative; padding-bottom: 16px }
 #graphDetail .legend5 { position: absolute; right: 65px; bottom: calc(100% + 21px) }
 .graph { touch-action: pan-y; overflow: visible; cursor: crosshair }
-.graphframe5.compact { height: clamp(156px,21vh,228px); width: 100% }
 #homeRange { position: absolute; clip-path: inset(50%); width: 1px; height: 1px }
 #homePoint { position: absolute; top: 12%; left: 10%; max-width: 80%; padding: 8px 14px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); pointer-events: none; font-size: 13px }
 #homePoint span,#homePoint small { display: block; color: var(--muted) }
@@ -126,7 +125,7 @@ b,strong { font-weight: 500 }
 .summary-stats>span:nth-child(3) { margin-left: auto }
 .summary-stats b { font-size: 14px; margin-left: 4px }
 .summary-stats b:not(.hot,.ice) { color: var(--text) }
-.footer { padding: 12px 0 22px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line) }
+.footer { position: relative; z-index: 1; padding: 12px 0 22px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line) }
 
 summary {
   list-style: none;
@@ -183,9 +182,9 @@ details[open]>summary:after {
   min-height: 480px;
 }
 .page5 h1 {
-  font-weight: 300;
-  font-size: clamp(34px,5vw,56px);
-  letter-spacing: -.055em;
+  font-weight: 350;
+  font-size: clamp(32px,3vw,44px);
+  letter-spacing: -.045em;
   line-height: 1.1;
   margin: 7px 0 12px;
 }
@@ -194,12 +193,6 @@ details[open]>summary:after {
   font-weight: 450;
   letter-spacing: -.025em;
   margin: 30px 0 12px;
-}
-.eyebrow {
-  color: var(--accent);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: .15em;
 }
 .lead5 {
   color: var(--muted);
@@ -235,18 +228,18 @@ details[open]>summary:after {
   text-align: right;
   overflow-wrap: anywhere;
 }
-.line5 small {
+.line5 small,.system-pages small {
   display: block;
   color: var(--muted);
   margin-top: 5px;
 }
-.value5 {
-  font-size: clamp(30px,5vw,54px);
+.value5,.edit5 output {
   font-weight: 300;
   letter-spacing: -.055em;
   color: var(--accent);
   line-height: 1.1;
 }
+.value5 { font-size: clamp(30px,5vw,54px) }
 .split5 {
   display: grid;
   grid-template-columns: repeat(2,minmax(0,1fr));
@@ -274,12 +267,7 @@ details[open]>summary:after {
   margin: 0 0 12px;
   font-size: 14px;
 }
-.edit5 output {
-  font-size: 26px;
-  font-weight: 350;
-  color: var(--accent);
-  letter-spacing: -.035em;
-}
+.edit5 output { font-size: 24px }
 .edit5 input[type=range] {
   display: block;
   width: 100%;
@@ -298,10 +286,6 @@ details[open]>summary:after {
   max-width: 100%;
   min-width: 0;
   color-scheme: inherit;
-}
-.field5[type=number] {
-  width: 100px;
-  text-align: right;
 }
 .page5 input[type=checkbox] {
   accent-color: var(--accent);
@@ -351,15 +335,15 @@ details[open]>summary:after {
   display: block;
   overflow: visible;
   touch-action: pan-y;
-}
-.plot5 {
-  margin-top: 22px;
+  cursor: crosshair;
 }
 .graphframe5 {
   --graph-gutter: 61px;
   position: relative;
 }
 .graphframe5.compact {
+  height: clamp(156px,21vh,228px);
+  width: 100%;
   --graph-axis-font: 9px;
   --graph-gutter: calc(4.6 * var(--graph-axis-font) + 3px);
 }
@@ -417,7 +401,7 @@ details[open]>summary:after {
   margin-right: 7px;
   background: var(--accent);
 }
-.range5 {
+.range5,#modal53 progress {
   width: 100%;
   accent-color: var(--accent);
 }
@@ -494,6 +478,8 @@ details[open]>summary:after {
 }
 .sensor5 .value5 {
   font-size: 24px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .page5 details {
   border-bottom: 1px solid var(--line);
@@ -505,16 +491,6 @@ details[open]>summary:after {
 }
 .page5 details[open] {
   padding-bottom: 18px;
-}
-.formrow5 {
-  display: grid;
-  grid-template-columns: minmax(100px,1fr) minmax(0,1.4fr);
-  align-items: center;
-  gap: 15px;
-  padding: 9px 0;
-}
-.formrow5 input {
-  width: 100%;
 }
 .morepanel5 {
   position: fixed;
@@ -541,22 +517,6 @@ details[open]>summary:after {
   flex: none;
   color: var(--muted);
 }
-.footer {
-  position: relative;
-  z-index: 1;
-}
-.footer-tools5 {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  align-items: center;
-}
-.footer-tools5 select {
-  max-width: 210px;
-}
-.footer-note {
-  flex: 1;
-}
 .error5 {
   color: #df8a94;
 }
@@ -570,38 +530,10 @@ details[open]>summary:after {
   opacity: .72;
   cursor: default;
 }
-.top .tools {
-  align-items: center;
-}
-.top .tools .pill {
-  white-space: nowrap;
-}
-.page5 .smallline {
-  font-size: 12px;
-}
-.replay5 {
-  font-size: 12px;
-  min-height: 44px;
-}
 .page5 .empty5 {
   color: var(--muted);
   padding: 30px 0;
   text-align: center;
-}
-.compactstats5 {
-  gap: 18px;
-  padding-top: 10px;
-  margin-top: 12px;
-}
-.compactstats5 .bigstat5 {
-  padding: 8px 0;
-  gap: 4px;
-}
-.compactstats5 .value5 {
-  font-size: 24px;
-}
-.uptime-sec5 {
-  display: inline;
 }
 @media(max-width:680px) {
   .wrap {
@@ -649,9 +581,6 @@ details[open]>summary:after {
     padding: 25px 0 35px;
     min-height: 0;
   }
-  .page5 h1 {
-    font-size: 39px;
-  }
   .lead5 {
     font-size: 13px;
     margin-bottom: 22px;
@@ -663,30 +592,9 @@ details[open]>summary:after {
     font-size: 13px;
     gap: 12px;
   }
-  .footer-tools5 {
-    width: 100%;
-  }
-  .footer-tools5 label {
-    width: 100%;
-  }
-  .footer-tools5 select {
-    max-width: none;
-  }
-  .demo-label {
-    font-size: 9px;
-  }
-  .top .tools {
-    gap: 5px;
-  }
-  .top #reset {
-    display: none;
-  }
   .cycle5 {
     grid-template-columns: 78px minmax(0,1fr) 68px;
     gap: 8px;
-  }
-  .page5 .bigstat5 .value5 {
-    font-size: 30px;
   }
   .page5 .sensor5 .value5 {
     font-size: 22px;
@@ -694,24 +602,11 @@ details[open]>summary:after {
   .graph5 text {
     font-size: 12px;
   }
-  .formrow5 {
-    grid-template-columns: 1fr;
-    gap: 5px;
-  }
   .page5 h2 {
     font-size: 18px;
   }
   .nav5 .desktoponly5[aria-current=page]~.more5 {
     color: var(--accent);
-  }
-  .stage {
-    padding-top: 9px;
-  }
-  .footer-note {
-    max-width: none;
-  }
-  .uptime-sec5 {
-    display: inline;
   }
 }
 @media(min-width:681px) {
@@ -723,25 +618,12 @@ details[open]>summary:after {
   }
 }
 @media(max-width:360px) {
-  .top .demo-label {
-    display: none;
-  }
-  .page5 h1 {
-    font-size: 34px;
-  }
   .schedrow5 {
     gap: 5px;
   }
   .page5 .sensor5 .value5 {
     font-size: 20px;
   }
-}
-/* 5.2 — unified numeric scale and compact summaries */
-.edit5 output {
-  font-size: 24px;
-  line-height: 1.1;
-  font-weight: 300;
-  letter-spacing: -.055em;
 }
 .page5 .compactstats5 {
   padding: 5px 0 0;
@@ -752,17 +634,15 @@ details[open]>summary:after {
   padding: 4px 0 0;
   gap: 3px;
 }
-.page5 .compactstats5 .value5 {
-  font-size: 24px;
-}
 .page5[data-view=graph] {
+  max-width: none;
   padding-bottom: 22px;
   min-height: 0;
 }
 .page5[data-view=sensors] details>.line5:last-child {
   border-bottom: 0;
 }
-.page5 .bigstat5 .uptime-extra5 {
+.page5 .bigstat5 .uptime-extra5,.page5 .bigstat5 .ram-extra5 {
   font-size: clamp(15px,2.2vw,28px);
   white-space: nowrap;
   letter-spacing: -.04em;
@@ -795,10 +675,6 @@ details[open]>summary:after {
 .config5 input[type=password] {
   font-family: inherit;
 }
-.sensor5 .value5 {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
 .sensorconfig5 {
   border-top: 0;
   padding-top: 8px;
@@ -818,7 +694,7 @@ details[open]>summary:after {
 .static-legend5 {
   margin-bottom: 8px;
 }
-.graph5 .curve5 {
+.graph5 .curve5,.graph .curve5 {
   vector-effect: non-scaling-stroke;
 }
 .page5 select:disabled {
@@ -828,16 +704,13 @@ details[open]>summary:after {
   .edit5 output {
     font-size: 22px;
   }
-  .page5 .compactstats5 .value5 {
-    font-size: 22px;
-  }
   .page5[data-view=graph] {
     padding-bottom: 12px;
   }
   .config5 .line5 {
     gap: 8px;
   }
-  .page5 .bigstat5 .uptime-extra5 {
+  .page5 .bigstat5 .uptime-extra5,.page5 .bigstat5 .ram-extra5 {
     font-size: clamp(15px,4.6vw,22px);
   }
 }
@@ -845,17 +718,9 @@ details[open]>summary:after {
   .edit5 output {
     font-size: 20px;
   }
-  .page5 .compactstats5 .value5 {
-    font-size: 20px;
-  }
-  .page5 .bigstat5 .uptime-extra5 {
+  .page5 .bigstat5 .ram-extra5 {
     font-size: 15px;
   }
-}
-.page5 .bigstat5 .ram-extra5 {
-  font-size: clamp(15px,2.2vw,28px);
-  letter-spacing: -.04em;
-  white-space: nowrap;
 }
 .page5 .bigstat5 .ram-extra5 small {
   font-size: .72em;
@@ -898,13 +763,6 @@ details[open]>summary:after {
 .system-action5 button {
   flex-shrink: 0;
 }
-.page5 .danger5 {
-  color: rgb(var(--danger-rgb));
-}
-.page5 .action-note5 {
-  font-size: 12px;
-  color: var(--muted);
-}
 #modal53 {
   width: min(440px,calc(100% - 32px));
   max-height: 85dvh;
@@ -929,6 +787,7 @@ details[open]>summary:after {
   margin: 0 0 14px;
 }
 #modal53 p {
+  overflow-wrap: anywhere;
   color: var(--muted);
   font-size: 14px;
 }
@@ -949,17 +808,10 @@ details[open]>summary:after {
 #modal53 .actions5 button {
   flex: 0 1 auto;
 }
-#modal53 progress {
-  width: 100%;
-  accent-color: var(--accent);
-}
 #modal53 .error5 {
   min-height: 18px;
 }
 @media(max-width:680px) {
-  .page5 .bigstat5 .ram-extra5 {
-    font-size: clamp(15px,4.6vw,22px);
-  }
   .page5 .system-action5 {
     gap: 8px;
   }
@@ -970,15 +822,6 @@ details[open]>summary:after {
     font-size: 13px;
   }
 }
-@media(max-width:360px) {
-  .page5 .bigstat5 .ram-extra5 {
-    font-size: 15px;
-  }
-}
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 4px;
-}
 .top .tools {
   min-width: 0;
 }
@@ -986,16 +829,9 @@ details[open]>summary:after {
   min-width: 44px;
   min-height: 44px;
 }
-.pill.theme {
-  padding-inline: 0;
-  width: 44px;
-}
 .line5 > strong, .line5 > span, .sensor5 > div {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-.page5 .field5 {
-  max-width: 100%;
 }
 textarea, input, select {
   color: var(--text);
@@ -1005,12 +841,6 @@ dialog input[type=file] {
 }
 .config5 input[type=checkbox] {
   min-width: 1.25rem;
-}
-.status .dot {
-  flex: none;
-}
-.graph5 {
-  overflow: visible;
 }
 .footer-note {
   overflow-wrap: anywhere;
@@ -1072,7 +902,6 @@ body.light {
   text-align: center;
   pointer-events: none;
 }
-.graph .curve5 { vector-effect: non-scaling-stroke; }
 .page5 .schedule-summary .bigstat5 .value5 { font-size: clamp(18px, 3vw, 22px); }
 
 #accessInput {
@@ -1083,6 +912,7 @@ body.light {
 }
 .access-group { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 5px; }
 #modal53 .access-group input {
+  border-radius: 8px;
   width: 100%;
   min-width: 0;
   min-height: 44px;
@@ -1103,7 +933,6 @@ body.light {
   font-size: 12px;
 }
 #modal53 #accessInput { max-width: none; margin: 8px 0 10px; gap: 8px; }
-#modal53 .access-group input { border-radius: 8px; }
 #modal53 .access-group input:valid {
   border-color: rgba(var(--rgb), .48);
   background: rgba(var(--rgb), .10);
@@ -1117,10 +946,8 @@ body.light {
 
 /* Shared page and chart controls */
 .page5 h1,.page5 h2,.bigstat5 .value5 { font-family: var(--display) }
-.page5 h1 { font-size: clamp(32px,3vw,44px); font-weight: 350; letter-spacing: -.045em }
 .page5 .bigstat5 .value5 { font-size: clamp(21px,3vw,35px); letter-spacing: -.035em; overflow-wrap: anywhere }
 .bigstat5 .value5:not(.hot,.ice) { color: var(--text) }
-.page5[data-view=graph] { max-width: none }
 .graph-head h1,.graph-head .ranges { margin: 0 }
 .ranges { border: 1px solid var(--line); padding: 3px; border-radius: 30px; background: var(--soft); gap: 0; flex-wrap: nowrap }
 .ranges button { flex: 1; min-width: 130px; white-space: nowrap; border: 0; color: var(--muted); font-size: 14px; font-weight: 500 }
@@ -1128,10 +955,9 @@ body.light {
 .graph-head+h2 { margin: 22px 0 14px }
 .plot5 { margin-top: 12px }
 .plot5 .graphframe5 { width: 100%; height: clamp(238px,35vh,392px) }
-.graph5 { cursor: crosshair }
 .time-axis { position: absolute; bottom: 0; left: var(--graph-gutter); right: 0; display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); pointer-events: none }
 #pointinfo5 { font-size: 14px; gap: 12px; padding: 8px 0 14px }
-#pointinfo5 strong { font-weight: 400 }
+#pointinfo5 strong { text-wrap: balance; font-weight: 400 }
 #pointinfo5 small { color: var(--muted) }
 .mode5.freeze { --mode-color: var(--ice) }
 #graphDetail .graphframe5 { --graph-axis-font: 12px }
@@ -1148,18 +974,16 @@ body.light {
 .phases .bigstat5 .value5 { font-size: clamp(18px,4vw,32px); white-space: nowrap }
 .balance { height: 6px; border-radius: 4px; background: var(--ice); margin: 10px 0 16px; overflow: hidden }
 .balance i { display: block; height: 100%; background: var(--heat) }
-.page5 .advanced { border-top: 1px solid var(--line) }
 .system-pages { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 12px 0 }
 .system-pages button { padding: 16px 20px; border: 1px solid var(--line); background: var(--soft); border-radius: 16px; font-size: 18px; text-align: left }
 .system-pages button::after { font-size: 24px }
-.system-pages small { display: block; font-size: 13px; color: var(--muted); margin-top: 5px }
+.system-pages small { font-size: 13px }
 #wifiEdit form { margin-top: 0 }
 #otaBtn { color: var(--amber) }
 #modal53 input[type=checkbox] { width: 22px; min-height: 22px; flex-shrink: 0 }
 #modal53 .line5 { flex-wrap: wrap }
 #modal53 #fsAck span { flex: 1 }
 #modal53 select { min-width: 0 }
-#modal53 p { overflow-wrap: anywhere }
 #more5 { bottom: calc(76px + env(safe-area-inset-bottom)); max-height: calc(100dvh - 100px); overflow: auto }
 #more5 button[aria-current=page] { color: var(--accent) }
 @media (hover:hover) {
@@ -1221,7 +1045,6 @@ body.light {
   .info-row>b { max-width: 55% }
   .control { gap: 8px }
   .control strong { font-size: 17px }
-  .hint:empty { display: none }
   #graphdetails summary { min-height: 44px; font-size: 17px }
   .expand { top: 0; border: 0 }
   .legend5 { gap: 6px 12px }
@@ -1273,3 +1096,78 @@ body.light {
   .page5 .btn5 { padding-inline: 12px }
   .page5 .bigstat5 .uptime-extra5 { font-size: 15px }
 }
+/* ESP32 only */
+#winterMode { flex: none }
+body:not([data-winter]) :is(#garland,#winterSky,#snowcap) { display: none }
+#garland,#winterSky,#snowcap { pointer-events: none; user-select: none }
+#garland {
+  position: absolute; top: 0; left: 12px; width: calc(100% - 24px); height: 136px;
+  overflow: visible;
+  --lamp-a: #51baff; --lamp-b: #36e5ba; --lamp-c: #ffce58; --lamp-d: #c38bff;
+}
+[data-winter=heating] #garland {
+  --lamp-a: #ff713e; --lamp-b: #ffae47; --lamp-c: #ffe487; --lamp-d: #ff6784;
+}
+#garland .wire { fill: none; stroke: var(--lip); stroke-width: 1.15; vector-effect: non-scaling-stroke }
+#garland use,#garland .star {
+  filter: drop-shadow(0 1px 5px currentColor); stroke-width: 0;
+  animation: chase var(--chase) ease-in-out infinite, shimmer 6s ease-in-out infinite;
+}
+#garland use { color: var(--lamp-a) }
+#garland use:nth-of-type(3n) { color: var(--lamp-b) }
+#garland use:nth-of-type(5n+2) { color: var(--lamp-c) }
+#garland .star { animation-name: chase; color: #ffbf46; fill: currentColor; stroke: currentColor; stroke-linejoin: round }
+@keyframes chase {
+  0%,100% { opacity: 1; stroke-width: 2.4 }
+  15% { opacity: .9; stroke-width: .5 }
+  42%,65% { opacity: .58; stroke-width: 0 }
+  86% { opacity: .27; stroke-width: 0 }
+}
+@keyframes shimmer {
+  0%,12%,100% { color: var(--lamp-a) }
+  25%,37% { color: var(--lamp-b) }
+  50%,62% { color: var(--lamp-c) }
+  75%,87% { color: var(--lamp-d) }
+}
+#snowcap { transform-origin: 220px 6px; transition: transform 4s, opacity 3s }
+[data-winter=heating] #snowcap { transform: scale(.75,.35); opacity: 0 }
+[data-winter=heating] .dial::before { box-shadow: 0 0 46px #ff992834 }
+[data-winter] .orbit { position: relative; isolation: isolate }
+#winterSky {
+  position: absolute; inset: 0 calc(-1 * var(--gutter)); z-index: -1;
+  overflow: hidden; container-type: size; color: #dbf1ff;
+  mask-image: linear-gradient(90deg, black 49%, #0002 54% 93%, black);
+}
+.light #winterSky { color: #6b9fbb }
+#winterSky i {
+  position: absolute; top: -16px; font: 15px/1 var(--display);
+  animation: snowfall linear infinite;
+}
+#winterSky i::before { content: '•'; text-shadow: 0 0 3px currentColor }
+#winterSky .snow i:nth-child(3n) { font-size: 9px }
+#winterSky .snow i:nth-child(4n+1)::before { content: '❄︎' }
+#winterSky .sparks i { bottom: 0; top: auto; color: var(--heat); animation-name: ember }
+#winterSky .sparks i::before { content: '✦'; font-size: 13px }
+#winterSky > div { opacity: .68; transition: opacity 1.5s }
+[data-winter=idle] #winterSky .sparks,
+[data-winter=heating] #winterSky .snow { opacity: 0 }
+[data-winter=idle] #winterSky .sparks i,
+[data-winter=heating] #winterSky .snow i { animation-play-state: paused }
+@keyframes snowfall {
+  30% { transform: translate(14px,32cqh) rotate(45deg) }
+  65% { transform: translate(-8px,69cqh) rotate(105deg) }
+  to { transform: translate(10px,108cqh) rotate(165deg) }
+}
+@keyframes ember {
+  from { opacity: 0 }
+  30% { opacity: 1 }
+  to { transform: translate(-12px,-75cqh) rotate(90deg); opacity: 0 }
+}
+@media (max-width:680px) {
+  #garland g:first-of-type use:nth-child(even) { display: none }
+  #winterSky { mask-image: linear-gradient(black 42%, transparent 64%) }
+}
+@media (prefers-reduced-motion: reduce) {
+  #winterSky { display: none }
+}
+/* end ESP32 only */

@@ -921,12 +921,7 @@ function historyView() {
       '<p class="note5">Для расчёта недостаточно завершённых циклов.</p>'}
     <div id="backupLive"></div></section>
     <section class="section5"><h2>Нагрев · ${history.heating.length}</h2>${cycles(history.heating, '#d8a17b')}</section>
-    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>
-    <section class="section5"><h2>Резервное регулирование</h2>
-    ${row('Готовность', history.backupAvailable ? 'Доступно' : 'Недоступно')}
-    ${row('Минимум циклов', history.minCyclesForBackup)}
-    ${row('Прерванный цикл', history.interruptedCycleSeconds > 0 ? duration(history.interruptedCycleSeconds) : 'Нет')}
-    ${row('Отклонённые циклы', history.rejected)}</section>` };
+    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>` };
 }
 
 // ---- schedule.js ----
@@ -949,7 +944,7 @@ function climateView() {
     html: heading + `<div class="split5">${stat('Активная уставка', '<span id="activeLive">' + deg(liveStatus().schedule.activeSetpoint) + '</span>')}
       ${stat('Ручная уставка', deg(settings.setpoint))}</div>
       <fieldset data-write="climate" disabled><form id="climateForm">${range(fields[0])}
-      <details class="advanced"><summary>Расширенные настройки</summary>${fields.slice(1).map(range).join('')}</details>
+      <details id="climateAdvanced" class="advanced"><summary>Расширенные настройки</summary>${fields.slice(1).map(range).join('')}</details>
       <label class="line5"><span>Режим регулирования</span><select id="autoMode">
       <option value="true" ${settings.autoMode ? 'selected' : ''}>Автоматический</option>
       <option value="false" ${settings.autoMode ? '' : 'selected'}>Отключен</option></select></label>
@@ -1300,6 +1295,15 @@ function otaPage() {
   };
 }
 
+function clockRows(clock) {
+  const rtc = clock.rtcPresent === true
+    ? row('Останов RTC', binary(clock.rtcOscStopped)) + row('Дрейф RTC', clock.driftValid ? unit(clock.rtcDriftSeconds, 'с') : '—')
+    : '';
+  return row('Источник времени', clock.source) + row('RTC обнаружен', binary(clock.rtcPresent)) +
+    row('Достоверность времени', binary(clock.valid)) + rtc + row('Синхронизации SNTP', clock.sntpSets) +
+    row('Последняя синхронизация', at(clock.lastNtpSyncUtc, clock.utcOffsetMin));
+}
+
 function systemView() {
   const s = liveStatus(), settings = required('/api/settings');
   const m = esp8266UI ? null : required('/api/mqtt');
@@ -1322,11 +1326,7 @@ function systemView() {
       ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
       <details id="clockDetails"><summary>Часы и время</summary>
       <div class="line5"><span>Локальное время</span><strong id="clockLive">${escapeHTML(clock.valid ? at(clock.epochUtc, clock.utcOffsetMin) : '—')}</strong></div>
-      ${row('Источник времени', clock.source)}${row('RTC обнаружен', binary(clock.rtcPresent))}
-      ${row('Ошибки RTC', clock.rtcErrors)}${row('Достоверность времени', binary(clock.valid))}
-      ${row('Останов RTC', binary(clock.rtcOscStopped))}${row('Дрейф RTC', clock.driftValid ? unit(clock.rtcDriftSeconds, 'с') : '—')}
-      ${row('Синхронизации SNTP', clock.sntpSets)}
-      ${row('Последняя синхронизация', at(clock.lastNtpSyncUtc, clock.utcOffsetMin))}
+      <div id="clockRows">${clockRows(clock)}</div>
       <details class="config-inner5" id="clockEdit"><summary>Настройка часового пояса</summary>
       ${settings ? `<fieldset data-write disabled><form id="clockForm">
       ${input('offset', 'Смещение UTC, минут', settings.utcOffsetMin, 'number', 'min="-720" max="840" step="1" required')}

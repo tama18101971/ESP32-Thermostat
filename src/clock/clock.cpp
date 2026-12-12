@@ -179,6 +179,7 @@ void Clock::begin() {
 
     ds3231::DateTime dt;
     const RtcRead boot = rtcRead(dt);
+    rtcEverDetected_ = boot != RtcRead::kBusError;
     if (boot == RtcRead::kBadData) {
         // [D-12] Модуль отвечает, а дата негодна — это надо сказать сразу, а не
         // через минуту, когда флаг выставит первый опрос. Иначе загрузка
@@ -413,16 +414,16 @@ void Clock::onSystemTime(uint32_t epochUtc, uint32_t nowMs, int32_t jumpSeconds)
 //  RTC: сверка и перезапись часов
 // ---------------------------------------------------------------------------
 void Clock::rtcService(uint32_t nowMs) {
-    // Опрос отключён: TH_RTC_MAX_BUS_ATTEMPTS попыток подряд прошли без
-    // ответа. Ранний выход ДО обращения к шине — на этом борту главное:
-    // каждая попытка печатала ошибку Wire, и журнальный шум был целью
-    // отключения, а не побочным эффектом.
+    // Синхронизация может приблизить nextRtcMs_, но поиск отсутствующего
+    // модуля до перезагрузки не возобновляем.
+    if (!rtcEverDetected_ && rtcBusAttempts_ >= TH_RTC_MAX_BUS_ATTEMPTS) return;
     if (nextRtcMs_ != 0 && (int32_t)(nowMs - nextRtcMs_) < 0) return;
     nextRtcMs_ = nowMs + TH_RTC_POLL_MS;
 
     ds3231::DateTime dt;
     const Clock::RtcRead res = rtcRead(dt);
     rtcReads_++;
+    if (res != RtcRead::kBusError) rtcEverDetected_ = true;
 
     if (res != RtcRead::kOk) {
         rtcErrors_++;

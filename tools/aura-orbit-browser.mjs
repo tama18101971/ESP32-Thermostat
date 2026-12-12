@@ -11,6 +11,7 @@ import { checkGraphScale } from './aura-orbit-graph-scale-browser.mjs';
 import { checkGraphModes } from './aura-orbit-graph-modes-browser.mjs';
 import { checkFavicon } from './aura-orbit-favicon-browser.mjs';
 import { checkDetailsSchedule } from './aura-orbit-details-schedule-browser.mjs';
+import { checkWinter } from './aura-orbit-winter-browser.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const handoff = join(root, 'docs/aura-orbit-handoff');
@@ -19,9 +20,11 @@ const graphScale = process.argv.includes('--graph-scale');
 const graphModes = process.argv.includes('--graph-modes');
 const favicon = process.argv.includes('--favicon');
 const detailsSchedule = process.argv.includes('--details-schedule');
+const winter = process.argv.includes('--winter');
 const graphWork = join(root, 'work/aura-orbit-y-scale');
 const modesWork = join(root, 'work/aura-orbit-graph-modes');
 const out = process.env.AURA_BROWSER_OUT || (favicon ? join(root, 'work/aura-orbit-favicon') :
+  winter ? join(root, 'work/aura-winter') :
   detailsSchedule ? join(root, 'work/aura-orbit-details-schedule') :
   graphModes ? join(modesWork, 'screens') :
   graphScale ? join(graphWork, 'screens') : join(root, 'work/aura-orbit-focus-screens'));
@@ -39,7 +42,7 @@ const ds = await archived('sensors'), ble = await archived('ble');
 const graphs = { '/api/graph': await archived('graph'), '/api/graph/history': await archived('graph-history') };
 // The archived firmware predates the relayUsage fields.
 graphs['/api/graph'].relayUsage = { onMinutes: 36, offMinutes: 79 };
-if (demo) {
+if (demo || winter) {
   Object.assign(wifi, { ssid: 'Home Network', mdns: 'thermostat', ip: '192.168.1.20',
     mac: 'AA:BB:CC:00:11:22', mdnsUrl: 'thermostat.local' });
   const active = ble.devices.find(device => device.act);
@@ -326,7 +329,13 @@ try {
     await visit('/');
   }
 
-  if (detailsSchedule) {
+  if (winter) {
+    await checkWinter({ js, cdp, click, waitFor, visit, viewport, shot, openPage, status,
+      setLock(value) { lock = value; }, frame: { ...await sample('ws-normal'), bt: clean.system.uptimeSeconds },
+    });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sideEffects, []);
+  } else if (detailsSchedule) {
     await checkDetailsSchedule({ js, cdp, click, waitFor, visit, viewport, shot, openPage, calls, enter,
       reopenTab, restartBrowser, confirmedSave, ds, ble, schedule: fixture['/api/schedule'], key,
       frame: { ...await sample('ws-normal'), bt: clean.system.uptimeSeconds },
@@ -451,6 +460,11 @@ try {
   await viewport(390, 844);
   await visit('/');
   await waitFor('!!document.querySelector("#reading .unit")');
+  assert.deepEqual(await js('Array.from($("details").children).slice(-2).map(row => row.firstElementChild.textContent)'), ['Wi-Fi', 'Температура процессора']);
+  assert.equal(await js('$("details").lastElementChild.lastElementChild.textContent'), '42,75 °C');
+  await js('delete snapshot.system.chipTemp; renderHome()');
+  assert.equal(await js('$("details").textContent.includes("Температура процессора")'), false);
+  await js('snapshot.system.chipTemp = 42.75');
   await click('#morebtn5');
   await click('#more5 [data-app-settings]');
   assert.equal(await js('settingsCalls === 1 && $("more5").hidden'), true);
@@ -551,10 +565,10 @@ try {
   assert.equal(fixture['/api/schedule'].points.length, pointsBefore + 1);
   assert.ok(fixture['/api/schedule'].points.some(p => p.setpoint === 2031));
 
-  await openPage('graph', true);
-  await waitFor('!!document.querySelector("#chartcursor5")');
+  // Navigation may render the cached plot while its first GET is still in flight.
   graphs['/api/graph'] = { ...graphs['/api/graph'], count: 1, points: [[0, 2353, 2353, 2350, 0, 0]] };
-  await js('refreshPage({force:true}).then(() => true)');
+  await openPage('graph', true);
+  await waitFor('$("chartcursor5")?.max === "0"');
   const firstTime = await js(`(() => {
     const s = liveStatus();
     return at(s.clock.epochUtc - s.system.uptimeSeconds, s.clock.utcOffsetMin).slice(11, 16);

@@ -101,6 +101,15 @@ function otaPage() {
   };
 }
 
+function clockRows(clock) {
+  const rtc = clock.rtcPresent === true
+    ? row('Останов RTC', binary(clock.rtcOscStopped)) + row('Дрейф RTC', clock.driftValid ? unit(clock.rtcDriftSeconds, 'с') : '—')
+    : '';
+  return row('Источник времени', clock.source) + row('RTC обнаружен', binary(clock.rtcPresent)) +
+    row('Достоверность времени', binary(clock.valid)) + rtc + row('Синхронизации SNTP', clock.sntpSets) +
+    row('Последняя синхронизация', at(clock.lastNtpSyncUtc, clock.utcOffsetMin));
+}
+
 function systemView() {
   const s = liveStatus(), settings = required('/api/settings');
   const m = esp8266UI ? null : required('/api/mqtt');
@@ -123,11 +132,7 @@ function systemView() {
       ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
       <details id="clockDetails"><summary>Часы и время</summary>
       <div class="line5"><span>Локальное время</span><strong id="clockLive">${escapeHTML(clock.valid ? at(clock.epochUtc, clock.utcOffsetMin) : '—')}</strong></div>
-      ${row('Источник времени', clock.source)}${row('RTC обнаружен', binary(clock.rtcPresent))}
-      ${row('Ошибки RTC', clock.rtcErrors)}${row('Достоверность времени', binary(clock.valid))}
-      ${row('Останов RTC', binary(clock.rtcOscStopped))}${row('Дрейф RTC', clock.driftValid ? unit(clock.rtcDriftSeconds, 'с') : '—')}
-      ${row('Синхронизации SNTP', clock.sntpSets)}
-      ${row('Последняя синхронизация', at(clock.lastNtpSyncUtc, clock.utcOffsetMin))}
+      <div id="clockRows">${clockRows(clock)}</div>
       <details class="config-inner5" id="clockEdit"><summary>Настройка часового пояса</summary>
       ${settings ? `<fieldset data-write disabled><form id="clockForm">
       ${input('offset', 'Смещение UTC, минут', settings.utcOffsetMin, 'number', 'min="-720" max="840" step="1" required')}

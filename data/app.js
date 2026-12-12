@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.0.2';
+const UI_VERSION = '6.2.0';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -27,11 +27,6 @@ const duration = (seconds, alwaysHours = false) => Number.isFinite(seconds)
 const phaseTime = seconds => Number.isFinite(seconds) ?
   [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60]
     .map(value => String(value).padStart(2, '0')).join(':') : '—';
-const reason = code => [
-  'Переходов не было', 'Завершена инициализация', 'Потеря датчиков, нет истории циклов',
-  'Потеря показаний, используется история', 'Застывшее показание датчика', 'Измерения восстановлены', 'Антизаморозка по температуре кристалла',
-][code] ?? code;
-
 // Kept in the existing app bundle so the instrument needs no extra request.
 const FocusDial = (() => {
   const MIN_SPAN = 1, SPAN_PADDING = .5, SPAN_FACTOR = 1.15;
@@ -210,6 +205,7 @@ const draftPages = new Map();
 const detailsStorageKey = 'aura.details.v1';
 const maxSensorDetails = 128;
 const detailsKeys = {
+  climate: /^climateAdvanced$/,
   home: /^(?:regulationDetails|graphdetails)$/,
   wifi: /^(?:wifiDetails|wifiEdit|authDetails)$/,
   system: /^(?:deviceDetails|mqttDetails|mqttEdit|clockDetails|clockEdit|maintenanceDetails|authDetails)$/,
@@ -217,8 +213,6 @@ const detailsKeys = {
 };
 const pageDetails = loadDetailsState();
 const renderedDetails = new WeakMap();
-const heatingSamples = [];
-let heatingTarget, heatingSource;
 const dialMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const focusDial = FocusDial.mount($('focus-dial'), dialMotion);
 
@@ -228,6 +222,7 @@ const transport = createTransport({
     if (waitingRestart !== undefined && status.system?.uptimeSeconds < waitingRestart) waitingRestart = undefined;
     snapshot = status;
     if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
+    if (page === 'system' && $('clockRows')) $('clockRows').innerHTML = clockRows(liveStatus().clock);
     if (transport.resumeAfterOTA(status)) {
       otaFormat = undefined;
       otaAttempted = false;
@@ -235,7 +230,6 @@ const transport = createTransport({
       holdWrites = false;
     }
     if (holdWrites && !waitingRestart && !transport.inOTA()) holdWrites = false;
-    trackHeating();
     renderHome();
     updateControls();
     updateLivePage();
@@ -244,7 +238,6 @@ const transport = createTransport({
   onFrame(value) {
     frame = value;
     if (value.tv === true && Number.isFinite(value.t)) lastFrameTemperature = value.t;
-    trackHeating();
     renderHome();
     updateControls();
     updateLivePage();
@@ -275,7 +268,6 @@ function onDeviceReset() {
   $('graphDetail').replaceChildren();
   graphFetched = undefined;
   lastPagePoll = -Infinity;
-  heatingSamples.length = 0;
 }
 
 function phaseSeconds(value) {
@@ -401,42 +393,6 @@ function updateOrbitFavicon(state) {
   orbitFaviconState = state;
 }
 
-function trackHeating() {
-  const s = liveStatus();
-  const target = s.schedule.activeSetpoint, source = s.source.active;
-  if (s.mode !== 'NORMAL' || s.autoMode === false || s.otaLocked || s.relayForcedOff ||
-      !s.relay || !s.temperatureValid || !Number.isFinite(s.temperature) || !Number.isFinite(target)) {
-    heatingSamples.length = 0;
-    return;
-  }
-  if (target !== heatingTarget || source !== heatingSource) heatingSamples.length = 0;
-  heatingTarget = target;
-  heatingSource = source;
-  const time = performance.now() / 1000;
-  if (time - (heatingSamples.at(-1)?.time ?? -Infinity) < 5) return;
-  if (time - (heatingSamples.at(-1)?.time ?? time) > 15) heatingSamples.length = 0;
-  heatingSamples.push({ time, temperature: s.temperature });
-  while (time - heatingSamples[0].time > 360) heatingSamples.shift();
-}
-
-function heatingEstimate(s) {
-  if (!fresh() || heatingSamples.length < 4 || s.schedule.activeSetpoint - s.temperature <= .05) return '—';
-  const start = heatingSamples[0].time;
-  if (heatingSamples.at(-1).time - start < 90) return '—';
-  let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-  for (const sample of heatingSamples) {
-    const x = sample.time - start;
-    sumX += x;
-    sumY += sample.temperature;
-    sumXY += x * sample.temperature;
-    sumXX += x * x;
-  }
-  const n = heatingSamples.length;
-  const slope = (n * sumXY - sumX * sumY) / (n * sumXX - sumX * sumX);
-  const minutes = Math.round((s.schedule.activeSetpoint - s.temperature) / slope / 60);
-  return slope > .0004 && minutes >= 1 && minutes <= 600 ? '≈ ' + duration(minutes * 60).replace(/ 0 с$/, '') : '—';
-}
-
 function backupPhase(backup) {
   const name = backup.phase === 'HEATING' ? 'Фаза нагрева' : backup.phase === 'COOLING' ? 'Фаза охлаждения' : '';
   const { phaseDurationSeconds: total, phaseElapsedSeconds: elapsed, phaseRemainingSeconds: remaining } = backup;
@@ -494,7 +450,8 @@ function renderHome() {
   if (!manual) manualDraft = undefined;
   document.body.style.setProperty('--rgb', rgb);
   document.body.style.setProperty('--accent', light ? lightAccent : `rgb(${rgb})`);
-  setText('clockHome', fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin).slice(11, 16) || '—' : '—');
+  const local = fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin) : '';
+  setText('clockHome', local.slice(11, 16) || '—');
   setText('provenance', (connection === 'ws' ? 'Телеметрия · WebSocket' :
     connection === 'poll' ? 'Телеметрия · опрос HTTP' :
       transport.inOTA() ? 'Режим OTA · обычный опрос приостановлен' : 'Ожидание связи с термостатом') + ' · UI ' + UI_VERSION);
@@ -580,14 +537,15 @@ function renderHome() {
   setText('relay', !fresh() || typeof s.relay !== 'boolean' ? 'Неизвестно' : s.relay ? 'Включено' : 'Выключено');
   setText('relay-note', fresh() ? phaseTime(s.currentCycleSeconds) : '—');
   const rows = [
-    ['Режим', s.mode], ['После фильтра', valid ? deg(s.filteredTemperature) : '—'], ['Причина', reason(s.lastReason)], ['Гистерезис', deg(s.hysteresis)],
+    ['Режим', s.mode], ['После фильтра', valid ? deg(s.filteredTemperature) : '—'], ['Гистерезис', deg(s.hysteresis)],
     ['Коэффициент k', fmt(s.k)], ['Текущий цикл', s.currentCycle],
-    ['Оценка до уставки', heatingEstimate(s)],
-    ['Резервный алгоритм', s.backup.coldStart ? 'Холодный старт' : binary(s.backup.available)],
-    ['Проверка датчика', binary(s.stuckVerifying)], ['Реле принудительно отключено', binary(s.relayForcedOff)],
+    ['Проверка датчика', binary(s.stuckVerifying)],
     ['Блокировка при потере данных', binary(s.relayLatchedNoData)], ['Блокировка OTA', binary(s.otaLocked)],
     ['Wi-Fi', s.wifi?.connected ? unit(s.wifi.rssi, 'dBm') : 'Нет подключения'],
   ];
+  if (!esp8266UI && Number.isFinite(s.system?.chipTemp)) {
+    rows.push(['Температура процессора', deg(s.system.chipTemp)]);
+  }
   const html = rows.map(([label, value]) =>
     `<div class="detailrow"><span>${label}</span><b>${escapeHTML(fresh() ? value : '—')}</b></div>`).join('');
   if ($('details').dataset.rendered !== html) {

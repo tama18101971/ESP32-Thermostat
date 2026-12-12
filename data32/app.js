@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.0.2';
+const UI_VERSION = '6.2.0';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -27,11 +27,6 @@ const duration = (seconds, alwaysHours = false) => Number.isFinite(seconds)
 const phaseTime = seconds => Number.isFinite(seconds) ?
   [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60]
     .map(value => String(value).padStart(2, '0')).join(':') : '—';
-const reason = code => [
-  'Переходов не было', 'Завершена инициализация', 'Потеря датчиков, нет истории циклов',
-  'Потеря показаний, используется история', 'Застывшее показание датчика', 'Измерения восстановлены', 'Антизаморозка по температуре кристалла',
-][code] ?? code;
-
 // Kept in the existing app bundle so the instrument needs no extra request.
 const FocusDial = (() => {
   const MIN_SPAN = 1, SPAN_PADDING = .5, SPAN_FACTOR = 1.15;
@@ -210,6 +205,7 @@ const draftPages = new Map();
 const detailsStorageKey = 'aura.details.v1';
 const maxSensorDetails = 128;
 const detailsKeys = {
+  climate: /^climateAdvanced$/,
   home: /^(?:regulationDetails|graphdetails)$/,
   wifi: /^(?:wifiDetails|wifiEdit|authDetails)$/,
   system: /^(?:deviceDetails|mqttDetails|mqttEdit|clockDetails|clockEdit|maintenanceDetails|authDetails)$/,
@@ -217,8 +213,6 @@ const detailsKeys = {
 };
 const pageDetails = loadDetailsState();
 const renderedDetails = new WeakMap();
-const heatingSamples = [];
-let heatingTarget, heatingSource;
 const dialMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const focusDial = FocusDial.mount($('focus-dial'), dialMotion);
 
@@ -228,6 +222,7 @@ const transport = createTransport({
     if (waitingRestart !== undefined && status.system?.uptimeSeconds < waitingRestart) waitingRestart = undefined;
     snapshot = status;
     if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
+    if (page === 'system' && $('clockRows')) $('clockRows').innerHTML = clockRows(liveStatus().clock);
     if (transport.resumeAfterOTA(status)) {
       otaFormat = undefined;
       otaAttempted = false;
@@ -235,7 +230,6 @@ const transport = createTransport({
       holdWrites = false;
     }
     if (holdWrites && !waitingRestart && !transport.inOTA()) holdWrites = false;
-    trackHeating();
     renderHome();
     updateControls();
     updateLivePage();
@@ -244,7 +238,6 @@ const transport = createTransport({
   onFrame(value) {
     frame = value;
     if (value.tv === true && Number.isFinite(value.t)) lastFrameTemperature = value.t;
-    trackHeating();
     renderHome();
     updateControls();
     updateLivePage();
@@ -275,7 +268,6 @@ function onDeviceReset() {
   $('graphDetail').replaceChildren();
   graphFetched = undefined;
   lastPagePoll = -Infinity;
-  heatingSamples.length = 0;
 }
 
 function phaseSeconds(value) {
@@ -401,42 +393,6 @@ function updateOrbitFavicon(state) {
   orbitFaviconState = state;
 }
 
-function trackHeating() {
-  const s = liveStatus();
-  const target = s.schedule.activeSetpoint, source = s.source.active;
-  if (s.mode !== 'NORMAL' || s.autoMode === false || s.otaLocked || s.relayForcedOff ||
-      !s.relay || !s.temperatureValid || !Number.isFinite(s.temperature) || !Number.isFinite(target)) {
-    heatingSamples.length = 0;
-    return;
-  }
-  if (target !== heatingTarget || source !== heatingSource) heatingSamples.length = 0;
-  heatingTarget = target;
-  heatingSource = source;
-  const time = performance.now() / 1000;
-  if (time - (heatingSamples.at(-1)?.time ?? -Infinity) < 5) return;
-  if (time - (heatingSamples.at(-1)?.time ?? time) > 15) heatingSamples.length = 0;
-  heatingSamples.push({ time, temperature: s.temperature });
-  while (time - heatingSamples[0].time > 360) heatingSamples.shift();
-}
-
-function heatingEstimate(s) {
-  if (!fresh() || heatingSamples.length < 4 || s.schedule.activeSetpoint - s.temperature <= .05) return '—';
-  const start = heatingSamples[0].time;
-  if (heatingSamples.at(-1).time - start < 90) return '—';
-  let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-  for (const sample of heatingSamples) {
-    const x = sample.time - start;
-    sumX += x;
-    sumY += sample.temperature;
-    sumXY += x * sample.temperature;
-    sumXX += x * x;
-  }
-  const n = heatingSamples.length;
-  const slope = (n * sumXY - sumX * sumY) / (n * sumXX - sumX * sumX);
-  const minutes = Math.round((s.schedule.activeSetpoint - s.temperature) / slope / 60);
-  return slope > .0004 && minutes >= 1 && minutes <= 600 ? '≈ ' + duration(minutes * 60).replace(/ 0 с$/, '') : '—';
-}
-
 function backupPhase(backup) {
   const name = backup.phase === 'HEATING' ? 'Фаза нагрева' : backup.phase === 'COOLING' ? 'Фаза охлаждения' : '';
   const { phaseDurationSeconds: total, phaseElapsedSeconds: elapsed, phaseRemainingSeconds: remaining } = backup;
@@ -483,6 +439,76 @@ function renderSource(s, valid, kind) {
     valid && s.source.active === 'ble' ? (device?.name ? 'Датчик BLE' : 'Беспроводной источник') : 'Перейти к датчикам');
 }
 
+/* ESP32 only */
+const winterKey = 'aura.winter';
+let winterMode = 'auto';
+try {
+  const saved = localStorage.getItem(winterKey);
+  if (saved === 'always' || saved === 'off') winterMode = saved;
+} catch { /* Storage is optional. */ }
+
+function bindWinterMode(anchor) {
+  anchor.insertAdjacentHTML('afterend', `<label class="line5"><span>Праздничное оформление<small>Автоматически — с 15 декабря по 15 января</small></span>
+    <select id="winterMode" class="field5"><option value="auto">Автоматически</option>
+    <option value="always">Всегда</option><option value="off">Выключено</option></select></label>`);
+  const select = $('winterMode');
+  select.value = winterMode;
+  select.onchange = () => {
+    winterMode = select.value;
+    try { localStorage.setItem(winterKey, winterMode); } catch { /* Keep the session choice. */ }
+    renderHome();
+  };
+}
+
+function mountWinter() {
+  // Follow the wire from the left star to the right. Only the colour phase is random.
+  const perSpan = 12, count = 3 * perSpan, tailY = [18, 42, 66, 90];
+  const step = 160;
+  const delay = i => (i - count - tailY.length) * step + 'ms';
+  const bulb = (x, y, i) => `<use href="#bulb" x="${x}%" y="${y}"
+    style="animation-delay:${delay(i)},-${Math.floor(Math.random() * 6000)}ms"/>`;
+  const lights = Array.from({ length: count }, (_, i) => {
+    const t = (i % perSpan + .5) / perSpan;
+    return bulb((i + .5) * 100 / count, 1 + 24 * t * (1 - t), i);
+  }).join('');
+  const tail = (start, step) => `<path class="wire" d="M0 1q-3 25 0 52t0 58"/>
+    ${tailY.map((y, i) => bulb(0, y, start + step * i)).join('')}
+    <path class="star" style="animation-delay:${delay(start + step * tailY.length)}" d="M0 105 2 113 8 116 2 118 0 128-2 118-8 116-2 113Z"/>`;
+  document.body.insertAdjacentHTML('beforeend', `<svg id="garland" aria-hidden="true" style="--chase:${20 * step}ms">
+    <defs><g id="bulb"><path stroke="var(--lip)" stroke-width="3" d="M0 0v3"/>
+      <ellipse cy="6" rx="2.6" ry="3.7" fill="currentColor" stroke="currentColor"/><circle cy="5" r="1" fill="white"/></g></defs>
+    <svg width="100%" height="10" viewBox="0 0 300 10" preserveAspectRatio="none">
+      <path class="wire" d="M0 1q50 12 100 0 50 12 100 0 50 12 100 0"/></svg>
+    <g>${lights}</g><g>${tail(-1, -1)}</g><g style="transform:translateX(100%) scaleX(-1)">${tail(count, 1)}</g>
+  </svg>`);
+  $('focus-dial').querySelector('svg').insertAdjacentHTML('beforeend', `<g id="snowcap">
+    <linearGradient id="frost" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#b3d9f4"/></linearGradient>
+    <path fill="url(#frost)" stroke="#93b9d6" stroke-width=".7" d="M103 39Q108 27 126 21Q137 8 157 8Q175 -6 201 -4Q224 -15 252 -3Q273 -5 297 12Q325 14 336 38Q321 29 310 28Q302 34 299 22Q284 15 272 16Q263 16 261 10Q242 4 231 4Q219 -2 203 5Q179 5 163 16Q150 15 143 21Q138 36 133 26Q124 27 103 39Z"/>
+  </g>`);
+  const particle = (x, i) =>
+    `<i style="left:${x}%;animation-duration:${8 + i % 9}s;animation-delay:-${i * 13 % 19}s"></i>`;
+  const flakes = Array.from({ length: 48 }, (_, i) => particle(i * 37 % 100, i));
+  const sparks = [2, 8, 41, 47, 51, 91, 96].map(particle);
+  document.querySelector('.orbit').insertAdjacentHTML('afterbegin',
+    `<div id="winterSky" aria-hidden="true"><div class="snow">${flakes.join('')}</div><div class="sparks">${sparks.join('')}</div></div>`);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) delete document.body.dataset.winter;
+  });
+}
+
+function renderWinter(local, relay) {
+  const day = local.slice(5, 10);
+  const enabled = winterMode === 'always' || (winterMode === 'auto' && day && (day >= '12-15' || day <= '01-15'));
+  const state = enabled && page === 'home' && !document.hidden && typeof relay === 'boolean'
+    ? (relay ? 'heating' : 'idle') : undefined;
+  const body = document.body.dataset;
+  if (state === body.winter) return;
+  if (state) {
+    if (!$('garland')) mountWinter();
+    body.winter = state;
+  } else delete body.winter;
+}
+/* end ESP32 only */
 function renderHome() {
   const s = liveStatus();
   const [kind, status, heading, rgb, lightAccent, favicon = 'boot'] = orbitState(s);
@@ -494,12 +520,16 @@ function renderHome() {
   if (!manual) manualDraft = undefined;
   document.body.style.setProperty('--rgb', rgb);
   document.body.style.setProperty('--accent', light ? lightAccent : `rgb(${rgb})`);
-  setText('clockHome', fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin).slice(11, 16) || '—' : '—');
+  const local = fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin) : '';
+  setText('clockHome', local.slice(11, 16) || '—');
   setText('provenance', (connection === 'ws' ? 'Телеметрия · WebSocket' :
     connection === 'poll' ? 'Телеметрия · опрос HTTP' :
       transport.inOTA() ? 'Режим OTA · обычный опрос приостановлен' : 'Ожидание связи с термостатом') + ' · UI ' + UI_VERSION);
   $('otaLink').hidden = !otaLocked() || page === 'ota';
   const alarm = !normal || s.autoMode === false;
+  /* ESP32 only */
+  renderWinter(local, alarm ? undefined : s.relay);
+  /* end ESP32 only */
   $('warning').hidden = !alarm;
   setText('status', status);
   setText('explanation', kind === 'freeze' ? 'Контроллер оценивает риск замерзания по датчику кристалла ESP32-C3.' :
@@ -580,14 +610,15 @@ function renderHome() {
   setText('relay', !fresh() || typeof s.relay !== 'boolean' ? 'Неизвестно' : s.relay ? 'Включено' : 'Выключено');
   setText('relay-note', fresh() ? phaseTime(s.currentCycleSeconds) : '—');
   const rows = [
-    ['Режим', s.mode], ['После фильтра', valid ? deg(s.filteredTemperature) : '—'], ['Причина', reason(s.lastReason)], ['Гистерезис', deg(s.hysteresis)],
+    ['Режим', s.mode], ['После фильтра', valid ? deg(s.filteredTemperature) : '—'], ['Гистерезис', deg(s.hysteresis)],
     ['Коэффициент k', fmt(s.k)], ['Текущий цикл', s.currentCycle],
-    ['Оценка до уставки', heatingEstimate(s)],
-    ['Резервный алгоритм', s.backup.coldStart ? 'Холодный старт' : binary(s.backup.available)],
-    ['Проверка датчика', binary(s.stuckVerifying)], ['Реле принудительно отключено', binary(s.relayForcedOff)],
+    ['Проверка датчика', binary(s.stuckVerifying)],
     ['Блокировка при потере данных', binary(s.relayLatchedNoData)], ['Блокировка OTA', binary(s.otaLocked)],
     ['Wi-Fi', s.wifi?.connected ? unit(s.wifi.rssi, 'dBm') : 'Нет подключения'],
   ];
+  if (!esp8266UI && Number.isFinite(s.system?.chipTemp)) {
+    rows.push(['Температура процессора', deg(s.system.chipTemp)]);
+  }
   const html = rows.map(([label, value]) =>
     `<div class="detailrow"><span>${label}</span><b>${escapeHTML(fresh() ? value : '—')}</b></div>`).join('');
   if ($('details').dataset.rendered !== html) {
@@ -883,6 +914,9 @@ function renderPage(force) {
     <button type="button" id="discardDraft" class="btn5" hidden>Отменить изменения</button>
     <p id="pageNotice" class="notice5" role="status"></p>`;
   restoreDetailsState(page, root);
+  /* ESP32 only */
+  if (page === 'system') bindWinterMode(root.querySelector('.system-pages'));
+  /* end ESP32 only */
   view.bind?.();
   root.querySelectorAll('[data-retry-read]').forEach(button => button.onclick = () => void refreshPage({ force: true }));
   $('discardDraft').onclick = () => confirmAction('Отменить изменения', 'Несохранённые изменения на этой странице будут удалены.',
