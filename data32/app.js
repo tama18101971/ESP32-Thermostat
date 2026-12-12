@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.2.3';
+const UI_VERSION = '6.2.4';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -635,7 +635,7 @@ function renderHome() {
   setText('relay-note', fresh() ? phaseTime(s.currentCycleSeconds) : '—');
   const rows = [
     ['Режим', s.mode], ['После фильтра', valid ? deg(s.filteredTemperature) : '—'], ['Гистерезис', deg(s.hysteresis)],
-    ['Коэффициент k', fmt(s.k)], ['Текущий цикл', s.currentCycle],
+    ['Коэффициент k', fmt(s.k)], ['Текущий цикл', fresh() ? phaseTime(s.currentCycleSeconds) : '—'],
     ['Проверка датчика', binary(s.stuckVerifying)],
     ['Блокировка при потере данных', binary(s.relayLatchedNoData)], ['Блокировка OTA', binary(s.otaLocked)],
     ['Wi-Fi', s.wifi?.connected ? unit(s.wifi.rssi, 'dBm') : 'Нет подключения'],
