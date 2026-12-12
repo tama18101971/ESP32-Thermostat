@@ -262,11 +262,12 @@ function graphPlot(source, long, compact = false) {
       <stop offset="1" stop-color="var(--chart-temperature)" stop-opacity=".012"/></linearGradient></defs>
     ${renderModeIntervals(modeIntervals, timeX, left, right, top, bottom, compact)}${grid}${curves}${relay}
     <line id="${compact ? 'homeCursor' : 'cursor5'}" x1="${last}" x2="${last}" y1="${top}" y2="${relayY + 8}"
-      stroke="var(--muted)" stroke-dasharray="3 5" ${compact ? 'hidden' : ''}/>
+      stroke="var(--muted)" stroke-dasharray="3 5" hidden/>
     </svg>`;
   const chart = `<div class="graphframe5${compact ? ' compact' : ''}" style="aspect-ratio:${width}/${height}">
     ${domain ? `<div class="graphaxis5" aria-hidden="true">${axis}</div>` : ''}
     ${svg}
+    <div class="graph-point" id="${compact ? 'homePoint' : 'pointinfo5'}" hidden></div>
     <div class="time-axis" aria-hidden="true">${Array.from({ length: 5 }, (_, i) => {
       const elapsed = Math.round(span * i / 4);
       const label = !span ? (i === 2 ? '—' : '') : long ? elapsed + ' ч' : Math.floor(elapsed / 3600) + ':' + String(Math.floor(elapsed / 60) % 60).padStart(2, '0');
@@ -325,7 +326,7 @@ function graphView() {
       ${graphLegend(long, plot.modes)}
       <div class="plot5">${plot.chart}<input class="range5" id="chartcursor5" aria-label="Выбрать точку графика"
       type="range" min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
-      <div id="pointinfo5" class="line5"></div></div>
+      </div>
       <div class="split5 compactstats5 graph-summary5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}
       ${graphRelayCards(relayTotals)}</div>
       <p class="note5">${long ? 'Средняя температура за час. Яркость полосы показывает долю часа с включённым реле. Итоги по сохранённым часам.' :
@@ -371,21 +372,30 @@ function bindGraph(plot, long, selectedTime, compact = false) {
       : long ? 'Час ' + sample[0] : '+' + (sample[0] - plot.rows[0][0]) / 60 + ' мин';
     const measured = Number.isFinite(plot.raw[index]) ? deg(plot.raw[index]) : 'Нет данных';
     const relay = long ? Number.isInteger(sample[4]) && sample[4] >= 0 && sample[4] <= 3600 ? `Вкл. ${graphRelayTime(sample[4])} · выкл. ${graphRelayTime(3600 - sample[4])}` : 'Реле — Нет данных'
-      : 'Уставка ' + deg(centi(sample[3])) + ' · реле ' +
+      : 'реле ' +
         (sample[4] === 1 ? 'вкл.' : sample[4] === 0 ? 'выкл.' : '— Нет данных');
-    const mode = long ? '' : `<small>Режим · ${GRAPH_MODE_LABELS[historicalMode(sample[5])]}</small>`;
-    const hour = long && sample[5] === 1 ? `<small>Мин. ${deg(centi(sample[2]))} · макс. ${deg(centi(sample[3]))}</small>` : '';
-    info.innerHTML = `<span>${escapeHTML(note)}</span><strong>${measured} · ${relay}${mode}${hour}</strong>`;
+    const target = long ? '' : `<span>Уставка ${deg(centi(sample[3]))}</span>`;
+    const mode = long ? '' : ' · ' + GRAPH_MODE_LABELS[historicalMode(sample[5])];
+    const hour = long && sample[5] === 1 ? `<span>Мин. ${deg(centi(sample[2]))} · макс. ${deg(centi(sample[3]))}</span>` : '';
+    info.innerHTML = `<span>${escapeHTML(note)}</span> <strong>${measured}</strong> ${target}
+      <div>${relay}${mode}</div> ${hour}`;
     cursor.setAttribute('aria-valuetext', info.textContent);
   };
-  cursor.oninput = select;
+  let dismiss;
+  const reveal = open => {
+    clearTimeout(dismiss);
+    marker.toggleAttribute('hidden', !open);
+    info.hidden = !open;
+    if (open) info.classList.toggle('below', svg.getBoundingClientRect().top < info.offsetHeight + 8);
+  };
+  const dismissLater = () => { dismiss = setTimeout(() => reveal(false), 5000); };
+  cursor.oninput = () => { select(); reveal(true); dismissLater(); };
   if (Number.isFinite(selectedTime)) {
     const index = plot.rows.findIndex(row => row[0] >= selectedTime);
     if (index >= 0) cursor.value = index;
   }
   select();
   const selectPointer = event => {
-    if (event.pointerType !== 'mouse' && !event.buttons) return;
     const bounds = svg.getBoundingClientRect();
     const x = Math.max(plot.left, Math.min(plot.right, (event.clientX - bounds.left) / bounds.width * plot.width));
     const rows = plot.rows;
@@ -407,20 +417,17 @@ function bindGraph(plot, long, selectedTime, compact = false) {
     cursor.value = index;
     select();
   };
-  if (compact) {
-    const reveal = open => {
-      marker.toggleAttribute('hidden', !open);
-      info.hidden = !open;
-    };
-    cursor.onfocus = () => reveal(true);
-    cursor.onblur = () => reveal(false);
-    svg.onpointerleave = e => { if (e.pointerType === 'mouse') reveal(false); };
-    svg.onpointerdown = svg.onpointermove = e => {
-      if (e.pointerType !== 'mouse' && !e.buttons) return;
-      reveal(true);
-      selectPointer(e);
-    };
-  } else svg.onpointerdown = svg.onpointermove = selectPointer;
+  cursor.onfocus = () => reveal(true);
+  cursor.onblur = () => reveal(false);
+  cursor.onkeydown = e => { if (e.key === 'Escape') reveal(false); };
+  svg.onpointerleave = e => { if (e.pointerType === 'mouse') reveal(false); };
+  svg.onpointercancel = () => reveal(false);
+  svg.onpointerdown = svg.onpointermove = e => {
+    if (e.pointerType !== 'mouse' && !e.buttons) return;
+    selectPointer(e);
+    reveal(true);
+    if (e.pointerType !== 'mouse') dismissLater();
+  };
 }
 
 function renderHomeGraph() {
@@ -438,8 +445,7 @@ function renderHomeGraph() {
   $('graphDetail').innerHTML = (error ? `<p class="note5">${escapeHTML(error)}</p>` : '') +
     (plot ? graphLegend(false, plot.modes) + plot.chart +
       `<input class="home-range" id="homeRange" aria-label="Точка суточного графика" type="range"
-        min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
-      <div id="homePoint" hidden></div>` :
+        min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">` :
       `<p class="empty5">${source ? 'Нет записей температуры.' : 'Запрашиваем данные…'}</p>`) + summary + (plot && !measured ? '<small class="note5">Время реле оценено по соседним точкам графика.</small>' : '');
   if (plot) bindGraph(plot, false, undefined, true);
 }

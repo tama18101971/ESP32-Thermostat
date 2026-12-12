@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.2.0';
+const UI_VERSION = '6.2.3';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -199,6 +199,15 @@ let lastFrameTemperature;
 let commandBusy = false, holdWrites = false, waitingRestart, notice = '';
 let light = false, pageDirty = false, remoteChanged = false, pageGeneration = 0;
 let lastPagePoll = -Infinity, bleFetched = -Infinity;
+let noticeTimer;
+
+function refreshOnBleReturn(previousSource) {
+  if (esp8266UI || page !== 'home' || !previousSource || previousSource === 'ble') return;
+  if (liveStatus().source.active === 'ble') {
+    bleFetched = -Infinity;
+    void refreshPage({ quiet: true });
+  }
+}
 const resources = new Map();
 const failures = new Map();
 const draftPages = new Map();
@@ -218,10 +227,12 @@ const focusDial = FocusDial.mount($('focus-dial'), dialMotion);
 
 const transport = createTransport({
   onStatus(status, hasLaterFrame) {
+    const previousSource = liveStatus().source.active;
     if (snapshot && status.system?.uptimeSeconds < snapshot.system?.uptimeSeconds && !hasLaterFrame) onDeviceReset();
     if (waitingRestart !== undefined && status.system?.uptimeSeconds < waitingRestart) waitingRestart = undefined;
     snapshot = status;
     if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
+    refreshOnBleReturn(previousSource);
     if (page === 'system' && $('clockRows')) $('clockRows').innerHTML = clockRows(liveStatus().clock);
     if (transport.resumeAfterOTA(status)) {
       otaFormat = undefined;
@@ -236,7 +247,9 @@ const transport = createTransport({
     if (!transport.inOTA() && performance.now() - lastPagePoll >= 29000) void refreshPage({ quiet: true });
   },
   onFrame(value) {
+    const previousSource = liveStatus().source.active;
     frame = value;
+    refreshOnBleReturn(previousSource);
     if (value.tv === true && Number.isFinite(value.t)) lastFrameTemperature = value.t;
     renderHome();
     updateControls();
@@ -571,7 +584,9 @@ function updateControls() {
     remoteChanged && pageDirty ? 'Устройство изменило данные. Проверьте изменения перед сохранением.' : '';
 }
 
-function setNotice(message) {
+function setNotice(message, transient = false) {
+  clearTimeout(noticeTimer);
+  if (transient) noticeTimer = setTimeout(() => setNotice(''), 5000);
   notice = message;
   setText('pageNotice', message);
   renderHome();
@@ -630,7 +645,7 @@ async function save(path, payload, options = {}) {
     }
     const detail = Object.hasOwn(payload, 'password') && payload.password ? ' · проверено наличие пароля' : '';
     setNotice(verified ? 'Принято · значения сверены' + detail + '. Сохранение во flash подтверждается отдельно.' :
-      'Принято · устройство пока не вернуло ожидаемые значения. Проверьте состояние перед новой командой.');
+      'Принято · устройство пока не вернуло ожидаемые значения. Проверьте состояние перед новой командой.', verified);
     if (network && !verified) holdWrites = true;
   } catch (error) {
     if (error.uncertain) holdWrites = true;
@@ -891,6 +906,7 @@ function navigate(next, focus = true) {
   if (page !== next || !focus) {
     pageGeneration++;
     page = next;
+    clearTimeout(noticeTimer);
     notice = '';
     const draft = draftPages.get(next);
     pageDirty = Boolean(draft);

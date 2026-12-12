@@ -138,13 +138,38 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
   setLock(false);
   status.relay = false;
   await sync();
-  await openPage('system');
-  assert.equal(await garland(), false);
+  const snowMask = () => js('getComputedStyle($("winterSky")).maskImage');
+  const desktopMask = await snowMask();
+  const speed = () => js(`(() => {
+    const flake = document.querySelector('#winterSky .snow i');
+    return $('winterSky').clientHeight * 1.08 / parseFloat(getComputedStyle(flake).animationDuration);
+  })()`);
+  const desktopSpeed = await speed();
+  for (const section of ['climate', 'schedule', 'graph', 'history', 'sensors', 'system', 'wifi', 'ota']) {
+    await openPage(section);
+    if (section === 'climate') console.log('Mean snow px/s, home and climate:', desktopSpeed, await speed());
+    assert.ok(Math.abs(await speed() - desktopSpeed) < .1, section);
+    assert.equal(await snowMask(), desktopMask, section);
+    assert.equal(await garland(), true, section);
+    assert.equal(await running('snow'), 'running');
+    assert.ok(await js(`document.querySelectorAll('#winterSky').length === 1 &&
+      $('winterSky').clientHeight === innerHeight && getComputedStyle($('winterSky')).pointerEvents === 'none'`), section);
+    if (section === 'graph') {
+      await waitFor('!!$("plot5")');
+      await shot('winter-graph');
+    }
+  }
   await openPage('home');
+  assert.ok(await js('$("winterSky").parentElement.matches(".orbit")'));
   assert.equal(await garland(), true);
   assert.equal(await js('document.querySelectorAll("#garland").length'), 1);
   await viewport(320, 740);
+  const mobileMask = await snowMask();
+  const mobileSpeed = await speed();
   await openPage('system', true);
+  console.log('Mean snow px/s, home and system:', mobileSpeed, await speed());
+  assert.ok(Math.abs(await speed() - mobileSpeed) < .1);
+  assert.equal(await snowMask(), mobileMask);
   await waitFor('!!$("winterMode")');
   assert.ok(await js(`(() => {
     const select = $('winterMode');
@@ -156,6 +181,7 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
   })()`), 'the longest option fits on a narrow phone');
   await shot('winter-settings-320');
   await choose('off');
+  assert.equal(await garland(), false);
   assert.equal(await js('pageDirty'), false);
   await openPage('home', true);
   assert.equal(await garland(), false);
@@ -170,7 +196,7 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
   assert.equal(await setting(), 'off');
   await choose('always');
   await time('2027-07-01T10:00:00');
-  assert.equal(await garland(), false);
+  assert.equal(await garland(), true);
   await openPage('home', true);
   assert.equal(await garland(), true);
   await reload();

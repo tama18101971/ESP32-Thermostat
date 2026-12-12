@@ -329,7 +329,65 @@ try {
     await visit('/');
   }
 
-  if (winter) {
+  if (process.argv.includes('--readings')) {
+    await viewport(360, 800);
+    await visit('/');
+    await waitFor('fresh() && !$("environment").hidden && !!$("homeRange")');
+    const normal = await sample('ws-normal');
+    const emit = (seq, sa) => js(`mockSockets.at(-1).emit(${JSON.stringify({
+      ...normal, seq, sa, sb: 1, tv: true, bt: clean.system.uptimeSeconds,
+    })})`);
+    await emit(2000, 0);
+    assert.ok(await js('$("environment").hidden'));
+    const active = ble.devices.find(d => d.act);
+    Object.assign(active, { h: 4300, b: 81 });
+    const reads = () => calls.filter(([, path]) => path === '/api/ble').length;
+    const before = reads();
+    await emit(2001, 1);
+    await waitFor('!$("environment").hidden && $("humidity").textContent === "43 %" && $("battery").textContent === "81 %"');
+    await emit(2002, 1);
+    assert.equal(reads(), before + 1);
+    status.source.active = 'ds18b20';
+    await js('transport.sync()');
+    assert.ok(await js('$("environment").hidden'));
+    active.b = 80;
+    status.source.active = 'ble';
+    await js('transport.sync()');
+    await waitFor('!$("environment").hidden && $("battery").textContent === "80 %"');
+    console.log('PASS BLE recovery via WebSocket and HTTP');
+    await cdp('Emulation.setTouchEmulationEnabled', { enabled: true });
+    const touchGraph = async (selector, name, atTop = false) => {
+      await waitFor(`!!document.querySelector("${selector}")`);
+      const {x,y} = await js(`(() => {
+        const svg = document.querySelector("${selector}");
+        svg.scrollIntoView({block:"${atTop ? 'start' : 'center'}",behavior:"instant"});
+        const r = svg.getBoundingClientRect();
+        return {x:r.left+r.width/2,y:r.top+r.height/2};
+      })()`);
+      await cdp('Input.dispatchTouchEvent', {type:'touchStart',touchPoints:[{x,y}]});
+      await cdp('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
+      await waitFor(`!document.querySelector("${selector}").parentElement.querySelector(".graph-point").hidden`);
+      await shot(name);
+      assert.ok(await js(`(() => {
+        const svg = document.querySelector("${selector}"), r = svg.getBoundingClientRect();
+        const box = svg.parentElement.querySelector(".graph-point").getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
+          (${atTop} ? box.top >= r.bottom : box.bottom <= r.top);
+      })()`));
+    };
+    await touchGraph('#graphDetail svg', 'point-home');
+    await openPage('graph', true);
+    await touchGraph('#plot5', 'point-day');
+    await viewport(320, 480);
+    await touchGraph('#plot5', 'point-day-below', true);
+    await viewport(360, 800);
+    await click('[data-range=long]');
+    await touchGraph('#plot5', 'point-history');
+    await waitFor('$("pointinfo5").hidden', 'dismiss touch tooltip', 240);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sideEffects, []);
+    console.log('PASS touch readings outside all three plots');
+  } else if (winter) {
     await checkWinter({ js, cdp, click, waitFor, visit, viewport, shot, openPage, status,
       setLock(value) { lock = value; }, frame: { ...await sample('ws-normal'), bt: clean.system.uptimeSeconds },
     });
@@ -517,6 +575,7 @@ try {
   await click('#plus');
   await click('#apply');
   await waitFor('document.querySelector("#hint").textContent.includes("значения сверены")');
+  await waitFor('!$("hint").textContent', 'verified notice clears automatically');
   assert.equal(sideEffects.filter(route => route === '/api/settings').length, 1);
 
   const heatingFrame = await sample('ws-normal');

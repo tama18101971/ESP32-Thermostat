@@ -122,7 +122,7 @@ function systemView() {
     ${row('Сохранения циклов', sys.cycleSaves)}${row('Настройки ожидают записи во flash', binary(settings?.dirty ?? sys.settingsDirty))}`;
   return {
     html: title('07', 'Система', 'Связь, время, память и обслуживание контроллера.') + `
-      <div class="split5">${stat('Свободная RAM', '<span id="heapLive">' + fmt(sys.freeHeap / 1024, 1) + '</span> <small>КиБ</small>', 'ram-extra5')}
+      <div class="split5">${stat('Свободная RAM', '<span id="heapLive">' + fmt(sys.freeHeap / 1024, 1) + '</span> <small>KiB</small>', 'ram-extra5')}
       ${stat('Время работы', '<span id="uptimeLive">' + duration(sys.uptimeSeconds, true) + '</span>', 'uptime-extra5')}</div>
       <div class="system-pages">
         <button data-page5="wifi"><span>Настройка Wi-Fi<small>Сеть и точка доступа</small></span></button>

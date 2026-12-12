@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.2.0';
+const UI_VERSION = '6.2.3';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -199,6 +199,15 @@ let lastFrameTemperature;
 let commandBusy = false, holdWrites = false, waitingRestart, notice = '';
 let light = false, pageDirty = false, remoteChanged = false, pageGeneration = 0;
 let lastPagePoll = -Infinity, bleFetched = -Infinity;
+let noticeTimer;
+
+function refreshOnBleReturn(previousSource) {
+  if (esp8266UI || page !== 'home' || !previousSource || previousSource === 'ble') return;
+  if (liveStatus().source.active === 'ble') {
+    bleFetched = -Infinity;
+    void refreshPage({ quiet: true });
+  }
+}
 const resources = new Map();
 const failures = new Map();
 const draftPages = new Map();
@@ -218,10 +227,12 @@ const focusDial = FocusDial.mount($('focus-dial'), dialMotion);
 
 const transport = createTransport({
   onStatus(status, hasLaterFrame) {
+    const previousSource = liveStatus().source.active;
     if (snapshot && status.system?.uptimeSeconds < snapshot.system?.uptimeSeconds && !hasLaterFrame) onDeviceReset();
     if (waitingRestart !== undefined && status.system?.uptimeSeconds < waitingRestart) waitingRestart = undefined;
     snapshot = status;
     if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
+    refreshOnBleReturn(previousSource);
     if (page === 'system' && $('clockRows')) $('clockRows').innerHTML = clockRows(liveStatus().clock);
     if (transport.resumeAfterOTA(status)) {
       otaFormat = undefined;
@@ -236,7 +247,9 @@ const transport = createTransport({
     if (!transport.inOTA() && performance.now() - lastPagePoll >= 29000) void refreshPage({ quiet: true });
   },
   onFrame(value) {
+    const previousSource = liveStatus().source.active;
     frame = value;
+    refreshOnBleReturn(previousSource);
     if (value.tv === true && Number.isFinite(value.t)) lastFrameTemperature = value.t;
     renderHome();
     updateControls();
@@ -460,6 +473,13 @@ function bindWinterMode(anchor) {
   };
 }
 
+let homeSnowHeight;
+
+function scaleSnow() {
+  const sky = $('winterSky');
+  if (sky && homeSnowHeight) sky.querySelector('.snow').style.setProperty('--fall-scale', innerHeight / homeSnowHeight);
+}
+
 function mountWinter() {
   // Follow the wire from the left star to the right. Only the colour phase is random.
   const perSpan = 12, count = 3 * perSpan, tailY = [18, 42, 66, 90];
@@ -486,11 +506,13 @@ function mountWinter() {
     <path fill="url(#frost)" stroke="#93b9d6" stroke-width=".7" d="M103 39Q108 27 126 21Q137 8 157 8Q175 -6 201 -4Q224 -15 252 -3Q273 -5 297 12Q325 14 336 38Q321 29 310 28Q302 34 299 22Q284 15 272 16Q263 16 261 10Q242 4 231 4Q219 -2 203 5Q179 5 163 16Q150 15 143 21Q138 36 133 26Q124 27 103 39Z"/>
   </g>`);
   const particle = (x, i) =>
-    `<i style="left:${x}%;animation-duration:${8 + i % 9}s;animation-delay:-${i * 13 % 19}s"></i>`;
+    `<i style="left:${x}%;animation-duration:calc(${8 + i % 9}s * var(--fall-scale,1));animation-delay:-${i * 13 % 19}s"></i>`;
   const flakes = Array.from({ length: 48 }, (_, i) => particle(i * 37 % 100, i));
   const sparks = [2, 8, 41, 47, 51, 91, 96].map(particle);
   document.querySelector('.orbit').insertAdjacentHTML('afterbegin',
     `<div id="winterSky" aria-hidden="true"><div class="snow">${flakes.join('')}</div><div class="sparks">${sparks.join('')}</div></div>`);
+  window.addEventListener('resize', scaleSnow);
+  scaleSnow();
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) delete document.body.dataset.winter;
   });
@@ -499,14 +521,16 @@ function mountWinter() {
 function renderWinter(local, relay) {
   const day = local.slice(5, 10);
   const enabled = winterMode === 'always' || (winterMode === 'auto' && day && (day >= '12-15' || day <= '01-15'));
-  const state = enabled && page === 'home' && !document.hidden && typeof relay === 'boolean'
+  const state = enabled && !document.hidden && typeof relay === 'boolean'
     ? (relay ? 'heating' : 'idle') : undefined;
   const body = document.body.dataset;
-  if (state === body.winter) return;
   if (state) {
     if (!$('garland')) mountWinter();
-    body.winter = state;
-  } else delete body.winter;
+    const sky = $('winterSky');
+    const host = page === 'home' ? document.querySelector('.orbit') : document.body;
+    if (sky.parentElement !== host) host.prepend(sky);
+    if (state !== body.winter) body.winter = state;
+  } else if (body.winter) delete body.winter;
 }
 /* end ESP32 only */
 function renderHome() {
@@ -644,7 +668,9 @@ function updateControls() {
     remoteChanged && pageDirty ? 'Устройство изменило данные. Проверьте изменения перед сохранением.' : '';
 }
 
-function setNotice(message) {
+function setNotice(message, transient = false) {
+  clearTimeout(noticeTimer);
+  if (transient) noticeTimer = setTimeout(() => setNotice(''), 5000);
   notice = message;
   setText('pageNotice', message);
   renderHome();
@@ -703,7 +729,7 @@ async function save(path, payload, options = {}) {
     }
     const detail = Object.hasOwn(payload, 'password') && payload.password ? ' · проверено наличие пароля' : '';
     setNotice(verified ? 'Принято · значения сверены' + detail + '. Сохранение во flash подтверждается отдельно.' :
-      'Принято · устройство пока не вернуло ожидаемые значения. Проверьте состояние перед новой командой.');
+      'Принято · устройство пока не вернуло ожидаемые значения. Проверьте состояние перед новой командой.', verified);
     if (network && !verified) holdWrites = true;
   } catch (error) {
     if (error.uncertain) holdWrites = true;
@@ -967,6 +993,7 @@ function navigate(next, focus = true) {
   if (page !== next || !focus) {
     pageGeneration++;
     page = next;
+    clearTimeout(noticeTimer);
     notice = '';
     const draft = draftPages.get(next);
     pageDirty = Boolean(draft);
@@ -981,6 +1008,13 @@ function navigate(next, focus = true) {
       renderPage(true);
     }
   }
+  /* ESP32 only */
+  // Capture the actual fall distance before the home layout is hidden.
+  if (page !== 'home' && !$('home5').hidden) {
+    homeSnowHeight = document.querySelector('.orbit').clientHeight;
+    scaleSnow();
+  }
+  /* end ESP32 only */
   $('home5').hidden = page !== 'home';
   root.hidden = page === 'home';
   if (page !== 'home') focusDial.reset();

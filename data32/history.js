@@ -53,6 +53,6 @@ function historyView() {
       <p class="note5">Расчёт по сохранённым циклам. При входе в резерв контроллер может ограничить длительность фаз.</p>` :
       '<p class="note5">Для расчёта недостаточно завершённых циклов.</p>'}
     <div id="backupLive"></div></section>
-    <section class="section5"><h2>Нагрев · ${history.heating.length}</h2>${cycles(history.heating, '#d8a17b')}</section>
-    <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>` };
+    <section class="section5"><h2>Нагрев</h2>${cycles(history.heating, '#d8a17b')}</section>
+    <section class="section5"><h2>Охлаждение</h2>${cycles(history.cooling, '#bf733f')}</section>` };
 }
