@@ -3,56 +3,109 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Aura Orbit · Термостат</title>
+<title>Aura 6 · Термостат</title>
 <meta name="color-scheme" content="dark light">
 <link rel="icon" id="orbit-favicon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2048%2048%22%3E%3Crect%20width%3D%2248%22%20height%3D%2248%22%20rx%3D%2210%22%20fill%3D%22%2319232e%22%2F%3E%3Cpath%20d%3D%22M12%2036%20A16.97056%2016.97056%200%201%201%2036%2036%22%20fill%3D%22none%22%20stroke%3D%22%23777f89%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%2F%3E%3Ccircle%20cx%3D%2224%22%20cy%3D%2224%22%20r%3D%223.4%22%20fill%3D%22%23777f89%22%2F%3E%3C%2Fsvg%3E">
-<link rel="stylesheet" href="/style.css?v=5.4.18">
-<script defer src="/pages.js?v=5.4.18"></script>
-<script defer src="/app.js?v=5.4.18"></script>
+<link rel="stylesheet" href="/style.css?v=6.0.2">
+<script defer src="/pages.js?v=6.0.2"></script>
+<script defer src="/app.js?v=6.0.2"></script>
 </head>
 <body data-layout="orbit"><div class="wrap">
-  <header class="top"><div class="brand">
-  <svg class="logo" viewBox="0 0 40 40" fill="none" aria-hidden="true"><circle cx="20" cy="20" r="15" stroke="currentColor" opacity=".35"/><path d="M9.4 30.6A15 15 0 1 1 30.6 30.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="20" cy="5" r="2" fill="currentColor"/></svg><div><div class="brandname">aura</div><div class="micro">Obsidian X · ESP8266</div></div></div><div class="tools">
-  <button class="pill theme" id="theme" aria-label="Переключить тему">☼</button></div></header>
-  <nav class="nav5" id="nav5" aria-label="Разделы"></nav><div id="more5" class="morepanel5" aria-label="Дополнительные разделы" hidden></div>
-  <main tabindex="-1" class="stage" id="home5">
-  <section class="hero"><div class="status" aria-live="polite"><span class="dot"></span><span id="status"></span></div><div class="dial" id="focus-dial" data-mode="boot">
+  <header class="top">
+  <button class="logo" data-page5="home" aria-label="Aura 6 · Главная">
+   <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
+    <path d="M7.9 31.7A17 17 0 1 1 32.1 31.7" opacity=".58"/>
+    <path d="M12.1 27.5A11 11 0 1 1 27.9 27.5"/><path d="M16.4 23.3A5 5 0 1 1 23.6 23.3"/>
+    <circle cx="20" cy="33" r="1.8" fill="currentColor" stroke="none"/>
+   </svg>
+   <span class="wordmark">aura</span><span class="version">6</span>
+  </button>
+  <nav class="nav5" id="nav5" aria-label="Разделы"></nav>
+  <div class="tools"><button id="clockHome" data-page5="system" aria-label="Время термостата и настройки системы"></button>
+    <button class="theme" id="theme" aria-label="Переключить тему"></button></div>
+  </header>
+  <div id="more5" class="morepanel5" aria-label="Дополнительные разделы" hidden></div>
+  <div class="alert" id="warning" role="status" hidden><strong id="status"></strong> <span id="explanation"></span> <button class="back" data-page5="ota" id="otaLink" hidden>Обновление по Wi-Fi ›</button></div>
+  <main tabindex="-1" id="home5">
+  <div class="orbit">
+  <section class="hero" aria-label="Термостат">
+  <div class="dial" id="focus-dial" data-mode="boot">
   <svg viewBox="0 0 440 440" aria-hidden="true">
     <defs>
-      <radialGradient id="halo"><stop offset=".54" stop-color="var(--accent)" stop-opacity="0"/><stop offset=".76" stop-color="var(--accent)" stop-opacity=".20"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></radialGradient>
-      <radialGradient id="face" cx=".5" cy=".35" r=".72"><stop stop-color="var(--accent)" stop-opacity=".045"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".095"/></radialGradient>
-      <linearGradient id="ringColor" x1="0" y1="0" x2="1" y2="1"><stop stop-color="var(--accent)" stop-opacity=".65"/><stop offset=".42" stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".82"/></linearGradient>
-      <filter id="blur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="8"/></filter>
-      <path id="focus-arc" pathLength="1" d="M99.0847 340.9153 A171 171 0 1 1 340.9153 340.9153"/>
+    <linearGradient id="steel" x1="0" x2=".28" y1="0" y2="1">
+ <stop stop-color="var(--glint)" stop-opacity=".64"/><stop offset=".18" stop-color="var(--lip)"/>
+ <stop offset=".43" stop-color="var(--edge)"/><stop offset=".67" stop-color="var(--lip)" stop-opacity=".6"/>
+ <stop offset="1" stop-color="var(--edge)"/></linearGradient>
+ <radialGradient id="body" cx=".43" cy=".35" r=".7">
+ <stop stop-color="var(--surface)"/><stop offset=".62" stop-color="var(--face)"/>
+ <stop offset=".86" stop-color="var(--edge)"/><stop offset="1" stop-color="var(--surface)"/></radialGradient>
+ <radialGradient id="halo">
+ <stop offset=".68" stop-color="var(--accent)" stop-opacity="0"/>
+ <stop offset=".85" stop-color="var(--accent)" stop-opacity=".105"/>
+ <stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></radialGradient>
+ <radialGradient id="lens" cx=".5" cy=".04" r=".75">
+ <stop stop-color="var(--glint)" stop-opacity=".083"/><stop offset="1" stop-color="var(--glint)" stop-opacity="0"/></radialGradient>
+ <linearGradient id="ray" x1="0" x2="0" y1="0" y2="1">
+ <stop stop-color="var(--accent)" stop-opacity=".32"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient>
+ <filter id="shine" x="-60%" y="-60%" width="220%" height="220%" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="9"/></filter>
+    <path id="focus-arc" pathLength="1" d="M99.0847 340.9153 A171 171 0 1 1 340.9153 340.9153"/>
     </defs>
-    <circle cx="220" cy="220" r="219" fill="url(#halo)"/>
-    <circle cx="220" cy="220" r="176" fill="url(#face)" stroke="var(--accent)" stroke-opacity=".10"/>
-    <circle class="rim" cx="220" cy="220" r="186" fill="none" stroke="var(--accent)" stroke-opacity=".18"/>
-    <path d="M99.0847 340.9153 A171 171 0 0 0 340.9153 340.9153" stroke="var(--accent)" opacity=".18" fill="none" stroke-width="2"/>
-    <use class="focus-track" href="#focus-arc" stroke="var(--accent)" stroke-width="2" fill="none"/>
-    <g id="focus-fill" fill="none" stroke-linecap="round" hidden>
-      <use id="glowring" href="#focus-arc" stroke="var(--accent)" stroke-width="8" opacity=".85" filter="url(#blur)"/>
-      <use id="ring" href="#focus-arc" stroke="url(#ringColor)" stroke-width="4.4"/>
+    <g transform="translate(-20 -20)"><circle cx="240" cy="240" r="239" fill="url(#halo)"/>
+ <circle cx="240" cy="240" r="217" stroke="url(#steel)" stroke-width="1.8" fill="url(#body)"/>
+ <circle cx="240" cy="240" r="211.5" stroke="var(--lip)" stroke-opacity=".48" fill="none"/>
+ <circle cx="240" cy="240" r="158" fill="url(#lens)" stroke="url(#steel)" stroke-opacity=".43"/></g>
+    <use href="#focus-arc" stroke="var(--edge)" stroke-width="11" fill="none" stroke-linecap="round"/>
+    <use class="focus-track" href="#focus-arc" stroke="var(--track)" stroke-width="6" fill="none" stroke-linecap="round"/>
+    <g id="focus-fill" fill="none" stroke-linecap="round" stroke="var(--accent)" hidden>
+      <use id="glowring" href="#focus-arc" stroke-width="20" opacity=".65" filter="url(#shine)"/>
+      <use id="ring" href="#focus-arc" stroke-width="6.5"/>
     </g>
     <g id="focus-scale" hidden>
-      <path id="focus-ticks" stroke="var(--muted)" opacity=".58" stroke-linecap="round"/>
-      <path d="M220 28V40" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
-      <circle id="focus-temperature" r="5.6" fill="var(--accent)" stroke="var(--text)" stroke-width="1.25"/>
-      <path id="focus-manual" d="M0 -6L6 0 0 6 -6 0Z" stroke="var(--text)" stroke-width="1.5" hidden/>
-      <text class="focus-boundary" id="focus-min" x="83" y="389"/>
-      <text class="focus-boundary" id="focus-max" x="357" y="389"/>
-      <text class="focus-outside" id="focus-manual-outside" x="220" y="364" hidden/>
+      <path id="focus-ticks" stroke="var(--glint)" opacity=".58" stroke-linecap="round"/>
+      <path d="M214 4h12l-6 7Z" fill="var(--text)"/>
+      <path d="M220 17V34" stroke="var(--text)" stroke-width="2.5" stroke-linecap="round"/>
+      <path id="beam" d="M207 52h26l28 94h-82Z" fill="url(#ray)"/>
+      <g id="focus-temperature">
+        <circle r="11" fill="var(--accent)" filter="url(#shine)"/>
+        <circle r="8" fill="var(--edge)" stroke="var(--accent)" stroke-width="2.5"/>
+        <circle r="4.3" fill="var(--accent)"/>
+      </g>
+      <path id="focus-manual" d="M0 -6L6 0 0 6 -6 0Z" stroke="var(--text)" fill="var(--accent)" stroke-width="1.5" hidden/>
+      <text class="focus-boundary" id="focus-min" x="83" y="382"/>
+      <text class="focus-boundary" id="focus-max" x="357" y="382"/>
+      <text class="focus-outside" id="focus-manual-outside" x="220" y="361" hidden/>
     </g>
   </svg>
-  <div class="center"><div class="readlabel" id="readlabel"></div><div class="read" id="reading"></div><div class="filtered" id="filtered"></div><div class="active" id="active"></div><div class="active-label" id="active-label"></div></div></div></section>
-  <section class="controlpanel"><div class="context-intro">Управление климатом</div><h1 class="side-title">Настройка<br>температуры</h1><div class="control">
-  <button class="round" id="minus" aria-label="Уменьшить ручную уставку">−</button><div class="manual"><div class="manual-label">Ручная уставка</div><div id="manual" class="manual-val"></div></div>
-  <button class="round" id="plus" aria-label="Увеличить ручную уставку">+</button></div>
-  <button id="apply" class="apply" disabled>Применить</button><p class="hint" id="hint" aria-live="polite"></p></section>
-  <section class="summary" aria-label="Краткая информация"><div class="metric"><div class="metric-label">Источник</div><div class="metric-value" id="source"></div><div class="metric-note" id="source-note"></div></div><div class="metric"><div class="metric-label">Расписание</div><div class="metric-value" id="schedule"></div><div class="metric-note" id="schedule-note"></div></div><div class="metric"><div class="metric-label">Реле</div><div class="metric-value" id="relay"></div><div class="metric-note" id="relay-note"></div></div></section>
+  <div class="center">
+    <div id="readlabel"></div><div class="read" id="reading">—</div><div id="filtered"></div>
+    <div class="goal"><span id="active-label"></span><strong id="active"></strong></div>
+    <div id="dialState" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 21C0 13.5 11 11 6 4m6 16C6 12.5 17 10 12 3m6 18c-6-7.5 5-10 0-17"/></svg><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9.5 9v6m5-6v6"/></svg></div>
+  </div></div></section>
+  <section class="room" aria-label="Климат в комнате">
+    <button class="source" data-page5="sensors"><span id="source"></span><small id="source-note"></small></button>
+    <div class="env" id="environment" hidden>
+      <div id="humidityMetric"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C10 6 5 10 5 14.5a7 7 0 0 0 14 0C19 10 14 6 12 2ZM8.5 14.6a3.5 3.5 0 0 0 3 3.4"/></svg><b id="humidity"></b><small>Влажность</small></div>
+      <div id="batteryMetric"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5h15a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM22 10v4M5.5 10v4M9 10v4m3.5-4v4m3.5-4v4"/></svg><b id="battery"></b><small>Батарея</small></div>
+    </div>
+    <button class="info-row" data-page5="history"><span class="relay-state"><span class="dot"></span>Реле <span id="relay"></span></span><b id="relay-note"></b></button>
+    <button class="info-row" id="scheduleRow" data-page5="schedule"><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a1 1 0 0 1 1 1v14H3V6a1 1 0 0 1 1-1ZM7 3v4m10-4v4M3 10h18M7 14h2m4 0h2M7 17h2"/></svg><span id="nextLabel"></span></span>
+      <b><span id="schedule"></span><span id="schedule-note"></span></b></button>
+    <div id="manualPanel" hidden><div class="control"><span>Ручная цель</span>
+      <button class="round" id="minus" aria-label="Уменьшить ручную уставку">−</button>
+      <strong id="manual"></strong>
+      <button class="round" id="plus" aria-label="Увеличить ручную уставку">+</button></div>
+      <div id="manualConfirm" hidden><button class="btn5" id="cancelManual">Отменить</button>
+      <button id="apply" class="btn5 primary" disabled>Применить</button></div>
+    </div>
+    <p class="hint" id="hint" aria-live="polite"></p>
+  </section></div>
   <section class="info">
-  <details id="regulationDetails"><summary>Подробнее о регулировании</summary><div class="detailgrid" id="details"></div></details>
-  <details id="graphdetails"><summary>Записанный температурный график</summary><div id="graphDetail"></div></details></section></main>
+    <details id="graphdetails" open><summary><span id="graphPeriod">Температура за сутки</span></summary>
+      <div id="graphDetail"></div>
+    </details>
+    <button class="expand" data-page5="graph" aria-label="Открыть графики"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-7 7m-3 9H4v-6m0 6 7-7"/></svg></button>
+    <details id="regulationDetails"><summary>Подробнее о регулировании</summary><div class="detailgrid" id="details"></div></details>
+  </section></main>
   <main tabindex="-1" id="page5" class="page5" hidden></main>
   <footer class="footer"><div class="footer-note" id="provenance">Подключение к термостату…</div></footer>
 </div>

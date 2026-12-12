@@ -428,10 +428,10 @@ const GRAPH_Y_PADDING_RATIO = 0.14;
 const GRAPH_Y_MIN_THRESHOLD_C = 0.01;
 const GRAPH_Y_FLAT_MARGIN_C = 0.005;
 const GRAPH_DISCONNECTED_CENTI = -12700;
-const GRAPH_MODES = ['boot', 'normal', 'backup', 'safe'];
+const GRAPH_MODES = ['boot', 'normal', 'backup', 'safe', 'freeze'];
 const GRAPH_MODE_LABELS = {
   boot: 'Запуск', normal: 'Нормальный', backup: 'Резервное регулирование',
-  safe: 'Защитный режим', unknown: 'Неизвестный режим',
+  safe: 'Защитный режим', freeze: 'Антизаморозка', unknown: 'Неизвестный режим',
 };
 
 const historicalMode = value => Number.isInteger(value) ? GRAPH_MODES[value] ?? 'unknown' : 'unknown';
@@ -479,7 +479,7 @@ function graphRelayTime(seconds) {
   if (!Number.isFinite(seconds)) return '—';
   if (seconds === 0) return '0 мин';
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return fmt(seconds / 60, 1) + ' мин';
+  if (minutes < 60) return (seconds % 60 ? fmt(seconds / 60, 1) : minutes) + ' мин';
   const hours = Math.floor(minutes / 60), remainder = minutes % 60;
   return hours + ' ч' + (remainder ? ' ' + remainder + ' мин' : '');
 }
@@ -492,7 +492,24 @@ function graphRelayUsage(source) {
 }
 
 function graphRelayCards({ on, off }) {
-  return stat('Реле включено', graphRelayTime(on)) + stat('Реле выключено', graphRelayTime(off));
+  return stat('Реле включено', graphRelayTime(on), 'hot') + stat('Реле выключено', graphRelayTime(off), 'ice');
+}
+
+function usagePeriod(usage) {
+  if (!usage) return 'До 24 часов';
+  const elapsed = usage.on + usage.off;
+  return elapsed === 86400 ? 'Последние 24 часа' : 'С запуска · ' + (elapsed ? graphRelayTime(elapsed) : 'меньше минуты');
+}
+
+function graphExtremes(plot, long) {
+  const values = column => (long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[column])) : plot.raw).filter(Number.isFinite);
+  return [Math.min(...values(2)), Math.max(...values(3))];
+}
+
+function daySummary(source) {
+  const daily = graphRelayUsage(source);
+  return daily ? `<div class="daily"><span>${usagePeriod(daily)}</span>
+    <b class="hot">Вкл. ${graphRelayTime(daily.on)}</b><b class="ice">Выкл. ${graphRelayTime(daily.off)}</b></div>` : '';
 }
 
 const centi = value => Number.isInteger(value) && value > -32767 && value <= 32767 &&
@@ -574,18 +591,26 @@ function computeTemperatureDomain(temperatures, setpoints = []) {
   return { yMin: min - padding, yMax: max + padding };
 }
 
-function graphPath(rows, values, x, y, interval, step = false) {
-  let path = '', previous;
+function graphPath(rows, values, x, y, interval, step = false, baseline) {
+  let path = '', previous, area = '', start, firstX;
+  function endRun() {
+    if (previous && !step && Number.isFinite(baseline)) {
+      area += path.slice(start) + `V${baseline}H${firstX}Z`;
+    }
+    previous = undefined;
+  }
   const isolated = [];
   rows.forEach((row, i) => {
     const value = values[i];
     if (!Number.isFinite(value)) {
-      previous = undefined;
+      endRun();
       return;
     }
-    if (previous && row[0] - previous.time > interval * 1.5) previous = undefined;
+    if (previous && row[0] - previous.time > interval * 1.5) endRun();
     const px = x(row), py = y(value);
     if (!previous) {
+      start = path.length;
+      firstX = px;
       path += `M${px} ${py} `;
       if (!Number.isFinite(values[i + 1]) || rows[i + 1][0] - row[0] > interval * 1.5) isolated.push([px, py]);
     } else if (step) {
@@ -596,7 +621,8 @@ function graphPath(rows, values, x, y, interval, step = false) {
     }
     previous = { time: row[0], x: px, y: py };
   });
-  return { path, isolated };
+  endRun();
+  return { path, isolated, area };
 }
 
 function graphPlot(source, long, compact = false) {
@@ -614,6 +640,7 @@ function graphPlot(source, long, compact = false) {
   const start = rows[0][0], span = rows.at(-1)[0] - start;
   const timeX = time => span ? left + (time - start) / span * (right - left) : (left + right) / 2;
   const x = row => timeX(row[0]);
+  const shade = compact ? 'dayShade' : 'plotShade';
   let grid = '', axis = '', curves = '';
   if (domain) {
     const { yMin, yMax } = domain;
@@ -626,9 +653,9 @@ function graphPlot(source, long, compact = false) {
     grid = ticks.map(value => `<path d="M${left} ${y(value)}H${right}" stroke="var(--line)"/>`).join('');
     axis = labels.map((label, i) => `<span style="top:${y(ticks[i]) / height * 100}%">${label}°</span>`).join('');
     const line = (data, color, step = false) => {
-      const { path, isolated } = graphPath(rows, data, x, y, interval, step);
+      const { path, isolated, area } = graphPath(rows, data, x, y, interval, step, bottom);
       if (!path) return '';
-      return `<path class="curve5" d="${path}" stroke="${color}" stroke-width="${step ? 1.25 : 1.35}"
+      return (area ? `<path d="${area}" fill="url(#${shade})"/>` : '') + `<path class="curve5" d="${path}" stroke="${color}" stroke-width="${step ? 1.25 : 1.35}"
         ${step ? 'stroke-dasharray="6 4"' : ''} fill="none" stroke-linecap="round" stroke-linejoin="round"/>` +
         isolated.map(([px, py]) => `<circle cx="${px}" cy="${py}" r="2.4" fill="${color}"/>`).join('');
     };
@@ -638,24 +665,34 @@ function graphPlot(source, long, compact = false) {
   const relayWidth = Math.max(1, Math.min(span ? 40 : 10, (right - left) * interval / (span + interval) * .92));
   const relay = rows.map(row => {
     const state = row[4];
-    if (long ? !Number.isInteger(state) || state < 0 : state !== 0 && state !== 1) return '';
+    if (long ? !Number.isInteger(state) || state < 0 || state > 3600 : state !== 0 && state !== 1) return '';
     const opacity = long ? Math.min(1, state / 3600) : state === 1 ? .85 : .08;
-    return `<rect x="${x(row) - relayWidth / 2}" y="${relayY}" width="${relayWidth}" height="${compact ? 5 : 9}"
-      rx="1" fill="var(--chart-relay)" opacity="${opacity}"/>`;
+    const x0 = x(row) - relayWidth / 2;
+    const bar = `<rect x="${x0}" y="${relayY}" width="${relayWidth}" height="${compact ? 5 : long ? 11 : 9}"
+      rx="${long ? 0 : 1}" fill="var(--chart-relay)" opacity="${opacity}"/>`;
+    // A solid baseline keeps short on-times visible at one or two pixels per hour.
+    return long && state > 0 ? bar + `<rect x="${x0}" y="${relayY + 9}" width="${relayWidth}" height="2" fill="var(--heat)"/>` : bar;
   }).join('');
   const last = x(rows.at(-1));
   const svg = `<svg ${compact ? '' : 'id="plot5"'} class="${compact ? 'graph' : 'graph5'}" viewBox="0 0 ${width} ${height}"
     preserveAspectRatio="none"
     role="img" aria-label="Температура${long ? '' : ', уставка'}, реле${modes.length ? ' и режимы работы' : ''}">
+    <defs><linearGradient id="${shade}" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="var(--chart-temperature)" stop-opacity=".32"/>
+      <stop offset="1" stop-color="var(--chart-temperature)" stop-opacity=".012"/></linearGradient></defs>
     ${renderModeIntervals(modeIntervals, timeX, left, right, top, bottom, compact)}${grid}${curves}${relay}
-    ${compact ? '' : `<line id="cursor5" x1="${last}" x2="${last}" y1="${top}" y2="257"
-      stroke="var(--muted)" stroke-dasharray="3 5"/>`}
-    <text x="${left}" y="${axisY}" font-size="12" fill="var(--muted)">0</text>
-    <text x="${right}" y="${axisY}" text-anchor="end" font-size="12" fill="var(--muted)">${long ? span + ' ч' : span / 60 + ' мин'}</text>
+    <line id="${compact ? 'homeCursor' : 'cursor5'}" x1="${last}" x2="${last}" y1="${top}" y2="${relayY + 8}"
+      stroke="var(--muted)" stroke-dasharray="3 5" ${compact ? 'hidden' : ''}/>
     </svg>`;
   const chart = `<div class="graphframe5${compact ? ' compact' : ''}" style="aspect-ratio:${width}/${height}">
     ${domain ? `<div class="graphaxis5" aria-hidden="true">${axis}</div>` : ''}
-    ${svg}${domain ? '' : '<p class="graphnodata5">Нет температурных данных</p>'}</div>`;
+    ${svg}
+    <div class="time-axis" aria-hidden="true">${Array.from({ length: 5 }, (_, i) => {
+      const elapsed = Math.round(span * i / 4);
+      const label = !span ? (i === 2 ? '—' : '') : long ? elapsed + ' ч' : Math.floor(elapsed / 3600) + ':' + String(Math.floor(elapsed / 60) % 60).padStart(2, '0');
+      return `<span>${label}</span>`;
+    }).join('')}</div>
+    ${domain ? '' : '<p class="graphnodata5">Нет температурных данных</p>'}</div>`;
   return { chart, rows, x, raw, width, left, right, interval, modes };
 }
 
@@ -672,8 +709,8 @@ const graphModeNote = 'Цвет отмечает режим в записанн�
 function graphView() {
   const long = graphRange === 'long';
   const route = graphRoute(), source = required(route);
-  const heading = title('04', 'Графики', 'Записанная история терморегулирования.');
-  const tabs = `<div class="actions5">
+  const heading = '<h1>Графики</h1>';
+  const tabs = `<div class="actions5 ranges" role="group" aria-label="Период графика">
     <button class="btn5" data-range="short" aria-pressed="${!long}">До 24 часов</button>
     <button class="btn5" data-range="long" aria-pressed="${long}">До 6 суток</button></div>`;
   const plot = source && graphPlot(source, long);
@@ -692,38 +729,50 @@ function graphView() {
     if (plot) bindGraph(plot, long, selectedTime);
   };
   const measuredRelay = long ? undefined : graphRelayUsage(source);
-  const relayNote = 'Время реле рассчитано по переключениям с запуска, максимум за последние 24 часа. После суток итог обновляется раз в минуту.';
+  const relayNote = 'Время реле рассчитано по переключениям с запуска, максимум за 24 часа.';
   if (!plot) {
     const empty = source ? '<p class="empty5">Нет данных для графика.</p>' : loadMessage(route);
     const summaries = measuredRelay
-      ? `<p class="note5">${relayNote}</p><div class="split5 section5 compactstats5 graph-summary5">${graphRelayCards(measuredRelay)}</div>` : '';
-    return { html: heading + tabs + empty + summaries, bind };
+      ? `<h2>${usagePeriod(measuredRelay)}</h2><p class="note5">${relayNote}</p><div class="split5 compactstats5">${graphRelayCards(measuredRelay)}</div>` : '';
+    return { html: heading + tabs + empty + summaries + (long ? daySummary(required('/api/graph')) : ''), bind };
   }
-  const lows = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[2])) : plot.raw;
-  const highs = long ? plot.rows.filter(r => r[5] === 1).map(r => centi(r[3])) : plot.raw;
-  const min = Math.min(...lows.filter(Number.isFinite)), max = Math.max(...highs.filter(Number.isFinite));
+  const [min, max] = graphExtremes(plot, long);
   const relayTotals = measuredRelay ?? graphRelayTotals(plot.rows, long, plot.interval);
   const error = failures.get(route);
   return {
-    html: heading + tabs + graphLegend(long, plot.modes) + `
+    html: `<div class="graph-head">${heading}${tabs}</div>
+      <h2>${long ? 'Часовой архив · ' + plot.rows.length + ' из 144 ч' : usagePeriod(measuredRelay)}</h2>
+      ${graphLegend(long, plot.modes)}
       <div class="plot5">${plot.chart}<input class="range5" id="chartcursor5" aria-label="Выбрать точку графика"
       type="range" min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
       <div id="pointinfo5" class="line5"></div></div>
-      <p class="note5">${escapeHTML(source.count)} записей из ${escapeHTML(source.capacity)} ·
-      ${long ? '1 час. Температура активного источника усреднена за час. Полоса — доля работы реле за час.' :
-        '5 минут. Температура активного источника слегка сглажена. Полоса — состояние реле в точках измерений.'}
-      Пропуски сохранены. ${long ? 'Итог реле суммирует сохранённые часы.' :
-        measuredRelay ? relayNote : 'Время реле оценено по состоянию между соседними сохранёнными точками.'} ${plot.modes.length ? graphModeNote : ''}</p>
+      <div class="split5 compactstats5 graph-summary5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}
+      ${graphRelayCards(relayTotals)}</div>
+      <p class="note5">${long ? 'Средняя температура за час. Яркость полосы показывает долю часа с включённым реле. Итоги по сохранённым часам.' :
+        'Шаг 5 минут. ' + (measuredRelay ? relayNote : 'Время реле оценено по соседним точкам.')}
+        ${plot.modes.length ? graphModeNote : ''}</p>
       ${error ? loadMessage(route) : ''}
-      <div class="split5 section5 compactstats5 graph-summary5">${stat('Минимум', deg(min))}${stat('Максимум', deg(max))}
-      ${graphRelayCards(relayTotals)}</div>`,
+      ${long ? daySummary(required('/api/graph')) : ''}
+      <button class="back" data-page5="history">История циклов ›</button>`,
     bind,
   };
 }
 
-function bindGraph(plot, long, selectedTime) {
-  const cursor = $('chartcursor5'), svg = $('plot5');
-  const marker = $('cursor5'), info = $('pointinfo5');
+function bindGraph(plot, long, selectedTime, compact = false) {
+  const cursor = $(compact ? 'homeRange' : 'chartcursor5');
+  const svg = compact ? $('graphDetail').querySelector('svg') : $('plot5');
+  const marker = $(compact ? 'homeCursor' : 'cursor5'), info = $(compact ? 'homePoint' : 'pointinfo5');
+  const clock = liveStatus();
+  const first = plot.rows[0][0], span = plot.rows.at(-1)[0] - first;
+  if (fresh() && clock.clock.valid) {
+    svg.parentElement.querySelectorAll('.time-axis span').forEach((label, index) => {
+      if (!span && index !== 2) return;
+      const t = first + Math.round(index * span / 4);
+      const stamp = long ? clock.clock.graphTimeKnown && at((clock.clock.graphBaseEpochHour + t) * 3600, 0)
+        : at(clock.clock.epochUtc - (clock.system.uptimeSeconds - t), clock.clock.utcOffsetMin);
+      if (stamp && stamp !== '—') label.textContent = long && span >= 72 ? stamp.slice(8, 10) + '.' + stamp.slice(5, 7) : stamp.slice(11, 16);
+    });
+  }
   const moveCursor = x => {
     marker.setAttribute('x1', x);
     marker.setAttribute('x2', x);
@@ -736,15 +785,18 @@ function bindGraph(plot, long, selectedTime) {
     const epoch = long && s.clock.graphTimeKnown && s.clock.graphBaseEpochHour
       ? (s.clock.graphBaseEpochHour + sample[0]) * 3600
       : !long && s.clock.valid ? s.clock.epochUtc - (s.system.uptimeSeconds - sample[0]) : null;
-    const note = Number.isFinite(epoch) && epoch > 0 && s.clock.valid && fresh()
-      ? (long ? at(epoch, 0) : at(epoch, s.clock.utcOffsetMin)).slice(5, 16)
+    const stamp = Number.isFinite(epoch) && epoch > 0 && s.clock.valid && fresh() ? at(epoch, long ? 0 : s.clock.utcOffsetMin) : '—';
+    const note = stamp !== '—'
+      ? stamp.slice(8, 10) + '.' + stamp.slice(5, 7) + ' · ' + stamp.slice(11, 16)
       : long ? 'Час ' + sample[0] : '+' + (sample[0] - plot.rows[0][0]) / 60 + ' мин';
     const measured = Number.isFinite(plot.raw[index]) ? deg(plot.raw[index]) : 'Нет данных';
-    const relay = long ? Number.isInteger(sample[4]) && sample[4] >= 0 ? fmt(sample[4] / 60, 1) + ' мин реле' : 'Реле — Нет данных'
+    const relay = long ? Number.isInteger(sample[4]) && sample[4] >= 0 && sample[4] <= 3600 ? `Вкл. ${graphRelayTime(sample[4])} · выкл. ${graphRelayTime(3600 - sample[4])}` : 'Реле — Нет данных'
       : 'Уставка ' + deg(centi(sample[3])) + ' · реле ' +
         (sample[4] === 1 ? 'вкл.' : sample[4] === 0 ? 'выкл.' : '— Нет данных');
     const mode = long ? '' : `<small>Режим · ${GRAPH_MODE_LABELS[historicalMode(sample[5])]}</small>`;
-    info.innerHTML = `<span>${escapeHTML(note)}</span><strong>${measured} · ${relay}${mode}</strong>`;
+    const hour = long && sample[5] === 1 ? `<small>Мин. ${deg(centi(sample[2]))} · макс. ${deg(centi(sample[3]))}</small>` : '';
+    info.innerHTML = `<span>${escapeHTML(note)}</span><strong>${measured} · ${relay}${mode}${hour}</strong>`;
+    cursor.setAttribute('aria-valuetext', info.textContent);
   };
   cursor.oninput = select;
   if (Number.isFinite(selectedTime)) {
@@ -775,22 +827,62 @@ function bindGraph(plot, long, selectedTime) {
     cursor.value = index;
     select();
   };
-  svg.onpointerdown = svg.onpointermove = selectPointer;
+  if (compact) {
+    const reveal = open => {
+      marker.toggleAttribute('hidden', !open);
+      info.hidden = !open;
+    };
+    cursor.onfocus = () => reveal(true);
+    cursor.onblur = () => reveal(false);
+    svg.onpointerleave = e => { if (e.pointerType === 'mouse') reveal(false); };
+    svg.onpointerdown = svg.onpointermove = e => {
+      if (e.pointerType !== 'mouse' && !e.buttons) return;
+      reveal(true);
+      selectPointer(e);
+    };
+  } else svg.onpointerdown = svg.onpointermove = selectPointer;
 }
 
 function renderHomeGraph() {
   const source = required('/api/graph');
   const plot = source && graphPlot(source, false, true);
-  $('graphDetail').innerHTML = plot
-    ? `<div class="captionline"><strong>Температура</strong><span class="micro">${plot.rows.length} точек · 5 мин</span></div>
-       ${graphLegend(false, plot.modes)}
-       ${plot.chart}<p class="chartnote">Температура активного источника со сглаживанием. Пунктир — уставка.
-       Полоса — состояние реле в точках измерений. ${plot.modes.length ? graphModeNote : ''}</p>`
-    : `<p class="empty5">${escapeHTML(failures.get('/api/graph') || (source ? 'Нет данных.' : 'Запрашиваем данные…'))}</p>`;
+  const measured = graphRelayUsage(source);
+  const daily = measured || (plot && graphRelayTotals(plot.rows, false, plot.interval));
+  setText('graphPeriod', usagePeriod(measured));
+  const error = failures.get('/api/graph');
+  const [low, high] = plot ? graphExtremes(plot, false) : [];
+  const summary = `<div class="summary-stats">
+    ${plot ? `<span>Мин. <b>${deg(low)}</b></span><span>Макс. <b>${deg(high)}</b></span>` : ''}
+    ${daily ? `<span>Включено <b class="hot">${graphRelayTime(daily.on)}</b></span>
+    <span>Выключено <b class="ice">${graphRelayTime(daily.off)}</b></span>` : ''}</div>`;
+  $('graphDetail').innerHTML = (error ? `<p class="note5">${escapeHTML(error)}</p>` : '') +
+    (plot ? graphLegend(false, plot.modes) + plot.chart +
+      `<input class="home-range" id="homeRange" aria-label="Точка суточного графика" type="range"
+        min="0" max="${plot.rows.length - 1}" value="${plot.rows.length - 1}">
+      <div id="homePoint" hidden></div>` :
+      `<p class="empty5">${source ? 'Нет записей температуры.' : 'Запрашиваем данные…'}</p>`) + summary + (plot && !measured ? '<small class="note5">Время реле оценено по соседним точкам графика.</small>' : '');
+  if (plot) bindGraph(plot, false, undefined, true);
 }
 
 // ---- history.js ----
 'use strict';
+
+function updateBackupCycle(s) {
+  const box = $('backupLive');
+  if (!box) return;
+  const b = s.backup;
+  const phase = backupPhase(b);
+  const active = fresh() && s.mode === 'SENSOR BACKUP';
+  const known = active && b.scheduleHeatingSeconds > 0 && b.scheduleCoolingSeconds > 0;
+  const live = active ? row(b.coldStart ? 'Холодный старт' : 'Текущая фаза',
+    [phase.name, b.suspended ? 'приостановлена' : 'осталось ' + phaseTime(phase.remaining)].filter(Boolean).join(' · ')) +
+    (known ? row('Цикл при входе в резерв', phaseTime(b.scheduleHeatingSeconds) + ' + ' + phaseTime(b.scheduleCoolingSeconds) +
+      ' = ' + phaseTime(b.scheduleHeatingSeconds + b.scheduleCoolingSeconds)) : '') : '';
+  if (box.dataset.value !== live) {
+    box.innerHTML = live;
+    box.dataset.value = live;
+  }
+}
 
 function historyView() {
   const route = '/api/history', history = required(route);
@@ -813,18 +905,28 @@ function historyView() {
         <strong>${elapsed}</strong></div>`;
     }).join('');
   }
-  return { html: heading + `<div class="split5">
-    ${stat('Расчётный нагрев', fmt(history.estimatedHeatingSeconds / 60, 1) + ' мин')}
-    ${stat('Расчётное охлаждение', fmt(history.estimatedCoolingSeconds / 60, 1) + ' мин')}</div>
+  const heat = history.estimatedHeatingSeconds, cool = history.estimatedCoolingSeconds;
+  const available = history.backupAvailable === true && Number.isSafeInteger(heat) && heat > 0 && Number.isSafeInteger(cool) && cool > 0;
+  const daily = graphRelayUsage(required('/api/graph'));
+  return { html: heading + `
+    <div class="line5"><span>Текущая фаза</span><strong id="currentCycleLive">${phaseTime(currentCycle)}</strong></div>
+    ${daily ? `<p class="muted5">${usagePeriod(daily)}</p><div class="split5 compactstats5">${graphRelayCards(daily)}</div>` : ''}
+    <section class="section5 backup"><h2>Резервный цикл <small>SENSOR BACKUP</small></h2>
+    ${available ? `<div class="split5 phases">
+      ${stat('Нагрев', phaseTime(heat), 'hot') }
+      ${stat('Охлаждение', phaseTime(cool), 'ice')}
+      ${stat('Полный цикл', phaseTime(heat + cool))}</div>
+      <div class="balance"><i style="width:${100 * heat / (heat + cool)}%"></i></div>
+      <p class="note5">Расчёт по сохранённым циклам. При входе в резерв контроллер может ограничить длительность фаз.</p>` :
+      '<p class="note5">Для расчёта недостаточно завершённых циклов.</p>'}
+    <div id="backupLive"></div></section>
     <section class="section5"><h2>Нагрев · ${history.heating.length}</h2>${cycles(history.heating, '#d8a17b')}</section>
     <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>
     <section class="section5"><h2>Резервное регулирование</h2>
     ${row('Готовность', history.backupAvailable ? 'Доступно' : 'Недоступно')}
     ${row('Минимум циклов', history.minCyclesForBackup)}
-    <div class="line5"><span>Текущий цикл</span><strong id="currentCycleLive">${escapeHTML(duration(currentCycle))}</strong></div>
     ${row('Прерванный цикл', history.interruptedCycleSeconds > 0 ? duration(history.interruptedCycleSeconds) : 'Нет')}
-    ${row('Отклонённые циклы', history.rejected)}</section>
-    <p class="note5">Длительности резервного алгоритма рассчитаны по сохранённым циклам.</p>` };
+    ${row('Отклонённые циклы', history.rejected)}</section>` };
 }
 
 // ---- schedule.js ----
@@ -846,7 +948,8 @@ function climateView() {
   return {
     html: heading + `<div class="split5">${stat('Активная уставка', '<span id="activeLive">' + deg(liveStatus().schedule.activeSetpoint) + '</span>')}
       ${stat('Ручная уставка', deg(settings.setpoint))}</div>
-      <fieldset data-write="climate" disabled><form id="climateForm">${fields.map(range).join('')}
+      <fieldset data-write="climate" disabled><form id="climateForm">${range(fields[0])}
+      <details class="advanced"><summary>Расширенные настройки</summary>${fields.slice(1).map(range).join('')}</details>
       <label class="line5"><span>Режим регулирования</span><select id="autoMode">
       <option value="true" ${settings.autoMode ? 'selected' : ''}>Автоматический</option>
       <option value="false" ${settings.autoMode ? '' : 'selected'}>Отключен</option></select></label>
@@ -1116,13 +1219,13 @@ function shortDevice(device) {
 }
 
 function wifiView(w) {
-  return `${row('Подключение', ({ CONNECTED: 'Подключено', CONNECTING: 'Подключается', IDLE: 'Нет подключения' })[w.state] || w.state)}
+  return `<details id="wifiDetails"><summary>Параметры подключения</summary>${row('Подключение', ({ CONNECTED: 'Подключено', CONNECTING: 'Подключается', IDLE: 'Нет подключения' })[w.state] || w.state)}
     ${row('SSID', w.ssid || '—')}${row('IP', w.ip || '—')}${row('MAC', w.mac || '—')}${row('mDNS', w.mdnsUrl || w.mdns)}
     ${row('RSSI', w.connected ? unit(w.rssi, 'dBm') : '—')}${row('Канал', w.staChannel)}
     ${row('Ошибки подключения', w.fails)}${row('Интервал переподключения', unit(w.backoffSec, 'с'))}
     ${row('Точка доступа', w.apActive ? 'Активна' : 'Выключена')}
     ${w.apActive ? row('SSID точки доступа', w.apSsid) + row('Адрес точки доступа', w.apIp) + row('Клиенты', w.apClients) : ''}
-    <details class="config-inner5" id="wifiEdit"><summary>Настройки Wi-Fi</summary><div class="config5">
+    </details><details id="wifiEdit" open><summary>Настройки Wi-Fi</summary><div class="config5">
     <fieldset data-write disabled><form id="wifiForm">
     ${input('wifiSSID', 'SSID', w.ssid, 'text', 'required maxlength="32" autocomplete="off"')}
     ${input('wifiHost', 'Имя mDNS', w.mdns, 'text', 'required maxlength="32" autocomplete="off"')}
@@ -1153,11 +1256,56 @@ function mqttView(m) {
     ${saveButton()}</form></fieldset><p class="note5">Пустой адрес брокера отключает MQTT.</p></div></details>`;
 }
 
+function accessSection() {
+  return `<details id="authDetails"><summary>Доступ</summary><div class="line5"><span>Ключ доступа</span><strong id="authState"></strong></div>
+      <div class="actions5"><button class="btn5" id="authButton"></button></div>
+      <p class="note5">Браузер запоминает ключ для этого адреса. Используйте HTTP в доверенной локальной сети.</p></details>`;
+}
+
+const backToSystem = '<button class="back" data-page5="system">‹ Система</button>';
+
+function wifiPage() {
+  const w = required('/api/wifi');
+  return {
+    html: backToSystem + title('08', 'Настройка Wi-Fi', 'Подключение термостата к домашней сети.') +
+      (w ? `<div class="split5">${stat('Сеть', escapeHTML(w.ssid || '—'))}
+        ${stat(w.connected ? 'IP-адрес' : 'Подключение', w.connected ? escapeHTML(w.ip) : 'Нет связи с сетью')}</div>
+        ${wifiView(w)}` : loadMessage('/api/wifi')) +
+      systemAction('apBtn', 'Точка доступа', 'Временное подключение к термостату', 'Включить', 'write') + accessSection(),
+    bind() {
+      if (w) bindWifi(w);
+      bindAccess();
+      bindAP();
+    },
+  };
+}
+
+function otaPage() {
+  return {
+    html: backToSystem + title('09', 'Обновление по Wi-Fi', 'Установка прошивки или веб-интерфейса из файла .bin.') +
+      `<div class="split5">${stat('Контроллер', '<span id="otaDevice"></span>')}
+      ${stat('Прошивка', '<span id="otaFirmware"></span>')}${stat('Интерфейс', UI_VERSION)}</div>
+      <p class="ota-warning">При входе в режим OTA термостат выключит реле. Подготовьте файл для своей платы заранее. Запись LittleFS заменит веб-интерфейс.</p>
+      <section class="section5"><h2 id="otaState"></h2>
+      ${systemAction('otaBtn', 'Режим OTA', 'Потребуется подтверждение', 'Войти в OTA', 'write')}
+      ${systemAction('otaContinue', 'Файл обновления', 'Текущая сессия OTA', 'Выбрать')}
+      ${systemAction('otaObserve', 'Проверка связи', 'Чтение статуса после OTA', 'Проверить')}
+      ${systemAction('releaseBtn', 'Блокировка OTA', 'Вернуть управление реле термостату', 'Снять', 'release')}
+      </section>
+      ${accessSection()}`,
+    bind() {
+      bindAccess();
+      bindOTA();
+    },
+  };
+}
+
 function systemView() {
-  const s = liveStatus(), w = required('/api/wifi'), settings = required('/api/settings');
+  const s = liveStatus(), settings = required('/api/settings');
   const m = esp8266UI ? null : required('/api/mqtt');
   const clock = s.clock, sys = s.system;
   const diagnostics = `${row('Устройство', shortDevice(sys.device))}${row('Прошивка', sys.firmware)}${row('Web UI устройства', UI_VERSION)}
+    <div class="line5" hidden><span>Температура процессора</span><strong id="chipTempLive"></strong></div>
     ${row('Сборка прошивки', sys.buildTime)}${row('Сокеты', sys.wsSlots === undefined ? '—' : sys.wsClients + ' / ' + sys.wsSlots)}
     ${row('NVS', sys.nvsHealthy === true ? 'Исправна' : sys.nvsHealthy === false ? 'Ошибка' : '—')}
     ${row('Записи NVS', sys.nvsWrites)}${row('Стирания NVS', sys.nvsErases)}${row('Потери NVS', sys.nvsDropped)}
@@ -1166,8 +1314,11 @@ function systemView() {
     html: title('07', 'Система', 'Связь, время, память и обслуживание контроллера.') + `
       <div class="split5">${stat('Свободная RAM', '<span id="heapLive">' + fmt(sys.freeHeap / 1024, 1) + '</span> <small>КиБ</small>', 'ram-extra5')}
       ${stat('Время работы', '<span id="uptimeLive">' + duration(sys.uptimeSeconds, true) + '</span>', 'uptime-extra5')}</div>
+      <div class="system-pages">
+        <button data-page5="wifi"><span>Настройка Wi-Fi<small>Сеть и точка доступа</small></span></button>
+        <button data-page5="ota"><span>Обновление по Wi-Fi<small>Прошивка и интерфейс LittleFS</small></span></button>
+      </div>
       <details id="deviceDetails" open><summary>Устройство и диагностика</summary>${diagnostics}</details>
-      <details id="wifiDetails"><summary>Wi-Fi</summary>${w ? wifiView(w) : loadMessage('/api/wifi')}</details>
       ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
       <details id="clockDetails"><summary>Часы и время</summary>
       <div class="line5"><span>Локальное время</span><strong id="clockLive">${escapeHTML(clock.valid ? at(clock.epochUtc, clock.utcOffsetMin) : '—')}</strong></div>
@@ -1183,19 +1334,11 @@ function systemView() {
       <p class="note5">Фиксированное смещение UTC. Автоматический переход на летнее время не предусмотрен.</p></details></details>
       <details id="maintenanceDetails"><summary>Обслуживание</summary>
       ${systemAction('exportBtn', 'Экспорт', 'Настройки и статистика в JSON', 'Скачать')}
-      ${systemAction('apBtn', 'Точка доступа', 'Временное подключение к термостату', 'Включить', 'write')}
-      ${systemAction('otaBtn', 'Обновление', 'Прошивка или образ LittleFS', 'Открыть', 'write')}
-      ${systemAction('otaContinue', 'Файл обновления', 'Текущая сессия OTA', 'Выбрать')}
-      ${systemAction('otaObserve', 'Проверка связи', 'Чтение статуса после OTA', 'Проверить')}
-      ${systemAction('releaseBtn', 'Блокировка OTA', 'Вернуть управление реле термостату', 'Снять', 'release')}
       ${systemAction('rebootBtn', 'Перезагрузка', 'Устройство временно потеряет связь', 'Перезапустить', 'write')}
       ${systemAction('factoryBtn', 'Заводской сброс', 'Настройки и журнал будут стёрты', 'Сбросить', 'write')}
       </details>
-      <details id="authDetails"><summary>Доступ</summary><div class="line5"><span>Ключ доступа</span><strong id="authState"></strong></div>
-      <div class="actions5"><button class="btn5" id="authButton"></button></div>
-      <p class="note5">Браузер запоминает ключ для этого адреса. Используйте HTTP в доверенной локальной сети.</p></details>`,
+      ${accessSection()}`,
     bind() {
-      if (w) bindWifi(w);
       if (m?.supported) bindMqtt(m);
       if ($('clockForm')) $('clockForm').onsubmit = event => {
         event.preventDefault();
@@ -1203,20 +1346,27 @@ function systemView() {
         if (!Number.isInteger(offset) || offset < -720 || offset > 840) return setNotice('Смещение должно быть целым числом от −720 до 840 минут.');
         void save('/api/settings', offset === settings.utcOffsetMin ? {} : { utcOffsetMin: offset }, { form: event.currentTarget });
       };
+      bindAccess();
       bindMaintenance();
-      updateAuth();
     },
   };
 }
 
 function updateSystemControls() {
   const active = transport.inOTA();
+  if ($('exportBtn')) $('exportBtn').disabled = active || commandBusy;
   if (!$('otaContinue')) return;
+  const sys = liveStatus().system;
+  setText('otaDevice', esp8266UI ? 'ESP8266' : shortDevice(sys.device));
+  setText('otaFirmware', sys.firmware || '—');
+  setText('otaState', active ? 'Сессия OTA' : otaLocked() ? 'Реле заблокировано' :
+    !fresh() ? 'Ожидание связи' : transport.hasToken() ? 'Подготовка' : 'Для обновления нужен ключ доступа');
+  $('otaBtn').parentElement.hidden = otaLocked();
+  $('releaseBtn').parentElement.hidden = !otaLocked();
   $('otaContinue').parentElement.hidden = !active || !otaFormat || otaAttempted;
   $('otaContinue').disabled = commandBusy || !transport.hasToken();
   $('otaObserve').parentElement.hidden = !active;
   $('otaObserve').disabled = commandBusy;
-  $('exportBtn').disabled = active || commandBusy;
 }
 
 function byteLimit(value, max, label, jsonLiteral = false) {
@@ -1412,7 +1562,8 @@ async function restartDevice(factory) {
   transport.start();
 }
 
-function bindMaintenance() {
+function bindAccess() {
+  updateAuth();
   $('authButton').onclick = () => {
     if (transport.hasToken()) return transport.setToken();
     const group = start => '<div class="access-group">' + Array.from({ length: 8 }, (_, offset) => {
@@ -1482,6 +1633,9 @@ function bindMaintenance() {
       setText('accessReveal', reveal ? 'Скрыть' : 'Показать');
     };
   };
+}
+
+function bindMaintenance() {
   $('exportBtn').onclick = async () => {
     try {
       const data = await transport.get('/api/export');
@@ -1493,15 +1647,6 @@ function bindMaintenance() {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) { setNotice(errorText(error)); }
   };
-  $('apBtn').onclick = () => confirmAction('Включение точки доступа',
-    'Термостат запустит защищённую точку доступа. Пароль будет показан в следующем окне.', 'Включить', async () => {
-      const result = await service('/api/ap/enable');
-      if (!result?.ok || !result.apPassword) throw new DeviceError('Реквизиты точки доступа не получены.', 0, true);
-      modal('Реквизиты точки доступа', row('SSID', result.apSsid) + row('Адрес', result.apIp) +
-        row('Пароль', result.apPassword) + '<p>После закрытия пароль исчезнет из этой вкладки.</p>', 'Готово');
-      void refreshPage({ quiet: true });
-      return false;
-    });
   $('rebootBtn').onclick = () => confirmAction('Перезагрузка', 'Устройство перезапустится, связь временно прервётся.',
     'Перезапустить', () => restartDevice(false));
   $('factoryBtn').onclick = () => confirmAction('Заводской сброс',
@@ -1514,10 +1659,27 @@ function bindMaintenance() {
       });
       return false;
     });
+}
+
+function bindAP() {
+  $('apBtn').onclick = () => confirmAction('Включение точки доступа',
+    'Термостат запустит защищённую точку доступа. Пароль будет показан в следующем окне.', 'Включить', async () => {
+      const result = await service('/api/ap/enable');
+      if (!result?.ok || !result.apPassword) throw new DeviceError('Реквизиты точки доступа не получены.', 0, true);
+      modal('Реквизиты точки доступа', row('SSID', result.apSsid) + row('Адрес', result.apIp) +
+        row('Пароль', result.apPassword) + '<p>После закрытия пароль исчезнет из этой вкладки.</p>', 'Готово');
+      void refreshPage({ quiet: true });
+      return false;
+    });
+}
+
+function bindOTA() {
   $('otaBtn').onclick = openOTA;
   $('otaContinue').onclick = showUpload;
   $('otaObserve').onclick = () => {
+    otaFormat = undefined;
     transport.observeOTA();
+    updateControls();
     setNotice('Проверяем статус устройства. Команды обновления не отправляются.');
     void transport.sync();
   };
@@ -1544,6 +1706,7 @@ function openOTA() {
       commandBusy = true;
       updateControls();
       try {
+        otaFormat = undefined;
         otaFormat = await transport.prepareOTA({ confirmed: true });
         otaAttempted = false;
         setNotice('Режим OTA открыт. Реле заблокировано.');
@@ -1578,7 +1741,7 @@ function showUpload() {
       await transport.uploadOTA(file, { confirmed: true, fs, format: otaFormat, chipId: otaChip });
       setNotice('Устройство сообщило о записи образа. Ожидается перезапуск. Используйте «Проверить» для чтения статуса.');
     } catch (error) {
-      setText('imageStatus', 'Проверьте состояние устройства в разделе обслуживания перед следующим действием.');
+      setText('imageStatus', 'Закройте окно и проверьте состояние на странице обновления.');
       setNotice(errorText(error));
       throw error;
     } finally {

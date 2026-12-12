@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const bootSvg = readFileSync(new URL('../data32/favicon.svg', import.meta.url), 'utf8').trimEnd();
+const svgBytes = readFileSync(new URL('../data32/favicon.svg', import.meta.url));
+const bootSvg = svgBytes.toString('utf8').trimEnd();
 const approved = {
   boot: '#777f89',
   heating: '#eea16e',
@@ -117,7 +118,7 @@ export async function checkFavicon({
     const response = await fetch('/favicon.' + ext);
     return [response.status, response.headers.get('content-type').split(';')[0], (await response.arrayBuffer()).byteLength];
   }))`);
-  assert.deepEqual(staticTypes, [[200, 'image/x-icon', 4331], [200, 'image/svg+xml', 286]]);
+  assert.deepEqual(staticTypes, [[200, 'image/x-icon', 4331], [200, 'image/svg+xml', svgBytes.length]]);
 
   await viewport(780, 520);
   await cdp('Page.navigate', { url: 'about:blank' });

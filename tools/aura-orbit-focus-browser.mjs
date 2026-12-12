@@ -9,7 +9,9 @@ export async function checkFocus({
   const progress = "parseFloat($('ring').getAttribute('stroke-dasharray'))";
   const current = `(() => {
     const value = id => Number($(id).textContent.replace(',', '.').replace('°', ''));
-    const fill = ${progress};
+    const length = $('focus-fill').hasAttribute('hidden') ? 0 : ${progress};
+    const start = -Number($('ring').getAttribute('stroke-dashoffset'));
+    const fill = !length ? .5 : start < .5 ? start : start + length;
     const path = $('focus-arc');
     const end = path.getPointAtLength(fill * path.getTotalLength());
     const marker = $('focus-temperature').transform.baseVal.getItem(0).matrix;
@@ -82,10 +84,11 @@ export async function checkFocus({
   assert.equal(await js("$('focus-min').textContent + ' ' + $('focus-max').textContent"), '21,30° 25,30°');
   await emit({ t: 23.3, sp: 10 });
   await scaleAt(23.3, 23.3);
-  assert.ok(await js(`$('focus-manual').hasAttribute('hidden') && $('focus-manual-outside').textContent === 'Ручная ниже шкалы'`));
+  assert.ok(await js(`$('manualPanel').hidden && $('focus-manual').hasAttribute('hidden') &&
+    $('focus-manual-outside').hasAttribute('hidden') && $('focus-fill').hasAttribute('hidden')`));
   await emit({ t: 23.3, sp: 30 });
   await scaleAt(23.3, 23.3);
-  assert.ok(await js(`$('focus-manual').hasAttribute('hidden') && $('focus-manual-outside').textContent === 'Ручная выше шкалы'`));
+  assert.ok(await js(`$('manualPanel').hidden && $('plus').disabled && $('apply').disabled`));
   await emit({ t: 26, r: true });
   assert.equal(await js("$('status').textContent"), 'Нагрев активен');
   await emit({ t: 19, r: false });
@@ -95,16 +98,22 @@ export async function checkFocus({
   await emit();
   await scaleAt(23.39, 23.3);
   await js(`transport.setToken('${key}')`);
+  assert.ok(await js("$('manualPanel').hidden && $('plus').disabled"));
+  setStatus({ ...clean, setpoint: 23.5, schedule: { enabled: false, state: 'off', activeSetpoint: 23.5 } });
+  await js('transport.sync()');
   await waitFor("!$('plus').disabled");
   await click('#plus');
   assert.equal(await js("$('manual').textContent"), '23,60 °C');
   assert.equal(await js("$('focus-manual').classList.contains('draft')"), true);
-  assert.equal(await js("$('active').textContent"), '23,30 °C');
-  await scaleAt(23.39, 23.3);
+  assert.equal(await js("$('active').textContent"), '23,50 °C');
+  await scaleAt(23.39, 23.5);
+  await click('#cancelManual');
+  assert.ok(await js("$('manualConfirm').hidden && $('manual').textContent === '23,50 °C'"));
+  await click('#plus');
   setReject(true);
   await click('#apply');
   await waitFor("$('hint').textContent.includes('401') && $('manual').textContent === '23,50 °C'", 'restore confirmed manual value');
-  await scaleAt(23.39, 23.3);
+  await scaleAt(23.39, 23.5);
   assert.equal(await js("$('focus-manual').classList.contains('draft')"), false);
   setReject(false);
   await js(`transport.setToken('${key}')`);
@@ -112,8 +121,7 @@ export async function checkFocus({
   await click('#plus');
   await click('#apply');
   await waitFor("$('hint').textContent.includes('значения сверены') && $('manual').textContent === '23,60 °C'");
-  assert.equal(await js("$('active').textContent"), '23,30 °C');
-  await scaleAt(23.39, 23.3);
+  await scaleAt(23.39, 23.6);
 
   setStatus({ ...clean, setpoint: 22, schedule: { enabled: false, state: 'off', activeSetpoint: 22 } });
   await js('transport.sync()');
@@ -129,7 +137,7 @@ export async function checkFocus({
     await scaleAt(23.39, as);
   }
   await emit({ as: 24.3, sp: 21.9 });
-  assert.equal(await js("$('manual').textContent + ' / ' + $('active').textContent"), '21,90 °C / 24,30 °C');
+  assert.ok(await js("$('manualPanel').hidden && $('active').textContent === '24,30 °C' && liveStatus().setpoint === 21.9"));
   console.log('PASS draft, confirmed writes, failed command, schedule states/switching and external manual change');
 
   await emit({ am: false, r: true });
@@ -260,10 +268,10 @@ export async function checkFocus({
   for (const width of widths) {
     for (const height of [Math.round(width * 1.4), Math.round(width * .57)]) {
       await viewport(width, height);
-      await emit({ t: 23.3, sp: 23.3 });
+      await emit({ t: 23.3, sp: 23.3, sc: 0, se: 0 });
       const base = await js(layout);
       for (const t of [-55, 125]) {
-        await emit({ t });
+        await emit({ t, sc: 0, se: 0 });
         const view = await js(layout);
         assert.ok(view.overflow <= width && view.labelsFit && view.numbersFit && view.buttons >= 44, `${width}×${height}, ${t}: ${JSON.stringify(view)}`);
         assert.equal(view.height, base.height);

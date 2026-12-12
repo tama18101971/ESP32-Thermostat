@@ -1,5 +1,22 @@
 'use strict';
 
+function updateBackupCycle(s) {
+  const box = $('backupLive');
+  if (!box) return;
+  const b = s.backup;
+  const phase = backupPhase(b);
+  const active = fresh() && s.mode === 'SENSOR BACKUP';
+  const known = active && b.scheduleHeatingSeconds > 0 && b.scheduleCoolingSeconds > 0;
+  const live = active ? row(b.coldStart ? 'Холодный старт' : 'Текущая фаза',
+    [phase.name, b.suspended ? 'приостановлена' : 'осталось ' + phaseTime(phase.remaining)].filter(Boolean).join(' · ')) +
+    (known ? row('Цикл при входе в резерв', phaseTime(b.scheduleHeatingSeconds) + ' + ' + phaseTime(b.scheduleCoolingSeconds) +
+      ' = ' + phaseTime(b.scheduleHeatingSeconds + b.scheduleCoolingSeconds)) : '') : '';
+  if (box.dataset.value !== live) {
+    box.innerHTML = live;
+    box.dataset.value = live;
+  }
+}
+
 function historyView() {
   const route = '/api/history', history = required(route);
   const heading = title('05', 'История', 'Завершённые циклы и оценки резервного алгоритма.');
@@ -21,16 +38,26 @@ function historyView() {
         <strong>${elapsed}</strong></div>`;
     }).join('');
   }
-  return { html: heading + `<div class="split5">
-    ${stat('Расчётный нагрев', fmt(history.estimatedHeatingSeconds / 60, 1) + ' мин')}
-    ${stat('Расчётное охлаждение', fmt(history.estimatedCoolingSeconds / 60, 1) + ' мин')}</div>
+  const heat = history.estimatedHeatingSeconds, cool = history.estimatedCoolingSeconds;
+  const available = history.backupAvailable === true && Number.isSafeInteger(heat) && heat > 0 && Number.isSafeInteger(cool) && cool > 0;
+  const daily = graphRelayUsage(required('/api/graph'));
+  return { html: heading + `
+    <div class="line5"><span>Текущая фаза</span><strong id="currentCycleLive">${phaseTime(currentCycle)}</strong></div>
+    ${daily ? `<p class="muted5">${usagePeriod(daily)}</p><div class="split5 compactstats5">${graphRelayCards(daily)}</div>` : ''}
+    <section class="section5 backup"><h2>Резервный цикл <small>SENSOR BACKUP</small></h2>
+    ${available ? `<div class="split5 phases">
+      ${stat('Нагрев', phaseTime(heat), 'hot') }
+      ${stat('Охлаждение', phaseTime(cool), 'ice')}
+      ${stat('Полный цикл', phaseTime(heat + cool))}</div>
+      <div class="balance"><i style="width:${100 * heat / (heat + cool)}%"></i></div>
+      <p class="note5">Расчёт по сохранённым циклам. При входе в резерв контроллер может ограничить длительность фаз.</p>` :
+      '<p class="note5">Для расчёта недостаточно завершённых циклов.</p>'}
+    <div id="backupLive"></div></section>
     <section class="section5"><h2>Нагрев · ${history.heating.length}</h2>${cycles(history.heating, '#d8a17b')}</section>
     <section class="section5"><h2>Охлаждение · ${history.cooling.length}</h2>${cycles(history.cooling, '#bf733f')}</section>
     <section class="section5"><h2>Резервное регулирование</h2>
     ${row('Готовность', history.backupAvailable ? 'Доступно' : 'Недоступно')}
     ${row('Минимум циклов', history.minCyclesForBackup)}
-    <div class="line5"><span>Текущий цикл</span><strong id="currentCycleLive">${escapeHTML(duration(currentCycle))}</strong></div>
     ${row('Прерванный цикл', history.interruptedCycleSeconds > 0 ? duration(history.interruptedCycleSeconds) : 'Нет')}
-    ${row('Отклонённые циклы', history.rejected)}</section>
-    <p class="note5">Длительности резервного алгоритма рассчитаны по сохранённым циклам.</p>` };
+    ${row('Отклонённые циклы', history.rejected)}</section>` };
 }

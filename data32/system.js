@@ -20,13 +20,13 @@ function shortDevice(device) {
 }
 
 function wifiView(w) {
-  return `${row('Подключение', ({ CONNECTED: 'Подключено', CONNECTING: 'Подключается', IDLE: 'Нет подключения' })[w.state] || w.state)}
+  return `<details id="wifiDetails"><summary>Параметры подключения</summary>${row('Подключение', ({ CONNECTED: 'Подключено', CONNECTING: 'Подключается', IDLE: 'Нет подключения' })[w.state] || w.state)}
     ${row('SSID', w.ssid || '—')}${row('IP', w.ip || '—')}${row('MAC', w.mac || '—')}${row('mDNS', w.mdnsUrl || w.mdns)}
     ${row('RSSI', w.connected ? unit(w.rssi, 'dBm') : '—')}${row('Канал', w.staChannel)}
     ${row('Ошибки подключения', w.fails)}${row('Интервал переподключения', unit(w.backoffSec, 'с'))}
     ${row('Точка доступа', w.apActive ? 'Активна' : 'Выключена')}
     ${w.apActive ? row('SSID точки доступа', w.apSsid) + row('Адрес точки доступа', w.apIp) + row('Клиенты', w.apClients) : ''}
-    <details class="config-inner5" id="wifiEdit"><summary>Настройки Wi-Fi</summary><div class="config5">
+    </details><details id="wifiEdit" open><summary>Настройки Wi-Fi</summary><div class="config5">
     <fieldset data-write disabled><form id="wifiForm">
     ${input('wifiSSID', 'SSID', w.ssid, 'text', 'required maxlength="32" autocomplete="off"')}
     ${input('wifiHost', 'Имя mDNS', w.mdns, 'text', 'required maxlength="32" autocomplete="off"')}
@@ -57,11 +57,56 @@ function mqttView(m) {
     ${saveButton()}</form></fieldset><p class="note5">Пустой адрес брокера отключает MQTT.</p></div></details>`;
 }
 
+function accessSection() {
+  return `<details id="authDetails"><summary>Доступ</summary><div class="line5"><span>Ключ доступа</span><strong id="authState"></strong></div>
+      <div class="actions5"><button class="btn5" id="authButton"></button></div>
+      <p class="note5">Браузер запоминает ключ для этого адреса. Используйте HTTP в доверенной локальной сети.</p></details>`;
+}
+
+const backToSystem = '<button class="back" data-page5="system">‹ Система</button>';
+
+function wifiPage() {
+  const w = required('/api/wifi');
+  return {
+    html: backToSystem + title('08', 'Настройка Wi-Fi', 'Подключение термостата к домашней сети.') +
+      (w ? `<div class="split5">${stat('Сеть', escapeHTML(w.ssid || '—'))}
+        ${stat(w.connected ? 'IP-адрес' : 'Подключение', w.connected ? escapeHTML(w.ip) : 'Нет связи с сетью')}</div>
+        ${wifiView(w)}` : loadMessage('/api/wifi')) +
+      systemAction('apBtn', 'Точка доступа', 'Временное подключение к термостату', 'Включить', 'write') + accessSection(),
+    bind() {
+      if (w) bindWifi(w);
+      bindAccess();
+      bindAP();
+    },
+  };
+}
+
+function otaPage() {
+  return {
+    html: backToSystem + title('09', 'Обновление по Wi-Fi', 'Установка прошивки или веб-интерфейса из файла .bin.') +
+      `<div class="split5">${stat('Контроллер', '<span id="otaDevice"></span>')}
+      ${stat('Прошивка', '<span id="otaFirmware"></span>')}${stat('Интерфейс', UI_VERSION)}</div>
+      <p class="ota-warning">При входе в режим OTA термостат выключит реле. Подготовьте файл для своей платы заранее. Запись LittleFS заменит веб-интерфейс.</p>
+      <section class="section5"><h2 id="otaState"></h2>
+      ${systemAction('otaBtn', 'Режим OTA', 'Потребуется подтверждение', 'Войти в OTA', 'write')}
+      ${systemAction('otaContinue', 'Файл обновления', 'Текущая сессия OTA', 'Выбрать')}
+      ${systemAction('otaObserve', 'Проверка связи', 'Чтение статуса после OTA', 'Проверить')}
+      ${systemAction('releaseBtn', 'Блокировка OTA', 'Вернуть управление реле термостату', 'Снять', 'release')}
+      </section>
+      ${accessSection()}`,
+    bind() {
+      bindAccess();
+      bindOTA();
+    },
+  };
+}
+
 function systemView() {
-  const s = liveStatus(), w = required('/api/wifi'), settings = required('/api/settings');
+  const s = liveStatus(), settings = required('/api/settings');
   const m = esp8266UI ? null : required('/api/mqtt');
   const clock = s.clock, sys = s.system;
   const diagnostics = `${row('Устройство', shortDevice(sys.device))}${row('Прошивка', sys.firmware)}${row('Web UI устройства', UI_VERSION)}
+    <div class="line5" hidden><span>Температура процессора</span><strong id="chipTempLive"></strong></div>
     ${row('Сборка прошивки', sys.buildTime)}${row('Сокеты', sys.wsSlots === undefined ? '—' : sys.wsClients + ' / ' + sys.wsSlots)}
     ${row('NVS', sys.nvsHealthy === true ? 'Исправна' : sys.nvsHealthy === false ? 'Ошибка' : '—')}
     ${row('Записи NVS', sys.nvsWrites)}${row('Стирания NVS', sys.nvsErases)}${row('Потери NVS', sys.nvsDropped)}
@@ -70,8 +115,11 @@ function systemView() {
     html: title('07', 'Система', 'Связь, время, память и обслуживание контроллера.') + `
       <div class="split5">${stat('Свободная RAM', '<span id="heapLive">' + fmt(sys.freeHeap / 1024, 1) + '</span> <small>КиБ</small>', 'ram-extra5')}
       ${stat('Время работы', '<span id="uptimeLive">' + duration(sys.uptimeSeconds, true) + '</span>', 'uptime-extra5')}</div>
+      <div class="system-pages">
+        <button data-page5="wifi"><span>Настройка Wi-Fi<small>Сеть и точка доступа</small></span></button>
+        <button data-page5="ota"><span>Обновление по Wi-Fi<small>Прошивка и интерфейс LittleFS</small></span></button>
+      </div>
       <details id="deviceDetails" open><summary>Устройство и диагностика</summary>${diagnostics}</details>
-      <details id="wifiDetails"><summary>Wi-Fi</summary>${w ? wifiView(w) : loadMessage('/api/wifi')}</details>
       ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
       <details id="clockDetails"><summary>Часы и время</summary>
       <div class="line5"><span>Локальное время</span><strong id="clockLive">${escapeHTML(clock.valid ? at(clock.epochUtc, clock.utcOffsetMin) : '—')}</strong></div>
@@ -87,19 +135,11 @@ function systemView() {
       <p class="note5">Фиксированное смещение UTC. Автоматический переход на летнее время не предусмотрен.</p></details></details>
       <details id="maintenanceDetails"><summary>Обслуживание</summary>
       ${systemAction('exportBtn', 'Экспорт', 'Настройки и статистика в JSON', 'Скачать')}
-      ${systemAction('apBtn', 'Точка доступа', 'Временное подключение к термостату', 'Включить', 'write')}
-      ${systemAction('otaBtn', 'Обновление', 'Прошивка или образ LittleFS', 'Открыть', 'write')}
-      ${systemAction('otaContinue', 'Файл обновления', 'Текущая сессия OTA', 'Выбрать')}
-      ${systemAction('otaObserve', 'Проверка связи', 'Чтение статуса после OTA', 'Проверить')}
-      ${systemAction('releaseBtn', 'Блокировка OTA', 'Вернуть управление реле термостату', 'Снять', 'release')}
       ${systemAction('rebootBtn', 'Перезагрузка', 'Устройство временно потеряет связь', 'Перезапустить', 'write')}
       ${systemAction('factoryBtn', 'Заводской сброс', 'Настройки и журнал будут стёрты', 'Сбросить', 'write')}
       </details>
-      <details id="authDetails"><summary>Доступ</summary><div class="line5"><span>Ключ доступа</span><strong id="authState"></strong></div>
-      <div class="actions5"><button class="btn5" id="authButton"></button></div>
-      <p class="note5">Браузер запоминает ключ для этого адреса. Используйте HTTP в доверенной локальной сети.</p></details>`,
+      ${accessSection()}`,
     bind() {
-      if (w) bindWifi(w);
       if (m?.supported) bindMqtt(m);
       if ($('clockForm')) $('clockForm').onsubmit = event => {
         event.preventDefault();
@@ -107,20 +147,27 @@ function systemView() {
         if (!Number.isInteger(offset) || offset < -720 || offset > 840) return setNotice('Смещение должно быть целым числом от −720 до 840 минут.');
         void save('/api/settings', offset === settings.utcOffsetMin ? {} : { utcOffsetMin: offset }, { form: event.currentTarget });
       };
+      bindAccess();
       bindMaintenance();
-      updateAuth();
     },
   };
 }
 
 function updateSystemControls() {
   const active = transport.inOTA();
+  if ($('exportBtn')) $('exportBtn').disabled = active || commandBusy;
   if (!$('otaContinue')) return;
+  const sys = liveStatus().system;
+  setText('otaDevice', esp8266UI ? 'ESP8266' : shortDevice(sys.device));
+  setText('otaFirmware', sys.firmware || '—');
+  setText('otaState', active ? 'Сессия OTA' : otaLocked() ? 'Реле заблокировано' :
+    !fresh() ? 'Ожидание связи' : transport.hasToken() ? 'Подготовка' : 'Для обновления нужен ключ доступа');
+  $('otaBtn').parentElement.hidden = otaLocked();
+  $('releaseBtn').parentElement.hidden = !otaLocked();
   $('otaContinue').parentElement.hidden = !active || !otaFormat || otaAttempted;
   $('otaContinue').disabled = commandBusy || !transport.hasToken();
   $('otaObserve').parentElement.hidden = !active;
   $('otaObserve').disabled = commandBusy;
-  $('exportBtn').disabled = active || commandBusy;
 }
 
 function byteLimit(value, max, label, jsonLiteral = false) {
@@ -316,7 +363,8 @@ async function restartDevice(factory) {
   transport.start();
 }
 
-function bindMaintenance() {
+function bindAccess() {
+  updateAuth();
   $('authButton').onclick = () => {
     if (transport.hasToken()) return transport.setToken();
     const group = start => '<div class="access-group">' + Array.from({ length: 8 }, (_, offset) => {
@@ -386,6 +434,9 @@ function bindMaintenance() {
       setText('accessReveal', reveal ? 'Скрыть' : 'Показать');
     };
   };
+}
+
+function bindMaintenance() {
   $('exportBtn').onclick = async () => {
     try {
       const data = await transport.get('/api/export');
@@ -397,15 +448,6 @@ function bindMaintenance() {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) { setNotice(errorText(error)); }
   };
-  $('apBtn').onclick = () => confirmAction('Включение точки доступа',
-    'Термостат запустит защищённую точку доступа. Пароль будет показан в следующем окне.', 'Включить', async () => {
-      const result = await service('/api/ap/enable');
-      if (!result?.ok || !result.apPassword) throw new DeviceError('Реквизиты точки доступа не получены.', 0, true);
-      modal('Реквизиты точки доступа', row('SSID', result.apSsid) + row('Адрес', result.apIp) +
-        row('Пароль', result.apPassword) + '<p>После закрытия пароль исчезнет из этой вкладки.</p>', 'Готово');
-      void refreshPage({ quiet: true });
-      return false;
-    });
   $('rebootBtn').onclick = () => confirmAction('Перезагрузка', 'Устройство перезапустится, связь временно прервётся.',
     'Перезапустить', () => restartDevice(false));
   $('factoryBtn').onclick = () => confirmAction('Заводской сброс',
@@ -418,10 +460,27 @@ function bindMaintenance() {
       });
       return false;
     });
+}
+
+function bindAP() {
+  $('apBtn').onclick = () => confirmAction('Включение точки доступа',
+    'Термостат запустит защищённую точку доступа. Пароль будет показан в следующем окне.', 'Включить', async () => {
+      const result = await service('/api/ap/enable');
+      if (!result?.ok || !result.apPassword) throw new DeviceError('Реквизиты точки доступа не получены.', 0, true);
+      modal('Реквизиты точки доступа', row('SSID', result.apSsid) + row('Адрес', result.apIp) +
+        row('Пароль', result.apPassword) + '<p>После закрытия пароль исчезнет из этой вкладки.</p>', 'Готово');
+      void refreshPage({ quiet: true });
+      return false;
+    });
+}
+
+function bindOTA() {
   $('otaBtn').onclick = openOTA;
   $('otaContinue').onclick = showUpload;
   $('otaObserve').onclick = () => {
+    otaFormat = undefined;
     transport.observeOTA();
+    updateControls();
     setNotice('Проверяем статус устройства. Команды обновления не отправляются.');
     void transport.sync();
   };
@@ -448,6 +507,7 @@ function openOTA() {
       commandBusy = true;
       updateControls();
       try {
+        otaFormat = undefined;
         otaFormat = await transport.prepareOTA({ confirmed: true });
         otaAttempted = false;
         setNotice('Режим OTA открыт. Реле заблокировано.');
@@ -482,7 +542,7 @@ function showUpload() {
       await transport.uploadOTA(file, { confirmed: true, fs, format: otaFormat, chipId: otaChip });
       setNotice('Устройство сообщило о записи образа. Ожидается перезапуск. Используйте «Проверить» для чтения статуса.');
     } catch (error) {
-      setText('imageStatus', 'Проверьте состояние устройства в разделе обслуживания перед следующим действием.');
+      setText('imageStatus', 'Закройте окно и проверьте состояние на странице обновления.');
       setNotice(errorText(error));
       throw error;
     } finally {

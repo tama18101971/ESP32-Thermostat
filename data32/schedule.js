@@ -16,7 +16,8 @@ function climateView() {
   return {
     html: heading + `<div class="split5">${stat('Активная уставка', '<span id="activeLive">' + deg(liveStatus().schedule.activeSetpoint) + '</span>')}
       ${stat('Ручная уставка', deg(settings.setpoint))}</div>
-      <fieldset data-write="climate" disabled><form id="climateForm">${fields.map(range).join('')}
+      <fieldset data-write="climate" disabled><form id="climateForm">${range(fields[0])}
+      <details class="advanced"><summary>Расширенные настройки</summary>${fields.slice(1).map(range).join('')}</details>
       <label class="line5"><span>Режим регулирования</span><select id="autoMode">
       <option value="true" ${settings.autoMode ? 'selected' : ''}>Автоматический</option>
       <option value="false" ${settings.autoMode ? '' : 'selected'}>Отключен</option></select></label>

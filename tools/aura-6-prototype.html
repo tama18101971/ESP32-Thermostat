@@ -1,0 +1,1439 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Aura 6 · Автономный макет</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 42 42'%3E%3Crect width='42' height='42' rx='11' fill='%2310151c'/%3E%3Cpath d='M8 31a16 16 0 1 1 26 0M14 28a9 9 0 1 1 14 0' fill='none' stroke='%23ffad72' stroke-width='2.5'/%3E%3C/svg%3E">
+<!-- Offline comparison of three home screens. Open this file with ?variant=A, B or C.
+     Only synthetic data. No production transport, credentials or storage. -->
+<style>
+*{box-sizing:border-box}
+:root{
+ color-scheme:dark;--bg:#10151c;--surface:#19232e;--text:#edf3f7;--muted:#a2b1c1;--sub:#8596aa;
+ --heat:#ffad72;--idle:#89c9f5;--amber:#f6cb70;--danger:#ff7888;--frost:#91e4df;--target:#c6d0dc;
+ --line:#9cb4cd26;--soft:#a5c9ef0c;--glass:#1b2633fa;--shade:#03091159;
+ --face:#111923;--lip:#4c6076;--edge:#090e14;--glint:#d3dfe9;--track:#344351;
+ --accent:var(--heat);--chart:#89c9f5;--bar:#ffad72;
+ --display:"Segoe UI Variable Display","Segoe UI Variable", "Segoe UI",system-ui,sans-serif;
+ --copy:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+ --gutter:clamp(22px,5vw,84px);--width:1092px;--rail:calc(82px + env(safe-area-inset-bottom));--marks:var(--glint);
+}
+:root[data-theme=light]{
+ color-scheme:light;--bg:#f4f6f7;--surface:#fff;--text:#182733;--muted:#4e6272;--sub:#607282;
+ --heat:#b04c14;--idle:#166ba3;--danger:#b62442;--amber:#936408;--frost:#076d71;--target:#637282;
+ --line:#304a6628;--soft:#1d46690a;--glass:#fffffffa;--shade:#20374c1c;
+ --face:#edf1f5;--lip:#9cb0c1;--edge:#d0dbe4;--glint:#fff;--track:#cad6df;
+ --chart:#247fb4;--bar:#d26929;--marks:#4e6272;
+}
+body{margin:0;color:var(--text);background:var(--bg);font:15px/1.45 var(--copy);font-variant-numeric:tabular-nums;min-height:100vh}
+body::before{content:"";position:fixed;inset:0;background:radial-gradient(ellipse at 42% 0%,var(--soft),transparent 65%);pointer-events:none;z-index:-1}
+button,input,select{font:inherit;color:inherit;accent-color:var(--accent)}
+button,summary{cursor:pointer;touch-action:manipulation}
+button{background:none;border:0;padding:0;min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+button:disabled,input:disabled{opacity:.42;cursor:default}
+button:active:not(:disabled){opacity:.75}
+:focus-visible{outline:2px solid var(--idle);outline-offset:3px}
+svg{display:block;flex:none}
+.icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round}
+h1,h2,h3,p{margin:0}
+h1,h2,h3,b,strong{font-weight:500}
+h1,h2,.num,.reading,.wordmark,.big{font-family:var(--display)}
+h1{font-size:clamp(32px,3vw,44px);font-weight:350;letter-spacing:-.045em;line-height:1.16}
+h2{font-size:20px;letter-spacing:-.025em}
+h3{font-size:16px}
+small,.small,.muted,.note{color:var(--muted)}
+small,.small{font-size:13px}
+.note{font-size:14px;line-height:1.6}
+.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.145em;color:var(--muted);font-weight:600}
+[hidden]{display:none!important}
+.soft{color:var(--muted)}
+.hot{color:var(--heat)}
+.ice{color:var(--idle)}
+.tone{color:var(--accent)}
+.viewport{height:calc(100vh - var(--rail));height:calc(100dvh - var(--rail));overflow:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.wrap{max-width:calc(var(--width) + 2 * var(--gutter));margin:auto;padding-inline:var(--gutter)}
+.top{height:78px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:16px}
+.logo{gap:9px}
+.logo svg{width:35px;height:35px;color:var(--accent)}
+.wordmark{font-size:32px;letter-spacing:-.071em;font-weight:350;line-height:1;padding-bottom:6px}
+.version{font-size:11px;align-self:flex-start;margin:5px 0 0 -4px;color:var(--muted)}
+.nav{display:flex;gap:clamp(15px,2.1vw,34px);height:100%}
+.nav button{color:var(--muted);font-size:14px;position:relative}
+.nav [aria-current=page]{color:var(--text);font-weight:500}
+.nav [aria-current=page]::after{content:"";position:absolute;bottom:-1px;left:0;right:0;height:2px;border-radius:4px;background:var(--accent)}
+.utilities,.inline,.link,.state,.row,.sensor,.legend,.stats,.meta,.kpi,.period,.toolbar,.profile-head,.summary-stats{display:flex;align-items:center}
+.utilities{gap:12px}
+.demo{color:var(--muted);font-size:10px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;border:1px solid var(--line);border-radius:6px;padding:3px 7px}
+.time{font-size:14px;color:var(--muted)}
+.icon-btn{width:44px;height:44px;border-radius:50%;flex:none;color:var(--muted)}
+#theme{border:1px solid var(--line);color:var(--text)}
+#menu{display:none}
+main{padding-bottom:12px}
+main:focus{outline:none}
+.row,.profile-head,.toolbar,.period{justify-content:space-between;gap:12px}
+.inline,.state,.link,.sensor,.meta,.kpi{gap:10px}
+.link{color:var(--muted);font-size:14px}
+.link svg{width:16px;height:16px}
+.state{color:var(--accent);font-weight:500}
+.state svg{width:23px;height:23px}
+.state .dot{width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 12px currentColor}
+.callout{display:flex;gap:14px;align-items:center;padding:16px 21px;border-radius:14px;background:color-mix(in srgb,var(--flag) 8%,transparent);color:var(--flag);border:1px solid color-mix(in srgb,var(--flag) 32%,transparent);margin:18px 0 0}
+.callout p{font-size:14px;color:var(--text);margin-top:2px}
+.callout svg{width:25px;height:25px}
+.orbit,.chronos{display:grid;align-items:center;grid-template-columns:1.08fr 1fr;gap:4%;padding:clamp(10px,2vh,28px) 2.8% clamp(12px,2.6vh,32px) 0}
+.instrument{width:min(100%,clamp(380px,48vh,482px));position:relative;aspect-ratio:1;margin:auto;isolation:isolate}
+.instrument>svg{width:100%;height:100%;overflow:visible}
+.instrument::before{content:"";position:absolute;inset:6%;border-radius:50%;box-shadow:0 14px 35px var(--shade);z-index:-1}
+.face{pointer-events:none;position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:0;container-type:inline-size}
+.reading{display:flex;gap:.07em;justify-content:center;align-items:flex-start;font-weight:300;font-size:clamp(64px,6.65vw,98px);letter-spacing:-.068em;line-height:1.07;white-space:nowrap;font-variant-numeric:tabular-nums}
+.reading .unit{font-size:.315em;letter-spacing:-.02em;color:var(--accent);font-weight:400;margin-top:.32em}
+.face .reading{font-size:20.5cqi;padding-right:.09em;margin:2.5cqi 0 1.8cqi}
+.face .eyebrow{font-size:clamp(10px,2.7cqi,13px)}
+.delta{font-size:14px;color:var(--muted);line-height:1.4}
+.face .delta{font-size:clamp(11px,3.3cqi,16px)}
+.goal{display:flex;align-items:baseline;gap:9px;justify-content:center;color:var(--muted);font-size:clamp(12px,3.42cqi,16px);margin-top:5cqi}
+.goal b{font:400 6.25cqi/1.05 var(--display);letter-spacing:-.04em;color:var(--text)}
+.face .bottom-glyph{position:absolute;bottom:11%;width:7cqi;height:7cqi;color:var(--accent);filter:drop-shadow(0 0 8px color-mix(in srgb,var(--accent) 45%,transparent))}
+.face .clock{font-size:14cqi;letter-spacing:-.04em;line-height:1.3}
+.face .special{font-size:5.7cqi;max-width:61%;line-height:1.25;color:var(--accent);margin-bottom:3cqi}
+.face .message{color:var(--muted);max-width:60%;font-size:clamp(11px,3.3cqi,16px)}
+.chronos .face .message{font-size:clamp(10px,3cqi,15px)}
+.chronos .face .clock{font-size:12.4cqi}
+.chronos .face .special{font-size:5cqi}
+.face.frost>.icon{width:12cqi;height:12cqi;color:var(--frost);stroke-width:1.15;filter:drop-shadow(0 0 12px color-mix(in srgb,var(--frost) 40%,transparent))}
+.frost h2{color:var(--frost);font-size:6.5cqi;letter-spacing:.13em;margin:2.5cqi 0 1.5cqi}
+.frost .message{margin-top:1.2cqi}
+.face.frost .phase-name{font-size:clamp(13px,4cqi,20px);color:var(--text);font-weight:450}
+.chronos .face.frost .phase-name{font-size:clamp(12px,3.55cqi,18px)}
+@media(min-width:721px){.orbit .room-head:has(+.info-row){margin-bottom:14px}}
+.freeze-note{grid-column:1/-1;margin-top:14px;max-width:48ch}
+.freeze-controls select{margin-bottom:6px}
+.empty-record{border-top:1px solid var(--line);padding:18px 0}
+.empty-record p{margin-top:5px}
+.room{min-width:0}
+.room-title{font:350 clamp(32px,3vw,42px)/1.16 var(--display);letter-spacing:-.048em;justify-content:flex-start;gap:12px}
+.room-title .icon{width:19px;color:var(--muted)}
+.room-title{position:relative}
+.room-title::after{content:"";position:absolute;inset:-8px 0;min-height:44px}
+.room-caption{margin-top:4px;display:flex;align-items:center;gap:8px}
+.room-caption svg{width:16px;height:16px}
+.env{display:flex;margin:clamp(22px,3vh,36px) 0;gap:clamp(26px,4vw,82px)}
+.kpi{gap:14px}
+.kpi>.icon{width:27px;height:27px;color:var(--muted);stroke-width:1.45}
+.kpi.water>.icon{color:var(--idle)}
+.kpi .num{font-size:31px;letter-spacing:-.04em;line-height:1.16;font-weight:380}
+.kpi .num span{font-size:.65em;color:var(--muted)}
+.kpi small{display:block;margin-top:3px}
+.info-row{width:100%;display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:67px;border-top:1px solid var(--line);font-size:16px;text-align:left}
+.info-row .value{white-space:nowrap;font-weight:450;letter-spacing:-.02em}
+.value .icon{width:17px}
+.info-row .label{display:flex;align-items:center;gap:12px}
+.info-row .icon{color:var(--muted)}
+.info-row .state .icon{color:inherit}
+.info-row small{font-weight:400}
+.manual{display:flex;align-items:center;gap:12px}
+.manual .icon-btn{border:1px solid var(--line);color:var(--text)}
+.manual strong{font:400 22px var(--display);letter-spacing:-.035em;min-width:86px;text-align:center}
+.manual-edit{display:flex;justify-content:flex-end;align-items:center;gap:12px;padding:5px 0}
+.primary,.secondary{padding:9px 18px;font-size:14px;font-weight:500;border-radius:30px}
+.primary{color:var(--bg);background:var(--accent)}
+.secondary{color:var(--text);border:1px solid var(--line)}
+/* Shared temperature plot */
+.graph{border-top:1px solid var(--line);padding-top:17px;min-width:0}
+.graph h2{line-height:1.22}
+.graph .toolbar{min-height:44px;margin-bottom:8px}
+.graph .tools{display:flex;align-items:center;gap:16px}
+.legend,.stats,.summary-stats{gap:22px;flex-wrap:wrap}
+.legend{color:var(--muted);font-size:13px;gap:20px}
+.legend span,.summary-stats span{display:inline-flex;align-items:center;gap:7px}
+.key{width:18px;height:2px;display:inline-block;background:var(--chart);border-radius:2px}
+.key.target{background:none;border-top:2px dashed var(--target);border-radius:0}
+.key.relay{background:var(--bar);height:5px}
+.graph .open{border:1px solid var(--line)}
+.graph .fold{font-size:13px;width:auto;padding-inline:12px;max-width:122px}
+.graph .fold .icon{width:16px}
+.plot{position:relative;min-width:0;width:100%;height:clamp(155px,20vh,218px);cursor:crosshair;outline-offset:5px;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.plot svg{width:100%;height:100%;overflow:visible}
+.plot.wide{height:clamp(268px,37vh,440px)}
+.tooltip{z-index:2;pointer-events:none;position:absolute;top:3%;width:174px;max-width:96%;font-size:13px;padding:10px 14px;border:1px solid var(--line);background:var(--glass);box-shadow:0 8px 26px var(--shade);border-radius:12px}
+.tooltip>b{display:block;margin-bottom:6px}
+.tooltip .row{gap:4px;font-size:12px;margin:3px 0}
+.tooltip .row b{font-weight:600}
+.summary-stats{font-size:13px;color:var(--muted);margin:10px 0 0;gap:12px 25px}
+.summary-stats b{color:var(--text);font-size:14px}
+.summary-stats svg{width:16px;height:16px}
+.summary-stats .relay-total{margin-left:auto}
+.summary-stats .relay-off svg{color:var(--idle)}
+.summary-stats .relay-total svg{color:var(--heat)}
+.usage .big,.backup-stats .big{white-space:nowrap}
+.usage>div+div{padding-left:clamp(12px,2.4vw,36px)}
+.usage .on,.backup-stats>div:first-child .big{color:var(--heat)}
+.usage .off,.backup-stats>div:nth-child(2) .big{color:var(--idle)}
+.backup-stats{margin:12px 0}
+.backup-stats .big{font-size:clamp(22px,2.3vw,32px);letter-spacing:-.025em}
+.backup-bar{background:var(--idle);height:6px;border-radius:4px;overflow:hidden;margin:16px 0}
+.backup-bar i{display:block;height:100%;background:var(--heat)}
+.backup-section .row{min-height:0}
+.section.backup-section h2{margin-bottom:0}
+.backup-section .row small{letter-spacing:.08em;font-size:11px}
+.backup-section .note{margin-top:10px}
+.caption{margin-top:18px;display:flex;align-items:center;justify-content:space-between;gap:16px;border-top:1px solid var(--line);padding-top:8px}
+.history-flag{color:var(--amber);font-size:13px;margin:6px 0}
+/* Panorama */
+.panorama{padding-top:clamp(16px,2.6vh,46px)}
+.panorama .headline{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.headline .room-title{font-size:26px}
+.headline .sensor{gap:14px}
+.hero-values{display:flex;gap:clamp(24px,5.25vw,80px);align-items:center;margin:14px 0 22px}
+.hero-values .reading{justify-content:flex-start;font-size:clamp(72px,8.5vw,120px)}
+.hero-values .big{font-size:clamp(34px,4.2vw,56px);line-height:1.28}
+.big{font-weight:350;font-size:clamp(30px,3.2vw,46px);letter-spacing:-.045em}
+.hero-values .delta{margin-top:7px}
+.hero-values .kpi{margin-left:auto}
+.panorama .graph{padding-top:8px}
+.panorama .plot.wide{height:clamp(215px,calc(44vh - 163px),400px)}
+.panorama .stats{margin-block:14px}
+.panorama .info-row{min-height:54px}
+.graph.expanded{padding-top:0;border-top:0}
+.graph-head{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:22px}
+.ranges{display:flex;padding:3px;border-radius:28px;background:var(--soft);border:1px solid var(--line)}
+.ranges button{flex:1;min-width:132px;border-radius:24px;color:var(--muted);font-size:14px;font-weight:500;white-space:nowrap}
+.ranges button:hover{color:var(--text)}
+.ranges [aria-pressed=true]{color:var(--idle);background:var(--surface);box-shadow:0 2px 6px var(--shade),inset 0 0 0 1px var(--line)}
+.key.density{background:linear-gradient(90deg,transparent,var(--bar))}
+.day-totals{display:flex;align-items:baseline;gap:2px 16px;flex-wrap:wrap}
+.day-totals b{white-space:nowrap}
+.graph-note{font-size:13px;color:var(--muted);margin:8px 0}
+.history-line{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px}
+.stats{justify-content:space-between;gap:18px;margin:20px 0}
+.stats .big{font-size:clamp(26px,2.6vw,36px);line-height:1.25}
+.stats small{display:block;margin-bottom:5px}
+.stats>div{flex:1}
+.stats>div+div{border-left:1px solid var(--line);padding-left:clamp(16px,4vw,64px)}
+/* Chronos */
+.chronos{padding-top:22px;padding-bottom:18px;grid-template-columns:1.12fr 1fr}
+.chronos .instrument{width:min(100%,clamp(410px,53vh,530px))}
+.chronos .reading{font-size:16cqi;margin:1.35cqi 0 1cqi}
+.chronos .face .delta,.chronos .face .eyebrow{font-size:clamp(10px,2.9cqi,15px)}
+.chronos .goal{margin-top:2.9cqi}
+.chronos .goal b{font-size:5cqi}
+.chronos .face .state{margin-top:3cqi;font-size:clamp(10px,3cqi,15px);gap:7px}
+.chronos .face .state svg{width:4cqi;height:4cqi}
+.seg{cursor:pointer;outline:none}
+.seg:focus-visible .seg-band,.seg:hover .seg-band{stroke-width:25}
+.seg:focus-visible .seg-band{stroke:var(--text)}
+.profile-head{margin-bottom:10px}
+.profile-head h1{font-size:clamp(28px,2.8vw,36px)}
+.period{text-align:left;width:100%;height:53px;padding:0 14px 0 12px;justify-content:flex-start;border-radius:10px}
+.period .swatch{flex:none;height:20px;width:4px;border-radius:3px;background:var(--seg)}
+.period .range{color:var(--muted);font-size:15px}
+.period .temp{margin-left:auto;font-size:19px;letter-spacing:-.035em}
+.period .now{color:var(--accent);font-size:12px}
+.period[aria-pressed=true]{background:var(--soft);box-shadow:inset 0 0 0 1px var(--line)}
+.interval-detail{margin:12px 0 0;padding:14px 0 0;border-top:1px solid var(--line);min-height:66px}
+.interval-detail p{font-size:14px;margin-top:5px}
+.climate-strip{display:flex;align-items:center;justify-content:space-between;gap:16px;border-top:1px solid var(--line);padding:18px 0}
+.climate-strip .room-title{font-size:23px}
+.climate-strip .env{margin:0;gap:42px}
+.climate-strip .num{font-size:24px}
+.climate-strip .kpi{gap:10px}
+.climate-strip .info-row{border:0;width:auto;gap:14px;min-height:0}
+/* Additional views, dialogs and prototype controls */
+.page{max-width:820px;margin:auto;padding-top:clamp(28px,5vh,58px)}
+.page.full{max-width:none}
+.page>h1{margin-bottom:10px}
+.page>.note{margin-bottom:26px}
+.section{padding:22px 0;border-top:1px solid var(--line)}
+.section h2{margin-bottom:15px}
+.section .row{min-height:44px}
+.section .row span:first-child{color:var(--muted)}
+.section .row b{text-align:right}
+.section .row .tone{color:var(--accent)}
+.section .info-row:first-child{border-top:none}
+.section .btn-line{margin-top:18px}
+details{border-top:1px solid var(--line)}
+summary{display:flex;align-items:center;justify-content:space-between;min-height:60px;font-size:17px;font-weight:500;gap:12px;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"+";font:300 21px var(--display);color:var(--muted)}
+details[open] summary::after{content:"−"}
+details .section{border-top:0;padding:0 0 15px}
+details .note{padding:0 0 16px}
+.schedule-row{display:flex;align-items:center;gap:12px;margin:12px 0}
+input[type=range]{width:100%;margin:0;min-height:44px;cursor:pointer}
+input[type=time],input[type=number],select{border:1px solid var(--line);border-radius:11px;background:var(--surface);min-height:44px;padding:8px 12px;min-width:0;font:inherit}
+.schedule-row input{width:128px}
+.schedule-row label{color:var(--muted);font-size:14px}
+.btn-line,.btn-group{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.btn-line{justify-content:space-between}
+input[type=checkbox]{width:20px;height:20px;margin:0}
+.error{color:var(--danger);min-height:20px;font-size:14px}
+.cycle{display:grid;grid-template-columns:128px 124px 1fr 102px;align-items:center;gap:12px;padding:13px 0;font-size:14px}
+.cycle b{justify-self:end}
+.cycle i{display:block;height:7px;border-radius:4px;background:var(--soft)}
+.cycle i span{display:block;height:100%;border-radius:4px;background:currentColor}
+.dock{position:fixed;bottom:calc(16px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);z-index:5;display:flex;align-items:center;gap:2px;white-space:nowrap;background:var(--glass);box-shadow:0 8px 32px var(--shade),0 0 0 1px var(--line);border:1px solid var(--line);border-radius:32px;padding:4px;backdrop-filter:blur(16px)}
+.dock .icon-btn{color:var(--text)}
+#variant{width:118px;font-size:15px;display:flex;align-items:center;justify-content:center;gap:8px;font-weight:500}
+#variant b{font-size:12px;background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);border-radius:7px;min-width:23px;padding:3px 4px}
+.dock .divider{height:22px;width:1px;background:var(--line)}
+#controls{font-size:14px;padding:0 15px;border-radius:24px;color:var(--text)}
+#controls .icon{width:18px;color:var(--muted)}
+dialog{background:var(--surface);color:var(--text);border-radius:22px;padding:22px 26px 26px;border:1px solid var(--line);width:min(440px,calc(100% - 24px));max-height:calc(100dvh - 26px);box-shadow:0 20px 70px #0004}
+dialog::backdrop{background:#020a145c;backdrop-filter:blur(4px)}
+body:has(dialog[open]) .viewport{overflow:hidden}
+dialog .row h2{font-size:24px}
+dialog .note{margin:8px 0 20px}
+dialog select{width:100%;margin:8px 0 17px;background-color:var(--bg)}
+dialog .field{padding:12px 0;border-top:1px solid var(--line);min-height:58px}
+dialog .primary{min-width:106px}
+dialog output{color:var(--accent);font-weight:500}
+#navList button{width:100%;justify-content:flex-start;gap:15px;border-top:1px solid var(--line);min-height:54px}
+#navList [aria-current=page]{color:var(--accent)}
+#navList{display:block;margin-top:12px}
+#demoDialog{margin:auto max(16px,calc((100vw - var(--width))/2)) 90px auto;max-height:calc(100dvh - 106px)}
+#demoDialog::backdrop{backdrop-filter:none;background:#020a1429}
+#toast{position:fixed;bottom:calc(88px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);max-width:92vw;width:max-content;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px 18px;font-size:14px;box-shadow:0 8px 30px var(--shade);z-index:4}
+@media(hover:hover){
+ button:not(:disabled):is(.icon-btn,.secondary,.period,#controls):hover{background:var(--soft);box-shadow:inset 0 0 0 1px var(--line);color:var(--text)}
+ .nav button:hover,.link:hover,.room-title:hover,summary:hover,.info-row:is(button):hover{color:var(--accent)}
+}
+@media(prefers-reduced-motion:no-preference){
+ .nav button,.link,.icon-btn{transition:color .18s,background-color .18s}
+ .changed{animation:clarify .38s ease-out}
+ .trace-in{animation:trace .45s ease-out}
+ @keyframes clarify{from{opacity:.52}to{opacity:1}}
+ @keyframes trace{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+}
+@media(min-width:951px){
+ .orbit{padding-block:8px 14px}
+ .orbit .instrument{width:min(100%,clamp(344px,46vh,482px))}
+ .graph{padding-top:12px}
+ .chronos{padding-block:10px}
+ .chronos .instrument{width:min(100%,clamp(370px,43vh,502px))}
+ .climate-strip{padding:10px 0}
+ .chronos~.graph .plot{height:clamp(124px,16vh,200px)}
+ .chronos~.graph{padding-top:6px}
+}
+@media(min-width:951px) and (max-height:850px){
+ .top{height:64px}
+ .panorama{padding-top:10px}
+ .hero-values .reading{font-size:clamp(72px,11vh,98px)}
+ .hero-values{margin:8px 0 15px}
+ .graph{padding-top:6px}
+ .plot{height:clamp(125px,18vh,154px)}
+ .stats .big{font-size:28px}
+ .info-row{min-height:55px}
+}
+@media(max-width:1050px){
+ :root{--gutter:32px}
+ .nav{gap:15px}
+ .nav button{font-size:13px}
+ .top{gap:12px}
+ .utilities{gap:8px}
+ .orbit,.chronos{gap:2%;padding-right:0}
+ .env{gap:30px}
+ .climate-strip .env{gap:20px}
+ .climate-strip .info-row{flex-direction:column;align-items:flex-start;gap:4px}
+}
+@media(max-width:950px){
+ .nav{display:none}
+ #menu{display:inline-flex}
+ .top{height:68px}
+ .room-title{font-size:30px}
+ .kpi{gap:10px}
+ .kpi .num{font-size:26px}
+ .kpi>.icon{width:23px}
+ .env{gap:22px;margin:18px 0}
+ .orbit,.chronos{padding-block:20px}
+ .info-row{font-size:14px;min-height:58px}
+ .state,.info-row .label{gap:7px}
+ .info-row .icon{width:18px}
+ .hero-values{gap:24px}
+ .hero-values .kpi{gap:7px}
+ .period{gap:8px;height:46px;padding:0 8px}
+ .period .range{font-size:14px}
+ .period .temp{font-size:16px}
+ .period .now{font-size:11px}
+ .climate-strip .room-title{font-size:20px}
+ .climate-strip .kpi>.icon{display:none}
+ .legend{gap:13px;font-size:12px}
+ .graph h2{font-size:18px}
+ .manual{gap:6px}
+ .manual strong{font-size:18px;min-width:72px}
+ .page.full{padding-top:26px}
+}
+@media(max-width:800px){
+ :root{--gutter:22px}
+ .orbit{grid-template-columns:1.04fr 1fr}
+ .hero-values{gap:20px}
+ .hero-values .kpi>.icon{display:none}
+ .climate-strip{gap:10px}
+ .summary-stats{gap:10px 16px}
+ .stats>div+div{padding-left:16px}
+}
+@media(max-width:720px){
+ :root{--gutter:20px;--rail:calc(74px + env(safe-area-inset-bottom))}
+ .top{height:62px;gap:6px}
+ .wordmark{font-size:28px}
+ .logo{gap:6px}
+ .logo svg{width:29px;height:29px}
+ .version{margin-left:-2px}
+ .utilities{gap:4px}
+ .utilities .time{font-size:13px;padding:0 3px}
+ #theme{border:0}
+ .demo{font-size:9px;padding:3px 5px}
+ .orbit,.chronos{grid-template-columns:minmax(0,1fr);padding:4px 0 12px;gap:0}
+ .orbit{padding-bottom:6px}
+ .orbit .info-row{min-height:45px}
+ .instrument,.chronos .instrument{width:min(100%,364px)}
+ .orbit .instrument{width:min(100%,max(284px,36vh),360px)}
+ .room{display:grid;grid-template-columns:1fr auto;align-items:center;gap:0}
+ .room .env{margin:0;gap:16px}
+ .room-head,.room .env{padding:7px 0 10px}
+ .room-title,.climate-strip .room-title{font-size:21px;gap:4px;min-height:27px;font-weight:450}
+ .room-title .icon{width:14px}
+ .room-caption{font-size:12px;margin:2px 0 0;gap:4px}
+ .room-caption svg{width:14px}
+ .kpi{position:relative;gap:0}
+ .kpi .num,.climate-strip .num{font-size:21px;line-height:1.27;padding-left:22px}
+ .kpi>.icon,.climate-strip .kpi>.icon{display:block;position:absolute;top:3px;left:0;width:17px;height:19px}
+ .kpi small{font-size:12px;text-align:right}
+ .info-row,.manual-edit{grid-column:1/-1}
+ .info-row{min-height:49px;font-size:14px}
+ .info-row .value{gap:6px}
+ .callout{margin:12px 0 0;gap:9px;padding:12px}
+ .callout p{font-size:13px}
+ .callout svg{width:20px}
+ .graph{padding-top:8px}
+ .graph .toolbar{position:relative;display:block;margin-bottom:3px}
+ .graph-head{display:grid;grid-template-columns:1fr;margin-bottom:12px}
+ .day-totals small{width:100%}
+ .day-totals{font-size:13px;gap:4px 14px}
+ .graph-note{font-size:12px}
+ .graph h2{padding:9px 0 13px}
+ .graph .open{position:absolute;top:0;right:0;border:none}
+ .graph .fold{padding:0 2px}
+ .graph .tools{gap:0}
+ .legend{gap:15px;flex-wrap:wrap;row-gap:5px}
+ .legend span{gap:5px}
+ .key{width:14px}
+ .plot{height:clamp(124px,16vh,155px)}
+ .orbit+.graph h2{padding:5px 0 8px}
+ .orbit+.graph .plot{height:clamp(120px,15.2vh,155px)}
+ .orbit+.graph .summary-stats{margin-top:0}
+ .orbit+.graph{padding-top:5px}
+ .plot.wide,.panorama .plot.wide{height:clamp(196px,29vh,310px)}
+ .summary-stats{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;font-size:12px;margin-top:4px}
+ .summary-stats>span:nth-child(even){justify-self:end}
+ .summary-stats b{font-size:13px}
+ .summary-stats span{gap:4px}
+ .summary-stats .relay-total{margin-left:0}
+ .summary-stats svg{width:14px}
+ .summary-stats .prefix{display:none}
+ .stats{gap:8px}
+ .stats .big{font-size:21px;letter-spacing:-.03em}
+ .stats>div+div{padding-left:10px}
+ .stats small{font-size:12px}
+ .stats.usage{display:grid;grid-template-columns:1fr 1fr;gap:14px 0}
+ .usage>div:nth-child(odd){padding-left:0;border-left:0}
+ .usage>div:first-child:nth-last-child(3){grid-column:1/-1;display:flex;align-items:baseline;justify-content:space-between}
+ .usage>div:first-child:nth-last-child(3) small{font-size:14px;margin:0}
+ .usage>div:nth-child(2):nth-last-child(2){padding:0;border:0}
+ .usage>div:nth-child(3):last-child{padding-left:10px;border-left:1px solid var(--line)}
+ .stats.backup-stats{gap:0;justify-content:space-between}
+ .backup-stats>div{flex:0 1 auto}
+ .backup-stats>div+div{border:0;padding:0}
+ .backup-stats .big{font-size:clamp(17px,5.3vw,24px)}
+ .backup-section .row{flex-wrap:wrap;gap:4px 12px}
+ .section.backup-section h2{font-size:18px}
+ .caption{margin-top:12px;gap:6px}
+ .link{font-size:13px;gap:5px}
+ .panorama{padding-top:18px}
+ .panorama .headline{align-items:flex-start}
+ .headline .room-title{font-size:23px}
+ .headline .sensor,.headline .state{display:block}
+ .headline .state{text-align:right;font-size:14px}
+ .headline .state .state{display:flex;justify-content:flex-end}
+ .headline .state small{display:block;margin-top:3px}
+ .hero-values{display:grid;grid-template-columns:auto auto;gap:16px 8px;align-items:end;margin:18px 0}
+ .hero-values .reading{font-size:clamp(46px,15.4vw,85px)}
+ .hero-values .big{font-size:clamp(27px,8.5vw,41px)}
+ .hero-values .delta{font-size:12px;margin-top:4px}
+ .hero-values .goal-box{text-align:right;padding-bottom:1px}
+ .hero-values .kpi{margin:0}
+ .hero-values .kpi:last-child{justify-self:end}
+ .hero-values .kpi .icon{display:block;position:static;width:17px;margin-right:6px}
+ .hero-values .kpi>div{display:flex;align-items:center;gap:7px}
+ .hero-values .kpi .num{font-size:19px;padding:0}
+ .hero-values .kpi small{font-size:12px}
+ .panorama .graph{padding-top:4px}
+ .chronos{padding-top:6px}
+ .chronos{display:contents}
+ .chronos .instrument{margin-block:4px}
+ main:has(.chronos){display:flex;flex-direction:column}
+ .chronos section{order:1;padding-bottom:14px}
+ .chronos~.graph,.chronos~.caption{order:2}
+ .chronos~.climate-strip{border-top:none;border-bottom:1px solid var(--line);margin-bottom:4px}
+ .profile-head{margin:4px 0 6px}
+ .profile-head h1{font-size:23px}
+ .period{height:44px}
+ .interval-detail{margin:6px 0 0;padding-top:10px;min-height:62px}
+ .climate-strip{display:grid;grid-template-columns:1fr auto;gap:0;padding:6px 0 10px}
+ .climate-strip .env{gap:16px;padding-bottom:6px}
+ .climate-strip .info-row{flex-direction:row;align-items:center;min-height:46px;border-top:1px solid var(--line)}
+ .page{padding-top:24px}
+ .section{padding:17px 0}
+ .section .row{font-size:14px}
+ .section .row b{max-width:58%}
+ .schedule-row{gap:8px}
+ .schedule-row input{width:98px;padding:6px 7px;font-size:16px}
+ .cycle{grid-template-columns:1fr auto;gap:6px;padding:11px 0}
+ .cycle i{grid-column:1;grid-row:2}
+ .cycle b{grid-column:2;grid-row:2}
+ .dock{bottom:calc(10px + env(safe-area-inset-bottom))}
+ #demoDialog{margin:auto auto 12px;max-height:calc(100dvh - 24px)}
+ dialog{padding:15px 18px 20px}
+ main{padding-bottom:8px}
+}
+@media(max-width:379px){
+ :root{--gutter:14px}
+ .utilities{gap:1px}
+ .logo{gap:4px}
+ .wordmark{font-size:26px}
+ .room .env,.climate-strip .env{gap:10px}
+ .room-title,.climate-strip .room-title{font-size:18px}
+ .room-caption{font-size:11px}
+ .kpi small{font-size:11px}
+ .kpi .num,.climate-strip .num{font-size:19px;padding-left:18px}
+ .kpi>.icon,.climate-strip .kpi>.icon{width:15px}
+ .info-row{font-size:13px;gap:6px}
+ .info-row .label{gap:5px}
+ .legend{font-size:11px;gap:10px}
+ .hero-values .kpi small{font-size:11px}
+ .hero-values .kpi>div{gap:4px}
+ .hero-values .kpi .num{font-size:17px}
+ .stats .big{font-size:18px}
+ .stats small{font-size:11px}
+ .summary-stats{gap:4px;font-size:11px}
+ .summary-stats b{font-size:12px}
+ .summary-stats svg{display:none}
+ .summary-stats .relay-off,.summary-stats .relay-total{font-size:11px}
+ .secondary,.primary{padding:8px 13px}
+ #variant{width:100px;font-size:14px}
+ #controls{font-size:13px;padding-inline:9px;gap:5px}
+ .dock{gap:0}
+ .btn-line{gap:8px}
+ .graph .fold span{display:none}
+ .graph .fold{min-width:44px}
+ .schedule-row{gap:4px}
+ .schedule-row input{width:92px}
+}
+</style>
+</head>
+<body>
+<div class="viewport" id="viewport"><div class="wrap">
+ <header class="top">
+  <button class="logo" data-go="home" aria-label="Aura 6 · Главная">
+   <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
+    <path d="M7.9 31.7A17 17 0 1 1 32.1 31.7" opacity=".58"/>
+    <path d="M12.1 27.5A11 11 0 1 1 27.9 27.5"/><path d="M16.4 23.3A5 5 0 1 1 23.6 23.3"/>
+    <circle cx="20" cy="33" r="1.8" fill="currentColor" stroke="none"/>
+   </svg>
+   <span class="wordmark">aura</span><span class="version">6</span>
+  </button>
+  <nav id="nav" class="nav" aria-label="Разделы"></nav>
+  <div class="utilities">
+   <span class="demo" title="Автономный макет. Все данные вымышлены">Демо</span>
+   <span class="time" title="Время в макете">08:00</span>
+   <button id="theme" class="icon-btn"></button>
+   <button id="menu" class="icon-btn" aria-label="Разделы" aria-haspopup="dialog"></button>
+  </div>
+ </header>
+ <main id="view" tabindex="-1"></main>
+</div></div>
+<div class="dock" aria-label="Сравнение макетов" role="group">
+ <button class="icon-btn" id="prev" aria-label="Предыдущий вариант" title="Предыдущий вариант (←)"></button>
+ <span id="variant" aria-live="polite"></span>
+ <button class="icon-btn" id="next" aria-label="Следующий вариант" title="Следующий вариант (→)"></button>
+ <span class="divider"></span>
+ <button id="controls" aria-haspopup="dialog"></button>
+</div>
+<dialog id="navDialog" aria-labelledby="navTitle">
+ <div class="row"><h2 id="navTitle">Разделы</h2><button class="icon-btn" data-close aria-label="Закрыть"></button></div>
+ <nav id="navList" aria-label="Разделы на телефоне"></nav>
+</dialog>
+<dialog id="demoDialog" aria-labelledby="demoTitle">
+ <div class="row"><h2 id="demoTitle">Сценарии</h2><button class="icon-btn" data-close aria-label="Закрыть"></button></div>
+ <p class="note">Автономный макет. Изменения видны во всех трёх вариантах до закрытия страницы.</p>
+ <label for="scenario">Состояние термостата</label>
+ <select id="scenario">
+  <option value="normal">Обычная работа · BLE</option>
+  <option value="wired">Обычная работа · DS18B20</option>
+  <option value="lost">DS18B20 после потери BLE</option>
+  <option value="backup">Резервное регулирование</option>
+  <option value="safe">Защитный режим</option>
+  <option value="freeze">FREEZE · Антизаморозка</option>
+  <option value="offline">Нет связи с термостатом</option>
+ </select>
+ <div class="freeze-controls field" id="freezeControls" hidden>
+  <label for="freezePhase">Фаза антизаморозки</label>
+  <select id="freezePhase">
+   <option value="pulse">Импульс нагрева</option>
+   <option value="pause">Пауза</option>
+  </select>
+  <p class="note">Пример для ESP32-C3 с поддержкой FREEZE. В текущем профиле сборки проекта эта опция выключена.</p>
+ </div>
+ <div class="field" id="temperatureField">
+  <div class="row"><label for="temperature">Температура</label><output id="tempOut" for="temperature"></output></div>
+  <input id="temperature" type="range" min="1800" max="2700" step="1">
+ </div>
+ <label class="row field">Реле включено<input type="checkbox" id="relay"></label>
+ <label class="row field">По расписанию<input type="checkbox" id="scheduled"></label>
+ <div class="field"><label for="uptime">Время с запуска термостата</label>
+  <select id="uptime" style="margin-bottom:0">
+   <option value="17720">12 д 7 ч 20 мин</option>
+   <option value="1440">24 ч</option>
+   <option value="380">6 ч 20 мин</option>
+   <option value="80">1 ч 20 мин</option>
+  </select>
+ </div>
+ <div class="btn-line field"><button class="secondary" id="reset">Сбросить демо</button><button class="primary" data-close>Готово</button></div>
+</dialog>
+<div role="status" id="toast" hidden></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const icons = {
+ snow:'M12 2v20M9 4l3 3 3-3M9 20l3-3 3 3M3.34 7l17.32 10M3.6 10.6l4.07-1.1-1.1-4.1M17.43 18.6l-1.1-4.1 4.07-1.1M3.34 17 20.66 7M3.6 13.4l4.07 1.1-1.1 4.1M17.43 5.4l-1.1 4.1 4.07 1.1',
+ sun:'M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',
+ moon:'M20.8 14.2A9.2 9.2 0 0 1 9.8 3.1a9.25 9.25 0 1 0 11 11.1Z',
+ left:'M14.5 6 8.5 12l6 6',right:'M9.5 6l6 6-6 6',close:'M6 6l12 12M6 18 18 6',
+ sliders:'M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
+ menu:'M3 6h18M3 12h18M3 18h18',home:'m3 11 9-8 9 8v9H3zM10 20v-6h4v6',
+ climate:'M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0ZM12 10v8M17 6h2m-2 4h2',
+ schedule:'M4 5h16a1 1 0 0 1 1 1v14H3V6a1 1 0 0 1 1-1ZM7 3v4m10-4v4M3 10h18M7 14h2m4 0h2M7 17h2',
+ graph:'M3 4v16h18M5 15l4-5 4 3 7-8',history:'M3 11a9 9 0 1 1 2.4 7.1M3 5v6h6m3-4v6l3 2',
+ sensors:'M8.5 8.5a5 5 0 0 0 0 7m7 0a5 5 0 0 0 0-7M5.5 5.5a9.2 9.2 0 0 0 0 13m13 0a9.2 9.2 0 0 0 0-13M13 12a1 1 0 1 1-2 0 1 1 0 1 1 2 0',
+ system:'M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1',
+ water:'M12 2C10 6 5 10 5 14.5a7 7 0 0 0 14 0C19 10 14 6 12 2ZM8.5 14.6a3.5 3.5 0 0 0 3 3.4',
+ battery:'M3 6.5h15a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM22 10v4M5.5 10v4M9 10v4m3.5-4v4m3.5-4v4',
+ heat:'M6 21C0 13.5 11 11 6 4m6 16C6 12.5 17 10 12 3m6 18c-6-7.5 5-10 0-17',
+ pause:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9.5 9v6m5-6v6',
+ time:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 6.5V12l4 2',
+ arrow:'M3 12h17m-6-6 6 6-6 6',expand:'M14 4h6v6M20 4l-7 7m-3 9H4v-6m0 6 7-7',fold:'M20 10h-6V4m6 0-6 6M4 14h6v6m-6 0 6-6',
+ warn:'m12 3 10 17H2L12 3Zm0 6v5m0 3v.1',off:'M3 3l18 18M2 8a17 17 0 0 1 4-2m4-1a17 17 0 0 1 12 3M5 12a12 12 0 0 1 5-2m5 .5a12 12 0 0 1 4 1.5M8.5 16a6.5 6.5 0 0 1 7 0M12 20v.2',
+ lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
+ up:'M12 20V4m-6 6 6-6 6 6',down:'M12 4v16m-6-6 6 6 6-6',
+ plus:'M4 12h16M12 4v16',minus:'M4 12h16',
+};
+const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
+const views = {home:'Главная',climate:'Климат',schedule:'Расписание',graph:'Графики',history:'История',sensors:'Датчики',system:'Система'};
+const variants = {A:'Orbit',B:'Panorama',C:'Chronos'};
+// DS18B20 selection and BLE fallback both keep firmware mode NORMAL.
+const names = {normal:'Обычная работа',backup:'Резервное регулирование',safe:'Защитный режим',freeze:'Антизаморозка · FREEZE',offline:'Нет связи'};
+const flags = {
+ offline:['off','Нет связи с термостатом','Текущая температура и состояние реле неизвестны. Доступна последняя запись истории.','sub'],
+ freeze:['snow','Антизаморозка · FREEZE','Внешние датчики недоступны, истории циклов недостаточно. Контроллер оценивает риск замерзания по температуре кристалла ESP32-C3.','frost'],
+ backup:['time','Резервное регулирование','Реле переключается по истории циклов. Последнее измерение 22,74 °C получено 20 мин назад.','amber'],
+ safe:['lock','Защитный режим','Нет данных для регулирования. Реле принудительно отключено.','danger']
+};
+const NOW = 8*60, DAY = 1440, STEP = 5;
+const baseSchedule = [[360,2250],[540,2200],[1020,2300],[1380,2150]];
+const defaults = () => ({scenario:'normal',freezePhase:'pulse',uptime:17720,temperature:2276,on:true,scheduled:true,manual:2350,
+  schedule:baseSchedule.map(pair=>pair.slice()),hysteresis:100,k:50});
+let state = defaults(), page = 'home', graphRange = 'short', selectedPeriod = null, draft = null;
+const query = (new URLSearchParams(location.hash.slice(1)).get('variant')||new URLSearchParams(location.search).get('variant'))?.toUpperCase();
+let variant = Object.hasOwn(variants,query) ? query : 'A';
+const pad = n => String(n).padStart(2,'0');
+const time = m => pad(Math.floor(((m%DAY+DAY)%DAY)/60))+':'+pad((m%60+60)%60);
+const duration = m => ((m>=60 ? Math.floor(m/60)+' ч ' : '') + (m%60 || m===0 ? m%60+' мин' : '')).trim();
+const uptimeText = m => (m>=DAY?Math.floor(m/DAY)+' д ':'')+(m%DAY||!m?duration(m%DAY):'');
+const clockText = seconds => [Math.floor(seconds/3600), Math.floor(seconds/60)%60, seconds%60].map(pad).join(':');
+const fmt = c => (c/100).toFixed(2).replace('.',',');
+const deg = c => Number.isFinite(c) ? fmt(c)+' °C' : '—';
+const clamp = (x,lo,hi) => Math.min(hi,Math.max(lo,x));
+const rows = list => list.map(([label,value])=>`<div class="row"><span>${label}</span><b>${value}</b></div>`).join('');
+const stat = (label,value) => `<div><small>${label}</small><div class="big">${value}</div></div>`;
+const link = (to,label) => `<button class="link" data-go="${to}">${label}${icon('right')}</button>`;
+const activeIndex = (points,m) => {
+ const i=points.findLastIndex(([start])=>start<=m);
+ return i<0 ? points.length-1 : i;
+};
+function model(){
+ const {scenario,scheduled,schedule}=state;
+ const fallback=scenario==='lost', wired=scenario==='wired'||fallback;
+ const mode=wired?'normal':scenario, freeze=mode==='freeze';
+ const i=activeIndex(schedule,NOW), online=mode!=='offline', valid=mode==='normal';
+ const next=scheduled && valid && schedule.length>1 ? schedule[(i+1)%schedule.length] : null;
+ const goal=valid ? scheduled ? schedule[i][1] : state.manual : null;
+ const measured=valid ? state.temperature : null;
+ const on=!online ? null : mode==='safe' ? false : freeze ? state.freezePhase==='pulse' : state.on;
+ const status=on===null ? 'Реле · нет данных' : on ? 'Реле включено' : 'Реле выключено';
+ const accent=valid ? on ? 'heat' : 'idle' : flags[mode][3];
+ const source=wired?'DS18B20':valid?'Гостиная':freeze?'ESP32-C3':'Нет данных';
+ // Completed cycles and the hourly archive persist across restarts.
+ const s={mode,i,online,valid,next,goal,measured,on,status,source,accent,
+  ble:scenario==='normal',wired,fallback,freeze,noHistory:freeze||mode==='safe'};
+ s.log=relayLog(s);
+ s.usage=relayUsage(s.log,state.uptime);
+ s.minutes=online?Math.min(state.uptime,DAY-s.log.at(-1).start):null;
+ s.cycles=completedCycles(s,s.log);
+ s.backup=backupEstimate(s.cycles);
+ if(mode==='backup'&&s.backup){
+  s.phaseSeconds=on?s.backup.heat:s.backup.cool;
+  s.remaining=Math.max(0,s.phaseSeconds-s.minutes*60);
+ }
+ return s;
+}
+function alertLine(s){
+ if(!flags[s.mode])return '';
+ const [symbol,title,text,color]=flags[s.mode];
+ return `<aside class="callout" role="status" style="--flag:var(--${color})">${icon(symbol)}<div><b>${title}</b><p>${text}</p></div></aside>`;
+}
+const goalName = () => state.scheduled?'По расписанию':'Ручная цель';
+function deviation(s){
+ if(!s.valid)return names[s.mode];
+ const diff=s.measured-s.goal;
+ return diff===0?'Точно по цели':`На ${fmt(Math.abs(diff))}° ${diff>0?'выше':'ниже'} цели`;
+}
+const reading = s => `<div class="reading">${s.valid?fmt(s.measured)+'<span class="unit">°C</span>':'—'}</div>`;
+const signal = s => `<span class="state">${icon(s.on===null?'off':s.on?'heat':'pause')}${s.status}</span>`;
+const elapsed = s => s.minutes===null?'—':duration(s.minutes);
+const phase = s => `<button class="info-row" data-go="history">${signal(s)}<span class="value">${elapsed(s)}</span></button>`;
+function nextInfo(s){
+ if(!s.valid)return '';
+ if(!state.scheduled)return manualControl(s);
+ return `<button class="info-row" data-go="schedule"><span class="label">${icon('schedule')}Следующая цель</span>
+ <span class="value inline">${s.next?time(s.next[0])+icon('arrow')+deg(s.next[1]):'Постоянная'}</span></button>`;
+}
+function room(s){
+ const info=s.ble?'Датчик BLE':s.wired?'Два проводных датчика':s.freeze?'Датчик кристалла':'Нет измерений';
+ return `<div class="room-head"><button class="room-title" data-go="sensors">${s.source}${icon('right')}</button>
+ <div class="small room-caption">${icon('sensors')}${info}</div></div>`;
+}
+function environment(s,wrap=true){
+ if(!s.ble)return '';
+ const content=[['water','45','Влажность'],['battery','90','Батарея']].map(([key,v,label])=>
+ `<div class="kpi ${key}">${icon(key)}<div><div class="num">${v}<span> %</span></div><small>${label}</small></div></div>`).join('');
+ return wrap?`<div class="env">${content}</div>`:content;
+}
+function manualControl(s){
+ const value=draft??state.manual;
+ const step=(dir,name)=>`<button class="icon-btn" data-step="${dir}" aria-label="${name} ручную цель"
+ ${!s.valid||value+dir<1000||value+dir>3000?'disabled':''}>${icon(dir>0?'plus':'minus')}</button>`;
+ return `<div class="info-row"><span>Ручная цель</span><div class="manual">${step(-10,'Уменьшить')}<strong>${s.online?deg(value):'—'}</strong>${step(10,'Увеличить')}</div></div>
+ ${draft!==null?'<div class="manual-edit"><button class="secondary" data-draft="cancel">Отмена</button><button class="primary" data-draft="apply">Применить</button></div>':''}`;
+}
+const reserveText = s => s.on?'Фаза нагрева':'Фаза охлаждения';
+const freezeLabel = s => s.on?'Импульс нагрева':'Пауза';
+const freezeNote = s => `<p class="note freeze-note">${s.on?'Импульс длится до 30 минут.':'Между импульсами проходит не менее 10 минут.'} Расписание и ручная цель не действуют.</p>`;
+function center(s,clock=false){
+ if(s.freeze)return `<div class="face frost">${icon('snow')}<h2>FREEZE</h2>
+  <div class="message phase-name">${freezeLabel(s)}</div>${clock?`<div class="message">${s.status}</div>`:''}</div>`;
+ if(!s.valid){
+  const backup=s.mode==='backup';
+  return `<div class="face"><div class="special">${backup?reserveText(s):names[s.mode]}</div>
+  ${backup&&s.backup?`<div class="clock num">${clockText(s.remaining)}</div><div class="message">до конца фазы</div>`:icon(flags[s.mode][0])}
+  <div class="message" style="margin-top:3cqi">${s.status}</div></div>`;
+ }
+ return `<div class="face">
+ <span class="eyebrow">${clock?time(NOW):'В комнате'}</span>
+ ${reading(s)}<div class="delta">${deviation(s)}</div>
+ <div class="goal"><span>${clock?'Цель':goalName()}</span><b>${deg(s.goal)}</b></div>
+ ${clock?signal(s):icon(s.on?'heat':'pause').replace('class="icon"','class="icon bottom-glyph"')}</div>`;
+}
+// Synthetic history in five-minute slots ending just before NOW. Edits only change the current target.
+const knots = [[0,2270],[53,2281],[170,2158],[260,2235],[352,2167],[440,2239],[540,2174],
+ [675,2331],[790,2266],[871,2327],[920,2297],[1070,2113],[1160,2185],[1248,2115],[1340,2175],[1440,2276]];
+const pulses = [[0,31],[170,240],[352,420],[540,653],[790,855],[1070,1144],[1248,1303],[1340,1440]];
+// Use actual switch times in the demo. Five-minute samples alone miss short
+// transitions and cannot account for relay activity during a sensor outage.
+function relayLog(s){
+ const ranges=pulses.slice(0,-1);
+ if(s.freeze)return s.on ? intervals([[DAY-12,DAY]]) : intervals([[DAY-35,DAY-5]]);
+ if(s.noHistory)return intervals([]);
+ if(s.mode==='backup'&&s.on)ranges.push([1340,DAY-40],[DAY-20,DAY]);
+ else ranges.push([1340,s.mode==='backup'?DAY-20:state.on?DAY:DAY-25]);
+ return intervals(ranges);
+}
+function intervals(ranges){
+ const log=[];
+ let at=0;
+ for(const [start,end] of ranges){
+  if(at<start)log.push({start:at,end:start,on:false});
+  log.push({start,end,on:true});
+  at=end;
+ }
+ if(at<DAY)log.push({start:at,end:DAY,on:false});
+ return log;
+}
+function relayUsage(log,uptime){
+ const period=Math.min(DAY,uptime),from=DAY-period;
+ const times=log.filter(p=>p.end>from).map(p=>({...p,start:Math.max(p.start,from)}));
+ const onMinutes=times.reduce((sum,p)=>sum+(p.on?p.end-p.start:0),0);
+ return {times,from,period,onMinutes,offMinutes:period-onMinutes,
+  label:period===DAY?'Последние 24 часа':'С запуска · '+duration(period)};
+}
+// First and last intervals are incomplete. A transition into SENSOR BACKUP
+// interrupts the previous phase and must not add it to normal cycle history.
+function completedCycles(s,log){
+ if(s.noHistory)return [];
+ return log.slice(1,s.mode==='backup'?-2:-1);
+}
+// Mirrors src/history/cycle_estimate.h for the synthetic records only.
+function estimateSeconds(cycles){
+ const values=cycles.slice(-5).map(p=>(p.end-p.start)*60);
+ if(values.length<2)return null;
+ const median=[...values].sort((a,b)=>a-b)[Math.floor((values.length-1)/2)];
+ let sum=0,weights=0;
+ values.forEach((v,i)=>{
+  if(v>3*median)return;
+  const weight=Math.floor((i+1)*5/values.length);
+  sum+=v*weight;weights+=weight;
+ });
+ return Math.round(sum/weights);
+}
+function backupEstimate(cycles){
+ const heatEstimate=estimateSeconds(cycles.filter(p=>p.on));
+ const coolEstimate=estimateSeconds(cycles.filter(p=>!p.on));
+ if(heatEstimate===null||coolEstimate===null)return null;
+ const heat=Math.min(heatEstimate,7200),cool=Math.min(coolEstimate,14400);
+ return {heat,cool,total:heat+cool,capped:heat<heatEstimate||cool<coolEstimate};
+}
+function sample(m){
+ const i=knots.findLastIndex(([a])=>a<=m),[a,x]=knots[i],[b,y]=knots[i+1]||[a+1,x];
+ const f=(m-a)/(b-a);
+ return Math.round(x+(y-x)*(1-Math.cos(Math.PI*f))/2+Math.sin(m/15)*2+Math.sin(m/7)*1.1);
+}
+function dailyHistory(s){
+ const list=[];
+ for(let m=s.usage.from;m<DAY;m+=STEP){
+  const index=activeIndex(baseSchedule,(NOW+m)%DAY);
+  const on=s.usage.times.find(p=>p.end>m).on;
+  const gap=s.mode==='backup'&&m>=DAY-20;
+  list.push({m,t:gap?null:sample(m),goal:baseSchedule[index][1],on});
+ }
+ const temps=list.map(p=>p.t).filter(Number.isFinite);
+ return {...s.usage,long:false,list,low:Math.min(...temps),high:Math.max(...temps)};
+}
+// Six days of completed hours, ending at the demo clock (08:00). The last
+// day shares its samples and exact relay transitions with the short view.
+function hourlyHistory(s){
+ const period=6*DAY,from=DAY-period,list=[],times=[],older=intervals(pulses);
+ let low=Infinity,high=-Infinity,onMinutes=0,offMinutes=0;
+ for(let m=from;m<DAY;m+=60){
+  // A simulated restart partway through an hour leaves that slot unrecorded.
+  if(m<s.usage.from&&s.usage.from<m+60){
+   list.push({m,t:null,minutes:null});
+   continue;
+  }
+  const day=Math.floor(m/DAY)+5;
+  const shift=[35,-20,15,50,-35,0][day],bias=[-24,5,-12,16,8,0][day];
+  const samples=[];
+  let minutes=0;
+  for(let i=0;i<60;i++){
+   const at=(m+i+shift+period)%DAY;
+   if(i%STEP===0&&!(s.mode==='backup'&&m+i>=DAY-20))samples.push(sample(at)+bias);
+   if((m<0?older:s.log).find(p=>p.end>at).on)minutes++;
+  }
+  const t=samples.length?Math.round(samples.reduce((a,b)=>a+b,0)/samples.length):null;
+  const hour={m,t,minutes,low:Math.min(...samples),high:Math.max(...samples)};
+  list.push(hour);
+  low=Math.min(low,hour.low);high=Math.max(high,hour.high);
+  onMinutes+=minutes;offMinutes+=60-minutes;
+  if(minutes)times.push({start:m,end:m+60,on:true,opacity:minutes/60});
+ }
+ const hours=(onMinutes+offMinutes)/60;
+ return {long:true,list,low,high,times,from,period,onMinutes,offMinutes,
+  label:hours===144?'Последние 6 суток':`Архив · ${hours} ч из 144`};
+}
+
+// Shared metal bezel. Angles start at twelve o'clock and increase clockwise.
+const polar=(a,r)=>[240+r*Math.sin(a*Math.PI/180),240-r*Math.cos(a*Math.PI/180)].map(n=>n.toFixed(2)).join(' ');
+const arc=(a,b,r)=>`M${polar(a,r)} A${r} ${r} 0 ${b-a>180?1:0} 1 ${polar(b,r)}`;
+const tick=(a,r,d)=>`M${polar(a,r)} L${polar(a,r+d)}`;
+const ticks=(count,start,sweep,rad,major,minor,step)=>{
+ let fine='',bold='';
+ for(let i=0;i<=count;i++){
+  const a=start+sweep*i/count;
+  if(i%step===0)bold+=tick(a,rad,major);
+  else fine+=tick(a,rad,minor);
+ }
+ return `<g stroke="var(--marks)" fill="none" stroke-linecap="round"><path d="${fine}" opacity=".42" stroke-width="1"/><path d="${bold}" stroke-width="1.8" opacity=".85"/></g>`;
+};
+const dialDefs = `<defs>
+ <linearGradient id="steel" x1="0" x2=".28" y1="0" y2="1">
+ <stop stop-color="var(--glint)" stop-opacity=".64"/><stop offset=".18" stop-color="var(--lip)"/>
+ <stop offset=".43" stop-color="var(--edge)"/><stop offset=".67" stop-color="var(--lip)" stop-opacity=".6"/>
+ <stop offset="1" stop-color="var(--edge)"/></linearGradient>
+ <radialGradient id="body" cx=".43" cy=".35" r=".7">
+ <stop stop-color="var(--surface)"/><stop offset=".62" stop-color="var(--face)"/>
+ <stop offset=".86" stop-color="var(--edge)"/><stop offset="1" stop-color="var(--surface)"/></radialGradient>
+ <radialGradient id="halo">
+ <stop offset=".68" stop-color="var(--accent)" stop-opacity="0"/>
+ <stop offset=".85" stop-color="var(--accent)" stop-opacity=".105"/>
+ <stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></radialGradient>
+ <radialGradient id="lens" cx=".5" cy=".04" r=".75">
+ <stop stop-color="var(--glint)" stop-opacity=".083"/><stop offset="1" stop-color="var(--glint)" stop-opacity="0"/></radialGradient>
+ <linearGradient id="ray" x1="0" x2="0" y1="0" y2="1">
+ <stop stop-color="var(--accent)" stop-opacity=".32"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient>
+ <filter id="shine" x="-60%" y="-60%" width="220%" height="220%" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="9"/></filter>
+ </defs>`;
+const bezel=`${dialDefs}
+ <circle cx="240" cy="240" r="239" fill="url(#halo)"/>
+ <circle cx="240" cy="240" r="217" stroke="url(#steel)" stroke-width="1.8" fill="url(#body)"/>
+ <circle cx="240" cy="240" r="211.5" stroke="var(--lip)" stroke-opacity=".48" fill="none"/>
+ <circle cx="240" cy="240" r="158" fill="url(#lens)" stroke="url(#steel)" stroke-opacity=".43"/>`;
+function orbitDial(s){
+ const delta=s.valid?(s.measured-s.goal)/100:0;
+ const span=Math.max(1,.50+1.15*Math.abs(delta));
+ const angle=135*delta/span;
+ const start=Math.min(0,angle),end=Math.max(0,angle);
+ const band=arc(start,end,179);
+ const bounds=[-1,1].map(dir=>{
+  const [x,y]=polar(dir*137,204).split(' ');
+  return `<text x="${x}" y="${+y+12}" font-size="15" text-anchor="middle" fill="var(--muted)">${fmt(s.goal+dir*span*100)}°</text>`;
+ }).join('');
+ const indicator=`<g fill="none" stroke="var(--accent)" stroke-linecap="round">
+ <path d="${band}" stroke-width="21" opacity=".63" filter="url(#shine)"/>
+ <path d="${band}" stroke-width="7" pathLength="1" stroke-dasharray="1" id="arcLight"/>
+ <path d="${band}" stroke-width="1.5" stroke="#fff" opacity=".65"/></g>
+ <g transform="rotate(${angle} 240 240)">
+ <path d="M225 63 L255 63 L281 163 L199 163 Z" fill="url(#ray)"/>
+ <circle cx="240" cy="61" r="10" fill="var(--accent)" filter="url(#shine)"/>
+ <circle cx="240" cy="61" r="8" fill="var(--edge)" stroke="var(--accent)" stroke-width="2.5"/>
+ <circle cx="240" cy="61" r="4.3" fill="var(--accent)"/>
+ <path d="M240 34v13" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/></g>
+ <path d="M234 22h12l-6 7Z" fill="var(--text)"/><path d="M240 35v15" stroke="var(--text)" stroke-width="2.5" stroke-linecap="round"/>`;
+ const title=s.valid?`${deg(s.measured)}, цель ${deg(s.goal)}, ${deviation(s)}`:names[s.mode];
+ return `<div class="instrument">
+ <svg viewBox="0 0 480 480" role="img" aria-label="${title}">
+ ${bezel}
+ <path d="${arc(-135,135,179)}" fill="none" stroke="var(--edge)" stroke-width="11" stroke-linecap="round"/>
+ <path d="${arc(-135,135,179)}" fill="none" stroke="var(--track)" stroke-width="6" stroke-linecap="round"/>
+ ${s.valid?ticks(108,-135,270,190,13,6,9)+bounds+indicator:
+ s.freeze?`<path d="${arc(-135,135,179)}" fill="none" stroke="var(--frost)" opacity=".84" stroke-width="5" stroke-dasharray="2 12" stroke-linecap="round"/>`:
+ s.mode==='backup'&&s.backup?`<path d="${arc(-135,-135+270*(1-s.remaining/s.phaseSeconds),179)}" fill="none" stroke="var(--accent)" stroke-width="6" stroke-linecap="round"/>`:''}
+ </svg>${center(s)}</div>`;
+}
+function orbit(s){
+ return `<div class="orbit">${orbitDial(s)}
+ <section class="room" aria-label="Климат в комнате">${room(s)}${environment(s)}${phase(s)}${s.freeze?freezeNote(s):nextInfo(s)}</section></div>${chart(s)}`;
+}
+function panorama(s){
+ return `<section class="panorama">
+ <div class="headline">${room(s)}<button class="state" data-go="history">${signal(s)}<small>${elapsed(s)}</small></button></div>
+ ${s.freeze?`<div class="section"><h1>${freezeLabel(s)}</h1>${freezeNote(s)}</div>`:`<div class="hero-values">
+ <div>${reading(s)}<div class="delta">${deviation(s)}</div></div>
+ <div class="goal-box"><div class="big">${s.valid?deg(s.goal):'—'}</div><div class="delta">${s.valid?goalName():'Цель'}</div></div>
+ ${environment(s,false)}
+ </div>`}
+ ${s.mode==='backup'&&s.backup?`<p class="note">${reserveText(s)} · до конца ${clockText(s.remaining)}</p>`:''}
+ ${chart(s,true)}${nextInfo(s)}</section>`;
+}
+// The outer band represents the daily program. The inner track is a rolling 24-hour record.
+function periods(s){
+ const points=state.scheduled?state.schedule:[[0,state.manual]];
+ const temps=[...new Set(points.map(p=>p[1]))].sort((a,b)=>a-b);
+ return points.map(([start,t],i)=>{
+  const end=points[i+1]?.[0]??points[0][0]+DAY;
+  const frac=temps.length>1 ? temps.indexOf(t)/(temps.length-1) : .6;
+  const color=`color-mix(in srgb,var(--heat) ${Math.round(frac*100)}%,var(--idle))`;
+  return {start,end,t,color,current:i===(state.scheduled?s.i:0),label:points.length===1?'Весь день':time(start)+' – '+time(end)};
+ });
+}
+function clockDial(s,blocks,index){
+ const bands=blocks.map(({start,end,color,label,t},i)=>{
+  const gap=Math.min(.62,(end-start)/16);
+  const a=start/4+gap,b=end/4-gap;
+  return `<g role="button" class="seg" data-period="${i}" tabindex="0" aria-label="${label}, ${deg(t)}" aria-pressed="${i===index}">
+  <path class="seg-band" d="${arc(a,b,196)}" fill="none" stroke="${color}" stroke-width="${i===index?23:16}" opacity="${i===index?1:.64}"/>
+  <path d="${arc(a,b,196)}" stroke="transparent" stroke-width="33" fill="none"/></g>`;
+ }).join('');
+ const clockTicks=Array.from({length:8},(_,i)=>{
+  const [x,y]=polar(45*i,145).split(' ');
+  return `<text x="${x}" y="${+y+5}" font-size="15" text-anchor="middle" fill="var(--muted)">${pad(i*3)}</text>`;
+ }).join('');
+ const activity=s.usage.times.filter(p=>p.on).map(p=>`<path d="${arc((NOW+p.start)/4,(NOW+p.end)/4,174)}" stroke="var(--bar)" stroke-width="6" fill="none"/>`).join('');
+ return `<div class="instrument">
+ <svg viewBox="0 0 480 480" role="group" aria-label="Циферблат расписания и истории реле">
+ ${bezel}${ticks(96,0,360,158,9,3,4)}${clockTicks}
+ <circle cx="240" cy="240" r="174" stroke-width="5" stroke="var(--track)" fill="none"/>
+ ${activity}${s.valid?bands:''}
+ ${s.online?`<g transform="rotate(${NOW/4} 240 240)" pointer-events="none">
+ <path d="M240 19V100" stroke="var(--edge)" stroke-width="5"/><path d="M240 19V100" stroke="var(--text)" stroke-width="2"/>
+ <circle cx="240" cy="19" r="5" fill="var(--text)"/></g>`:''}
+ </svg>${center(s,true)}</div>`;
+}
+function profile(s,blocks,index){
+ const legend=`<p class="small history-line"><i class="key relay"></i>Реле · ${s.usage.label.toLowerCase()}</p>`;
+ if(!s.valid)return `<section><div class="profile-head"><h1>${s.freeze?freezeLabel(s):names[s.mode]}</h1></div>
+ ${s.freeze?freezeNote(s):`<p class="note">${s.online?'Регулирование по расписанию приостановлено.':'Расписание недоступно.'}</p>`}
+ ${legend}</section>`;
+ const chosen=blocks[index];
+ const periodRows=blocks.map(({label,t,color,current},i)=>
+ `<button class="period" data-period="${i}" aria-pressed="${index===i}"><i class="swatch" style="--seg:${color}"></i>
+ <span class="range">${label}</span>${current?'<span class="now">Сейчас</span>':''}<span class="temp">${deg(t)}</span></button>`).join('');
+ const next=blocks[(index+1)%blocks.length];
+ return `<section>
+ <div class="profile-head"><h1>${state.scheduled?'Суточный профиль':'Ручная цель'}</h1>${link('schedule','Изменить')}</div>
+ ${periodRows}<div class="interval-detail" aria-live="polite">
+ <div class="row"><span>${chosen.label} · ${duration(chosen.end-chosen.start)}</span><b>${deg(chosen.t)}</b></div>
+ <p class="muted">${blocks.length>1?'Далее в '+time(next.start)+' · '+deg(next.t):'Постоянная температура'}</p></div>
+ ${!state.scheduled?manualControl(s):''}
+ ${legend}</section>`;
+}
+function chronos(s){
+ const blocks=periods(s);
+ const index=selectedPeriod??blocks.findIndex(p=>p.current);
+ return `<div class="chronos">${clockDial(s,blocks,index)}${profile(s,blocks,index)}</div>
+ <div class="climate-strip">${room(s)}${environment(s)}
+ <button class="info-row" data-go="history"><span class="label">${icon('time')}Текущая фаза</span><span class="value">${elapsed(s)}</span></button>
+ ${state.scheduled?nextInfo(s):''}</div>${chart(s)}`;
+}
+
+function usageStats({onMinutes,offMinutes},other=''){
+ return `<div class="stats usage">${other}
+ ${stat('Реле включено',`<span class="on">${duration(onMinutes)}</span>`)}
+ ${stat('Реле выключено',`<span class="off">${duration(offMinutes)}</span>`)}</div>`;
+}
+function chart(s,wide=false,standalone=false){
+ if(s.noHistory)return `<section class="empty-record"><h2>${s.usage.label}</h2>${usageStats(s.usage)}
+ <p class="note">Нет записей температуры. ${s.freeze?'Температура кристалла не заменяет измерения в комнате.':'Нет достоверных показаний внешних датчиков.'}</p></section>`;
+ const {long,list,low,high,label,onMinutes,offMinutes}=s.plot;
+ const summary=wide?usageStats(s.plot,stat('Минимум',deg(low))+stat('Максимум',deg(high))):
+ `<div class="summary-stats">
+ <span>${icon('down')}Мин.<b>${deg(low)}</b></span><span>${icon('up')}Макс.<b>${deg(high)}</b></span>
+ <span class="relay-total">${icon('heat')}<span class="prefix">Реле</span>включено<b>${duration(onMinutes)}</b></span>
+ <span class="relay-off">${icon('pause')}<span class="prefix">Реле</span>выключено<b>${duration(offMinutes)}</b></span></div>`;
+ return `<section class="graph ${standalone?'expanded':''}">
+ <div class="toolbar"><h2>${label}</h2>
+ <div class="tools"><div class="legend"><span><i class="key"></i>${long?'Средняя за час':'Температура'}</span>
+ ${long?'<span><i class="key relay density"></i>Время реле за час</span>':
+ '<span><i class="key target"></i>Цель</span><span><i class="key relay"></i>Реле</span>'}</div>
+ ${standalone?`<button class="icon-btn open fold" data-go="home" aria-label="Свернуть график">${icon('fold')}<span>Свернуть</span></button>`:
+ `<button class="icon-btn open" data-go="graph" aria-label="Раскрыть график" title="Раскрыть график">${icon('expand')}</button>`}
+ </div></div>
+ ${!s.online?'<p class="history-flag">Сохранённая история до потери связи</p>':''}
+ <div class="plot ${wide?'wide':''}" id="plot" role="slider" tabindex="0" aria-label="Просмотр записей с шагом ${long?'один час':'пять минут'}" aria-valuemin="0" aria-valuemax="${list.length-1}" aria-valuenow="${list.length-1}"></div>
+ ${summary}</section>`;
+}
+let plotObserver;
+function bindPlot(s){
+ const el=$('plot');
+ if(!el)return;
+ const {long,list,times,from,period,low,high}=s.plot;
+ const wide=el.classList.contains('wide'),offset=long?30:0;
+ const targets=long?[]:list.map(d=>d.goal);
+ let point=null, locked=false, width,height,px,py;
+ function draw(){
+  width=el.clientWidth;height=el.clientHeight;
+  const small=width<570,top=15,bottom=height-50,baseline=height-33;
+  const left=0,right=width-(small?38:45);
+  const x=m=>left+(right-left)*(m-from)/period;
+  const min=Math.floor((Math.min(low,...targets)-8)/50)*50;
+  const max=Math.ceil((Math.max(high,...targets)+8)/50)*50;
+  const y=t=>top+(max-t)/(max-min)*(bottom-top);
+  px=x;py=y;
+  const labels=[],grid=[];
+  const font=small?11:12;
+  const gridStep=wide?50:100;
+  for(let t=min;t<=max;t+=gridStep){
+   grid.push(`M0 ${y(t)}H${right}`);
+   const v=fmt(t).replace(/0$/,'');
+   labels.push(`<text x="${width-1}" y="${y(t)+4}" text-anchor="end">${v}°</text>`);
+  }
+  const n=long?(small?3:6):(small?4:8);
+  for(let i=0;i<=n;i++){
+   const m=from+Math.round(period*i/n);
+   if(i>0&&i<n)grid.push(`M${x(m)} ${top}V${baseline+3}`);
+   const label=long&&i<n?'−'+(DAY-m)/DAY+' дн.':time(m+NOW);
+   labels.push(`<text x="${x(m)}" y="${height-7}" text-anchor="${i===0?'start':i===n?'end':'middle'}">${label}</text>`);
+  }
+  const bands=times.filter(p=>p.on).map(p=>`<rect x="${x(p.start)}" width="${x(p.end)-x(p.start)}" y="${baseline-3}" height="6" rx="${long?0:2}" opacity="${p.opacity??1}" fill="var(--bar)"/>`).join('');
+  let steps='',path='',area='',start=null,tip;
+  function endRun(){
+   if(!path)return;
+   area+=path+`V${bottom}H${start}Z`;
+   path='';start=null;
+  }
+  let strokes='';
+  list.forEach((p,i)=>{
+   const X=x(p.m+offset).toFixed(2);
+   if(!long){
+    if(!i)steps=`M0 ${y(p.goal)}`;
+    else if(p.goal!==list[i-1].goal)steps+=`H${X}V${y(p.goal)}`;
+   }
+   if(p.t===null){endRun();return}
+   const part=(path?'L':'M')+X+' '+y(p.t).toFixed(2);
+   start??=X;path+=part;strokes+=part;tip=p;
+  });
+  endRun();
+  el.innerHTML=`<svg viewBox="0 0 ${width} ${height}" aria-hidden="true">
+   <defs>
+   <linearGradient id="wash" x1="0" x2="0" y1="0" y2="1">
+    <stop stop-color="var(--chart)" stop-opacity=".33"/><stop offset="1" stop-color="var(--chart)" stop-opacity=".015"/>
+   </linearGradient>
+   <filter id="warm" x="-4%" y="-300%" width="108%" height="700%"><feGaussianBlur stdDeviation="3"/></filter>
+   </defs>
+   <path d="${grid.join('')}" stroke="var(--line)" stroke-width="1" fill="none"/>
+   <g font-size="${font}" fill="var(--muted)">${labels.join('')}</g>
+   <path d="${area}" fill="url(#wash)"/>
+   ${long?'':`<path d="${steps}H${right}" stroke="var(--target)" fill="none" stroke-width="1.5" opacity=".8" stroke-dasharray="5 5"/>`}
+   <path d="${strokes}" fill="none" stroke="var(--chart)" stroke-linejoin="round" stroke-linecap="round" stroke-width="${wide?2.7:2.1}"/>
+   <circle cx="${x(tip.m+offset)}" cy="${y(tip.t)}" r="4" fill="var(--chart)" stroke="var(--bg)" stroke-width="1.5"/>
+   <rect x="0" width="${right}" y="${baseline-3}" height="6" rx="2" fill="var(--line)"/>
+   <g opacity=".36" filter="url(#warm)">${bands}</g>${bands}
+   <g id="cursor" visibility="hidden"><line y1="5" y2="${baseline+5}" stroke="var(--text)" stroke-opacity=".65"/>
+   <circle r="5" fill="var(--chart)" stroke="var(--text)" stroke-width="1.6"/></g>
+  </svg><div id="tooltip" class="tooltip" hidden></div>`;
+  if(point!==null)select(point);
+ }
+ function select(i){
+  point=clamp(i,0,list.length-1);
+  const p=list[point],x=px(p.m+offset),tip=$('tooltip'),cursor=$('cursor');
+  const days=1-Math.floor((NOW+p.m)/DAY);
+  const label=(days>1?days+' дн. назад':days?'Вчера':'Сегодня')+' · '+time(NOW+p.m);
+  cursor.setAttribute('visibility','visible');
+  cursor.setAttribute('transform',`translate(${x} 0)`);
+  const marker=cursor.querySelector('circle');
+  marker.setAttribute('visibility',p.t===null?'hidden':'visible');
+  if(p.t!==null)marker.setAttribute('cy',py(p.t));
+  tip.hidden=false;
+  tip.style.left=clamp(x+(x<width/2?14:-tip.offsetWidth-14),0,width-tip.offsetWidth)+'px';
+  const details=long?(p.minutes===null?[['Нет записи','']]:
+   [['Средняя',deg(p.t)],['Минимум',deg(p.low)],['Максимум',deg(p.high)],['Реле вкл.',p.minutes+' мин'],['Реле выкл.',(60-p.minutes)+' мин']]):
+   [['Температура',p.t===null?'Нет данных':deg(p.t)],['Цель',deg(p.goal)],['Реле',p.on?'Вкл.':'Выкл.']];
+  tip.innerHTML=`<b>${label}</b>${rows(details)}`;
+  el.setAttribute('aria-valuenow',point);
+  el.setAttribute('aria-valuetext',[label,...details.map(pair=>pair.join(' '))].join(', '));
+ }
+ function hide(){point=null;locked=false;$('cursor').setAttribute('visibility','hidden');$('tooltip').hidden=true}
+ function follow(e){
+  const minute=(e.clientX-el.getBoundingClientRect().left)/px(DAY)*period;
+  select(long?Math.floor(minute/60):Math.round(minute/STEP));
+ }
+ el.onpointerdown=e=>{
+  if(e.pointerType==='mouse'&&locked){hide();return}
+  locked=true;follow(e);
+ };
+ el.onpointermove=e=>{if((e.pointerType==='mouse'&&!locked)||e.buttons)follow(e)};
+ el.onpointerleave=()=>{if(!locked)hide()};
+ el.onfocus=()=>{if(point===null)select(list.length-1)};
+ el.onblur=hide;
+ el.onkeydown=e=>{
+  const delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:1,ArrowDown:-1,PageUp:12,PageDown:-12,Home:-list.length,End:list.length}[e.key];
+  if(e.key==='Escape')hide();
+  if(delta===undefined)return;
+  e.stopPropagation();e.preventDefault();select((point??list.length-1)+delta);
+ };
+ draw();plotObserver=new ResizeObserver(draw);plotObserver.observe(el);
+}
+
+function pageShell(id,note,body,wide=false){
+ return `<section class="page ${wide?'full':''}"><h1>${views[id]}</h1><p class="note">${note}</p>${body}</section>`;
+}
+function climatePage(s){
+ const range=(id,label,value,min,max,unit)=>`<div class="row"><label for="${id}">${label}</label><output id="${id}Out">${fmt(value)}${unit}</output></div><input type="range" id="${id}" min="${min}" max="${max}" value="${value}" ${s.valid?'':'disabled'}>`;
+ return pageShell('climate','Настройки действуют только в демонстрации.',
+ `<div class="stats">${stat('Сейчас',deg(s.measured))}${stat('Цель',deg(s.goal))}${stat('Ручная цель',s.online?deg(state.manual):'—')}</div>
+ <div class="section"><label class="row">Использовать расписание<input id="useSchedule" type="checkbox" ${state.scheduled?'checked':''} ${s.valid?'':'disabled'}></label>
+ <p class="note">${!s.valid?'Управление температурой недоступно.':state.scheduled?'Сейчас цель задаёт расписание. Изменение ручного значения пригодится после отключения расписания.':'Сейчас действует ручная цель.'}</p>
+ ${manualControl(s)}${link('schedule','Изменить расписание')}</div>
+ <details><summary>Расширенные настройки</summary>
+ <div class="section">${range('hysteresis','Гистерезис',state.hysteresis,10,200,' °C')}
+ ${range('k','Коэффициент опережения k',state.k,0,100,'')}
+ <p class="note">Значения иллюстративные. Макет не рассчитывает переключения реле по этим параметрам.</p>
+ <button class="primary" id="climateApply" ${s.valid?'':'disabled'}>Применить в демо</button></div></details>`);
+}
+function schedulePage(s){
+ const lines=state.schedule.map(([m,t],i)=>scheduleLine(i,m,t)).join('');
+ return pageShell('schedule','Один профиль на каждый день. До восьми переключений. Изменения остаются в макете.',
+ `<div class="stats">${stat('Цель',deg(s.goal))}${stat('Смена',s.next?time(s.next[0]):'—')}${stat('Далее',s.next?deg(s.next[1]):'—')}</div>
+ <div class="section"><label class="row">Использовать расписание<input id="useSchedule" type="checkbox" ${state.scheduled?'checked':''} ${s.valid?'':'disabled'}></label></div>
+ <div class="section"><h2>Периоды</h2><p class="note">Каждое значение действует до начала следующего периода.</p>
+ <div id="scheduleRows">${lines}</div><div class="error" id="scheduleError" role="alert"></div>
+ <div class="btn-line"><button class="secondary" id="addTime">${icon('plus')}Период</button>
+ <button class="primary" id="applyTime" ${s.valid?'':'disabled'}>Применить в демо</button></div></div>`);
+}
+function scheduleLine(i,m,t){
+ return `<div class="schedule-row">
+ <input type="time" aria-label="Начало периода ${i+1}" required value="${time(m)}">
+ <input type="number" aria-label="Цель периода ${i+1}" min="10" max="30" step="0.01" required value="${(t/100).toFixed(2)}">
+ <span class="muted">°C</span><button class="icon-btn" data-remove aria-label="Удалить период ${i+1}">${icon('close')}</button></div>`;
+}
+function scheduleButtons(){
+ const items=[...$('scheduleRows').children];
+ const locked=!model().valid;
+ items.forEach((item,i)=>{
+  item.querySelectorAll('input').forEach(input=>input.disabled=locked);
+  item.querySelector('button').disabled=locked||items.length===1;
+  ['Начало','Цель','Удалить'].forEach((word,n)=>item.children[[0,1,3][n]].setAttribute('aria-label',word+' периода '+(i+1)));
+ });
+ $('addTime').disabled=locked||items.length>=8;
+ $('scheduleError').textContent='';
+}
+function saveSchedule(){
+ const values=[];
+ for(const item of $('scheduleRows').children){
+  const [start,target]=item.children;
+  if(!start.checkValidity()||!target.checkValidity()){
+   $('scheduleError').textContent='Укажите время и цель от 10 до 30 °C.';
+   (!start.checkValidity()?start:target).focus();return;
+  }
+  const m=start.valueAsNumber/60000;
+  if(values.some(p=>p[0]===m)){
+   $('scheduleError').textContent='Это время уже есть в расписании.';start.focus();return;
+  }
+  values.push([m,Math.round(target.valueAsNumber*100)]);
+ }
+ state.schedule=values.sort((a,b)=>a[0]-b[0]);selectedPeriod=null;
+ render();toast('Демонстрационное расписание обновлено');
+}
+function graphPage(s){
+ const long=graphRange==='long';
+ const {label,onMinutes,offMinutes}=s.usage;
+ const header=`<div class="graph-head"><h1>Графики</h1>
+ <div class="ranges" role="group" aria-label="Период графика">
+ <button data-range="short" aria-pressed="${!long}">До 24 часов</button>
+ <button data-range="long" aria-pressed="${long}">До 6 суток</button></div></div>`;
+ const plot=long&&s.noHistory?'<p class="empty-record note">Нет сохранённых часовых записей.</p>':chart(s,true,true);
+ const caption=long?`<div class="day-totals"><small>${label}</small>
+ <b class="hot">Вкл. ${duration(onMinutes)}</b><b class="ice">Выкл. ${duration(offMinutes)}</b></div>`:
+ '<span class="small">Шаг графика 5 минут. Время реле посчитано по переключениям.</span>';
+ return `<section class="page full">${header}${plot}
+ ${long&&!s.noHistory?'<p class="graph-note">Чем ярче полоса, тем дольше реле было включено за час. Пропуски исключены из итогов.</p>':''}
+ <div class="caption">${caption}${link('history','Циклы')}</div></section>`;
+}
+function backupSection(s){
+ const b=s.backup;
+ const title='<div class="row"><h2>Резервный цикл</h2><small>SENSOR BACKUP</small></div>';
+ if(!b)return `<section class="section backup-section">${title}<p class="note">Для расчёта нужны хотя бы два завершённых нагрева и два охлаждения.</p></section>`;
+ const active=s.mode==='backup';
+ return `<section class="section backup-section">${title}
+ <div class="stats backup-stats">${stat('Нагрев',clockText(b.heat))}${stat('Охлаждение',clockText(b.cool))}${stat('Полный цикл',clockText(b.total))}</div>
+ <div class="backup-bar" aria-hidden="true"><i style="width:${100*b.heat/b.total}%"></i></div>
+ ${active?`<div class="row"><span>${reserveText(s)}</span><b class="tone">Осталось ${clockText(s.remaining)}</b></div>`:''}
+ <p class="note">${active?'Длительности выбраны при переходе в резерв.':'Оценка по сохранённой истории.'} Для каждой фазы учитываются до пяти последних завершённых интервалов.${b.capped?' Применено ограничение длительности фазы.':''}</p>
+ </section>`;
+}
+function historyPage(s){
+ const cycles=s.cycles.slice().reverse();
+ const longest=Math.max(...cycles.map(p=>p.end-p.start));
+ return pageShell('history',s.online?s.usage.label:'Сохранённые данные · '+s.usage.label.toLowerCase(),
+ `${usageStats(s.usage,stat('Текущая фаза',elapsed(s)))}${backupSection(s)}
+ <div class="section"><h2>Завершённые интервалы</h2>
+ ${!cycles.length?`<p class="note">${s.freeze?'Импульсы антизаморозки не записываются в историю обычных циклов.':'Нет сохранённых циклов.'}</p>`:
+ s.usage.period<DAY?'<p class="note">Список включает интервалы, сохранённые до перезапуска.</p>':''}
+ ${cycles.map(p=>`<div class="cycle"><span class="muted">${time(NOW+p.start)} – ${time(NOW+p.end)}</span>
+ <span>${p.on?'Включено':'Выключено'}</span><i><span class="${p.on?'hot':'ice'}" style="width:${100*(p.end-p.start)/longest}%"></span></i><b>${duration(p.end-p.start)}</b></div>`).join('')}</div>`);
+}
+function sensorsPage(s){
+ const available=s.valid, bleLive=available&&!s.fallback;
+ const info=s.wired?(s.fallback?'BLE недоступен. Регулирование продолжается по DS18B20.':'Для регулирования выбраны проводные датчики DS18B20.'):
+  s.ble?'Для регулирования выбран BLE-датчик в гостиной.':s.online?'Нет достоверных измерений в комнате.':'Нет связи с термостатом.';
+ return pageShell('sensors',info,
+ `${s.freeze?chipDetails():''}<div class="section"><div class="row"><h2>Гостиная · BLE</h2><b class="tone">${s.ble?'Активен':bleLive?'На связи':s.online?'Нет сигнала':'Нет связи'}</b></div>
+ ${rows([['Температура',bleLive?deg(s.ble?s.measured:2276):'—'],['Влажность',bleLive?'45 %':'—'],['Заряд батареи',bleLive?'90 %':'—']])}</div>
+ <details><summary>Диагностика BLE</summary><div class="section">${rows([['Обновление',bleLive?'5 с назад':'—'],['Сигнал',bleLive?'−64 дБм':'—'],['Адрес','AA:BB:CC:DD:EE:01'],['Потери сигнала',s.online?(bleLive?'0':'1'):'—']])}</div></details>
+ <div class="section"><div class="row"><h2>Проводные датчики</h2><b class="tone">${s.wired?'Активны':available?'На связи':'Нет данных'}</b></div>
+ ${rows([['DS18B20 · 1',available?deg(state.temperature-4):'—'],['DS18B20 · 2',available?deg(state.temperature+4):'—']])}</div>
+ <details><summary>Диагностика шины</summary><div class="section">
+ ${rows([['На связи',s.online?(available?'2 из 2':'0 из 2'):'—'],['Фильтрованное среднее',available?deg(state.temperature):'—'],['Ошибки чтения',s.online?(available?'0':'3'):'—'],['ROM 1','28-000000000001'],['ROM 2','28-000000000002']])}
+ </div></details>`);
+}
+// The API exposes system.chipTemp, but not the internal offset or room estimate.
+function chipDetails(){
+ return `<div class="section"><h2>Встроенный датчик ESP32-C3</h2>
+ ${rows([['Температура кристалла',deg(1920)],['Температура комнаты','Нет измерения']])}
+ <p class="note">В примере FREEZE контроллер учитывает собственный нагрев чипа. Расчётная температура комнаты в интерфейс не передаётся.</p></div>`;
+}
+function systemPage(s){
+ const fresh=value=>s.online?value:'—';
+ return pageShell('system','Автономная демонстрация. Сетевые подключения заблокированы.',
+ `<div class="section"><h2>Термостат</h2>
+ ${rows([['Модель','ESP32-C3'],['Прошивка в примере','2.3.1'],['Интерфейс','Aura 6 · '+variants[variant]],['Время работы',fresh(uptimeText(state.uptime))],['Свободная память',fresh('106 КиБ')],['Wi-Fi · RSSI',fresh('−58 дБм')]])}</div>
+ <details open><summary>Диагностика регулирования</summary>
+ <div class="section">${rows([['Состояние',names[s.mode]],['Команда реле',s.on===null?'—':s.on?'Включено':'Выключено'],['Источник',s.freeze?'Датчик кристалла ESP32-C3':s.source],['Резерв по циклам',fresh(s.mode==='backup'?'Активен':s.noHistory?'Недоступен':'Готов')],['Защитная блокировка',fresh(s.mode==='safe'?'Включена':'Нет')],['Гистерезис',fresh(deg(state.hysteresis))],['Коэффициент k',fresh(fmt(state.k))]])}
+ <p class="note">Термостат сообщает команду на выходе реле. Состояние горелки не измеряется.</p>${link('sensors','Диагностика датчиков')}</div></details>`);
+}
+
+const navHTML=mobile=>Object.entries(views).map(([id,name])=>
+ `<button data-go="${id}">${mobile?icon(id):''}${name}</button>`).join('');
+$('nav').innerHTML=navHTML(false);
+$('navList').innerHTML=navHTML(true);
+$('prev').innerHTML=icon('left');$('next').innerHTML=icon('right');
+$('menu').innerHTML=icon('menu');$('controls').innerHTML=icon('sliders')+'Сценарии';
+document.querySelectorAll('.icon-btn[data-close]').forEach(b=>b.innerHTML=icon('close'));
+let toastTimer;
+function toast(message){
+ clearTimeout(toastTimer);
+ $('toast').textContent=message;$('toast').hidden=false;
+ toastTimer=setTimeout(()=>$('toast').hidden=true,2400);
+}
+function updateTheme(light){
+ document.documentElement.dataset.theme=light?'light':'dark';
+ $('theme').innerHTML=icon(light?'moon':'sun');
+ $('theme').setAttribute('aria-label',light?'Включить тёмную тему':'Включить светлую тему');
+}
+function render(changed=false){
+ const s=model();
+ if(!s.noHistory&&(page==='graph'||page==='home')){
+  s.plot=page==='graph'&&graphRange==='long'?hourlyHistory(s):dailyHistory(s);
+ }
+ plotObserver?.disconnect();
+ document.documentElement.style.setProperty('--accent','var(--'+s.accent+')');
+ document.title='Aura 6 · '+variants[variant]+' · '+views[page]+' · Демо';
+ $('variant').innerHTML=`<b>${variant}</b>${variants[variant]}`;
+ document.querySelectorAll('nav [data-go]').forEach(b=>b.setAttribute('aria-current',page===b.dataset.go?'page':'false'));
+ const home={A:orbit,B:panorama,C:chronos}[variant];
+ const body={home,climate:climatePage,schedule:schedulePage,graph:graphPage,history:historyPage,sensors:sensorsPage,system:systemPage}[page](s);
+ $('view').innerHTML=alertLine(s)+body+(page==='home'?`<div class="caption">${link('system','О регулировании') }${link('history','История циклов')}</div>`:'');
+ if(page==='schedule')scheduleButtons();
+ if(changed){
+  document.querySelector('.reading')?.classList.add('changed');
+  $('arcLight')?.classList.add('trace-in');
+ }
+ bindPlot(s);
+}
+function navigate(id,focus=true){
+ document.querySelector('dialog[open]')?.close();
+ $('toast').hidden=true;
+ page=id;draft=null;selectedPeriod=null;render();
+ if(focus)$('view').focus({preventScroll:true});
+ $('viewport').scrollTo(0,0);
+}
+function switchVariant(dir){
+ const keys=Object.keys(variants);
+ variant=keys[(keys.indexOf(variant)+dir+keys.length)%keys.length];
+ const url=new URL(location.href);
+ url.hash='';url.searchParams.set('variant',variant);
+ // Some file: origins disallow changes to the query via History API.
+ try{history.replaceState(null,'',url.href)}
+ catch{history.replaceState(null,'','#variant='+variant)}
+ navigate('home',false);
+}
+function syncDemo(){
+ const s=model();
+ $('scenario').value=state.scenario;
+ $('uptime').value=state.uptime;
+ $('freezeControls').hidden=!s.freeze;
+ $('freezePhase').value=state.freezePhase;
+ $('temperatureField').hidden=s.freeze;
+ $('relay').parentElement.hidden=s.freeze;
+ $('scheduled').parentElement.hidden=!s.valid;
+ $('temperature').value=state.temperature;$('temperature').disabled=!s.valid;
+ $('tempOut').textContent=deg(s.measured);
+ $('relay').checked=s.on===true;$('relay').disabled=s.on===null||s.noHistory;
+ $('scheduled').checked=state.scheduled;$('scheduled').disabled=!s.valid;
+}
+function toggleSchedule(checked){
+ state.scheduled=checked;selectedPeriod=null;draft=null;render(true);
+}
+function selectPeriod(button){
+ const group=button.matches('.seg')?'.seg':'.period';
+ selectedPeriod=Number(button.dataset.period);
+ render();
+ document.querySelector(group+'[data-period="'+selectedPeriod+'"]')?.focus({preventScroll:true});
+}
+$('theme').onclick=()=>updateTheme(document.documentElement.dataset.theme!=='light');
+$('menu').onclick=()=>$('navDialog').showModal();
+$('controls').onclick=()=>{syncDemo();$('demoDialog').showModal()};
+$('prev').onclick=()=>switchVariant(-1);
+$('next').onclick=()=>switchVariant(1);
+$('scenario').onchange=e=>{state.scenario=e.target.value;draft=null;selectedPeriod=null;syncDemo();render(true)};
+$('uptime').onchange=e=>{state.uptime=Number(e.target.value);render()};
+$('freezePhase').onchange=e=>{state.freezePhase=e.target.value;syncDemo();render(true)};
+$('temperature').oninput=e=>{
+ state.temperature=e.target.valueAsNumber;
+ $('tempOut').textContent=deg(state.temperature);
+ if(page==='home'&&model().valid){
+  const read=document.querySelector('.reading');
+  if(read)read.firstChild.textContent=fmt(state.temperature);
+  const delta=document.querySelector('.delta');
+  if(delta)delta.textContent=deviation(model());
+  if(variant==='A')document.querySelector('.instrument').outerHTML=orbitDial(model());
+ }
+};
+$('temperature').onchange=()=>render(true);
+$('relay').onchange=e=>{state.on=e.target.checked;render(true)};
+$('scheduled').onchange=e=>toggleSchedule(e.target.checked);
+$('reset').onclick=()=>{state=defaults();draft=null;selectedPeriod=null;syncDemo();render(true)};
+document.addEventListener('change',e=>{
+ if(e.target.id==='useSchedule'){
+  if(page==='schedule'){
+   state.scheduled=e.target.checked;selectedPeriod=null;draft=null;
+   const s=model();
+   const values=[deg(s.goal),s.next?time(s.next[0]):'—',s.next?deg(s.next[1]):'—'];
+   document.querySelectorAll('.stats .big').forEach((el,i)=>el.textContent=values[i]);
+  }else{
+   toggleSchedule(e.target.checked);$('useSchedule').focus({preventScroll:true});
+  }
+ }
+});
+document.addEventListener('input',e=>{
+ const id=e.target.id;
+ if(id==='k'||id==='hysteresis')$(id+'Out').textContent=fmt(e.target.valueAsNumber)+(id==='k'?'':' °C');
+});
+document.addEventListener('click',event=>{
+ const button=event.target.closest('button,[data-period]');
+ if(!button)return;
+ const d=button.dataset;
+ if('close' in d){button.closest('dialog').close();return}
+ if(d.go){
+  if(d.go==='graph'&&button.classList.contains('open'))graphRange='short';
+  navigate(d.go);return;
+ }
+ if(d.range){
+  if(graphRange===d.range)return;
+  graphRange=d.range;render();
+  document.querySelector('.ranges [aria-pressed=true]').focus({preventScroll:true});
+  return;
+ }
+ if('period' in d){selectPeriod(button);return}
+ if('step' in d&&model().valid){
+  draft=clamp((draft??state.manual)+Number(d.step),1000,3000);
+  if(draft===state.manual)draft=null;
+  render();document.querySelector('[data-step="'+d.step+'"]')?.focus({preventScroll:true});
+ }
+ if(d.draft){
+  if(d.draft==='apply'&&model().valid&&draft!==null){state.manual=draft;toast('Ручная цель сохранена в демо')}
+  draft=null;render(true);
+ }
+ if(button.id==='climateApply'){
+  state.k=$('k').valueAsNumber;state.hysteresis=$('hysteresis').valueAsNumber;
+  toast('Настройки сохранены в демо');
+ }
+ if('remove' in d){button.closest('.schedule-row').remove();scheduleButtons()}
+ if(button.id==='addTime'){
+  const items=$('scheduleRows').children;
+  const last=items[items.length-1].children;
+  const m=last[0].valueAsNumber/60000;
+  $('scheduleRows').insertAdjacentHTML('beforeend',scheduleLine(items.length,Number.isFinite(m)?m+60:0,Math.round(last[1].valueAsNumber*100)||2200));
+  scheduleButtons();
+  $('scheduleRows').lastElementChild.firstElementChild.focus();
+ }
+ if(button.id==='applyTime')saveSchedule();
+});
+document.querySelectorAll('dialog').forEach(box=>box.addEventListener('click',e=>{
+ if(e.target!==box)return;
+ const {left,top,right,bottom}=box.getBoundingClientRect();
+ if(e.clientX<left||e.clientX>right||e.clientY<top||e.clientY>bottom)box.close();
+}));
+document.addEventListener('keydown',e=>{
+ if(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||document.querySelector('dialog[open]')||
+ e.target.closest('input,textarea,select,[contenteditable],[role=slider]'))return;
+ const seg=e.target.closest('.seg');
+ if(seg&&(e.key==='Enter'||e.key===' ')){e.preventDefault();selectPeriod(seg);return}
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+  e.preventDefault();switchVariant(e.key==='ArrowLeft'?-1:1);
+ }
+});
+updateTheme(false);
+render();
+</script>
+</body>
+</html>

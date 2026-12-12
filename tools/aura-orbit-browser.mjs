@@ -37,6 +37,14 @@ let status = structuredClone(clean);
 const settings = await archived('settings'), wifi = await archived('wifi'), mqtt = await archived('mqtt');
 const ds = await archived('sensors'), ble = await archived('ble');
 const graphs = { '/api/graph': await archived('graph'), '/api/graph/history': await archived('graph-history') };
+// The archived firmware predates the relayUsage fields.
+graphs['/api/graph'].relayUsage = { onMinutes: 36, offMinutes: 79 };
+if (demo) {
+  Object.assign(wifi, { ssid: 'Home Network', mdns: 'thermostat', ip: '192.168.1.20',
+    mac: 'AA:BB:CC:00:11:22', mdnsUrl: 'thermostat.local' });
+  const active = ble.devices.find(device => device.act);
+  if (active) active.name = 'Гостиная';
+}
 const graphArchives = structuredClone(graphs);
 const poison = '<img src=x onerror=window.injection=1>';
 let lock = false, reject = false, down = false, blockStatus = false;
@@ -64,6 +72,13 @@ const server = createServer(async (request, response) => {
       return send(await readFile(join(currentAssets, path)), 200, type);
     }
     if (demo && (request.method !== 'GET' || path === '/update')) return send({ error: 'read-only demo' }, 405);
+    if (demo && (path === '/' || path === '/index.html')) {
+      // The fixture only emulates HTTP. Never open a socket to another service on port 81.
+      const html = await readFile(join(currentAssets, 'index.html'), 'utf8');
+      return send(html.replace('</head>', '<script>window.WebSocket = undefined;</script></head>')
+        .replace('<div class="tools">', '<div class="tools"><small>Демо</small>'), 200, 'text/html',
+        { 'Content-Security-Policy': "default-src 'self'; connect-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'none'" });
+    }
     if (path === '/focus-demo') return send(await readFile(join(root, 'tools/aura-orbit-focus-demo.html')), 200, 'text/html');
     if (path === '/focus-preview') {
       const html = await readFile(join(root, 'data32/index.html'), 'utf8');
@@ -146,7 +161,8 @@ server.listen(demo ? Number(process.env.AURA_DEMO_PORT || 8785) : 0, '127.0.0.1'
 await once(server, 'listening');
 const base = 'http://127.0.0.1:' + server.address().port;
 if (demo) {
-  console.log('Aura Orbit Focus Continuous: ' + base + '/focus-demo');
+  console.log('Aura 6 · локальный просмотр ' + base + '/');
+  console.log('Сценарии прибора ' + base + '/focus-demo');
   await once(server, 'close');
   process.exit(0);
 }
@@ -235,14 +251,17 @@ try {
     await waitFor(`document.readyState === 'complete' && location.pathname === ${JSON.stringify(path)}`);
   }
   async function openPage(page, small) {
-    if (small && ['history', 'sensors', 'system'].includes(page)) {
+    if (!small && ['wifi', 'ota'].includes(page)) {
+      await click('#nav5 [data-page5=system]');
+      await click('#page5 [data-page5=' + page + ']');
+    } else if (small && ['history', 'sensors', 'system', 'wifi', 'ota'].includes(page)) {
       await click('#morebtn5');
       await click('#more5 [data-page5=' + page + ']');
     } else await click('#nav5 [data-page5=' + page + ']');
   }
   const pageChecks = {
     home: '#reading .unit', climate: '#climateForm', graph: '#chartcursor5', schedule: '#scheduleForm',
-    history: '.cycle5', sensors: '[id^=wired_]', system: '#wifiForm',
+    history: '.cycle5', sensors: '[id^=wired_]', system: '#clockForm',
   };
   const layouts = [[1440, 900], [715, 1253], [390, 844], [320, 844]];
   await mkdir(out, { recursive: true });
@@ -362,16 +381,36 @@ try {
       if (name !== 'home') await openPage(name, width < 681);
       await waitFor(`!!document.querySelector(${JSON.stringify(selector)})`, name + ' at ' + width);
       assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'), name + ' overflow at ' + width);
+      if (width <= 390 && ['schedule', 'graph'].includes(name)) {
+        const gap = await js(`(() => {
+          const label = key => {
+            const range = document.createRange();
+            range.selectNodeContents(document.querySelector('#nav5 [data-page5=' + key + ']').lastChild);
+            return range.getBoundingClientRect();
+          };
+          return label('graph').left - label('schedule').right;
+        })()`);
+        assert.ok(gap >= 6, 'Mobile navigation label gap at ' + width + ': ' + gap);
+      }
       if (name === 'home' && width === 715) {
-        assert.ok(await js('document.querySelector(".dial").getBoundingClientRect().width >= 400'));
+        assert.ok(await js('document.querySelector(".dial").getBoundingClientRect().width >= 300'));
+        assert.ok(await js('document.querySelector(".room").getBoundingClientRect().left >= document.querySelector(".dial").getBoundingClientRect().right'));
       }
       if (name === 'sensors') assert.equal(await js('document.querySelector("#busDiagnostics").open'), false);
       if (width !== 320 || name === 'home') await shot(name + '-' + width);
     }
+    await openPage('wifi', width < 681);
+    await waitFor('!!document.querySelector("#wifiForm")');
     await click('#wifiDetails > summary');
-    assert.equal(await js('document.querySelector("#wifiEdit").open'), false);
-    await click('#wifiEdit > summary');
     assert.equal(await js('document.querySelector("#wifiEdit").open'), true);
+    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'));
+    await shot('wifi-' + width);
+    await openPage('ota', width < 681);
+    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth && $("otaBtn").disabled'));
+    await shot('ota-' + width);
+    assert.ok(!calls.some(([, path]) => path === '/update'), 'viewing OTA must not activate OTA');
+    await openPage('system', width < 681);
+    await waitFor('!!document.querySelector("#mqttEdit")');
     await click('#mqttDetails > summary');
     assert.equal(await js('document.querySelector("#mqttEdit").open'), false);
     await click('#clockDetails > summary');
@@ -401,9 +440,30 @@ try {
     } else {
       await click('#theme');
     }
-    console.log('PASS all seven views, responsive width, first-level system disclosure, theme at', width + '×' + height);
+    console.log('PASS all nine views, responsive width, first-level system disclosure, theme at', width + '×' + height);
   }
 
+  assert.equal(await js('document.querySelectorAll("[data-app-settings]").length'), 0);
+  const bridge = await cdp('Page.addScriptToEvaluateOnNewDocument', {
+    source: 'window.settingsCalls = 0; window.ThermostatApp = { openAppSettings() { window.settingsCalls++; } };'
+  });
+  status.system.chipTemp = 42.75;
+  await viewport(390, 844);
+  await visit('/');
+  await waitFor('!!document.querySelector("#reading .unit")');
+  await click('#morebtn5');
+  await click('#more5 [data-app-settings]');
+  assert.equal(await js('settingsCalls === 1 && $("more5").hidden'), true);
+  await viewport(768, 720);
+  await click('#nav5 [data-app-settings]');
+  assert.equal(await js('settingsCalls === 2 && document.documentElement.scrollWidth <= innerWidth'), true);
+  await openPage('system', false);
+  await waitFor('$("chipTempLive")?.textContent === "42,75 °C" && !$("chipTempLive").parentElement.hidden');
+  await js('delete snapshot.system.chipTemp; updateLivePage()');
+  assert.equal(await js('$("chipTempLive").parentElement.hidden'), true);
+  status = structuredClone(clean);
+  await cdp('Page.removeScriptToEvaluateOnNewDocument', bridge);
+  console.log('PASS ThermAPP menu, wide navigation and optional CPU temperature');
   await viewport(390, 844);
   await js("localStorage.removeItem('aura.details.v1')");
   await visit('/');
@@ -413,7 +473,7 @@ try {
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   assert.equal(await js('document.activeElement.id'), 'morebtn5');
   await openPage('system', true);
-  await waitFor('!!document.querySelector("#wifiForm")');
+  await waitFor('!!document.querySelector("#clockForm")');
   await click('#authDetails > summary');
   await click('#authButton');
   assert.equal(await js('document.activeElement.getAttribute("aria-label")'), 'Знак 1 из 16');
@@ -431,6 +491,10 @@ try {
   assert.equal(await js('localStorage.getItem("th.auth.token")'), key);
   assert.equal(await js('document.documentElement.outerHTML.includes(' + JSON.stringify(key) + ')'), false);
   assert.equal(sideEffects.length, 0);
+  await openPage('home', true);
+  await waitFor("fresh() && $('manualPanel').hidden && $('plus').disabled && !!$('homeRange')");
+  assert.match(await js("$('graphDetail').innerText"), /Включено\s+36 мин.*Выключено\s+1 ч 19 мин/s);
+  status.schedule = { ...status.schedule, state: 'off', enabled: false, activeSetpoint: status.setpoint };
   await cdp('Page.reload', { ignoreCache: true });
   await waitFor('document.readyState === "complete" && transport.hasToken() && !document.querySelector("#plus").disabled');
   assert.equal(await js('localStorage.getItem("th.auth.token")'), key);
@@ -446,6 +510,7 @@ try {
   const emit = value => js(`window.mockSockets.at(-1).emit(${JSON.stringify({ ...heatingFrame, seq: seq++, bt: clean.system.uptimeSeconds, ...value })})`);
   const modeTests = [
     [{ m: 'BOOT', tv: false, r: false }, 'Инициализация'],
+    [{ m: 'FREEZE', tv: false, r: true }, 'Антизаморозка · FREEZE'],
     [{ m: 'NORMAL', tv: true, am: true, r: true }, 'Нагрев активен'],
     [{ m: 'NORMAL', tv: true, am: true, r: false }, 'Ожидание нагрева'],
     [{ m: 'NORMAL', tv: true, am: false, r: false }, 'Регулирование отключено'],
@@ -488,9 +553,25 @@ try {
 
   await openPage('graph', true);
   await waitFor('!!document.querySelector("#chartcursor5")');
+  graphs['/api/graph'] = { ...graphs['/api/graph'], count: 1, points: [[0, 2353, 2353, 2350, 0, 0]] };
+  await js('refreshPage({force:true}).then(() => true)');
+  const firstTime = await js(`(() => {
+    const s = liveStatus();
+    return at(s.clock.epochUtc - s.system.uptimeSeconds, s.clock.utcOffsetMin).slice(11, 16);
+  })()`);
+  assert.match(firstTime, /^\d{2}:\d{2}$/);
+  assert.equal(await js('document.querySelector("#page5 .time-axis").textContent.trim()'), firstTime);
+  await openPage('home', true);
+  await waitFor('$("homeRange")?.max === "0"');
+  assert.equal(await js('document.querySelector("#graphDetail .time-axis").textContent.trim()'), firstTime);
+  graphs['/api/graph'] = graphArchives['/api/graph'];
+  await openPage('graph', true);
+  await waitFor('Number($("chartcursor5")?.max) > 0');
+  console.log('PASS single reading timestamp on home and daily graph');
   await click('[data-range=long]');
   await waitFor('!!document.querySelector("#chartcursor5")');
-  assert.equal(await js('document.querySelectorAll(".legend5 span").length'), 2);
+  assert.equal(await js('document.querySelectorAll("#page5 .legend5 span").length'), 2);
+  assert.match(await js("$('page5').innerText"), /С запуска · 1 ч 55 мин/);
   graphs['/api/graph/history'] = { count: 0, capacity: 144, hours: [] };
   await js('refreshPage({force:true}).then(() => true)');
   assert.match(await js('document.querySelector("#page5").innerText'), /Нет данных для графика/);
@@ -519,12 +600,11 @@ try {
   ble.devices[0].name = poison;
   await openPage('sensors', true);
   await waitFor('document.querySelector("#page5").textContent.includes("<img src=x")');
-  await openPage('system', true);
+  await openPage('wifi', true);
   await waitFor('document.querySelector("#wifiSSID")?.value.includes("<img src=x")');
   assert.equal(await js('typeof window.injection'), 'undefined');
   assert.equal(await js('document.querySelectorAll("img[src=x]").length'), 0);
   await click('#wifiDetails > summary');
-  await click('#wifiEdit > summary');
   await click('#scanBtn');
   await click('#modal53 button[type=submit]');
   await waitFor('document.querySelector("#scanBtn").textContent === "Проверить результат"');
@@ -533,6 +613,8 @@ try {
   await click('#modal53 button[type=submit]');
   await confirmedSave();
   assert.equal(wifi.ssid, 'Fixture LAN');
+  await openPage('system', true);
+  await waitFor('!!document.querySelector("#mqttEdit")');
   await click('#mqttDetails > summary');
   await click('#mqttEdit > summary');
   await enter('#mqttHost', 'fixture-broker.invalid');
@@ -549,6 +631,7 @@ try {
   await click('#maintenanceDetails > summary');
   await click('#exportBtn');
   await poll(() => calls.some(([method, path]) => method === 'GET' && path === '/api/export'), 'export GET');
+  await openPage('wifi', true);
   reject = true;
   await click('#apBtn');
   await click('#modal53 button[type=submit]');
@@ -562,6 +645,8 @@ try {
   await waitFor('document.querySelector("#modal53").textContent.includes("mock-only-pass")');
   await click('#modal53 button[type=submit]');
   await waitFor('!document.querySelector("#modal53").textContent.includes("mock-only-pass")');
+  await openPage('ota', true);
+  assert.ok(!sideEffects.includes('/update'));
   await click('#otaBtn');
   assert.ok(!sideEffects.includes('/update'));
   await click('#modal53 button[type=submit]');
@@ -576,6 +661,7 @@ try {
   await click('#modal53 button[type=submit]');
   await waitFor('!transport.inOTA() && !otaLocked()');
   assert.equal(lock, false);
+  await openPage('system', true);
   await click('#factoryBtn');
   await click('#modal53 button[type=submit]');
   assert.ok(!sideEffects.includes('/api/factory-reset'));

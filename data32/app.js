@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '5.4.18';
+const UI_VERSION = '6.0.2';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -10,7 +10,7 @@ const escapeHTML = value => String(value ?? '—').replace(/[&<>"']/g, char =>
 const row = (label, value) =>
   `<div class="line5"><span>${escapeHTML(label)}</span><strong>${escapeHTML(value)}</strong></div>`;
 const title = (section, name, description) =>
-  `<div class="eyebrow">Aura Orbit / ${section}</div><h1>${name}</h1><p class="lead5">${description}</p>`;
+  `<h1>${name}</h1><p class="lead5">${description}</p>`;
 const stat = (label, value, extra = '') =>
   `<div class="bigstat5"><span>${label}</span><div class="value5 ${extra}">${value}</div></div>`;
 const saveButton = (text = 'Сохранить') =>
@@ -29,7 +29,7 @@ const phaseTime = seconds => Number.isFinite(seconds) ?
     .map(value => String(value).padStart(2, '0')).join(':') : '—';
 const reason = code => [
   'Переходов не было', 'Завершена инициализация', 'Потеря датчиков, нет истории циклов',
-  'Потеря показаний, используется история', 'Застывшее показание датчика', 'Измерения восстановлены',
+  'Потеря показаний, используется история', 'Застывшее показание датчика', 'Измерения восстановлены', 'Антизаморозка по температуре кристалла',
 ][code] ?? code;
 
 // Kept in the existing app bundle so the instrument needs no extra request.
@@ -38,7 +38,7 @@ const FocusDial = (() => {
   const EXPAND_TAU_MS = 100, CONTRACT_TAU_MS = 320, STABLE_TAU_MS = 115, EPSILON = .002;
   const ORIGIN = 220, TRACK_RADIUS = 171, MANUAL_RADIUS = 204;
   const SWEEP = 270, TOP = 270, START = TOP - SWEEP / 2;
-  const TICK_INTERVALS = 12;
+  const TICK_INTERVALS = 108;
   const fields = ['center', 'span', 'delta', 'manualDelta'];
   const formatScale = new Intl.NumberFormat('ru-RU', {
     minimumFractionDigits: 2, maximumFractionDigits: 2, roundingMode: 'halfEven',
@@ -101,7 +101,7 @@ const FocusDial = (() => {
     for (let i = 0; i <= TICK_INTERVALS; i++) {
       if (i === TICK_INTERVALS / 2) continue; // The active-setpoint mark is already in the SVG.
       const angle = START + SWEEP * i / TICK_INTERVALS;
-      ticks.push(`M${xy(point(angle, TRACK_RADIUS + 8))}L${xy(point(angle, TRACK_RADIUS + (i % 3 ? 13 : 17)))}`);
+      ticks.push(`M${xy(point(angle, TRACK_RADIUS + 11))}L${xy(point(angle, TRACK_RADIUS + (i % 9 ? 17 : 24)))}`);
     }
     scale.querySelector('#focus-ticks').setAttribute('d', ticks.join(' '));
     let current, goal, raf, lastTime;
@@ -110,12 +110,15 @@ const FocusDial = (() => {
       if (node.getAttribute(name) !== value) node.setAttribute(name, value);
     }
 
-    function paintArc(progress) {
-      arc.toggleAttribute('hidden', !(progress > 0));
-      if (!(progress > 0)) return;
-      const dash = progress + ' 1';
-      setAttr(ring, 'stroke-dasharray', dash);
-      setAttr(glow, 'stroke-dasharray', dash);
+    function paintArc(progress, origin = 0) {
+      // Only illuminate the distance from the active target in normal operation.
+      const size = Math.abs(progress - origin);
+      arc.toggleAttribute('hidden', !(size > 0));
+      if (!(size > 0)) return;
+      for (const stroke of [ring, glow]) {
+        setAttr(stroke, 'stroke-dasharray', size + ' 1');
+        setAttr(stroke, 'stroke-dashoffset', String(-Math.min(origin, progress)));
+      }
     }
 
     function paint() {
@@ -123,7 +126,8 @@ const FocusDial = (() => {
       const boundary = value => formatScale.format(Math.abs(value) < .005 ? 0 : value) + '°';
       setContent(min, boundary(drawing.min));
       setContent(max, boundary(drawing.max));
-      paintArc(drawing.progress);
+      paintArc(drawing.progress, .5);
+      setAttr($('beam'), 'transform', `rotate(${(drawing.progress - .5) * SWEEP} 220 220)`);
       setAttr(temperature, 'transform', `translate(${xy(drawing.temperature)})`);
       manual.toggleAttribute('hidden', !drawing.manual);
       if (drawing.manual) setAttr(manual, 'transform', `translate(${xy(drawing.manual)})`);
@@ -184,12 +188,14 @@ const pages = {
   climate: ['Климат', 'M10 15V5a2 2 0 014 0v10a4 4 0 11-4 0z M12 11v7', ['/api/settings'], climateView],
   schedule: ['Расписание', 'M4 5h16v15H4zM8 3v4m8-4v4M4 10h16', ['/api/schedule'], scheduleView],
   graph: ['Графики', 'M3 3v18h18 M5 16l5-6 5 3 6-8', [], graphView],
-  history: ['История', 'M4 9a8 8 0 112 9M4 9V4m0 5h5m3-2v5l4 2', ['/api/history'], historyView],
+  history: ['История', 'M4 9a8 8 0 112 9M4 9V4m0 5h5m3-2v5l4 2', ['/api/history', '/api/graph'], historyView],
   sensors: ['Датчики', esp8266UI ? 'M10 15V5a2 2 0 014 0v10a4 4 0 11-4 0z M12 11v7'
     : 'M12 12h.01M8 16a6 6 0 010-8m8 0a6 6 0 010 8M5 19a10 10 0 010-14m14 0a10 10 0 010 14',
     esp8266UI ? ['/api/sensors'] : ['/api/sensors', '/api/ble'], sensorsView],
   system: ['Система', 'M4 5h16v5H4zm0 9h16v5H4zm3-7h.01m0 9h.01',
-    esp8266UI ? ['/api/wifi', '/api/settings'] : ['/api/wifi', '/api/mqtt', '/api/settings'], systemView],
+    esp8266UI ? ['/api/settings'] : ['/api/mqtt', '/api/settings'], systemView],
+  wifi: ['Настройка Wi-Fi', 'M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6 6 0 0 1 8 0M12 20h.01', ['/api/wifi'], wifiPage],
+  ota: ['Обновление по Wi-Fi', 'M12 16V3m-6 6 6-6 6 6M4 16v5h16v-5', [], otaPage],
 };
 
 let page = 'home', snapshot, frame, connection = 'offline', manualDraft;
@@ -197,7 +203,7 @@ let hasConnected = false;
 let lastFrameTemperature;
 let commandBusy = false, holdWrites = false, waitingRestart, notice = '';
 let light = false, pageDirty = false, remoteChanged = false, pageGeneration = 0;
-let lastPagePoll = -Infinity;
+let lastPagePoll = -Infinity, bleFetched = -Infinity;
 const resources = new Map();
 const failures = new Map();
 const draftPages = new Map();
@@ -205,7 +211,8 @@ const detailsStorageKey = 'aura.details.v1';
 const maxSensorDetails = 128;
 const detailsKeys = {
   home: /^(?:regulationDetails|graphdetails)$/,
-  system: /^(?:deviceDetails|wifiDetails|wifiEdit|mqttDetails|mqttEdit|clockDetails|clockEdit|maintenanceDetails|authDetails)$/,
+  wifi: /^(?:wifiDetails|wifiEdit|authDetails)$/,
+  system: /^(?:deviceDetails|mqttDetails|mqttEdit|clockDetails|clockEdit|maintenanceDetails|authDetails)$/,
   sensors: /^(?:busDiagnostics|ble:(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|ds18b20:28-(?!0{12}$)[0-9a-f]{12})$/,
 };
 const pageDetails = loadDetailsState();
@@ -222,6 +229,8 @@ const transport = createTransport({
     snapshot = status;
     if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
     if (transport.resumeAfterOTA(status)) {
+      otaFormat = undefined;
+      otaAttempted = false;
       setNotice('Устройство доступно. Блокировка OTA снята по данным статуса.');
       holdWrites = false;
     }
@@ -260,6 +269,10 @@ function onDeviceReset() {
   focusDial.reset();
   waitingRestart = undefined;
   resources.clear();
+  failures.clear();
+  manualDraft = undefined;
+  bleFetched = -Infinity;
+  $('graphDetail').replaceChildren();
   graphFetched = undefined;
   lastPagePoll = -Infinity;
   heatingSamples.length = 0;
@@ -307,7 +320,8 @@ function liveStatus() {
       ...base.schedule, activeSetpoint: f.as, nextChange: f.nc, enabled: f.se === 1,
       state: ['off', 'active', 'no-time', 'unverified-time'][f.sc],
     },
-    source: { ...base.source, active: f.sa === 1 ? 'ble' : f.tv ? 'ds18b20' : base.source?.active },
+    source: { ...base.source, preferred: f.sb === 1 ? 'ble' : f.sb === 0 ? 'ds18b20' : base.source?.preferred,
+      active: f.sa === 1 ? 'ble' : f.tv ? 'ds18b20' : base.source?.active },
     backup,
     system: { ...base.system, freeHeap: f.hf, uptimeSeconds: f.bt },
   };
@@ -354,6 +368,9 @@ function orbitState(s) {
     return ['offline', snapshot || frame ? 'Нет связи' : 'Подключение', 'Температура', '151,160,172', '#5f6975',
       hasConnected ? 'disconnected' : 'boot'];
   }
+  if (s.mode === 'FREEZE' && !s.relayForcedOff && !s.relayLatchedNoData) {
+    return ['freeze', 'Антизаморозка · FREEZE', 'Антизаморозка', '145,228,223', '#076d71', 'freeze'];
+  }
   if (s.mode === 'SAFE MODE' || s.relayForcedOff || s.relayLatchedNoData) {
     return ['lock', 'Защитный режим', 'Регулирование заблокировано', '231,125,140', '#ae4357', 'safe'];
   }
@@ -365,15 +382,15 @@ function orbitState(s) {
   }
   if (s.autoMode === false) return ['normal', 'Регулирование отключено', 'Температура', '151,160,172', '#5f6975', 'disabled'];
   return s.relay
-    ? ['normal', 'Нагрев активен', 'Температура', '245,160,102', '#9e4b18', 'heating']
-    : ['normal', 'Ожидание нагрева', 'Температура', '139,190,234', '#316994', 'idle'];
+    ? ['normal', 'Нагрев активен', 'Температура', '255,173,114', '#b04c14', 'heating']
+    : ['normal', 'Ожидание нагрева', 'Температура', '137,201,245', '#166ba3', 'idle'];
 }
 
 const orbitFavicon = $('orbit-favicon');
 const orbitFaviconBoot = orbitFavicon?.getAttribute('href');
 const orbitFaviconColors = {
   heating: 'eea16e', idle: '8bbee9', disabled: '929ba5',
-  backup: 'ddba66', safe: 'ec7885', disconnected: '59636f',
+  freeze: '91e4df', backup: 'ddba66', safe: 'ec7885', disconnected: '59636f',
 };
 let orbitFaviconState = 'boot';
 
@@ -433,21 +450,70 @@ function backupPhase(backup) {
   };
 }
 
+function nextSetpoint(s, stamp) {
+  const plan = required('/api/schedule');
+  // WS carries the next timestamp, but not the next value. Only use a matching plan.
+  if (!plan || failures.has('/api/schedule') || !Array.isArray(plan.points) ||
+      plan.state !== 'active' || plan.nextChange !== s.schedule.nextChange ||
+      plan.activeSetpoint !== s.schedule.activeSetpoint || s.schedule.nextChange <= s.clock.epochUtc) return;
+  const point = plan.points.find(p => Number.isInteger(p.minute) && minutesLabel(p.minute) === stamp.slice(11, 16));
+  if (Number.isInteger(point?.setpoint)) return point.setpoint / 100;
+}
+
+function renderSource(s, valid, kind) {
+  const wired = valid && (s.source.active === 'ds18b20' || !s.source.active);
+  const ble = !esp8266UI && valid && s.source.active === 'ble' && required('/api/ble');
+  const mac = ble?.active?.mac;
+  const device = ble?.active?.kind === 'ble' && isMac(mac) && (!s.source.mac || s.source.mac === mac) &&
+    Array.isArray(ble.devices) && ble.devices.find(d => d.act && d.mac === mac);
+  const elapsed = performance.now() - bleFetched;
+  const live = device && device.hasValue === true && device.state === 'live' && !failures.has('/api/ble') &&
+    elapsed < 45000 && Number.isFinite(device.ageS) && device.ageS >= 0 && device.ageS + elapsed / 1000 < 300;
+  const humidity = live && Number.isInteger(device.h) && device.h >= 0 && device.h <= 10000;
+  const battery = live && Number.isInteger(device.b) && device.b >= 0 && device.b <= 100;
+  $('environment').hidden = !humidity && !battery;
+  $('humidityMetric').hidden = !humidity;
+  $('batteryMetric').hidden = !battery;
+  setText('humidity', humidity ? fmt(device.h / 100, 0) + ' %' : '');
+  setText('battery', battery ? device.b + ' %' : '');
+  setText('source', kind === 'freeze' ? 'ESP32-C3' : wired ? 'DS18B20' :
+    valid && s.source.active === 'ble' ? device?.name || 'Датчик BLE' : fresh() ? 'Нет измерений' : 'Нет связи');
+  setText('source-note', kind === 'freeze' ? 'Встроенный датчик' : wired ?
+    (s.source.preferred === 'ble' ? 'Проводной источник · BLE недоступен' : 'Проводной источник') :
+    valid && s.source.active === 'ble' ? (device?.name ? 'Датчик BLE' : 'Беспроводной источник') : 'Перейти к датчикам');
+}
+
 function renderHome() {
   const s = liveStatus();
   const [kind, status, heading, rgb, lightAccent, favicon = 'boot'] = orbitState(s);
   updateOrbitFavicon(favicon);
   const valid = fresh() && s.temperatureValid === true && Number.isFinite(s.temperature);
-  const source = fresh() && s.source.active && s.source.active !== 'none' ? s.source.active.toUpperCase() : '—';
+  const scheduled = s.schedule.state === 'active';
+  const normal = kind === 'normal' && valid;
+  const manual = normal && ['off', 'no-time', 'unverified-time'].includes(s.schedule.state);
+  if (!manual) manualDraft = undefined;
   document.body.style.setProperty('--rgb', rgb);
   document.body.style.setProperty('--accent', light ? lightAccent : `rgb(${rgb})`);
-  if (page !== 'home' || document.hidden) return;
+  setText('clockHome', fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin).slice(11, 16) || '—' : '—');
+  setText('provenance', (connection === 'ws' ? 'Телеметрия · WebSocket' :
+    connection === 'poll' ? 'Телеметрия · опрос HTTP' :
+      transport.inOTA() ? 'Режим OTA · обычный опрос приостановлен' : 'Ожидание связи с термостатом') + ' · UI ' + UI_VERSION);
+  $('otaLink').hidden = !otaLocked() || page === 'ota';
+  const alarm = !normal || s.autoMode === false;
+  $('warning').hidden = !alarm;
   setText('status', status);
-  setText('readlabel', kind === 'normal' && source !== '—' ? heading + ' · ' + source : heading);
+  setText('explanation', kind === 'freeze' ? 'Контроллер оценивает риск замерзания по датчику кристалла ESP32-C3.' :
+    kind === 'backup' ? (s.backup.coldStart ? 'Холодный старт' : 'Управление по истории циклов') :
+    kind === 'offline' ? 'Текущее состояние неизвестно.' :
+    kind === 'lock' ? (otaLocked() ? 'Управление реле приостановлено.' : s.relayLatchedNoData ? 'Нет достоверных данных.' : 'Регулирование заблокировано.') : '');
+  if (page !== 'home' || document.hidden) return;
+  setText('readlabel', normal ? 'В комнате' : heading);
+  $('dialState').hidden = !normal || typeof s.relay !== 'boolean';
+  $('dialState').classList.toggle('idle', !s.relay);
   const reading = $('reading');
   reading.className = 'read';
   const chosen = manualDraft ?? s.setpoint;
-  const scale = kind === 'normal' ? FocusDial.target(s.temperature, s.schedule.activeSetpoint, chosen, valid) : undefined;
+  const scale = kind === 'normal' ? FocusDial.target(s.temperature, s.schedule.activeSetpoint, manual ? chosen : undefined, valid) : undefined;
   const backup = kind === 'backup' ? backupPhase(s.backup) : undefined;
   focusDial.update(kind, scale, manualDraft !== undefined && !equals(manualDraft, s.setpoint), backup?.progress);
   if (kind === 'backup') {
@@ -460,6 +526,12 @@ function renderHome() {
     setText('active', lastValid ? deg(s.backup.lastTemperature) : '—');
     setText('active-label', lastValid ? 'Последняя достоверная' +
       (Number.isFinite(age) && age > 0 ? ' · ' + duration(age) + ' назад' : '') : 'Нет достоверного значения');
+  } else if (kind === 'freeze') {
+    reading.classList.add('freeze');
+    setText('reading', 'FREEZE');
+    setText('filtered', s.autoMode === false ? 'Приостановлено' : s.relay ? 'Импульс нагрева' : 'Пауза');
+    setText('active', deg(s.system.chipTemp));
+    setText('active-label', 'Кристалл');
   } else if (kind === 'lock') {
     reading.classList.add('symbol');
     if (!reading.firstElementChild?.classList.contains('lockicon')) reading.innerHTML = lockIcon;
@@ -471,15 +543,16 @@ function renderHome() {
     setText('active-label', valid ? 'Измеренная температура' : 'Нет достоверной температуры');
   } else if (kind === 'normal' && valid) {
     const value = fmt(s.temperature);
+    reading.classList.toggle('long', value.length > 5);
     if (reading.firstChild?.textContent !== value || !reading.firstElementChild) {
       reading.innerHTML = value + '<span class="unit">°C</span>';
     }
     const deviation = s.temperature - s.schedule.activeSetpoint;
     const deviationText = Number.isFinite(deviation)
       ? (deviation > 0 ? '+' : deviation < 0 ? '−' : '') + fmt(Math.abs(deviation)) + ' °C' : '—';
-    setText('filtered', 'Отклонение от уставки ' + deviationText);
+    setText('filtered', deviation === 0 ? 'Точно по цели' : deviationText + ' от цели');
     setText('active', deg(s.schedule.activeSetpoint));
-    setText('active-label', 'Активная уставка');
+    setText('active-label', scheduled ? 'По расписанию' : manual ? 'Ручная цель' : 'Цель');
   } else {
     setText('reading', '—');
     setText('filtered', kind === 'offline' ? 'Актуальное состояние неизвестно' : 'Ожидание данных');
@@ -487,25 +560,27 @@ function renderHome() {
     setText('active-label', 'Активная уставка');
   }
   const limits = resources.get('/api/settings')?.limits;
-  const disabled = !limits || !Number.isFinite(chosen) || !canAdjust();
+  const disabled = !manual || !limits || !Number.isFinite(chosen) || !canAdjust();
+  $('manualPanel').hidden = !manual;
+  $('manualConfirm').hidden = manualDraft === undefined;
   $('minus').disabled = disabled || chosen <= limits.setpointMin;
   $('plus').disabled = disabled || chosen >= limits.setpointMax;
   $('apply').disabled = disabled || manualDraft === undefined || equals(chosen, s.setpoint);
-  setText('manual', fresh() || manualDraft !== undefined ? deg(chosen) : '—');
-  setText('hint', page === 'home' && notice ? notice :
-    manualDraft !== undefined ? 'Изменение уставки · ' + (disabled ? 'применение сейчас недоступно' : 'подтвердите применение') :
-      !transport.hasToken() ? 'Только чтение · ключ доступа в разделе «Система»' :
-        disabled ? 'Изменение уставки сейчас недоступно.' :
-          s.schedule.state === 'active' ? 'Расписание управляет активной уставкой.' : 'Активна ручная уставка.');
-  setText('source', source === '—' ? (fresh() ? 'Нет источника' : 'Неизвестно') : source);
-  setText('source-note', valid ? 'Достоверное измерение' : 'Нет актуального измерения');
-  const next = s.clock.valid && s.schedule.state === 'active' ? at(s.schedule.nextChange, s.clock.utcOffsetMin) : '—';
+  $('cancelManual').disabled = commandBusy;
+  setText('manual', manual ? deg(chosen) : '—');
+  setText('hint', notice || (manual && !transport.hasToken() ? 'Только чтение · ключ доступа в разделе «Система»' :
+    manual && disabled ? 'Изменение цели сейчас недоступно.' : ''));
+  renderSource(s, valid, kind);
+  const next = normal && scheduled && s.clock.valid ? at(s.schedule.nextChange, s.clock.utcOffsetMin) : '—';
+  const point = next !== '—' ? nextSetpoint(s, next) : undefined;
+  $('scheduleRow').hidden = !normal || s.schedule.state === 'off';
+  setText('nextLabel', next !== '—' ? 'Следующая цель' : 'Расписание');
   setText('schedule', !fresh() ? 'Неизвестно' : next !== '—' ? next.slice(11, 16) : scheduleState(s.schedule.state));
-  setText('schedule-note', next !== '—' ? 'Следующее переключение' : 'Состояние расписания');
+  setText('schedule-note', Number.isFinite(point) ? ' → ' + deg(point) : '');
   setText('relay', !fresh() || typeof s.relay !== 'boolean' ? 'Неизвестно' : s.relay ? 'Включено' : 'Выключено');
-  setText('relay-note', fresh() ? 'Команда выхода' : 'Нет свежих данных');
+  setText('relay-note', fresh() ? phaseTime(s.currentCycleSeconds) : '—');
   const rows = [
-    ['Режим', s.mode], ['Причина', reason(s.lastReason)], ['Гистерезис', deg(s.hysteresis)],
+    ['Режим', s.mode], ['После фильтра', valid ? deg(s.filteredTemperature) : '—'], ['Причина', reason(s.lastReason)], ['Гистерезис', deg(s.hysteresis)],
     ['Коэффициент k', fmt(s.k)], ['Текущий цикл', s.currentCycle],
     ['Оценка до уставки', heatingEstimate(s)],
     ['Резервный алгоритм', s.backup.coldStart ? 'Холодный старт' : binary(s.backup.available)],
@@ -519,9 +594,6 @@ function renderHome() {
     $('details').innerHTML = html;
     $('details').dataset.rendered = html;
   }
-  setText('provenance', (connection === 'ws' ? 'Телеметрия · WebSocket' :
-    connection === 'poll' ? 'Телеметрия · опрос HTTP' :
-      transport.inOTA() ? 'Режим OTA · обычный опрос приостановлен' : 'Ожидание связи с термостатом') + ' · UI ' + UI_VERSION);
 }
 
 function updateControls() {
@@ -537,7 +609,7 @@ function updateControls() {
   const cancel = $('discardDraft');
   if (cancel) cancel.hidden = !pageDirty || commandBusy;
   const note = $('pageLink');
-  if (note) note.textContent = !fresh() ? 'Нет свежего статуса · сохранение недоступно.' :
+  if (note) note.textContent = transport.inOTA() ? '' : !fresh() ? 'Нет свежего статуса · сохранение недоступно.' :
     remoteChanged && pageDirty ? 'Устройство изменило данные. Проверьте изменения перед сохранением.' : '';
 }
 
@@ -635,14 +707,21 @@ function loadMessage(route) {
 async function refreshPage({ quiet = false, force = false } = {}) {
   if (transport.inOTA()) return;
   const expected = pageGeneration;
-  const routes = page === 'graph' ? [graphRoute()] : pages[page][2];
+  const routes = page === 'graph' ? [graphRoute()] : [...pages[page][2]];
+  if (page === 'graph' && graphRange === 'long') routes.push('/api/graph');
+  if (page === 'home') {
+    if (!esp8266UI && (!snapshot || liveStatus().source.active === 'ble')) routes.push('/api/ble');
+    if (!snapshot || liveStatus().schedule.state === 'active') routes.push('/api/schedule');
+  }
   lastPagePoll = performance.now();
   if (page === 'home') homeGraphOpen = $('graphdetails').open;
   const requested = page === 'home' && homeGraphOpen ? [...routes, '/api/graph'] : routes;
-  let changed = false;
+  let changed = false, graphChanged = false;
   for (const route of requested) {
     if (expected !== pageGeneration || transport.inOTA()) return;
-    if (quiet && !force && route.startsWith('/api/graph') && Date.now() - (graphFetched?.[route] || 0) < 60000) continue;
+    const summaryOnly = route === '/api/graph' && (page === 'history' || page === 'graph' && graphRange === 'long');
+    if ((quiet || summaryOnly) && !force && route.startsWith('/api/graph') && !failures.has(route) &&
+        Date.now() - (graphFetched?.[route] || 0) < 60000) continue;
     try {
       const next = await transport.get(route);
       if (expected !== pageGeneration || transport.inOTA()) return;
@@ -650,19 +729,22 @@ async function refreshPage({ quiet = false, force = false } = {}) {
       const different = JSON.stringify(before) !== JSON.stringify(next);
       if (different && pageDirty && configVersion(route, before) !== configVersion(route, next)) remoteChanged = true;
       resources.set(route, next);
+      if (route === '/api/ble') bleFetched = performance.now();
       if (route.startsWith('/api/graph')) graphFetched = { ...graphFetched, [route]: Date.now() };
+      if (route === '/api/graph') graphChanged = different || failures.has(route);
       changed ||= different || failures.has(route);
       failures.delete(route);
     } catch (error) {
       if (expected !== pageGeneration || transport.inOTA()) return;
-      if (!resources.has(route) || !quiet) {
+      if (!resources.has(route) || !quiet || ['/api/ble', '/api/schedule'].includes(route) || route.startsWith('/api/graph') || route === '/api/history') {
+        if (route === '/api/graph') graphChanged = true;
         failures.set(route, error.message);
         changed = true;
       }
     }
   }
   renderHome();
-  if (page === 'home' && $('graphdetails').open && (changed || !quiet)) renderHomeGraph();
+  if (page === 'home' && $('graphdetails').open && (graphChanged || !quiet)) renderHomeGraph();
   if (changed || !quiet) renderPage(force && !pageDirty);
   updateControls();
 }
@@ -681,13 +763,22 @@ function configVersion(route, value) {
 
 function updateLivePage() {
   const s = liveStatus();
-  if (page === 'history') setText('currentCycleLive', fresh() ? duration(s.currentCycleSeconds) : '—');
+  if (page === 'history') {
+    setText('currentCycleLive', fresh() ? phaseTime(s.currentCycleSeconds) : '—');
+    updateBackupCycle(s);
+  }
   if (page === 'system') {
+    const chip = $('chipTempLive');
+    if (chip) {
+      chip.parentElement.hidden = esp8266UI || !Number.isFinite(s.system.chipTemp);
+      setText('chipTempLive', fresh() ? deg(s.system.chipTemp) : '—');
+    }
     setText('uptimeLive', fresh() ? duration(s.system.uptimeSeconds, true) : '—');
     setText('clockLive', fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin) : '—');
     setText('heapLive', fresh() ? fmt(s.system.freeHeap / 1024, 1) : '—');
   }
-  if (page === 'climate' || page === 'schedule') setText('activeLive', fresh() ? deg(s.schedule.activeSetpoint) : '—');
+  if (page === 'climate' || page === 'schedule') setText('activeLive',
+    fresh() && s.mode === 'NORMAL' && s.temperatureValid ? deg(s.schedule.activeSetpoint) : '—');
   if (page === 'sensors') updateWired(frame, fresh());
 }
 
@@ -814,15 +905,15 @@ function nativeHost() {
     return !!bridge && typeof bridge.openAppSettings === 'function';
   } catch { return false; }
 }
-function appSettingsItem() {
+function appSettingsItem(desktop = false) {
   if (!nativeHost()) return '';
   const sliders = 'M4 7h4m4 0h8M4 12h10m4 0h2M4 17h2m4 0h10M8 5h4v4H8zM14 10h4v4h-4zM6 15h4v4H6z';
-  return `<button type="button" data-app-settings="1">${navIcon(sliders)}<span>Настройки приложения</span></button>`;
+  return `<button type="button" class="${desktop ? 'desktoponly5' : ''}" data-app-settings="1" title="Настройки приложения" aria-label="Настройки приложения">${navIcon(sliders)}<span>Настройки приложения</span></button>`;
 }
 const navigation = Object.entries(pages);
-$('nav5').innerHTML = navigation.map(([key, [label, path]], i) =>
+$('nav5').innerHTML = navigation.slice(0, 7).map(([key, [label, path]], i) =>
   `<button data-page5="${key}" ${i > 3 ? 'class="desktoponly5"' : ''}>${navIcon(path)}${label}</button>`).join('') +
-  `<button class="more5" id="morebtn5" aria-expanded="false" aria-controls="more5">${navIcon('M4 12h.01m8 0h.01m8 0h.01')}Ещё</button>`;
+  appSettingsItem(true) + `<button class="more5" id="morebtn5" aria-expanded="false" aria-controls="more5">${navIcon('M4 12h.01m8 0h.01m8 0h.01')}Ещё</button>`;
 $('more5').innerHTML = navigation.slice(4).map(([key, [label, path]]) =>
   `<button type="button" data-page5="${key}">${navIcon(path)}<span>${label}</span></button>`).join('') + appSettingsItem();
 
@@ -858,11 +949,11 @@ function navigate(next, focus = true) {
   }
   $('home5').hidden = page !== 'home';
   root.hidden = page === 'home';
-  if (page === 'home') renderHome();
-  else focusDial.reset();
+  if (page !== 'home') focusDial.reset();
+  renderHome();
   closeMore();
   document.querySelectorAll('[data-page5]').forEach(button =>
-    button.setAttribute('aria-current', button.dataset.page5 === page ? 'page' : 'false'));
+    button.setAttribute('aria-current', button.dataset.page5 === page || (['wifi', 'ota'].includes(page) && button.matches('#nav5 [data-page5=system]')) ? 'page' : 'false'));
   updateControls();
   if (focus) $(page === 'home' ? 'home5' : 'page5').focus({ preventScroll: true });
   window.scrollTo(0, 0);
@@ -877,14 +968,20 @@ $('page5').addEventListener('input', event => {
     updateControls();
   }
 });
-document.querySelectorAll('[data-page5]').forEach(button => button.onclick = () => navigate(button.dataset.page5));
+document.addEventListener('click', event => {
+  const button = event.target.closest('button[data-page5]');
+  if (button) {
+    if (button.classList.contains('expand')) graphRange = 'short';
+    navigate(button.dataset.page5);
+  } else if (!event.target.closest('#more5, #morebtn5')) closeMore();
+});
 $('morebtn5').onclick = () => {
   if (!$('more5').hidden) return closeMore();
   $('more5').hidden = false;
   $('morebtn5').setAttribute('aria-expanded', 'true');
   $('more5').querySelector('button').focus();
 };
-$('more5').addEventListener('click', event => {
+document.addEventListener('click', event => {
   if (!event.target.closest('[data-app-settings]')) return;
   event.preventDefault();
   closeMore();
@@ -915,7 +1012,8 @@ dialMotion.addEventListener('change', renderHome);
 
 function applyTheme() {
   document.body.classList.toggle('light', light);
-  $('theme').textContent = light ? '☾' : '☼';
+  $('theme').innerHTML = navIcon(light ? 'M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z' :
+    'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2');
   $('theme').setAttribute('aria-pressed', String(light));
   renderHome();
 }
@@ -931,7 +1029,7 @@ $('theme').onclick = () => {
 
 function adjust(step) {
   const settings = resources.get('/api/settings');
-  if (!canAdjust() || !settings?.limits) return;
+  if ($('manualPanel').hidden || !canAdjust() || !settings?.limits) return;
   const { setpointMin, setpointMax } = settings.limits;
   const current = liveStatus().setpoint;
   const next = Math.max(setpointMin, Math.min(setpointMax, Math.round(((manualDraft ?? current) + step) * 100) / 100));
@@ -939,10 +1037,11 @@ function adjust(step) {
   setNotice('');
 }
 
+$('cancelManual').onclick = () => { manualDraft = undefined; setNotice(''); };
 $('minus').onclick = () => adjust(-.1);
 $('plus').onclick = () => adjust(.1);
 $('apply').onclick = () => {
-  if (Number.isFinite(manualDraft)) void save('/api/settings', { setpoint: manualDraft }, { climate: true, manual: true });
+  if (!$('manualPanel').hidden && Number.isFinite(manualDraft)) void save('/api/settings', { setpoint: manualDraft }, { climate: true, manual: true });
 };
 
 applyTheme();

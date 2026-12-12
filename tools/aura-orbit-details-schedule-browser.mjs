@@ -20,7 +20,11 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   };
   const openSystem = async () => {
     await openPage('system', true);
-    await waitFor(`${id('wifiEdit')} && ${id('mqttEdit')} && ${id('clockEdit')}`);
+    await waitFor(`${id('mqttEdit')} && ${id('clockEdit')}`);
+  };
+  const openWifi = async () => {
+    await openPage('wifi', true);
+    await waitFor(`!!${id('wifiEdit')}`);
   };
   const openSensors = async () => {
     await openPage('sensors', true);
@@ -43,20 +47,23 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   await viewport(390, 844);
   await visit('/');
   await waitFor('fresh()');
-  assert.deepEqual(await js(`[${id('regulationDetails')}.open, ${id('graphdetails')}.open, ${stored}]`), [false, false, null]);
-  assert.equal(historyRequests(), 0);
-  await recordWrites();
-  await toggle('#regulationDetails', true);
-  await toggle('#graphdetails', true);
+  assert.deepEqual(await js(`[${id('regulationDetails')}.open, ${id('graphdetails')}.open, ${stored}]`), [false, true, null]);
   await waitFor('!!document.querySelector("#graphDetail svg")');
   assert.equal(historyRequests(), 1);
-  assert.equal(await js('detailsWrites'), 2);
+  await recordWrites();
+  await toggle('#regulationDetails', true);
+  await toggle('#graphdetails', false);
+  await toggle('#graphdetails', true);
+  await waitFor('!!document.querySelector("#graphDetail svg")');
+  await waitFor('!!document.querySelector("#graphDetail svg")');
+  assert.equal(historyRequests(), 2);
+  assert.equal(await js('detailsWrites'), 3);
   await emit(2000, { t: 23.61 });
   await click('#theme');
   await openSystem();
   assert.deepEqual(await js(`[${id('deviceDetails')}.open, ${id('maintenanceDetails')}.open]`), [true, false]);
   await toggle('#deviceDetails', false);
-  for (const [outer, inner] of [['wifiDetails', 'wifiEdit'], ['mqttDetails', 'mqttEdit'], ['clockDetails', 'clockEdit']]) {
+  for (const [outer, inner] of [['mqttDetails', 'mqttEdit'], ['clockDetails', 'clockEdit']]) {
     await toggle('#' + outer, true);
     await toggle('#' + inner, true);
     await toggle('#' + outer, false);
@@ -78,16 +85,18 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   assert.equal(await js('detailsWrites'), writes);
   assert.ok(await js('detailToggles.every(Boolean)'), 'Chromium delivers trusted native toggles, including programmed ones');
 
+  await openWifi();
   await toggle('#wifiDetails', true);
   assert.equal(await js(`${id('wifiEdit')}.open`), true);
   await enter('#wifiSSID', 'unsaved fixture Wi-Fi');
   await emit(2003, { ol: true });
-  assert.equal(await js(`${id('maintenanceDetails')}.open`), true);
+  assert.equal(await js(`${id('wifiForm')}.closest('fieldset').disabled`), true);
   await openPage('home', true);
   await openSystem();
   assert.equal(await js(`${id('maintenanceDetails')}.open`), true);
   await emit(2004, { ol: false });
   assert.equal(await js(`${id('maintenanceDetails')}.open`), false);
+  await openWifi();
   assert.equal(await js(`${id('wifiSSID')}.value`), 'unsaved fixture Wi-Fi');
   assert.equal(await js('pageDirty'), true);
   assert.doesNotMatch(await js(`localStorage.getItem('${storage}')`), /fixture Wi-Fi/);
@@ -189,19 +198,19 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
     stale: { maintenanceDetails: true } };
   await js(`localStorage.setItem('${storage}', ${JSON.stringify(JSON.stringify(dirty))})`);
   await reload();
-  assert.deepEqual(await js(`[${id('regulationDetails')}.open, ${id('graphdetails')}.open]`), [true, false]);
+  assert.deepEqual(await js(`[${id('regulationDetails')}.open, ${id('graphdetails')}.open]`), [true, true]);
   await toggle('#regulationDetails', false);
   const cleaned = await js(stored);
   assert.deepEqual(cleaned.home, { regulationDetails: false });
   assert.deepEqual(cleaned.system, {});
-  assert.deepEqual(Object.keys(cleaned), ['home', 'system', 'sensors']);
+  assert.deepEqual(Object.keys(cleaned), ['home', 'wifi', 'system', 'sensors']);
   assert.equal(Object.keys(cleaned.sensors).length, 129);
   assert.equal(cleaned.sensors['ds18b20:28-000000000001'], undefined);
   assert.equal(cleaned.sensors.busDiagnostics, true);
   for (const malformed of ['{broken', 'true', '[]']) {
     await js(`localStorage.setItem('${storage}', ${JSON.stringify(malformed)})`);
     await reload();
-    assert.deepEqual(await js(`[${id('regulationDetails')}.open, ${id('graphdetails')}.open]`), [false, false]);
+    assert.deepEqual(await js(`[${id('regulationDetails')}.open, ${id('graphdetails')}.open]`), [false, true]);
   }
   const { identifier } = await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
     const originalGet = Storage.prototype.getItem, originalSet = Storage.prototype.setItem;
@@ -214,18 +223,19 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
       return originalSet.call(this, k, value);
     };` });
   await reload();
-  await openSystem();
+  await openWifi();
   await toggle('#wifiDetails', true);
   await openPage('home', true);
-  await openSystem();
+  await openWifi();
   assert.equal(await open('#wifiDetails'), true);
   await cdp('Page.removeScriptToEvaluateOnNewDocument', { identifier });
   await reload();
   console.log('PASS defaults, explicit false, redraw, reload, reopened tab, browser and mock device restart, theme, nested sections, OTA, drafts, sensors, bounded storage, storage errors and graph request deduplication');
 
   await openPage('history', true);
-  await waitFor("!!document.querySelector('#page5 .section5:nth-of-type(2) .bar5 i')");
-  assert.equal(await js("getComputedStyle(document.querySelector('#page5 .section5:nth-of-type(2) .bar5 i')).backgroundColor"), 'rgb(191, 115, 63)');
+  await waitFor("!!document.querySelector('#page5 .section5:nth-of-type(3) .bar5 i')");
+  assert.equal(await js("getComputedStyle(document.querySelector('#page5 .section5:nth-of-type(3) .bar5 i')).backgroundColor"), 'rgb(191, 115, 63)');
+  assert.match(await js("document.querySelector('.phases').innerText"), /00:57:24/);
   await testSchedule({ js, cdp, click, waitFor, viewport, shot, openPage, calls, enter, confirmedSave, schedule, key });
 }
 
