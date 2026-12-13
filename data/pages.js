@@ -1326,7 +1326,7 @@ function flashRows(sys) {
     row('Записи с переносами', sys.nvsWrites) + row('Стирания журнала', sys.nvsErases) +
     row('Ротации', sys.nvsRotations) + row('Пропуски дублей', flash?.duplicates) +
     row('Ошибки записи', flash?.writeErrors) + row('Отложенные попытки', flash?.deferred) +
-    row('Потери настроек', sys.nvsDropped) + row('Стираний за 24 часа работы', rate) +
+    row('Потери настроек', sys.nvsDropped) + row('Средний темп стираний, в сутки', rate) +
     row('Максимальное время стирания', unit(sys.nvsEraseMsMax, 'мс')) +
     row('Статистика износа', wearState) + (wear ?
       row('Стирания с начала наблюдения', wear.total) + row('Максимум на сектор', wear.max) +
