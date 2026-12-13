@@ -23,6 +23,7 @@
 
 #if !defined(TH_PLATFORM_ESP8266)
 #include <ESPAsyncWebServer.h>
+#include <WebResponseImpl.h>
 // otaPendingVerify()/otaMarkValid() — статусы образа и подтверждение отката.
 #include <esp_ota_ops.h>
 #endif
@@ -189,6 +190,15 @@ bool otaBegin(size_t sizeHint) {
 #endif
 }
 
+bool otaBeginExact(size_t size) {
+#if defined(TH_PLATFORM_ESP32)
+    s_otaWritten = 0;
+    return Update.begin(size);
+#else
+    return false;
+#endif
+}
+
 bool otaBeginFs(size_t sizeHint) {
     s_otaWritten = 0;
 #if defined(TH_PLATFORM_ESP8266)
@@ -257,7 +267,7 @@ bool otaEnd() {
     // eboot-команда пишется только при успехе.
     return Update.end(true);
 #else
-    return Update.end(true);
+    return Update.end(false);
 #endif
 }
 
@@ -285,7 +295,11 @@ void otaAbort() {
     // end() без аргументов: образ неполон, переключения загрузочного раздела
     // не будет — предыдущая прошивка остаётся рабочей. Ровно то, что web.cpp
     // делал прямым Update.end() в ветках отказа; теперь у действия есть имя.
+#if defined(TH_PLATFORM_ESP32)
+    Update.abort();
+#else
     Update.end();
+#endif
 }
 
 bool otaHasError() { return Update.hasError(); }
@@ -316,14 +330,17 @@ bool otaPendingVerify() {
 
 bool otaMarkValid() {
 #if !defined(TH_PLATFORM_ESP8266)
-    if (!otaPendingVerify()) return true;
+    if (!otaPendingVerify()) return false;
     // [Шаг 7 плана порта, причина 2] Подтверждение ПОСЛЕ самопроверки.
     // Ядро Arduino делало бы это само в initArduino() (esp32-hal-misc.c:
     // verifyOta() по умолчанию true), но тогда образ, падающий в setup(),
     // уже помечен валидным и не откатится никогда. Переопределение
     // verifyRollbackLater() (в разделе ESP32 ниже) откладывает подтверждение
     // до этого вызова — см. otaPendingVerify().
-    if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+    const auto* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK ||
+        esp_ota_get_state_partition(running, &state) != ESP_OK || state != ESP_OTA_IMG_VALID) {
         LOG_E("OTA", "could not confirm the running image");
         return false;
     }
@@ -534,6 +551,12 @@ String Request::uri() const {
 
 uintptr_t Request::identity() const {
     return reinterpret_cast<uintptr_t>(s_req);
+}
+
+void Request::onDisconnect(void (*handler)(uintptr_t)) const {
+    if (auto* request = s_req) {
+        request->onDisconnect([request, handler]() { handler(reinterpret_cast<uintptr_t>(request)); });
+    }
 }
 
 Method Request::method() const {
@@ -884,6 +907,7 @@ UploadStage Response::uploadStage() const {
 String Response::uploadName() const { return s_upload.name; }
 size_t Response::uploadTotalSize() const { return s_upload.total; }
 size_t Response::uploadCurrentSize() const { return s_upload.length; }
+size_t Response::uploadOffset() const { return s_upload.index; }
 uint8_t* Response::uploadBuffer() const { return s_upload.buffer; }
 bool Response::uploadSizeExact() const { return s_upload.exact; }
 
@@ -1168,11 +1192,28 @@ WiFiClient& Server::rawClient() { return s_deadClient; }
 
 // --- Статика ---
 
+static std::atomic<unsigned> fileReaders{0};
+
+unsigned staticFileReaders() { return fileReaders.load(); }
+
+struct StaticFileLease {
+    StaticFileLease() { ++fileReaders; }
+    ~StaticFileLease() { --fileReaders; }
+};
+
+// Reverse base destruction closes the native file response before releasing its lease.
+class TrackedFileResponse : private StaticFileLease, public AsyncFileResponse {
+public:
+    TrackedFileResponse(fs::File file, const char* path, const char* type)
+        : AsyncFileResponse(std::move(file), path, type) {}
+};
+
 bool sendStaticFile(const char* path, const char* contentType,
                     const char* contentEncoding, const char* cacheControl,
                     bool legacyNoCache,
                     bool (*beginStream)(const char* path, size_t size,
-                                        const char* contentType)) {
+                                        const char* contentType),
+                    const char* contentSecurityPolicy) {
     if (!s_req || !path) return false;
 
 // Заголовки добавляются к ответу, а не к запросу: addHeader() в этой
@@ -1189,7 +1230,9 @@ bool sendStaticFile(const char* path, const char* contentType,
         if (f) f.close();
         r = new HeadOnlyResponse(200, contentType, sz);
     } else {
-        r = s_req->beginResponse(LittleFS, path, contentType);
+        File file = LittleFS.open(path, "r");
+        if (!file) return false;
+        r = new TrackedFileResponse(std::move(file), path, contentType);
     }
     if (!r) return false;
     if (contentEncoding) {
@@ -1197,6 +1240,7 @@ bool sendStaticFile(const char* path, const char* contentType,
         r->addHeader("Vary", "Accept-Encoding");
     }
     if (cacheControl) r->addHeader("Cache-Control", cacheControl);
+    if (contentSecurityPolicy) r->addHeader("Content-Security-Policy", contentSecurityPolicy);
     if (legacyNoCache) {
         r->addHeader("Pragma", "no-cache");
         r->addHeader("Expires", "0");
@@ -1213,6 +1257,10 @@ bool sendStaticFile(const char* path, const char* contentType,
 #else
 
 // --- Request ---
+
+void Request::onDisconnect(void (*)(uintptr_t)) const {}
+size_t Response::uploadOffset() const { return 0; }
+unsigned staticFileReaders() { return 0; }
 
 bool Request::hasHeader(const char* name) const {
     return s_server && s_server->raw().hasHeader(name);
@@ -1569,7 +1617,8 @@ bool sendStaticFile(const char* path, const char* contentType,
                     const char* contentEncoding, const char* cacheControl,
                     bool legacyNoCache,
                     bool (*beginStream)(const char* path, size_t size,
-                                        const char* contentType)) {
+                                        const char* contentType),
+                    const char* contentSecurityPolicy) {
     (void)contentEncoding; (void)cacheControl; (void)legacyNoCache;
 
     // Файл открывает вызывающий: только он знает про g_stream. Порт на этой

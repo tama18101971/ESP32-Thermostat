@@ -35,7 +35,7 @@ if env_name in ("esp32", "esp32-c3"):
         # без каталога data32 у ESP32 уехал бы чужой интерфейс.
         raise SystemExit(
             "ui_data_dir: каталог %s с ресурсами Aura Orbit не найден" % UI_DIR_ESP32)
-    env.Replace(PROJECT_DATA_DIR=target_dir)
+    env.Replace(PROJECT_DATA_DIR=target_dir, THERMOSTAT_UI_PLATFORM={"esp32": 1, "esp32-c3": 2}[env_name])
     print("ui_data_dir: %s -> LittleFS из %s" % (env_name, UI_DIR_ESP32))
 else:
     print("ui_data_dir: %s -> LittleFS из data (по умолчанию)" % env_name)

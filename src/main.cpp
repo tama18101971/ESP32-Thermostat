@@ -39,6 +39,7 @@
 #include "port/board.h"
 #include "port/sys.h"
 #include "port/http.h"   // otaPendingVerify()/otaMarkValid() [шаг 7 плана порта]
+#include "port/ota_runtime.h"
 #include "web/web.h"
 #include "mqtt/mqtt.h"
 #if TH_BLE_USE
@@ -97,6 +98,85 @@ static bool        s_loopPrevDone  = false;
 // Текущий проход дошёл до конца. Ставится перед yield(), читается на
 // следующем проходе вместе с этапом, на котором петля стояла.
 static bool        s_loopDone      = false;
+
+#if TH_RELIABLE_OTA
+static th::ota::Trial s_trial;
+static port::TrialTicket s_ticket{};
+static bool s_knownTicket = false;
+static bool s_trialWatchdog = false;
+static bool s_layoutOk = false;
+static uint32_t s_lastProbeMs = 0;
+static uint32_t s_minHeap = UINT32_MAX;
+static uint32_t s_bootExitMs = 0;
+static uint32_t s_maxGap = 0;
+
+static void beginOtaTrial() {
+    const auto boot = port::otaBootState();
+    s_trial.begin(boot, 0);
+    th::web::otaSetBootStatus(s_trial.canUpdate() ? "normal" :
+        boot == th::ota::BootState::Pending ? "pending" : "state_read_error", s_trial.canUpdate());
+    if (boot == th::ota::BootState::Pending) {
+        s_trialWatchdog = port::otaWatchdogStart();
+        s_knownTicket = port::otaReadTrialTicket(s_ticket);
+        s_layoutOk = port::otaLayoutMatches();
+    }
+    const auto running = port::otaRunningImage();
+    const auto other = port::otaOtherImage();
+    LOG_I("OTA", "running=%s @0x%x %s other=%s @0x%x %s reset=%s loopWdt=%u",
+          running.build, (unsigned)running.address, running.state, other.build, (unsigned)other.address,
+          other.state, port::sysResetReason(), (unsigned)s_trialWatchdog);
+}
+
+static void serviceOtaTrial(uint32_t now, uint32_t gap, bool previousPassCompleted) {
+    using namespace th::ota;
+    const auto heap = port::sysFreeHeap();
+    if (heap < s_minHeap) s_minHeap = heap;
+    if (gap > s_maxGap) s_maxGap = gap;
+    if (!s_bootExitMs && th::thermostat().mode() != th::THERMOSTAT_MODE_BOOT) {
+        s_bootExitMs = now;
+        LOG_I("OTA", "BOOT exited at %u ms, min heap=%u, max loop gap=%u ms",
+              (unsigned)s_bootExitMs, (unsigned)s_minHeap, (unsigned)s_maxGap);
+    }
+    th::web::otaReportHealth(s_minHeap, s_maxGap, s_bootExitMs);
+    if (s_trial.phase() != Phase::Pending) return;
+
+    if (s_trialWatchdog) port::otaWatchdogFeed();
+    uint8_t digest[32];
+    bool uiPresent = false;
+    const bool uiChecked = th::web::otaUiIdentity(digest, uiPresent);
+    const bool recovery = s_knownTicket && s_ticket.recoveryOnly;
+    const char* reason = nullptr;
+    if (!s_layoutOk) reason = "flash_layout";
+    else if (!s_trialWatchdog) reason = "loop_watchdog_unavailable";
+    else if (uiChecked && !uiPresent && !recovery) reason = "ui_missing";
+    else if (uiChecked && uiPresent && s_knownTicket && !recovery &&
+             memcmp(digest, s_ticket.uiDigest, sizeof(digest))) reason = "ui_identity_changed";
+
+    if (!reason && uiChecked && th::web::otaHttpStarted() &&
+        (!s_lastProbeMs || now - s_lastProbeMs >= 8000) && port::otaStartHttpProbe(!uiPresent)) {
+        s_lastProbeMs = now;
+    }
+    constexpr uint32_t kMaxHealthyLoopGapMs = 2000;
+    const bool stable = s_bootExitMs && previousPassCompleted && gap <= kMaxHealthyLoopGapMs &&
+        th::storage().ready() && !port::boardRelayWatchdogTripped() && heap >= TH_HEAP_LOW_WARN &&
+        port::sysMaxFreeBlock() >= 8192 && port::otaHttpProbeHealthy(now);
+    const auto action = s_trial.update(now, reason ? Readiness::Critical : stable ? Readiness::Ready : Readiness::Waiting);
+    if (action == Action::None) return;
+    if (action == Action::Confirm && port::otaMarkValid()) {
+        s_trial.confirmed();
+        th::web::otaSetBootStatus("confirmed", true);
+    } else {
+        if (!reason) reason = action == Action::Confirm ? "confirm_failed" : "trial_deadline";
+        LOG_E("OTA", "trial failed: %s; requesting rollback", reason);
+        th::web::otaSetBootStatus(reason, false);
+        port::otaRequestRollback();
+        s_trial.diagnostic();
+        LOG_E("OTA", "rollback did not restart the device; diagnostic mode");
+    }
+    if (s_trialWatchdog) port::otaWatchdogStop();
+    s_trialWatchdog = false;
+}
+#endif
 
 static void heartbeat(uint32_t nowMs) {
     if (TH_SERIAL_HEARTBEAT_MS == 0) return;
@@ -202,6 +282,9 @@ void setup() {
 
     // --- ШАГ 0. БЕЗОПАСНОСТЬ: реле ВЫКЛЮЧЕНО до всего остального ---
     th::safety::begin();
+#if TH_RELIABLE_OTA
+    beginOtaTrial();
+#endif
 
     // [AUD-030] Аварийный резерв кучи выделяется раньше всего, пока куча ещё
     // не фрагментирована: на ESP8266 единственный способ пережить внезапный
@@ -276,15 +359,6 @@ void setup() {
     // При пустом host вызов ничего не делает — ни аллокации, ни попытки.
     th::mqtt::mqtt().begin();
 
-    // [Шаг 7 плана порта] Статус нового OTA-образа. PENDING_VERIFY — норма
-    // после перезагрузки на свежепрошитой прошивке; подтверждение случится на
-    // первом проходе loop(), а ДО него любой перезапуск (включая питание)
-    // откатил бы образ обратно. Строка — единственный след такого отката:
-    // загрузчик меняет раздел молча.
-    if (port::otaPendingVerify()) {
-        LOG_W("OTA", "image pending verify - reboot before confirm rolls back");
-    }
-
     s_heartbeatMs = millis();
     port::boardArmRelayWatchdog(TH_SAFETY_LOOP_TIMEOUT_MS);
 }
@@ -312,6 +386,10 @@ void setup() {
 // ---------------------------------------------------------------------------
 void loop() {
     const uint32_t now = millis();
+#if TH_RELIABLE_OTA
+    const bool previousPassCompleted = s_loopLastMs != 0 && s_loopDone;
+    const uint32_t gapMs = previousPassCompleted ? now - s_loopLastMs : 0;
+#endif
 
     // [A-L15] Новый проход петли: открывает окно бюджета вывода в журнал.
     tlog::loopBegin();
@@ -359,13 +437,6 @@ void loop() {
 #endif
     // Команда autoMode уже могла поставить паузу с более свежей меткой millis().
     th::thermostat().update(millis());
-    // Leave a pending OTA image unconfirmed until its core and storage are usable.
-    static bool otaChecked = !port::otaPendingVerify();
-    if (!otaChecked && th::thermostat().mode() != th::THERMOSTAT_MODE_BOOT &&
-        th::storage().ready() && th::web::fsMounted()) {
-        otaChecked = port::otaMarkValid();
-    }
-
     // 2) Часы: сверка RTC (раз в минуту) и запуск синхронизации SNTP.
     //    Идёт ДО записи Flash и ДО graphHistory().tick(), потому что от
     //    известного времени зависит граница часового агрегата графика.
@@ -418,6 +489,9 @@ void loop() {
     // 6) Диагностика.
     s_loopStage = "диагностика";
     heartbeat(now);
+#if TH_RELIABLE_OTA
+    serviceOtaTrial(millis(), gapMs, previousPassCompleted);
+#endif
 
     s_loopStage = "yield";
     s_loopDone  = true;

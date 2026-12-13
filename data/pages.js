@@ -13,7 +13,7 @@ function createTransport({
   fetchImpl = globalThis.fetch.bind(globalThis),
   WebSocketImpl = globalThis.WebSocket,
   location = globalThis.location, now = () => performance.now(),
-  timeoutMs = 7000, tickMs = 1000,
+  timeoutMs = 7000, tickMs = 1000, readOnly = false,
 } = {}) {
   const reads = new Set([
     '/api/ping', '/api/status', '/api/settings', '/api/schedule', '/api/sensors',
@@ -40,14 +40,14 @@ function createTransport({
 
   try {
     const saved = globalThis.localStorage?.getItem(tokenKey);
-    if (saved && validToken(saved)) key = saved.toLowerCase();
+    if (!readOnly && saved && validToken(saved)) key = saved.toLowerCase();
   } catch { /* Storage is optional. */ }
 
   // Keep every open tab in step when another tab enters or revokes the key.
   // The storage event is not fired in the tab that made the change, so its
   // existing setToken() path remains the single-tab notification.
   globalThis.addEventListener?.('storage', event => {
-    if (event.key !== tokenKey && event.key !== null) return;
+    if (readOnly || (event.key !== tokenKey && event.key !== null)) return;
     const next = event.newValue && validToken(event.newValue)
       ? event.newValue.toLowerCase() : '';
     if (next === key) return;
@@ -56,6 +56,7 @@ function createTransport({
   });
 
   function setToken(value = '') {
+    if (readOnly) return;
     if (value && !validToken(value)) {
       throw new Error('Проверьте 16 знаков ключа из Serial.');
     }
@@ -79,6 +80,7 @@ function createTransport({
     timeout = timeoutMs, headers = {}, controller = new AbortController(),
   } = {}) {
     if (controller.signal.aborted) throw new DeviceError('Запрос отменён.');
+    if (readOnly && method !== 'GET') throw new DeviceError('Проверочный интерфейс доступен только для чтения.');
     if (command && !key) throw new DeviceError('Введите ключ доступа.', 401);
     if (command) headers['X-Auth-Token'] = key;
     const timer = setTimeout(() => controller.abort(), timeout);
@@ -1201,6 +1203,7 @@ function updateWired(frame, freshData) {
 'use strict';
 
 let scanResult, otaFormat, otaChip, otaAttempted = false;
+let recoveryAvailable;
 
 const input = (id, label, value, type = 'text', attrs = '') =>
   `<label class="line5"><span>${label}</span><input id="${id}" type="${type}" value="${escapeHTML(value ?? '')}" ${attrs}></label>`;
@@ -1282,6 +1285,18 @@ function wifiPage() {
 }
 
 function otaPage() {
+  if (!esp8266UI && (uiRelease || recoveryAvailable)) {
+    return {
+      html: backToSystem + title('09', 'Обновление по Wi-Fi', '') +
+        `<div class="split5">${stat('Контроллер', '<span id="otaDevice"></span>')}
+        ${stat('Прошивка', '<span id="otaFirmware"></span>')}${stat('Интерфейс', UI_VERSION)}</div>
+        <section class="section5">
+        <a href="/recovery#update-firmware">Прошивка</a><p>Запись образа и проверка новой сборки.</p>
+        <a href="/recovery#update-interface">Интерфейс</a><p>Загрузка пакета, проверка и возврат к предыдущему выпуску.</p>
+        <a href="/recovery#emergency">Аварийное восстановление</a><p>Запись полного образа при повреждении LittleFS.</p>
+        </section>`,
+    };
+  }
   return {
     html: backToSystem + title('09', 'Обновление по Wi-Fi', 'Установка прошивки или веб-интерфейса из файла .bin.') +
       `<div class="split5">${stat('Контроллер', '<span id="otaDevice"></span>')}
@@ -1384,10 +1399,10 @@ function systemView() {
 function updateSystemControls() {
   const active = transport.inOTA();
   if ($('exportBtn')) $('exportBtn').disabled = active || commandBusy;
-  if (!$('otaContinue')) return;
   const sys = liveStatus().system;
   setText('otaDevice', esp8266UI ? 'ESP8266' : shortDevice(sys.device));
   setText('otaFirmware', sys.firmware || '—');
+  if (!$('otaContinue')) return;
   setText('otaState', active ? 'Сессия OTA' : otaLocked() ? 'Реле заблокировано' :
     !fresh() ? 'Ожидание связи' : transport.hasToken() ? 'Подготовка' : 'Для обновления нужен ключ доступа');
   $('otaBtn').parentElement.hidden = otaLocked();
@@ -1703,6 +1718,13 @@ function bindAP() {
 }
 
 function bindOTA() {
+  if (!esp8266UI && recoveryAvailable === undefined && !uiTrial) {
+    void fetch('/api/ota/status', {cache: 'no-store'}).then(response => {
+      if (!response.ok) return;
+      recoveryAvailable = true;
+      if ($('otaContinue')) renderPage(true);
+    }).catch(() => {});
+  }
   $('otaBtn').onclick = openOTA;
   $('otaContinue').onclick = showUpload;
   $('otaObserve').onclick = () => {

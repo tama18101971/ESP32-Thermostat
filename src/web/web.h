@@ -45,6 +45,10 @@ const char* wifiHostname();
 bool        wifiScanInProgress();
 bool        fsMounted();          // доступна ли файловая система LittleFS
 uint16_t    wsClients();
+bool        otaUiIdentity(uint8_t digest[32], bool& present);
+bool        otaHttpStarted();
+void        otaSetBootStatus(const char* phase, bool allowUpdates);
+void        otaReportHealth(uint32_t minHeap, uint32_t maxGap, uint32_t bootExit);
 
 /** [A-H2] Продлить срок OTA-блокировки реле.
  *  Вызывается из потока загрузки прошивки: пока файл идёт, управление

@@ -9,7 +9,7 @@ function createTransport({
   fetchImpl = globalThis.fetch.bind(globalThis),
   WebSocketImpl = globalThis.WebSocket,
   location = globalThis.location, now = () => performance.now(),
-  timeoutMs = 7000, tickMs = 1000,
+  timeoutMs = 7000, tickMs = 1000, readOnly = false,
 } = {}) {
   const reads = new Set([
     '/api/ping', '/api/status', '/api/settings', '/api/schedule', '/api/sensors',
@@ -36,14 +36,14 @@ function createTransport({
 
   try {
     const saved = globalThis.localStorage?.getItem(tokenKey);
-    if (saved && validToken(saved)) key = saved.toLowerCase();
+    if (!readOnly && saved && validToken(saved)) key = saved.toLowerCase();
   } catch { /* Storage is optional. */ }
 
   // Keep every open tab in step when another tab enters or revokes the key.
   // The storage event is not fired in the tab that made the change, so its
   // existing setToken() path remains the single-tab notification.
   globalThis.addEventListener?.('storage', event => {
-    if (event.key !== tokenKey && event.key !== null) return;
+    if (readOnly || (event.key !== tokenKey && event.key !== null)) return;
     const next = event.newValue && validToken(event.newValue)
       ? event.newValue.toLowerCase() : '';
     if (next === key) return;
@@ -52,6 +52,7 @@ function createTransport({
   });
 
   function setToken(value = '') {
+    if (readOnly) return;
     if (value && !validToken(value)) {
       throw new Error('Проверьте 16 знаков ключа из Serial.');
     }
@@ -75,6 +76,7 @@ function createTransport({
     timeout = timeoutMs, headers = {}, controller = new AbortController(),
   } = {}) {
     if (controller.signal.aborted) throw new DeviceError('Запрос отменён.');
+    if (readOnly && method !== 'GET') throw new DeviceError('Проверочный интерфейс доступен только для чтения.');
     if (command && !key) throw new DeviceError('Введите ключ доступа.', 401);
     if (command) headers['X-Auth-Token'] = key;
     const timer = setTimeout(() => controller.abort(), timeout);

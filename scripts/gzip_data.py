@@ -35,14 +35,18 @@ data32/. Для ESP8266 шесть модулей объединяются в pa
 """
 
 import gzip
+import hashlib
 import os
 import re
+import struct
 import zlib
+from pathlib import Path
 
 # Список соответствует маршрутам статических файлов в web::begin().
 PAGE_MODULES = ("climate.js", "graph.js", "history.js",
                 "schedule.js", "sensors.js", "system.js")
 GZIP_TARGETS = ("index.html", "style.css", "app.js", "pages.js") + PAGE_MODULES
+PACKAGE_ASSETS = ("index.html", "style.css", "app.js") + PAGE_MODULES + ("favicon.ico", "favicon.svg")
 
 
 # Файл-источник версии UI и файл, куда подставляются ?v=.
@@ -170,6 +174,46 @@ def gzip_data(src_dir, project_dir):
             name, len(payload), os.path.getsize(dst)))
 
 
+def build_ui_package(source, output, platform, api):
+    source = Path(source)
+    contents = [(source / name).read_bytes() for name in PACKAGE_ASSETS]
+    version = UI_VERSION_RE.search(contents[2].decode("utf-8")).group(1)
+    fingerprint = hashlib.sha256()
+    for name, payload in zip(PACKAGE_ASSETS, contents):
+        fingerprint.update(name.encode("ascii") + b"\x00" + hashlib.sha256(payload).digest())
+    release = version + "-" + fingerprint.hexdigest()[:10]
+    if len(release) >= 24:
+        raise ValueError(f"UI release exceeds 23 characters: {release}")
+    assets = "|".join(re.escape(name) for name in PACKAGE_ASSETS[1:])
+    html, count = re.subn(r'((?:href|src)="/(?:' + assets + r'))\?v=[^"]*"',
+                          lambda m: f'{m.group(1)}?ui={release}"', contents[0].decode("utf-8"))
+    if count != len(PACKAGE_ASSETS) - 2:  # index and the inline SVG favicon
+        raise ValueError("Missing versioned UI assets in index.html")
+    html = html.replace('<html lang="ru">', f'<html lang="ru" data-ui-release="{release}">', 1)
+    html = html.replace('<head>', '<head><script>window.addEventListener("error",()=>{'
+                        'window.uiLoadFailed=true},true)</script>', 1)
+    contents[0] = html.encode("utf-8")
+    manifest = struct.pack("<4sBBBBHH24s", b"THUI", 1, platform, len(contents), 0,
+                           api, api, release.encode("ascii"))
+    stored = []
+    for index, (name, original) in enumerate(zip(PACKAGE_ASSETS, contents)):
+        payload = gzip.compress(original, compresslevel=9, mtime=0) if index < 9 else original
+        if index < 9 and gzip.decompress(payload) != original:
+            raise ValueError(f"UI gzip verification failed for {name}")
+        if not payload or len(payload) > 144 * 1024:
+            raise ValueError(f"UI file exceeds the asset limit: {name}")
+        manifest += struct.pack("<II32s", index, len(payload), hashlib.sha256(payload).digest())
+        stored.append(payload)
+    package = manifest + b"".join(stored)
+    if len(package) > 320 * 1024:
+        raise ValueError("UI package exceeds the device limit")
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if not output.is_file() or output.read_bytes() != package:
+        output.write_bytes(package)
+    print(f"gzip_data: {output.name} {release} ({len(package)} bytes)")
+
+
 def _in_scons():
     # PlatformIO исполняет extra_scripts через exec в пространстве SCons,
     # где определён Import. При автономном запуске (python scripts/...)
@@ -183,8 +227,14 @@ def _in_scons():
 
 if _in_scons():
     Import("env")  # noqa: F821 — предоставляется PlatformIO
-    gzip_data(env.subst("$PROJECT_DATA_DIR"), env.subst("$PROJECT_DIR"))
-else:
+    source, project = env.subst("$PROJECT_DATA_DIR"), env.subst("$PROJECT_DIR")
+    gzip_data(source, project)
+    platform = env.get("THERMOSTAT_UI_PLATFORM")
+    if platform:
+        format_header = (Path(project) / "src/ota/ui_format.h").read_text(encoding="utf-8")
+        api = int(re.search(r"kHttpApi = (\d+);", format_header).group(1))
+        build_ui_package(source, Path(env.subst("$BUILD_DIR")) / "thermostat-ui.bin", platform, api)
+elif __name__ == "__main__":
     project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for directory in ("data32", "data"):
         gzip_data(os.path.join(project_dir, directory), project_dir)

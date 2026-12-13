@@ -240,6 +240,7 @@ public:
     /** Идентификатор запроса, стабильный между upload callback и post handler.
      *  Нужен для привязки OTA-сессии к одному HTTP-запросу. */
     uintptr_t identity() const;
+    void onDisconnect(void (*handler)(uintptr_t)) const;
 };
 
 /** Стадия multipart-загрузки текущего запроса (только OTA). */
@@ -305,6 +306,7 @@ public:
     UploadStage uploadStage() const;
     size_t      uploadTotalSize() const;
     size_t      uploadCurrentSize() const;
+    size_t      uploadOffset() const;
     /** Указатель не константный: Update.write() принимает uint8_t*, и снятие
      *  константности здесь честнее, чем каст в прикладном коде. */
     uint8_t*    uploadBuffer() const;
@@ -474,7 +476,10 @@ bool sendStaticFile(const char* path, const char* contentType,
                     const char* contentEncoding, const char* cacheControl,
                     bool legacyNoCache,
                     bool (*beginStream)(const char* path, size_t size,
-                                        const char* contentType));
+                                        const char* contentType),
+                    const char* contentSecurityPolicy = nullptr);
+unsigned staticFileReaders();
+bool otaBeginExact(size_t size);
 
 /** Требуется ли перезапуск сервера при смене режима Wi-Fi.
  *

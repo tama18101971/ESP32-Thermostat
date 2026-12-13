@@ -1,6 +1,8 @@
 'use strict';
 
-const UI_VERSION = '6.2.12';
+const UI_VERSION = '6.2.13';
+const uiRelease = globalThis.document?.documentElement?.dataset.uiRelease;
+const uiTrial = Boolean(uiRelease && new URLSearchParams(location.search).get('trial') === uiRelease);
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -244,6 +246,7 @@ const dialMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const focusDial = FocusDial.mount($('focus-dial'), dialMotion);
 
 const transport = createTransport({
+  readOnly: uiTrial,
   onStatus(status, hasLaterFrame) {
     const previousSource = liveStatus().source;
     if (snapshot && status.system?.uptimeSeconds < snapshot.system?.uptimeSeconds && !hasLaterFrame) onDeviceReset();
@@ -1247,5 +1250,40 @@ $('apply').onclick = () => {
 };
 
 applyTheme();
-transport.start();
+if (!uiTrial) transport.start();
 navigate('home', false);
+
+if (uiTrial) {
+  const readTrialStatus = () => new Promise(resolve => {
+    const receive = event => {
+      if (event.source !== parent || event.origin !== location.origin ||
+          event.data?.ui !== uiRelease || event.data.step !== 'status') return;
+      clearTimeout(timer);
+      removeEventListener('message', receive);
+      resolve(event.data.status);
+    };
+    const timer = setTimeout(() => {
+      removeEventListener('message', receive);
+      resolve(undefined);
+    }, 7500);
+    addEventListener('message', receive);
+    parent.postMessage({ ui: uiRelease, step: 'status' }, location.origin);
+  });
+  const checkTrial = async () => {
+    if (parent === window) return;
+    let ok = false;
+    try {
+      const stylesheet = document.querySelector('link[rel=stylesheet]');
+      if (!stylesheet?.sheet || ![climateView, graphView, historyView, scheduleView, sensorsView, otaPage]
+          .every(view => typeof view === 'function') || window.uiLoadFailed) throw Error('UI resources');
+      const status = await readTrialStatus();
+      if (!status?.system?.firmware || typeof status.relay !== 'boolean') throw Error('Device status');
+      snapshot = status;
+      renderHome();
+      ok = true;
+    } finally {
+      parent.postMessage({ ui: uiRelease, step: 'checked', ok }, location.origin);
+    }
+  };
+  addEventListener('load', () => { void checkTrial().catch(() => {}); }, { once: true });
+}

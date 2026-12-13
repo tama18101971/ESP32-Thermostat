@@ -43,6 +43,12 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <memory>
+#include <new>
+#include "ota/littlefs_geometry.h"
+#include "ota/ui_store.h"
+#include "port/ota_runtime.h"
+#include "recovery_page.h"
 
 namespace th {
 namespace web {
@@ -61,6 +67,29 @@ namespace web {
 static port::Server   g_server;
 static port::WsServer g_ws;
 static port::Atomic<bool> g_fsMounted{false};
+
+#if TH_RELIABLE_OTA
+static ota::UiStore g_ui;
+static size_t g_uiUsedBytes = 0;
+static size_t g_uiTotalBytes = 0;
+static port::OtaMutex g_updateMutex;
+static port::Atomic<bool> g_otaAllowed{false};
+static port::Atomic<const char*> g_trialStatus{"starting"};
+static port::Atomic<uint32_t> g_trialMinHeap{0};
+static port::Atomic<uint32_t> g_trialMaxGap{0};
+static port::Atomic<uint32_t> g_trialBootExit{0};
+static port::Atomic<bool> g_serverStarted{false};
+
+static uint8_t uiPlatform() {
+    return strcmp(TH_TARGET_NAME, "esp32-c3-devkitm-1") == 0 ? 2 : 1;
+}
+
+static void measureUiFilesystem() {
+    const bool mounted = g_fsMounted.load();
+    g_uiTotalBytes = mounted ? LittleFS.totalBytes() : 0;
+    g_uiUsedBytes = mounted ? LittleFS.usedBytes() : 0;
+}
+#endif
 
 // --- OTA-обновление по локальной сети [SPEC §25: без облака] --------------
 //
@@ -97,6 +126,7 @@ static port::Atomic<bool> g_otaFsUnmounted{false};
 static port::Atomic<bool> g_otaUnlockPending{false};
 static port::Atomic<bool> g_otaFlushPending{false};
 static port::Atomic<bool> g_otaRestartPending{false};
+#if !TH_RELIABLE_OTA
 // До первого стирания принимаем 32-байтовый префикс FS-образа в статический
 // буфер и сверяем сигнатуру и геометрию LittleFS superblock с профилем этой
 // платы. Root-directory маркер ESP8266 расположен за пределами этого префикса.
@@ -133,6 +163,7 @@ static bool otaFsPreflightValid() {
     if (!hasLittleFsMagic) return false;
     return port::otaFsProfileMatches(g_otaFsPreflight, used);
 }
+#endif
 
 // --- Wi-Fi автомат ---------------------------------------------------------
 enum WifiState : uint8_t { WST_IDLE = 0, WST_CONNECTING, WST_CONNECTED };
@@ -4829,6 +4860,7 @@ void otaUploadProgress() {
 //
 // Вызывается ТОЛЬКО из веток kStart ДО otaPrepare(): блокировки реле ещё нет,
 // и хвост «update failed» (её снятие) не нужен.
+#if !TH_RELIABLE_OTA
 static void rejectUpload(port::Response& res, int code, const char* msg) {
     res.send(code, "text/plain", msg);
     delay(500);
@@ -5146,6 +5178,354 @@ static void handleUpdateConfirm() {
     LOG_W("OTA", "relay control restored by user");
     sendJson("{\"ok\":true,\"relayRestored\":true}");
 }
+#else
+enum class UpdateType : uint8_t { Firmware, Interface, RecoveryFs };
+
+struct VerifiedUpload {
+    UpdateType type = UpdateType::Firmware;
+    size_t expected = 0;
+    size_t received = 0;
+    uint8_t prefix[port::kOtaImagePrefix]{};
+    uint8_t digest[32]{};
+    port::TrialTicket ticket{};
+    uint16_t apiMin = 0;
+    uint16_t apiMax = 0;
+    bool started = false;
+    bool ended = false;
+    const char* error = nullptr;
+};
+
+static VerifiedUpload g_upload;
+static port::Sha256 g_uploadHash;
+static std::unique_ptr<uint8_t[]> g_recoveryPrefix;
+static const char* g_uploadStatus = "idle";
+static const char* g_uploadError = "";
+static uint32_t g_verifiedRestartAt = 0;
+static bool g_verifiedRestart = false;
+static uint16_t g_previewFiles = 0;
+static constexpr uint16_t kPreviewFiles = (1u << 9) - 1;
+
+static bool parseNumber(const String& text, uint32_t max, uint32_t& result) {
+    if (!text.length() || text.length() > 10) return false;
+    uint32_t value = 0;
+    for (const char* digit = text.c_str(); *digit; ++digit) {
+        if (*digit < '0' || *digit > '9') return false;
+        const uint32_t next = *digit - '0';
+        if (next > max || value > (max - next) / 10) return false;
+        value = value * 10 + next;
+    }
+    result = value;
+    return true;
+}
+
+static int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+    if (c >= 'A' && c <= 'F') return 10 + c - 'A';
+    return -1;
+}
+
+static bool parseDigest(const String& text, uint8_t digest[32]) {
+    if (text.length() != 64) return false;
+    for (size_t i = 0; i < 32; ++i) {
+        const int hi = hexDigit(text[2 * i]);
+        const int lo = hexDigit(text[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        digest[i] = (hi << 4) | lo;
+    }
+    return true;
+}
+
+static void otaReply(int status, const char* result) {
+    char json[128];
+    snprintf(json, sizeof(json), "{\"ok\":%s,\"result\":\"%s\"}", status < 400 ? "true" : "false", result);
+    g_server.res().setHeader("Cache-Control", "no-store");
+    g_server.res().send(status, "application/json", json);
+}
+
+static void closeVerifiedUpload(const char* error, bool reboot) {
+    if (g_upload.type == UpdateType::Interface) {
+        g_ui.abort();
+        measureUiFilesystem();
+    } else if (error && g_upload.started) {
+        port::otaAbort();
+    }
+    g_recoveryPrefix.reset();
+    if (!reboot && g_otaFsUnmounted.exchange(false)) {
+        g_fsMounted = port::fsBegin();
+        g_ui.begin(g_fsMounted.load(), uiPlatform());
+        measureUiFilesystem();
+    }
+    if (error) {
+        g_uploadStatus = "failed";
+        g_uploadError = error;
+        LOG_W("OTA", "upload failed: %s (%u/%u bytes)", error,
+              (unsigned)g_upload.received, (unsigned)g_upload.expected);
+    }
+    g_otaOwnerRequest.store(0);
+    g_otaActive.store(false);
+    if (!reboot && g_otaRelayOff.load()) g_otaUnlockPending.store(true);
+}
+
+static void verifiedUploadDisconnected(uintptr_t identity) {
+    if (identity != g_otaOwnerRequest.load()) return;
+    const port::OtaLock lock(g_updateMutex);
+    if (identity == g_otaOwnerRequest.load()) {
+        closeVerifiedUpload(g_upload.error ? g_upload.error : "disconnected", false);
+    }
+}
+
+static bool startVerifiedUpload(UpdateType type, uintptr_t owner) {
+    auto& request = g_server.req();
+    auto& response = g_server.res();
+    if (!requireAuth()) return false;
+    if (!g_otaAllowed.load() || g_otaOwnerRequest.load() || g_verifiedRestart || g_otaRelayOff.load() || g_ui.trial()) {
+        otaReply(409, "ota_busy_or_pending");
+        return false;
+    }
+    const auto total = response.uploadTotalSize();
+    if (!owner || !response.uploadSizeExact() || request.header("Content-Type") != "application/octet-stream") {
+        otaReply(415, "raw_octet_stream_required");
+        return false;
+    }
+    if (port::sysFreeHeap() < TH_HEAP_LOW_WARN || port::sysMaxFreeBlock() < 8192) {
+        otaReply(503, "ota_low_heap");
+        return false;
+    }
+    g_upload = VerifiedUpload{};
+    g_upload.type = type;
+    g_upload.expected = total;
+    if (type == UpdateType::Interface) {
+        if (!g_ui.start(total)) { otaReply(400, g_ui.error()); return false; }
+    } else {
+        uint32_t size = 0;
+        const auto other = port::otaOtherImage();
+        if (!port::otaLayoutMatches() || request.header("X-OTA-Profile") != TH_TARGET_NAME ||
+            request.header("X-OTA-Layout") != String(TH_FLASH_LAYOUT_ID)) {
+            otaReply(400, "ota_profile_or_layout");
+            return false;
+        }
+        if (!parseNumber(request.header("X-OTA-Size"), TH_OTA_MAX_SIZE, size) || size != total ||
+            !parseDigest(request.header("X-OTA-SHA256"), g_upload.digest) || !g_uploadHash.begin()) {
+            otaReply(400, "ota_size_or_sha256");
+            return false;
+        }
+        if (type == UpdateType::Firmware) {
+            uint32_t minApi = 0;
+            uint32_t maxApi = 0;
+            if (size < TH_OTA_MIN_SIZE || size > other.size ||
+                !parseNumber(request.header("X-OTA-API-Min"), UINT16_MAX, minApi) || !minApi ||
+                !parseNumber(request.header("X-OTA-API-Max"), UINT16_MAX, maxApi) || maxApi < minApi ||
+                !g_ui.compatible(minApi, maxApi)) {
+                otaReply(400, "ota_size_or_ui_api");
+                return false;
+            }
+            g_upload.ticket.targetAddress = other.address;
+            g_upload.apiMin = minApi;
+            g_upload.apiMax = maxApi;
+            g_upload.ticket.recoveryOnly = !g_ui.identity(g_upload.ticket.uiDigest);
+            if (g_upload.ticket.recoveryOnly && request.arg("recovery") != "1") {
+                otaReply(409, "ota_recovery_confirmation_required");
+                return false;
+            }
+        } else if (request.arg("erase") != "1" || total != TH_OTA_FS_MAX_SIZE ||
+                   g_ui.active().slot != ota::Slot::None || port::staticFileReaders()) {
+            otaReply(409, "recovery_requires_unusable_ui_and_confirmation");
+            return false;
+        } else {
+            g_recoveryPrefix.reset(new (std::nothrow) uint8_t[ota::kLittleFsRootPair]);
+            if (!g_recoveryPrefix) { otaReply(503, "ota_low_heap"); return false; }
+        }
+    }
+
+    g_otaOwnerRequest.store(owner);
+    request.onDisconnect(verifiedUploadDisconnected);
+    g_otaActive.store(true);
+    g_uploadStatus = "receiving";
+    g_uploadError = "";
+    otaUploadProgress();
+    return true;
+}
+
+static const char* writeVerifiedImage(const uint8_t* bytes, size_t count) {
+    if (!g_uploadHash.add(bytes, count)) return "sha256_update";
+    if (!g_upload.started) {
+        const bool firmware = g_upload.type == UpdateType::Firmware;
+        const size_t prefixSize = firmware ? sizeof(g_upload.prefix) : ota::kLittleFsRootPair;
+        uint8_t* prefix = firmware ? g_upload.prefix : g_recoveryPrefix.get();
+        const size_t room = prefixSize - g_upload.received;
+        const size_t take = count < room ? count : room;
+        memcpy(prefix + g_upload.received, bytes, take);
+        if (take < room) return nullptr;
+        if (firmware) {
+            if (!port::otaImageHeaderMatches(prefix, prefixSize,
+                                             g_upload.apiMin, g_upload.apiMax, g_upload.ticket.build)) {
+                return "firmware_header";
+            }
+        } else {
+            if (!ota::littleFsImageMatches(prefix, prefixSize, TH_OTA_FS_MAX_SIZE)) return "littlefs_header";
+            if (port::staticFileReaders()) return "ui_stream_open";
+        }
+
+        otaPrepare();
+        if (g_upload.type == UpdateType::RecoveryFs && g_fsMounted.exchange(false)) {
+            LittleFS.end();
+            g_otaFsUnmounted.store(true);
+        }
+        g_upload.started = firmware ? port::otaBeginExact(g_upload.expected) : port::otaBeginFs(g_upload.expected);
+        if (!g_upload.started) return "flash_begin";
+        if (port::otaWrite(prefix, prefixSize) != prefixSize) return "flash_write";
+        g_recoveryPrefix.reset();
+        bytes += take;
+        count -= take;
+    }
+    return count == 0 || port::otaWrite(bytes, count) == count ? nullptr : "flash_write";
+}
+
+static void verifiedUploadData(UpdateType type) {
+    const port::OtaLock lock(g_updateMutex);
+    auto& response = g_server.res();
+    const uintptr_t identity = g_server.req().identity();
+    if (response.uploadStage() == port::UploadStage::kStart) {
+        startVerifiedUpload(type, identity);
+        return;
+    }
+    if (!identity || identity != g_otaOwnerRequest.load() || type != g_upload.type || g_upload.error) return;
+    if (response.uploadStage() == port::UploadStage::kEnd) {
+        g_upload.ended = true;
+        return;
+    }
+    const auto length = response.uploadCurrentSize();
+    if (g_upload.ended || response.uploadOffset() != g_upload.received ||
+        length > g_upload.expected - g_upload.received) {
+        g_upload.error = "upload_length";
+        return;
+    }
+    otaUploadProgress();
+    const uint8_t* bytes = response.uploadBuffer();
+    if (type == UpdateType::Interface) {
+        if (!g_ui.write(bytes, length, !port::staticFileReaders())) g_upload.error = g_ui.error();
+    } else {
+        g_upload.error = writeVerifiedImage(bytes, length);
+    }
+    g_upload.received += length;
+}
+
+static void verifiedUploadPost() {
+    const port::OtaLock lock(g_updateMutex);
+    const auto identity = g_server.req().identity();
+    if (!identity || identity != g_otaOwnerRequest.load()) {
+        otaReply(400, "upload_session_missing");
+        return;
+    }
+    const bool uploadUi = g_upload.type == UpdateType::Interface;
+    const char* error = g_upload.error;
+    if (!error && (!g_upload.ended || g_upload.received != g_upload.expected)) error = "upload_length";
+    if (!error && uploadUi && !g_ui.finish(millis())) error = g_ui.error();
+    if (!error && !uploadUi) {
+        uint8_t digest[32];
+        if (!g_upload.started || port::otaWritten() != g_upload.expected || !g_uploadHash.finish(digest) ||
+            memcmp(digest, g_upload.digest, sizeof(digest))) {
+            error = "upload_sha256";
+        } else if (g_upload.type == UpdateType::Firmware && !port::otaSaveTrialTicket(g_upload.ticket)) {
+            error = "ota_trial_record";
+        } else if (!port::otaEnd() || port::otaHasError() || !port::otaFinished()) {
+            error = "flash_finalize";
+        }
+    }
+    if (error) {
+        closeVerifiedUpload(error, false);
+        otaReply(422, error);
+        return;
+    }
+    const bool reboot = !uploadUi;
+    g_uploadStatus = uploadUi ? "ui_trial" : "written";
+    if (uploadUi) g_previewFiles = 0;
+    closeVerifiedUpload(nullptr, reboot);
+    if (reboot) {
+        g_verifiedRestartAt = millis() + 1000;
+        g_verifiedRestart = true;
+    }
+    LOG_I("OTA", "%s (%u bytes)", g_uploadStatus, (unsigned)g_upload.received);
+    otaReply(202, g_uploadStatus);
+}
+
+static void handleUiSelect(bool commit) {
+    if (!requireAuth()) return;
+    const port::OtaLock lock(g_updateMutex);
+    if (!g_otaAllowed.load() || g_otaOwnerRequest.load() || g_verifiedRestart) {
+        otaReply(409, "ota_busy_or_pending");
+        return;
+    }
+    const String id = g_server.req().arg("release");
+    if (!id.length() || id.length() >= ota::kReleaseSize) { otaReply(400, "ui_release"); return; }
+    if (commit && (g_server.req().header("X-UI-Checked") != id || g_previewFiles != kPreviewFiles)) {
+        otaReply(400, "ui_check_required");
+        return;
+    }
+    const bool ok = commit ? g_ui.commit(id.c_str(), millis()) : g_ui.select(id.c_str());
+    if (ok) {
+        g_uploadStatus = commit ? "ui_committed" : "ui_selected";
+        g_uploadError = "";
+    }
+    LOG_I("OTA", "UI %s release %s: %s", commit ? "confirm" : "select", id.c_str(), g_ui.error());
+    otaReply(ok ? 200 : 409, g_ui.error());
+}
+
+static void handleRecoveryPage() {
+    g_server.res().setHeader("Cache-Control", "no-store");
+    g_server.res().send(200, "text/html; charset=utf-8", kRecoveryPage);
+}
+
+static void handleOtaStatus() {
+    const port::OtaLock lock(g_updateMutex);
+    g_ui.expire(millis());
+    const auto running = port::otaRunningImage();
+    const auto other = port::otaOtherImage();
+    const auto active = g_ui.active();
+    const auto candidate = g_ui.candidate();
+    const bool mounted = g_fsMounted.load();
+    const auto total = mounted ? g_uiTotalBytes : 0;
+    const auto used = mounted ? g_uiUsedBytes : 0;
+    const bool rolledBack = other.build[0] && (!strcmp(other.state, "aborted") || !strcmp(other.state, "invalid"));
+    char available[256] = "";
+    size_t written = 0;
+    for (const auto slot : {ota::Slot::A, ota::Slot::B, ota::Slot::Legacy}) {
+        const auto release = g_ui.selectable(slot);
+        if (release.slot == ota::Slot::None || release.slot == candidate.slot || release.slot == active.slot) continue;
+        written += snprintf(available + written, sizeof(available) - written,
+                            "%s{\"id\":\"%s\",\"directory\":\"%s\"}", written ? "," : "",
+                            release.id, ota::UiStore::directory(slot));
+    }
+    char output[1536];
+    snprintf(output, sizeof(output),
+             "{\"firmware\":\"%s\",\"profile\":\"%s\",\"layout\":%u,\"api\":%u,"
+             "\"resetReason\":\"%s\",\"phase\":\"%s\",\"rollback\":\"%s\","
+             "\"running\":{\"build\":\"%s\",\"address\":%u,\"size\":%u,\"state\":\"%s\"},"
+             "\"target\":{\"build\":\"%s\",\"address\":%u,\"size\":%u,\"state\":\"%s\"},"
+             "\"otaMax\":%u,\"minHeap\":%u,\"maxLoopGapMs\":%u,\"bootExitMs\":%u,"
+             "\"filesystem\":{\"mounted\":%s,\"total\":%u,\"used\":%u},"
+             "\"progress\":{\"received\":%u,\"expected\":%u},"
+             "\"stage\":\"%s\",\"error\":\"%s\",\"canUpdate\":%s,\"relayLocked\":%s,"
+             "\"active\":{\"id\":\"%s\",\"directory\":\"%s\"},"
+             "\"candidate\":{\"id\":\"%s\",\"directory\":\"%s\"},\"available\":[%s]}",
+             TH_FIRMWARE_VERSION, TH_TARGET_NAME, (unsigned)TH_FLASH_LAYOUT_ID, (unsigned)ota::kHttpApi,
+             port::sysResetReason(), g_trialStatus.load(), rolledBack ? "rolled_back" : "unknown",
+             running.build, (unsigned)running.address, (unsigned)running.size, running.state,
+             other.build, (unsigned)other.address, (unsigned)other.size, other.state,
+             (unsigned)TH_OTA_MAX_SIZE, (unsigned)g_trialMinHeap.load(),
+             (unsigned)g_trialMaxGap.load(), (unsigned)g_trialBootExit.load(),
+             mounted ? "true" : "false", (unsigned)total, (unsigned)used,
+             (unsigned)g_upload.received, (unsigned)g_upload.expected, g_uploadStatus,
+             *g_uploadError ? g_uploadError : g_upload.error ? g_upload.error :
+             (strcmp(g_ui.error(), "ui_trial_expired") == 0 ? g_ui.error() : ""),
+             g_otaAllowed.load() && !g_otaOwnerRequest.load() && !g_verifiedRestart ? "true" : "false",
+             safety::otaLocked() ? "true" : "false", active.id, ota::UiStore::directory(active.slot),
+             candidate.id, ota::UiStore::directory(candidate.slot), available);
+    g_server.res().setHeader("Cache-Control", "no-store");
+    sendJson(output);
+}
+#endif
 
 // --- GET /api/export — выгрузка настроек и статистики в JSON
 //
@@ -5308,6 +5688,7 @@ static void handleFactoryReset() {
  *
  *  Файл уже открыт вызывающим: переоткрывать его на каждом проходе петли
  *  означало бы заново читать заголовок. */
+#if !TH_RELIABLE_OTA
 static bool beginFileStream(const char* realPath, size_t size,
                             const char* contentType) {
     const char* cachePolicy = g_server.req().hasArg("v")
@@ -5466,6 +5847,91 @@ static void serveFile(const char* path, const char* contentType) {
     if (!sent && f) f.close();
 }
 
+#else
+static bool acceptsGzip() {
+    String header = g_server.req().header("Accept-Encoding");
+    header.toLowerCase();
+    int start = 0;
+    while (start < static_cast<int>(header.length())) {
+        int end = header.indexOf(',', start);
+        if (end < 0) end = header.length();
+        String item = header.substring(start, end);
+        item.trim();
+        const int delimiter = item.indexOf(';');
+        String coding = delimiter < 0 ? item : item.substring(0, delimiter);
+        coding.trim();
+        if (coding == "gzip") {
+            if (delimiter < 0) return true;
+            String quality = item.substring(delimiter + 1);
+            quality.trim();
+            return quality.startsWith("q=") && quality.substring(2).toFloat() > 0;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+static void serveReliableUi(const char* path, const char* contentType) {
+    const port::OtaLock lock(g_updateMutex);
+    g_ui.expire(millis());
+    const bool html = !strcmp(path, "/index.html");
+    const String trial = g_server.req().arg("trial");
+    const String assetRelease = g_server.req().arg("ui");
+    auto active = g_ui.active();
+    ota::UiRelease release = active;
+    if (html) {
+        release = g_ui.page(trial.c_str());
+    } else if (assetRelease.length()) {
+        release = g_ui.assets(assetRelease.c_str());
+    } else {
+        const auto legacy = g_ui.legacy();
+        const String version = g_server.req().arg("v");
+        if ((!version.length() && active.slot == ota::Slot::Legacy) || version == legacy.id ||
+            (version == "1" && !strcmp(path, "/favicon.ico"))) {
+            release = legacy;
+        } else {
+            release = {ota::Slot::None, {}};
+        }
+    }
+    if (!g_fsMounted.load() || release.slot == ota::Slot::None) {
+        if (html && !trial.length()) { handleRecoveryPage(); return; }
+        g_server.res().setHeader("Cache-Control", "no-store");
+        g_server.res().send(410, "text/plain; charset=utf-8", "Версия интерфейса недоступна. Перезагрузите страницу.");
+        return;
+    }
+    const bool icon = !strcmp(path, "/favicon.ico") || !strcmp(path, "/favicon.svg");
+    const bool gzip = !icon && acceptsGzip();
+    if (!icon && !gzip && release.slot != ota::Slot::Legacy) {
+        g_server.res().setHeader("Cache-Control", "no-store");
+        g_server.res().setHeader("Vary", "Accept-Encoding");
+        g_server.res().setHeader("Location", "/recovery");
+        g_server.res().send(303, "text/plain; charset=utf-8", "Для этого интерфейса нужна поддержка gzip.");
+        return;
+    }
+    char file[36];
+    snprintf(file, sizeof(file), "%s%s%s", ota::UiStore::directory(release.slot), path, gzip ? ".gz" : "");
+    const bool candidateFile = release.slot == g_ui.candidate().slot;
+    const bool immutable = !html && !candidateFile && (assetRelease.length() || g_server.req().hasArg("v"));
+    const char* policy = html && candidateFile ?
+        "sandbox allow-scripts; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'" : nullptr;
+    if (!port::sendStaticFile(file, contentType, gzip ? "gzip" : nullptr,
+                              immutable ? "public, max-age=31536000, immutable" : "no-store",
+                              !immutable, nullptr, policy)) {
+        LOG_W("UI", "unable to read %s", file);
+        g_server.res().setHeader("Cache-Control", "no-store");
+        g_server.res().send(503, "text/html; charset=utf-8", "Интерфейс недоступен. <a href=/recovery>Восстановление</a>");
+    } else if (candidateFile && gzip && g_server.req().method() == port::Method::kGet) {
+        const char* name = strrchr(file, '/') + 1;
+        for (size_t i = 0; i < 9; ++i) {
+            if (!strcmp(name, ota::kUiFiles[i])) {
+                g_previewFiles |= 1u << i;
+                break;
+            }
+        }
+    }
+}
+#endif
+
 
 // Разрешённые к сбору заголовки запроса.
 //
@@ -5524,6 +5990,13 @@ bool begin() {
     // метка раздела, иначе ищется "spiffs" и файловая система не находится.
     // Подробности и история дефекта - в src/port/fs.h.
     g_fsMounted = port::fsBegin();
+#if TH_RELIABLE_OTA
+    g_ui.begin(g_fsMounted.load(), uiPlatform());
+    measureUiFilesystem();
+    const auto release = g_ui.active();
+    LOG_I("UI", "directory=%s release=%s mounted=%u", ota::UiStore::directory(release.slot), release.id,
+          (unsigned)g_fsMounted.load());
+#else
     if (g_fsMounted) {
         LOG_I("FS", "LittleFS mounted");
         if (!LittleFS.exists("/index.html")) {
@@ -5532,6 +6005,7 @@ bool begin() {
     } else {
         LOG_E("FS", "LittleFS mount failed - Web UI unavailable");
     }
+#endif
 
     // Сервер поднимается ПОСЛЕ регистрации маршрутов и ПОСЛЕ настройки Wi-Fi:
     // на ESP8266 порядок безразличен, на ESP32 AsyncWebServer.begin() вызывает
@@ -5550,6 +6024,23 @@ bool begin() {
     // Поэтому отдаём файлы UI по ЯВНОМУ белому списку путей. Это надёжнее:
     //   * маршруты API не могут быть перекрыты никогда;
     //   * наружу не торчит ничего, кроме файлов интерфейса.
+#if TH_RELIABLE_OTA
+    {
+        g_server.on("/recovery", port::Method::kGet, handleRecoveryPage);
+        g_server.on("/", port::Method::kGet, []() { serveReliableUi("/index.html", "text/html; charset=utf-8"); });
+        g_server.on("/index.html", port::Method::kGet, []() { serveReliableUi("/index.html", "text/html; charset=utf-8"); });
+        g_server.on("/style.css", port::Method::kGet, []() { serveReliableUi("/style.css", "text/css; charset=utf-8"); });
+        g_server.on("/app.js", port::Method::kGet, []() { serveReliableUi("/app.js", "application/javascript; charset=utf-8"); });
+        g_server.on("/favicon.ico", port::Method::kGet, []() { serveReliableUi("/favicon.ico", "image/x-icon"); });
+        g_server.on("/favicon.svg", port::Method::kGet, []() { serveReliableUi("/favicon.svg", "image/svg+xml"); });
+        g_server.on("/climate.js", port::Method::kGet, []() { serveReliableUi("/climate.js", "application/javascript; charset=utf-8"); });
+        g_server.on("/graph.js", port::Method::kGet, []() { serveReliableUi("/graph.js", "application/javascript; charset=utf-8"); });
+        g_server.on("/history.js", port::Method::kGet, []() { serveReliableUi("/history.js", "application/javascript; charset=utf-8"); });
+        g_server.on("/schedule.js", port::Method::kGet, []() { serveReliableUi("/schedule.js", "application/javascript; charset=utf-8"); });
+        g_server.on("/sensors.js", port::Method::kGet, []() { serveReliableUi("/sensors.js", "application/javascript; charset=utf-8"); });
+        g_server.on("/system.js", port::Method::kGet, []() { serveReliableUi("/system.js", "application/javascript; charset=utf-8"); });
+    }
+#else
     if (g_fsMounted) {
         g_server.on("/", port::Method::kGet, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
         g_server.on("/index.html", port::Method::kGet, []() { serveFile("/index.html", "text/html; charset=utf-8"); });
@@ -5617,6 +6108,7 @@ bool begin() {
             g_server.res().send(200, "text/html; charset=utf-8", page);
         });
     }
+#endif
 
     // --- REST API ---
     g_server.on("/api/ping", port::Method::kGet,  handlePing);
@@ -5659,6 +6151,25 @@ bool begin() {
     // --- OTA [SPEC §25] ---
     // GET /update открывает форму и СРАЗУ гасит реле: пока пользователь
     // выбирает файл, отопление уже выключено, а не во время самой записи.
+#if TH_RELIABLE_OTA
+    {
+        g_server.on("/update", port::Method::kGet, handleRecoveryPage);
+        g_server.on("/api/update", port::Method::kPost, []() {
+            if (requireAuth()) otaReply(410, "open_/recovery_for_updates");
+        }, []() {
+            if (requireAuth()) otaReply(410, "open_/recovery_for_updates");
+        });
+        g_server.on("/api/ota/status", port::Method::kGet, handleOtaStatus);
+        g_server.on("/api/ota/firmware", port::Method::kPost,
+                    []() { verifiedUploadData(UpdateType::Firmware); }, verifiedUploadPost);
+        g_server.on("/api/ota/ui", port::Method::kPost,
+                    []() { verifiedUploadData(UpdateType::Interface); }, verifiedUploadPost);
+        g_server.on("/api/ota/recovery-fs", port::Method::kPost,
+                    []() { verifiedUploadData(UpdateType::RecoveryFs); }, verifiedUploadPost);
+        g_server.on("/api/ota/ui/commit", port::Method::kPost, []() { handleUiSelect(true); });
+        g_server.on("/api/ota/ui/select", port::Method::kPost, []() { handleUiSelect(false); });
+    }
+#else
     g_server.on("/update", port::Method::kGet, []() {
         // [A-H2] Сначала токен, потом блокировка. Обратный порядок позволял
         // отключить отопление без токена: requireAuth() отвечал 401, но
@@ -5984,7 +6495,21 @@ bool begin() {
             }
         },
         handleUpdatePost);
-    g_server.on("/api/update/confirm", port::Method::kPost, handleUpdateConfirm);
+#endif
+    g_server.on("/api/update/confirm", port::Method::kPost, []() {
+#if TH_RELIABLE_OTA
+        if (!requireAuth()) return;
+        const port::OtaLock lock(g_updateMutex);
+        if (g_otaOwnerRequest.load() || g_verifiedRestart || !g_otaAllowed.load()) {
+            otaReply(409, "ota_busy");
+            return;
+        }
+        if (g_otaRelayOff.load()) g_otaUnlockPending.store(true);
+        sendJson("{\"ok\":true,\"relayRestored\":true}");
+#else
+        handleUpdateConfirm();
+#endif
+    });
 
     // Перечень маршрутов — это диагностика при разборе лога, поэтому он
     // должен совпадать с реально зарегистрированными: забытый здесь маршрут
@@ -6101,6 +6626,9 @@ bool begin() {
     g_server.begin(TH_MDNS_DEFAULT_PORT);
     g_server.prepareRequestHeaders();
 
+#if TH_RELIABLE_OTA
+    g_serverStarted.store(true);
+#endif
     LOG_I("HTTP", "HTTP on port %d, WebSocket on port 81, mode 0x%02X",
           TH_MDNS_DEFAULT_PORT, (unsigned)g_serverMode);
     return true;
@@ -6293,6 +6821,29 @@ void loop() {
     }
     const uint32_t now = millis();
 
+#if TH_RELIABLE_OTA
+    {
+        const port::OtaLock lock(g_updateMutex, true);
+        if (lock) {
+            g_ui.expire(now);
+            constexpr int32_t kIdleUploadMs = 30000;
+            if (g_otaOwnerRequest.load() &&
+                static_cast<int32_t>(now - g_otaLastProgressMs.load()) >= kIdleUploadMs) {
+                closeVerifiedUpload("upload_timeout", false);
+            }
+            if (g_verifiedRestart && static_cast<int32_t>(now - g_verifiedRestartAt) >= 0) {
+                g_verifiedRestart = false;
+                g_otaAllowed.store(false);
+                g_otaRestartPending.store(true);
+            }
+            if (!g_otaOwnerRequest.load() && g_otaUnlockPending.exchange(false)) {
+                g_otaRelayOff.store(false);
+                safety::otaLock(false);
+                LOG_W("OTA", "relay lock released after main-loop reconciliation");
+            }
+        }
+    }
+#else
     // OTA callbacks can run outside the thermostat loop. Unlock only here,
     // after the preceding main-loop applyLatch() has synchronized relay_.
     // Require an empty session as well, so a newly accepted upload cannot
@@ -6306,6 +6857,7 @@ void loop() {
             LOG_W("OTA", "relay lock released after main-loop reconciliation");
         }
     }
+#endif
 
     // [AUD-030] Обслуживание аварийного резерва кучи: освободить резерв, если
     // куча провалилась, вернуть его, когда восстановилась. Стоит в начале
@@ -6322,6 +6874,7 @@ void loop() {
     // [AUD-012] Зависшая сессия (нет прогресса 5 минут) отменяется здесь.
     // Abort и remount выполняются до отложенного снятия блокировки, чтобы не
     // включить реле во время записи во Flash.
+#if !TH_RELIABLE_OTA
     if (g_otaActive.load() || g_otaOwnerRequest.load() != 0) {
         // [AUD-012, регрессия 20.10.2026] Разность ЗНАКОВАЯ.
         //
@@ -6357,6 +6910,7 @@ void loop() {
             g_otaUnlockPending.store(true);
         }
     }
+#endif
     port::setOtaBusy(g_otaActive.load() || g_otaRelayOff.load());
 
     // [AUD-030] ТРЕТИЙ ЭШЕЛОН: аварийный провал (резерв отдан, куча была ниже
@@ -6472,6 +7026,24 @@ bool        wifiScanInProgress() {
     return g_scanRequested || g_scanState == SCAN_RUNNING;
 }
 bool        fsMounted()       { return g_fsMounted; }
+#if TH_RELIABLE_OTA
+bool otaUiIdentity(uint8_t digest[32], bool& present) {
+    const port::OtaLock lock(g_updateMutex, true);
+    if (!lock) return false;
+    present = g_ui.identity(digest);
+    return true;
+}
+bool otaHttpStarted() { return g_serverStarted.load(); }
+void otaSetBootStatus(const char* phase, bool allowUpdates) {
+    g_trialStatus.store(phase);
+    g_otaAllowed.store(allowUpdates);
+}
+void otaReportHealth(uint32_t minHeap, uint32_t maxGap, uint32_t bootExit) {
+    g_trialMinHeap.store(minHeap);
+    g_trialMaxGap.store(maxGap);
+    g_trialBootExit.store(bootExit);
+}
+#endif
 uint16_t    wsClients()       { return g_ws.clientCount(); }
 
 } // namespace web
