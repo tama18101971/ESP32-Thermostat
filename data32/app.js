@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.2.10';
+const UI_VERSION = '6.2.12';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -490,11 +490,125 @@ function bindWinterMode(anchor) {
   };
 }
 
-let homeSnowHeight;
+let homeSkyHeight, homeDialWidth, stopSparks;
 
-function scaleSnow() {
-  const sky = $('winterSky');
-  if (sky && homeSnowHeight) sky.querySelector('.snow').style.setProperty('--fall-scale', innerHeight / homeSnowHeight);
+function fitWinterSky() {
+  // Keep the original fall speed over the longer viewport distance.
+  if (!$('home5').hidden) {
+    homeSkyHeight = document.querySelector('.orbit').clientHeight;
+    homeDialWidth = $('focus-dial').getBoundingClientRect().width;
+  }
+  if (homeSkyHeight) $('winterSky')?.style.setProperty('--fall-scale', innerHeight / homeSkyHeight);
+}
+
+function startSparks(sky) {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx || !window.ResizeObserver) return;
+  sky.append(canvas);
+  const dial = $('focus-dial');
+  const sparks = [];
+  const random = (min, max) => min + Math.random() * (max - min);
+  let width, height, size, rise;
+  let frame, last, nextBurst, nextRim;
+
+  function resize() {
+    const area = canvas.getBoundingClientRect();
+    width = area.width;
+    height = area.height;
+    const scale = Math.min(devicePixelRatio, 2);
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    ctx.scale(scale, scale);
+    ctx.lineCap = 'round';
+    const rim = dial.getBoundingClientRect();
+    size = rim.width || homeDialWidth || Math.min(width, height, 420);
+    // Keep launch speed constant across different flight distances.
+    const band = Math.min(homeSkyHeight || height, size * 1.1);
+    rise = band ? Math.max(1, height / band) : 1;
+    sparks.length = 0;
+    nextBurst = 0;
+    nextRim = rim.width ? random(.1, .5) : Infinity;
+    frame ??= requestAnimationFrame(draw);
+  }
+
+  function burst(atRim) {
+    // The background stays fixed while the dial scrolls with the page.
+    const rim = atRim && dial.getBoundingClientRect();
+    if (atRim && (rim.bottom <= 0 || rim.bottom > height)) return;
+    const side = Math.random() < .5 ? -1 : 1;
+    const x = atRim ? rim.left + size * (.5 + side * random(.4, .47)) : random(0, width);
+    const base = atRim ? rim.bottom : height;
+    const flight = atRim ? 1 : rise;
+    const lift = random(.64, 1.38);
+    const count = atRim ? 2 : Math.floor(random(2, 4 + Math.min(width / 260, 5)));
+    for (let i = 0; i < count; i++) {
+      if (page !== 'home' && Math.random() < .325) continue;
+      sparks.push({
+        x: x + size * random(-.045, .045), y: base - size * random(0, .09),
+        vx: side * size * random(.18, .78), vy: size * lift * random(.65, 1.35),
+        age: 0, life: random(.65, 2.65) * flight, flight, phase: random(0, 6.28),
+        thickness: 1 + Math.random() ** 3 * 1.5,
+      });
+    }
+  }
+
+  function draw(now) {
+    const dt = Math.min(.05, (now - (last ?? now)) / 1000);
+    last = now;
+    ctx.clearRect(0, 0, width, height);
+    nextBurst -= dt;
+    nextRim -= dt;
+    if (nextBurst <= 0) {
+      burst(false);
+      nextBurst = random(.08, .195);
+    }
+    if (nextRim <= 0) {
+      burst(true);
+      nextRim = random(.55, 1);
+    }
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const p = sparks[i];
+      p.age += dt;
+      const t = p.age / p.life;
+      if (t >= 1 || p.y < -8) {
+        sparks.splice(i, 1);
+        continue;
+      }
+      // Nearby embers ride the same eddy, then separate as launch speed decays.
+      const wind = Math.sin(now * .003 + p.y * .032 + p.x * .015);
+      const swirl = Math.sin(p.age * 11 + p.phase);
+      p.vx += (size * (.15 * wind + .19 * swirl) - p.vx) * 5 * dt;
+      p.vy += (size * (.29 + .19 * swirl - .25 * t) - p.vy) * 2 * dt / p.flight;
+      p.x += p.vx * dt;
+      p.y -= p.vy * dt;
+
+      const flicker = .73 + .27 * Math.sin(p.phase + p.age * 19 + wind * 2);
+      const intensity = Math.min(1, p.age * 18, (1 - t) * 2) * flicker;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x - p.vx * .009, p.y + p.vy * .009);
+      ctx.globalAlpha = intensity * .22;
+      ctx.lineWidth = p.thickness * 3;
+      ctx.strokeStyle = '#ff6b20';
+      ctx.stroke();
+      ctx.globalAlpha = intensity;
+      ctx.lineWidth = p.thickness;
+      ctx.strokeStyle = light ? (t < .45 ? '#ee6512' : '#b4380c') :
+        t < .2 ? '#ffe7a2' : t < .55 ? '#ffae4a' : '#ff5524';
+      ctx.stroke();
+    }
+    frame = requestAnimationFrame(draw);
+  }
+
+  const observer = new ResizeObserver(resize);
+  observer.observe(canvas);
+  observer.observe(dial);
+  return () => {
+    cancelAnimationFrame(frame);
+    observer.disconnect();
+    canvas.remove();
+  };
 }
 
 function mountWinter() {
@@ -522,17 +636,12 @@ function mountWinter() {
     <linearGradient id="frost" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#b3d9f4"/></linearGradient>
     <path fill="url(#frost)" stroke="#93b9d6" stroke-width=".7" d="M103 39Q108 27 126 21Q137 8 157 8Q175 -6 201 -4Q224 -15 252 -3Q273 -5 297 12Q325 14 336 38Q321 29 310 28Q302 34 299 22Q284 15 272 16Q263 16 261 10Q242 4 231 4Q219 -2 203 5Q179 5 163 16Q150 15 143 21Q138 36 133 26Q124 27 103 39Z"/>
   </g>`);
-  const particle = (x, i) =>
-    `<i style="left:${x}%;animation-duration:calc(${8 + i % 9}s * var(--fall-scale,1));animation-delay:-${i * 13 % 19}s"></i>`;
-  const flakes = Array.from({ length: 48 }, (_, i) => particle(i * 37 % 100, i));
-  const sparks = [2, 8, 41, 47, 51, 91, 96].map(particle);
-  document.querySelector('.orbit').insertAdjacentHTML('afterbegin',
-    `<div id="winterSky" aria-hidden="true"><div class="snow">${flakes.join('')}</div><div class="sparks">${sparks.join('')}</div></div>`);
-  window.addEventListener('resize', scaleSnow);
-  scaleSnow();
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) delete document.body.dataset.winter;
-  });
+  const flakes = Array.from({ length: 48 }, (_, i) =>
+    `<i style="left:${i * 37 % 100}%;animation-duration:calc(${8 + i % 9}s * var(--fall-scale,1));animation-delay:calc(-${i * 13 % 19}s * var(--fall-scale,1))"></i>`);
+  document.body.insertAdjacentHTML('afterbegin',
+    `<div id="winterSky" aria-hidden="true"><div class="snow">${flakes.join('')}</div></div>`);
+  window.addEventListener('resize', fitWinterSky);
+  fitWinterSky();
 }
 
 function renderWinter(local, relay) {
@@ -543,11 +652,14 @@ function renderWinter(local, relay) {
   const body = document.body.dataset;
   if (state) {
     if (!$('garland')) mountWinter();
-    const sky = $('winterSky');
-    const host = page === 'home' ? document.querySelector('.orbit') : document.body;
-    if (sky.parentElement !== host) host.prepend(sky);
     if (state !== body.winter) body.winter = state;
   } else if (body.winter) delete body.winter;
+  if (state === 'heating' && !dialMotion.matches) {
+    stopSparks ??= startSparks($('winterSky'));
+  } else if (stopSparks) {
+    stopSparks();
+    stopSparks = undefined;
+  }
 }
 /* end ESP32 only */
 function renderHome() {
@@ -1028,15 +1140,11 @@ function navigate(next, focus = true) {
       renderPage(true);
     }
   }
-  /* ESP32 only */
-  // Capture the actual fall distance before the home layout is hidden.
-  if (page !== 'home' && !$('home5').hidden) {
-    homeSnowHeight = document.querySelector('.orbit').clientHeight;
-    scaleSnow();
-  }
-  /* end ESP32 only */
   $('home5').hidden = page !== 'home';
   root.hidden = page === 'home';
+  /* ESP32 only */
+  if (page === 'home') fitWinterSky();
+  /* end ESP32 only */
   if (page !== 'home') focusDial.reset();
   renderHome();
   closeMore();
@@ -1091,8 +1199,12 @@ $('graphdetails').ontoggle = () => {
   homeGraphOpen = open;
 };
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) focusDial.reset();
-  else {
+  if (document.hidden) {
+    focusDial.reset();
+    /* ESP32 only */
+    renderWinter('');
+    /* end ESP32 only */
+  } else {
     transport.refreshConnection();
     void refreshHomeBle();
     renderHome();

@@ -68,9 +68,22 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
 
   await time('2026-12-31T20:56:00');
   await waitFor('!!document.querySelector("#graphDetail svg")');
-  const running = group => js(`getComputedStyle(document.querySelector("#winterSky .${group} i")).animationPlayState`);
-  assert.equal(await running('snow'), 'running');
-  assert.equal(await running('sparks'), 'paused');
+  const snowState = () => js('getComputedStyle(document.querySelector("#winterSky .snow i")).animationPlayState');
+  const sparkLayers = () => js('document.querySelectorAll("#winterSky canvas").length');
+  const checkCoverage = async () => {
+    const { top, bottom, height, canvas, mask, mobile } = await js(`(() => {
+      const sky = $('winterSky');
+      const rect = sky.getBoundingClientRect();
+      return { top: Math.round(rect.top), bottom: Math.round(rect.bottom), height: innerHeight,
+        mask: getComputedStyle(sky).maskImage, mobile: matchMedia('(max-width:680px)').matches,
+        canvas: sky.querySelector('canvas')?.clientHeight };
+    })()`);
+    assert.deepEqual([top, bottom], [0, height], 'winter background spans the viewport');
+    if (mobile) assert.equal(mask, 'none', 'no fade to transparent halfway down a phone');
+    if (canvas !== undefined) assert.equal(canvas, height, 'sparks reach the bottom of the viewport');
+  };
+  assert.equal(await snowState(), 'running');
+  assert.equal(await sparkLayers(), 0);
   // Sample the rendered bulbs on a controlled timeline, independent of browser frame rate.
   const checkLights = async () => {
     const [start, middle, end] = await js(`(() => {
@@ -95,6 +108,16 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
   };
   for (const [width, height] of [[1440, 900], [711, 686], [390, 844], [320, 740]]) {
     await viewport(width, height);
+    await checkCoverage();
+    assert.ok(await js(`(() => {
+      const flake = document.querySelector('#winterSky .snow i');
+      const [fall] = flake.getAnimations();
+      const saved = fall.currentTime;
+      fall.currentTime = fall.effect.getTiming().duration * .87;
+      const y = flake.getBoundingClientRect().top;
+      fall.currentTime = saved;
+      return y > innerHeight * .85 && y < innerHeight;
+    })()`), 'snow reaches the lower part of the home page');
     assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, 'overflow at ' + width);
     assert.equal(await js('getComputedStyle($("garland")).pointerEvents'), 'none');
     assert.equal(await js('getComputedStyle($("snowcap")).opacity'), '1');
@@ -108,23 +131,70 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
   await click('#theme');
   await viewport(711, 686);
   await emit(1, { r: true });
-  assert.equal(await running('snow'), 'paused');
-  assert.equal(await running('sparks'), 'running');
+  assert.equal(await snowState(), 'paused');
+  assert.equal(await sparkLayers(), 1);
   status.relay = true;
   await sync();
   await waitFor('getComputedStyle($("snowcap")).opacity === "0"');
   await checkLights();
   await shot('heat');
+  const checkSparks = async () => {
+    assert.equal(await sparkLayers(), 1);
+    await checkCoverage();
+    assert.ok(await js(`(() => {
+      const canvas = $('winterSky').querySelector('canvas');
+      return canvas.clientWidth === document.body.clientWidth &&
+        getComputedStyle(canvas).pointerEvents === 'none' && getComputedStyle(canvas).opacity === '1' &&
+        getComputedStyle($('winterSky')).maskImage === 'none';
+    })()`), 'sparks fill the available background');
+    await waitFor(`(() => {
+      const canvas = $('winterSky').querySelector('canvas');
+      const {width, height} = canvas;
+      const bottom = Math.floor(height * .85);
+      const pixels = canvas.getContext('2d').getImageData(0, bottom, width, height - bottom).data;
+      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 64) return true;
+      return false;
+    })()`, 'embers emerge from the bottom of the viewport');
+    assert.ok(await js(`(async () => {
+      const canvas = $('winterSky').querySelector('canvas');
+      const first = canvas.toDataURL();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return first !== canvas.toDataURL();
+    })()`), 'embers move between frames');
+  };
+  await checkSparks();
+  for (const [width, height] of [[1440, 900], [390, 844], [320, 740]]) {
+    await viewport(width, height);
+    await checkSparks();
+    await shot('heat-' + width);
+  }
+  await js('window.scrollTo(0, document.documentElement.scrollHeight)');
+  await waitFor('scrollY > 0');
+  await checkSparks();
+  await js('window.scrollTo(0, 0)');
+  await click('#theme');
+  await shot('heat-light');
+  await click('#theme');
+  await openPage('climate');
+  await checkSparks();
+  await viewport(711, 686);
+  await checkSparks();
+  await openPage('home');
+  await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  await waitFor('!document.querySelector("#winterSky canvas") && !focusRequests.active.size');
+  await cdp('Emulation.setEmulatedMedia', { features: [] });
+  await waitFor('!!document.querySelector("#winterSky canvas")');
   assert.equal(await garland(), true);
   await emit(2, { am: false });
   assert.equal(await garland(), false, 'regulation disabled');
+  assert.equal(await sparkLayers(), 0);
   await emit(3, { tv: false });
   assert.equal(await garland(), false, 'invalid sensor');
   await emit(4, { cv: 0 });
   assert.equal(await garland(), false, 'clock lost');
   await emit(5, {});
   assert.equal(await garland(), true);
-  assert.equal(await running('snow'), 'running');
+  assert.equal(await snowState(), 'running');
 
   for (const mode of ['SAFE MODE', 'SENSOR BACKUP', 'FREEZE', 'BOOT']) {
     status.mode = mode;
@@ -151,7 +221,7 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
     assert.ok(Math.abs(await speed() - desktopSpeed) < .1, section);
     assert.equal(await snowMask(), desktopMask, section);
     assert.equal(await garland(), true, section);
-    assert.equal(await running('snow'), 'running');
+    assert.equal(await snowState(), 'running');
     assert.ok(await js(`document.querySelectorAll('#winterSky').length === 1 &&
       $('winterSky').clientHeight === innerHeight && getComputedStyle($('winterSky')).pointerEvents === 'none'`), section);
     if (section === 'graph') {
@@ -160,7 +230,7 @@ export async function checkWinter({ js, cdp, click, waitFor, visit, viewport, sh
     }
   }
   await openPage('home');
-  assert.ok(await js('$("winterSky").parentElement.matches(".orbit")'));
+  await checkCoverage();
   assert.equal(await garland(), true);
   assert.equal(await js('document.querySelectorAll("#garland").length'), 1);
   await viewport(320, 740);
