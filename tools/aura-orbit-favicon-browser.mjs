@@ -5,12 +5,14 @@ const svgBytes = readFileSync(new URL('../data32/favicon.svg', import.meta.url))
 const bootSvg = svgBytes.toString('utf8').trimEnd();
 const approved = {
   boot: '#777f89',
-  heating: '#eea16e',
-  idle: '#8bbee9',
-  disabled: '#929ba5',
-  backup: '#ddba66',
-  safe: '#ec7885',
-  disconnected: '#59636f',
+  heating: 'rgb(255,173,114)',
+  idle: 'rgb(137,201,245)',
+  disabled: 'rgb(151,160,172)',
+  backup: 'rgb(219,190,111)',
+  safe: 'rgb(231,125,140)',
+  freeze: 'rgb(145,228,223)',
+  initialising: 'rgb(155,165,178)',
+  heatingLight: '#b04c14', darkOffline: 'rgb(151,160,172)', otaLight: '#ae4357',
 };
 
 export async function checkFavicon({
@@ -22,17 +24,19 @@ export async function checkFavicon({
   async function expectIcon(state, rounds) {
     const svg = bootSvg.replaceAll(approved.boot, approved[state]);
     await waitFor(`decodeURIComponent(${href}.split(',')[1]) === ${JSON.stringify(svg)}`, state, rounds);
+    if (state !== 'boot') assert.equal(await js("document.body.style.getPropertyValue('--accent')"), approved[state]);
     icons.set(state, await js(href));
     assert.equal(await js("document.querySelectorAll('head link[rel=icon]').length"), 2);
   }
 
   const normal = { ...clean, mode: 'NORMAL', relay: true, temperatureValid: true,
+    source: { ...clean.source, active: 'ds18b20' },
     autoMode: true, relayForcedOff: false, relayLatchedNoData: false, stuckVerifying: false };
   setStatus(normal);
   setBlockStatus(true);
   await viewport(960, 760);
   await visit('/');
-  await expectIcon('boot');
+  await expectIcon('darkOffline');
   await waitFor("!!transport && document.querySelector('#status').textContent === 'Подключение'");
   await js(`window.iconChanges = [];
     new MutationObserver(records => iconChanges.push(...records.map(record => record.oldValue)))
@@ -44,16 +48,18 @@ export async function checkFavicon({
   assert.equal(await js('iconChanges.length'), 1, 'first snapshot goes directly from boot to heating');
   await waitFor("document.querySelector('#apply').disabled");
   const socketCount = await js('mockSockets.length');
-  const heatingFrame = { ...frame, m: 'NORMAL', r: true, am: true, ol: false, fo: false, sv: 0 };
+  const heatingFrame = { ...frame, m: 'NORMAL', r: true, am: true, ol: false, fo: false, sv: 0, sa: 0 };
   let seq = 100;
   async function emit(changes) {
     await js(`mockSockets.at(-1).emit(${JSON.stringify({ ...heatingFrame, ...changes, seq: ++seq })})`);
   }
   const before = calls.length;
   await emit({ t: heatingFrame.t + 0.1 });
+  assert.equal(await js('iconChanges.length'), 1, 'temperature alone leaves the icon link untouched');
   await click('#theme');
+  await expectIcon('heatingLight');
   await click('#theme');
-  assert.equal(await js('iconChanges.length'), 1, 'temperature and theme leave the same icon link untouched');
+  await expectIcon('heating');
   for (const [state, changes] of [
     ['idle', { r: false }],
     ['disabled', { am: false }],
@@ -63,15 +69,24 @@ export async function checkFavicon({
     ['safe', { fo: true }],
     ['safe', { ol: true }],
     ['idle', { r: false }],
-    ['boot', { m: 'BOOT', tv: false }],
+    ['initialising', { m: 'BOOT', tv: false }],
+    ['backup', { tv: false }],
+    ['backup', { sv: 1 }],
+    ['freeze', { m: 'FREEZE' }],
     ['heating', {}],
   ]) {
     await emit(changes);
     await expectIcon(state);
   }
-  assert.equal(await js('iconChanges.length'), 9, 'one href write per distinct visual state');
   assert.deepEqual(calls.slice(before), [], 'favicon transitions do not make HTTP calls');
   assert.equal(await js('mockSockets.length'), socketCount, 'favicon transitions do not create sockets');
+  await js('window.originalInOTA = transport.inOTA; window.originalConnection = connection; transport.inOTA = () => true; connection = "offline"; renderHome()');
+  await expectIcon('safe');
+  await click('#theme');
+  await expectIcon('otaLight');
+  await click('#theme');
+  await js('transport.inOTA = window.originalInOTA; connection = window.originalConnection; renderHome()');
+  await expectIcon('heating');
 
   await openPage('system', false);
   await emit({ r: false });
@@ -92,7 +107,7 @@ export async function checkFavicon({
   await emit({ ol: true });
   await expectIcon('safe');
   setDown(true);
-  await expectIcon('disconnected', 420);
+  await expectIcon('darkOffline', 420);
   setDown(false);
   await js('transport.sync().then(() => true)');
   await expectIcon('heating');

@@ -79,6 +79,7 @@ public:
 
     /** Физический баз области — только для диагностики в журнале. */
     uint32_t regionBase() const { return base_; }
+    bool wearAreaAvailable() const;
 
     /** true, если смещение [offset, offset+len) помещается в область.
      *
@@ -98,6 +99,7 @@ private:
     uint32_t blockSize_ = 0;
     uint32_t capacity_ = 0;
     bool     ready_    = false;
+    bool     granularityVerified_ = false;
 };
 
 /** Единственный экземпляр. Реализация выбирается макросом TH_PLATFORM_*. */

@@ -9,6 +9,7 @@
 #include "storage/storage.h"
 #include "clock/clock.h"
 #include "schedule/schedule.h"
+#include "ble/ble_service.h"
 #include "log.h"
 #include "port/sys.h"
 #include <stdlib.h>
@@ -151,11 +152,18 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     o.chipTempValid  = port::sysChipTempC(o.chipTempC);
     o.nvsHealthy     = storage().ready();
     o.nvsDropped     = settings().dropped();
-    o.nvsWrites      = storage().writes();
-    o.nvsErases      = storage().erases();
-    o.nvsRotations   = storage().rotations();
-    o.nvsEraseMsLast = storage().eraseMsLast();
-    o.nvsEraseMsMax  = storage().eraseMsMax();
+    const auto flash = storage().diagnostics();
+    o.nvsWrites      = flash.writes;
+    o.nvsErases      = flash.erases;
+    o.nvsRotations   = flash.rotations;
+    o.nvsEraseMsLast = flash.eraseMsLast;
+    o.nvsEraseMsMax  = flash.eraseMsMax;
+    o.nvsWriteError  = flash.writeError;
+    o.nvsWriteErrors = flash.writeErrors;
+    o.nvsDeferred    = flash.deferred;
+    o.nvsDuplicates  = flash.duplicates;
+    o.nvsRetryMs     = flash.retry.remaining(millis());
+    o.nvsWear        = flash.wear;
     o.settingsDirty  = settings().dirty();
     o.settingsSaveCount = settings().saveCount();
     o.cycleSaveCount    = h.saveCount();
@@ -267,6 +275,25 @@ void ThermostatApi::setNetworkInfo(bool connected, int8_t rssi, const char* ip, 
 // ---------------------------------------------------------------------------
 //  Отложенные операции
 // ---------------------------------------------------------------------------
+void ThermostatApi::flushForRestart() {
+    const bool settingsSaved = settings().flush();
+    const bool cyclesSaved = cycleHistory().save();
+    const bool scheduleSaved = schedule().flush();
+    const bool runtimeSaved = thermostat().flushRuntimeState(millis());
+    const bool graphSaved = graphHistory().flushPending();
+#if TH_BLE_USE
+    const bool namesSaved = ble::service().flushNames();
+#else
+    const bool namesSaved = true;
+#endif
+    if (!settingsSaved || !cyclesSaved || !scheduleSaved || !runtimeSaved || !graphSaved ||
+        !namesSaved || storage().writeFailed()) {
+        LOG_W("API", "restart flush: settings=%d cycles=%d schedule=%d runtime=%d graph=%d ble=%d",
+              (int)settingsSaved, (int)cyclesSaved, (int)scheduleSaved, (int)runtimeSaved,
+              (int)graphSaved, (int)namesSaved);
+    }
+}
+
 void ThermostatApi::service() {
     if (factoryResetRequested_) {
         factoryResetRequested_ = false;
@@ -278,7 +305,8 @@ void ThermostatApi::service() {
         // storage().eraseAll() стирал все сектора — то есть только что
         // записанное затиралось, а счётчики износа (statErases_) и лимит
         // циклов стирания Flash расходовались впустую.
-        if (!port::sysClearFreezeOffset() || !storage().eraseAll()) {
+        if (!storage().ready() || storage().retryInMs(millis()) ||
+            !port::sysClearFreezeOffset() || !storage().eraseAll()) {
             LOG_E("API", "factory reset interrupted by a flash error");
             return;
         }
@@ -299,31 +327,7 @@ void ThermostatApi::service() {
     if (rebootRequested_) {
         rebootRequested_ = false;
         LOG_W("API", "reboot requested");
-        // [AUD-04] Перед перезагрузкой сбрасываем на Flash ВСЁ, что ещё
-        // живёт только в ОЗУ.
-        //
-        // Раньше здесь писался только REC_RUNTIME, вручную собранный из
-        // полей регулятора. Настройки, ожидавшие debounce (5 с), и история
-        // циклов, накопленная с последней записи, молча пропадали. При этом
-        // POST /api/settings отвечает HTTP 200 «сохранено» — то есть
-        // устройство обещало записать и не записало. Пользователь нажимал
-        // «Перезагрузить» именно затем, чтобы ничего не потерять, и
-        // получал обратное.
-        settings().flush();
-        cycleHistory().save();
-        // [v3] Расписание — то же правило: правка из интерфейса отвечает
-        // «ok», а запись в Flash случается через 5 с. Без flush() кнопка
-        // «Перезагрузить» уничтожила бы расписание, ожидающее debounce, —
-        // ровно то, из-за чего раньше терялись настройки.
-        schedule().flush();
-        thermostat().flushRuntimeState(millis());
-        graphHistory().flushPending();
-        // Отказ записи виден по тому, что флаг dirty_ остался: persist()
-        // снимает его только после успеха. Молча уходить на перезагрузку с
-        // несохранёнными настройками ровно и нельзя.
-        if (settings().dirty()) {
-            LOG_E("API", "reboot: settings NOT saved (storage error), proceeding anyway");
-        }
+        flushForRestart();
         delay(100);
         port::sysRestart();
     }

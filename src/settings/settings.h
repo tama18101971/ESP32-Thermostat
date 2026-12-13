@@ -114,8 +114,8 @@ public:
     // Теперь запись откладывается и делается при ИЗМЕНЕНИИ набора адресов, по
     // образцу markDirty()/tick() для настроек.
     void markSensorAddrsDirty(uint32_t nowMs);
-    void tickAddrs(uint32_t nowMs);
-    void tickMqtt(uint32_t nowMs);
+    void tickAddrs(uint32_t nowMs, bool force = false);
+    void tickMqtt(uint32_t nowMs, bool force = false);
 
     // --- MQTT / Home Assistant (тип REC_MQTT) ---
     // Реквизиты брокера в ОЗУ. Пароль НИКОГДА не отдаётся наружу целиком:
@@ -174,6 +174,7 @@ private:
     // а её читали как абсолютную: первая запись реестра блокировалась до 15 с
     // uptime, а 60-секундный откат после неудачной записи затирался.
     uint32_t addrsRetryMs_     = 0;
+    bool     addrsSaveFailed_  = false;
 
     // Отложенная запись настроек MQTT: свой флаг и свои таймеры по той же
     // причине, что у реестра датчиков.
@@ -183,6 +184,7 @@ private:
     // 0 — ограничения нет. Раньше здесь была относительная MQTT_SAVE_DELAY,
     // которую читали как абсолютную (то же смешение двух конвенций).
     uint32_t mqttRetryMs_     = 0;
+    bool     mqttSaveFailed_  = false;
 };
 
 SettingsStore& settings();

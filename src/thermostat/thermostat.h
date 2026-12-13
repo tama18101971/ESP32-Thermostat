@@ -154,36 +154,6 @@ enum ThermostatMode : uint8_t {
     THERMOSTAT_MODE_FREEZE        = 4   // импульсы нагрева по оценке температуры кристалла
 };
 
-/**
- * [AUD-002] Разрешено ли прямо сейчас восстановить сохранённый BLE-выбор.
- *
- * Правило живёт здесь, а не в .cpp, чтобы проверяться нативным тестом:
- * ошибка в нём означала, что при отказе DS18B20 устройство работало ВСЛЕПУЮ
- * по таймеру, хотя рядом был живой BLE-датчик (воспроизведено на стенде:
- * ESP32-C3 без DS18B20, четыре живых BLE-датчика, реле включено по фазе
- * 30/30 мин вместо работы по температуре).
- *
- * Условия:
- *  * DS18B20 нет — при наличии датчиков приоритет у них;
- *  * прошло TH_BLE_AUTO_DS_GRACE_MS (нужен первый цикл опроса DS, иначе
- *    online==0 ещё до первого чтения) и окно TH_BLE_AUTO_WINDOW_MS не
- *    закрыто (иначе это был бы уже не старт, а поздняя потеря DS);
- *  * режим допускает восстановление: BOOT, SAFE и SENSOR_BACKUP.
- *
- * [AUD-002] Раньше SENSOR_BACKUP был исключён — и это была ровно та ошибка:
- * именно в SENSOR_BACKUP устройство попадает при отказе DS18B20, то есть
- * там, где сохранённый BLE-выбор и нужен.
- */
-inline bool bleAutoRestoreAllowed(uint8_t mode, uint32_t dsOnline,
-                                  uint32_t sinceBootMs) {
-    if (dsOnline != 0) return false;
-    if (sinceBootMs < (uint32_t)TH_BLE_AUTO_DS_GRACE_MS) return false;
-    if (sinceBootMs > (uint32_t)TH_BLE_AUTO_WINDOW_MS) return false;
-    return mode == THERMOSTAT_MODE_BOOT ||
-           mode == THERMOSTAT_MODE_SAFE ||
-           mode == THERMOSTAT_MODE_SENSOR_BACKUP;
-}
-
 const char* thermostatModeName(uint8_t mode);
 
 /**
@@ -240,7 +210,7 @@ public:
      * Пишет только когда есть что писать (цикл идёт), поэтому вызов
      * «на всякий случай» не стоит лишней записи во Flash.
      */
-    void flushRuntimeState(uint32_t nowMs);
+    bool flushRuntimeState(uint32_t nowMs);
 
     /**
      * Привести реле в соответствие с аварийной блокировкой  [BUG-001]
@@ -451,6 +421,8 @@ private:
     uint32_t lastTempMs_      = 0;
     uint32_t seconds_         = 0;        // [ORIGINAL] uint32_t seconds
     uint32_t lastRuntimeSaveMs_ = 0;      // [BUG-023] когда последний раз писали REC_RUNTIME
+    uint32_t lastRuntimeAttemptMs_ = 0;
+    bool     runtimeSavePending_ = false;
     uint32_t lastHeating_     = 0;
     uint32_t lastCooling_     = 0;
     uint32_t interrupted_     = 0;        // незавершённый цикл до перезагрузки
@@ -469,7 +441,6 @@ private:
     // --- таймеры ---
     uint32_t lastSensorTickMs_ = 0;
     uint32_t lastRelayTickMs_  = 0;
-    uint32_t bootMs_           = 0;
     uint32_t bootReadyMs_      = 0;       // до этого момента реле принудительно OFF
     uint32_t relayChanges_     = 0;
     uint32_t uptimeSeconds_    = 0;       // [A-L11] накопительный uptime

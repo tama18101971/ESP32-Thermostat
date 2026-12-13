@@ -115,6 +115,8 @@ FlashJournal& flashJournal() {
     return inst;
 }
 
+bool FlashJournal::wearAreaAvailable() const { return false; }
+
 // ===========================================================================
 //  ESP32 / ESP32-C3
 // ===========================================================================
@@ -124,8 +126,15 @@ FlashJournal& flashJournal() {
 // его на каждый вызов, а искать раздел заново нельзя (это поиск по таблице).
 static const esp_partition_t* s_part = nullptr;
 
+bool FlashJournal::wearAreaAvailable() const {
+    return ready_ && granularityVerified_ && s_part && !s_part->encrypted &&
+           s_part->subtype == 0x40 && base_ == 0x3F0000u &&
+           blockSize_ == 4096u && capacity_ == 16u * 4096u;
+}
+
 bool FlashJournal::begin() {
     ready_ = false;
+    granularityVerified_ = false;
 
     // Ищем раздел по имени из partitions.csv. Подтип ANY, потому что в таблице
     // он объявлен как nvs, но это деталь соглашения, а не смысл: важно имя,
@@ -199,6 +208,7 @@ bool FlashJournal::begin() {
             memcmp(sig, kProbeSig, sizeof(kProbeSig)) == 0;
 
         if (verified) {
+            granularityVerified_ = true;
             // Вердикт уже сохранён: разрушительная проба не повторяется
             // (иначе каждая загрузка жегла бы по сектору флеша впустую).
             LOG_I("NVS", "erase granularity already verified - probe skipped");
@@ -227,9 +237,11 @@ bool FlashJournal::begin() {
                 s_part = nullptr;
                 return false;
             } else if (esp_partition_write(s_part, sigOff, kProbeSig, sizeof(kProbeSig)) != ESP_OK) {
+                granularityVerified_ = true;
                 LOG_W("NVS", "granularity probe passed, but the verdict was not saved "
                              "(it will be repeated at next boot)");
             } else {
+                granularityVerified_ = true;
                 LOG_I("NVS", "erase granularity verified (4 KB sectors)");
             }
         }

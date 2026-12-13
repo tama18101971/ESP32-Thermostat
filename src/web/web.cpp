@@ -95,6 +95,8 @@ static port::Atomic<uint32_t> g_otaLastProgressMs{0};
 static port::Atomic<uintptr_t> g_otaOwnerRequest{0};
 static port::Atomic<bool> g_otaFsUnmounted{false};
 static port::Atomic<bool> g_otaUnlockPending{false};
+static port::Atomic<bool> g_otaFlushPending{false};
+static port::Atomic<bool> g_otaRestartPending{false};
 // До первого стирания принимаем 32-байтовый префикс FS-образа в статический
 // буфер и сверяем сигнатуру и геометрию LittleFS superblock с профилем этой
 // платы. Root-directory маркер ESP8266 расположен за пределами этого префикса.
@@ -336,6 +338,7 @@ enum StatusStep : uint8_t {
     ST_SYS_A,      // system{ firmware..mdns
     ST_SYS_B,      //         uptimeSeconds..nvsEraseMsMax (+chipTemp на ESP32/C3)
     ST_SYS_C,      //         settingsDirty..cycleSaves
+    ST_SYS_FLASH,  //         flash
     ST_DIAG,       // diagnostics{ outOfRangeErrors..stuckFalseAlarms
 #if TH_HTTP_STREAM_DIAG
     // [AUD-07 14.10] Член enum ЗДЕСЬ обязан быть под тем же #if, что и case
@@ -1403,8 +1406,34 @@ enum ExportStep : uint8_t {
     EXP_COOLING,        // циклы остывания
     EXP_WEIGHTS,        // веса оценки
     EXP_ESTIMATES,      // оценки + system
+    EXP_FLASH,          // system.flash и закрытие system
     EXP_DIVERGED,       // sensorsDiverged, otaLocked, mode, relay, хвост
 };
+
+static void txAddFlash(const StatusSnapshot& s) {
+    const auto& wear = s.nvsWear;
+    txAdd(",\"flash\":{\"writeError\":%u,\"writeErrors\":%u,\"deferred\":%u,"
+          "\"duplicates\":%u,\"retryMs\":%u,\"wearError\":%s,\"wearIncomplete\":%s,\"wear\":",
+          (unsigned)s.nvsWriteError, (unsigned)s.nvsWriteErrors, (unsigned)s.nvsDeferred,
+          (unsigned)s.nvsDuplicates, (unsigned)s.nvsRetryMs,
+          wear.error ? "true" : "false", wear.incomplete ? "true" : "false");
+    if (!wear.available) {
+        txAdd("null}");
+        return;
+    }
+    uint64_t sum = 0;
+    uint32_t max = 0;
+    for (const uint32_t count : wear.sectors) {
+        sum += count;
+        if (count > max) max = count;
+    }
+    txAdd("{\"total\":%llu,\"max\":%u,\"statsErases\":%u,\"sectors\":[",
+          (unsigned long long)sum, (unsigned)max, (unsigned)wear.statsErases);
+    for (uint8_t i = 0; i < TH_NVS_SLOT_COUNT; ++i) {
+        txAdd("%s%u", i ? "," : "", (unsigned)wear.sectors[i]);
+    }
+    txAdd("]}}");
+}
 
 static void streamExportStep() {
     const StatusSnapshot& s = g_stream.snap;
@@ -1495,12 +1524,21 @@ static void streamExportStep() {
             txAdd("\"system\":{\"nvsWrites\":%u,\"nvsErases\":%u,\"nvsRotations\":%u,"
                   "\"nvsEraseMsLast\":%u,\"nvsEraseMsMax\":%u,"
                   "\"settingsSaves\":%u,\"cycleSaves\":%u,\"graphSaves\":%u,"
-                  "\"outOfRangeErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"freeHeap\":%u},",
+                  "\"outOfRangeErrors\":%u,\"lossEvents\":%u,\"readGlitches\":%u,\"freeHeap\":%u,"
+                  "\"nvsHealthy\":%s,\"nvsDropped\":%u,",
                   (unsigned)s.nvsWrites, (unsigned)s.nvsErases, (unsigned)s.nvsRotations,
                   (unsigned)s.nvsEraseMsLast, (unsigned)s.nvsEraseMsMax,
                   (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount,
                   (unsigned)graphHistory().persistCount(), (unsigned)s.outOfRangeErrors,
-                  (unsigned)s.lossEvents, (unsigned)s.readGlitches, (unsigned)s.freeHeap);
+                  (unsigned)s.lossEvents, (unsigned)s.readGlitches, (unsigned)s.freeHeap,
+                  s.nvsHealthy ? "true" : "false", (unsigned)s.nvsDropped);
+            txAdd("\"uptimeSeconds\":%u", (unsigned)s.uptimeSeconds);
+            break;
+
+        case EXP_FLASH:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAddFlash(s);
+            txAdd("},");
             break;
 
         // [5.3] Расхождение датчиков ([A-H1]) и признак OTA-блокировки
@@ -2050,6 +2088,11 @@ static void streamStatusStep() {
             txAdd(s.settingsDirty ? ",\"settingsDirty\":true" : ",\"settingsDirty\":false");
             txAdd(",\"settingsSaves\":%u,\"cycleSaves\":%u",
                   (unsigned)s.settingsSaveCount, (unsigned)s.cycleSaveCount);
+            break;
+
+        case ST_SYS_FLASH:
+            if (!streamRoomFor(STREAM_ITEM_MAX)) return;
+            txAddFlash(s);
             break;
 
         case ST_DIAG:
@@ -3621,14 +3664,12 @@ static void handleBle() {
     ble::Snapshot snap;
     ble::service().snapshot(snap);
 
-    const bool prefBle = thermostat().sourcePreferredBle();
+    const bool prefBle = snap.preferredBle;
     char prefMac[18] = {0};
     char actMac[18] = {0};
-    uint8_t pm[6];
-    ble::service().preferredMacCopy(pm);
-    if (prefBle) ble::formatMac(prefMac, sizeof(prefMac), pm);
+    if (prefBle) ble::formatMac(prefMac, sizeof(prefMac), snap.preferredMac);
     if (thermostat().sourceBleActive() && prefBle) {
-        ble::formatMac(actMac, sizeof(actMac), pm);
+        ble::formatMac(actMac, sizeof(actMac), snap.preferredMac);
     }
 
     Json j;
@@ -3643,7 +3684,8 @@ static void handleBle() {
     j.str(src::reasonName((src::Reason)thermostat().sourceReasonCode()));
     j.add("},\"bleAvailable\":");
     j.raw(ble::service().available() ? "true" : "false");
-    j.add(",\"dropped\":%u,\"devices\":[", (unsigned)ble::service().dropped());
+    j.add(",\"dropped\":%u,\"selectionFailed\":%s,\"devices\":[",
+          (unsigned)ble::service().dropped(), snap.selectionFailed ? "true" : "false");
 
     for (uint8_t i = 0; i < snap.count; i++) {
         const ble::DeviceView& d = snap.devices[i];
@@ -4716,7 +4758,7 @@ static void otaPrepare() {
     // Погасить GPIO до Update.begin()/первой записи. applyLatch() синхронизирует
     // relay_ с этим физическим OFF при следующем проходе основного loop().
     port::boardSetRelay(false);
-    settings().flush();          // не потерять правки, ждущие debounce
+    g_otaFlushPending.store(true);
     LOG_W("OTA", "relay LOCKED during OTA (firmware update)");
 
     // Закрываем WS после физического OFF: закрытие клиента может занять время,
@@ -4973,45 +5015,18 @@ static void handleUpdatePost() {
         // уже выльет ответ. На ESP8266 порядок прежний: там send синхронный.
         delay(1000);
         g_server.rawClient().stop();
-        LOG_I("OTA", "restart seq 1/5: client stopped");
+        LOG_I("OTA", "client stopped before restart");
 
-        // [AUD-04] Перед перезагрузкой сбрасываем на Flash всё, что ещё
-        // живёт только в ОЗУ. Здесь это не «вежливость»: смена прошивки —
-        // момент, когда пользователь рассчитывает, что состояние сохранено,
-        // и обычно совпадает с кнопкой «перезагрузить». Раньше терялись
-        // настройки, ждавшие debounce, и незавершённый цикл нагрева.
-        // Запись идёт после stop() клиента, чтобы ответ гарантированно ушёл
-        // в сеть: erase-цикл занимает десятки миллисекунд.
-        //
-        // [OTA-DIAG] Шаги рестарта пронумерованы: наблюдаемый на стенде
-        // симптом — «страница успеха ушла, а перезагрузки нет». Пять
-        // пронумерованных строк в журнале показывают ТОЧНОЕ место остановки,
-        // не требуется воспроизводить под отладчиком.
-        settings().flush();
-        LOG_I("OTA", "restart seq 2/5: settings flushed");
-        cycleHistory().save();
-        LOG_I("OTA", "restart seq 3/5: cycle history saved");
-        thermostat().flushRuntimeState(millis());
-        graphHistory().flushPending();
-        LOG_I("OTA", "restart seq 4/5: runtime + graphs flushed");
-        if (settings().dirty()) {
-            LOG_E("OTA", "settings NOT saved before restart (storage error)");
-        }
-        // [BUG-056] Выбор пути рестарта решает порт (sysRestartSafeFromHandler):
-        // ESP8266 — синхронно из обработчика (send синхронный), ESP32 —
-        // через очередь команд, рестарт случится из loop(), когда задача
-        // AsyncTCP уже выльет страницу успеха.
+        // На ESP32 сохранение журнала и перезапуск выполняет основной цикл.
+        // В обработчике ESP8266 уже выполняется тот же цикл.
         if (port::sysRestartSafeFromHandler()) {
+            api().flushForRestart();
             delay(200);
-            LOG_I("OTA", "restart seq 5/5: restarting now");
-            port::sysRestart();
-        } else if (!postCommand(Command{Cmd::kReboot, 0})) {
-            // Очередь переполнена — аварийный, но безопасный случай:
-            // рестарт в лоб, страница успеха может не уйти.
-            LOG_E("OTA", "queue busy - falling back to inline restart");
+            LOG_I("OTA", "restarting now");
             port::sysRestart();
         } else {
-            LOG_I("OTA", "restart seq 5/5: reboot queued from loop");
+            g_otaRestartPending.store(true);
+            LOG_I("OTA", "restart scheduled from loop");
         }
         // [BUG-057] ОБЯЗАТЕЛЬНЫЙ return. Ниже идёт общий хвост «update
         // failed» (снятие блокировки реле + страница ошибки), и без
@@ -6222,7 +6237,9 @@ void serviceCommands() {
             // чистыми функциями, но применение не должно доверять очереди.
             case Cmd::kBleSelect:
                 if (p.bleSelect.kind == 0) {
-                    ble::service().selectDs18b20();
+                    if (!ble::service().selectDs18b20()) {
+                        LOG_W("BLE", "DS18B20 source selection could not be saved");
+                    }
                 } else if (p.bleSelect.kind == 1) {
                     if (!ble::service().selectBle(p.bleSelect.mac)) {
                         char mac[18];
@@ -6268,6 +6285,12 @@ void serviceCommands() {
 }
 
 void loop() {
+    if (g_otaRestartPending.exchange(false)) {
+        g_otaFlushPending.store(false);
+        api().requestReboot();
+    } else if (g_otaFlushPending.exchange(false)) {
+        settings().flush();
+    }
     const uint32_t now = millis();
 
     // OTA callbacks can run outside the thermostat loop. Unlock only here,

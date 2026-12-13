@@ -64,6 +64,7 @@
 // расписания нужно здесь для записи в Flash. Ставится ДО открытия
 // #pragma pack(push, 1), чтобы упаковка не задела чужие объявления.
 #include "schedule/schedule_logic.h"
+#include "storage/flash_wear.h"
 
 namespace th {
 
@@ -479,6 +480,20 @@ static_assert(sizeof(SlotHeader)  == 16, "SlotHeader must stay 16 bytes (4-byte 
 // ---------------------------------------------------------------------------
 //  Storage
 // ---------------------------------------------------------------------------
+struct StorageDiagnostics {
+    uint32_t writes = 0;
+    uint32_t erases = 0;
+    uint32_t rotations = 0;
+    uint32_t eraseMsLast = 0;
+    uint32_t eraseMsMax = 0;
+    uint32_t writeError = 0;
+    uint32_t writeErrors = 0;
+    uint32_t deferred = 0;
+    uint32_t duplicates = 0;
+    FlashRetry retry;
+    FlashWearInfo wear;
+};
+
 class Storage {
 public:
     bool begin();
@@ -499,6 +514,7 @@ public:
 
     /** Стирает все слоты. Используется только при factory reset. */
     bool eraseAll();
+    void service(uint32_t nowMs);
 
     // --- Диагностика ---
     uint32_t sequence()   const { return nextSeq_; }
@@ -510,6 +526,13 @@ public:
     uint32_t eraseMsLast() const { return statEraseMsLast_; }
     uint32_t eraseMsMax()  const { return statEraseMsMax_; }
     uint32_t lastError()  const { return lastError_; }
+    uint32_t writeErrors() const { return statWriteErrors_; }
+    uint32_t deferredWrites() const { return statDeferredWrites_; }
+    uint32_t duplicateWrites() const { return statDuplicateWrites_; }
+    uint32_t retryInMs(uint32_t now) const { return retry_.remaining(now); }
+    bool     writeFailed() const { return retry_.failed(); }
+    const FlashWearInfo& wearInfo() const { return wear_.info(); }
+    StorageDiagnostics diagnostics() const;
     bool     ready()      const { return ready_; }
     uint32_t baseAddr()   const { return base_; }
     uint32_t activeSlot() const { return active_; }
@@ -549,6 +572,7 @@ private:
         uint8_t  data[STORAGE_MAX_PAYLOAD];
         uint16_t len;
         uint32_t seq;
+        uint32_t damagedSeq;
         bool     valid;
     };
 
@@ -565,17 +589,16 @@ private:
     bool     scanSlot(uint32_t slot, SlotInfo& info);
     bool     validateRange() const;
     bool     appendRecord(uint16_t type, const void* data, size_t len);
-    bool     rotate(uint16_t skipType);
+    void     cacheRecord(uint16_t type, const void* data, size_t len, uint32_t seq);
+    bool     rotate(uint16_t type, const void* data, size_t len);
+    void     loadSlots();
+    bool     startMutation();
+    bool     finishMutation(bool ok);
+    void     publishDiagnostics();
     bool     writeSlotHeader(uint32_t slot, uint32_t baseSeq);
     bool     tailIsErased(uint32_t slot, uint32_t fromOffset) const;
-    /** Прямое чтение типа из Flash без кэша (страницы графика).
-     *
-     *  @param preferSlot слот, который проверяется ПЕРВЫМ (-1 — активный).
-     *         Нужен при ротации: страницу надо переносить из слота-источника
-     *         (того, из которого ротируем), а не из первого по индексу —
-     *         иначе в новый слот попадает самая старая копия страницы.
-     */
-    bool     readUncached(uint16_t type, void* out, size_t len, int16_t preferSlot = -1);
+    // При переносе страниц отличаем отсутствующую запись от ошибки чтения.
+    bool     readUncached(uint16_t type, void* out, size_t len, bool* ioError = nullptr);
 
     // --- низкий уровень ---
     // Всё обращение к флешу идёт через port::flashJournal(), который адресует
@@ -587,7 +610,8 @@ private:
     // в port::FlashJournal для ESP8266 и для ESP32 был бы бессмыслен.
     bool     flashRead(uint32_t off, void* dst, size_t len) const;
     bool     flashWrite(uint32_t off, const void* src, size_t len);
-    bool     flashEraseSlot(uint32_t slot);
+    bool     flashEraseSlot(uint32_t slot, uint32_t replacementSeq = 0);
+    void     journalState(uint32_t& base, uint32_t& mask) const;
     /** Смещение слота ОТ НАЧАЛА ОБЛАСТИ ЖУРНАЛА. */
     uint32_t slotAddr(uint32_t slot) const {
         return slot * TH_NVS_SECTOR_SIZE;
@@ -625,7 +649,13 @@ private:
     uint32_t statRotations_ = 0;
     uint32_t statEraseMsLast_ = 0;
     uint32_t statEraseMsMax_ = 0;
+    uint32_t statWriteErrors_ = 0;
+    uint32_t statDeferredWrites_ = 0;
+    uint32_t statDuplicateWrites_ = 0;
     uint32_t lastError_ = 0;
+    FlashRetry retry_;
+    FlashWear wear_;
+    StorageDiagnostics diagnostics_;
 };
 
 // Единственный экземпляр NVS-журнала.

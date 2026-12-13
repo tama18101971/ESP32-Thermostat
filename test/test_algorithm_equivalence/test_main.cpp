@@ -3346,35 +3346,6 @@ static void test_token_degenerate_detection(void) {
     TEST_ASSERT_EQUAL_UINT8(1, th::auth::tokenDistinctBytes(same, sizeof(same)));
 }
 
-// [AUD-002] Когда разрешено восстановить сохранённый BLE-выбор.
-//
-// Дефект был в исключении режима SENSOR_BACKUP: при отказе DS18B20 устройство
-// оставалось в резервном режиме (работа по таймеру, вслепую), хотя BLE-датчик
-// был рядом. Воспроизведено на стенде ESP32-C3 без DS18B20.
-static void test_ble_auto_restore_allowed(void) {
-    const uint32_t grace  = (uint32_t)TH_BLE_AUTO_DS_GRACE_MS;
-    const uint32_t window = (uint32_t)TH_BLE_AUTO_WINDOW_MS;
-
-    // BOOT, SAFE и SENSOR_BACKUP — восстановление разрешено.
-    TEST_ASSERT_TRUE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_BOOT, 0, grace));
-    TEST_ASSERT_TRUE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_SAFE, 0, grace));
-    TEST_ASSERT_TRUE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_SENSOR_BACKUP, 0, grace));
-
-    // DS18B20 на месте — приоритет у датчиков, BLE не включаем.
-    TEST_ASSERT_FALSE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_BOOT, 1, grace));
-    TEST_ASSERT_FALSE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_SENSOR_BACKUP, 2, grace));
-
-    // До первого цикла опроса DS ждать рано: online==0 ещё не значит
-    // «датчиков нет» (считывание может не успеть пройти).
-    TEST_ASSERT_FALSE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_BOOT, 0, grace - 1));
-
-    // Окно закрыто — это уже не старт, а поздняя потеря DS.
-    TEST_ASSERT_FALSE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_BOOT, 0, window + 1));
-
-    // NORMAL — штатная работа, восстановление не требуется.
-    TEST_ASSERT_FALSE(th::bleAutoRestoreAllowed(th::THERMOSTAT_MODE_NORMAL, 0, grace));
-}
-
 void setUp(void) {
     g_fakeMillis = 0;
     rngState = 0x12345678u;
@@ -3522,8 +3493,6 @@ int main(int, char**) {
     RUN_TEST(test_token_mixing_breaks_zero_runs);
     // Отбраковка вырожденной случайности в секрете.
     RUN_TEST(test_token_degenerate_detection);
-    // Восстановление BLE-выбора при отказе DS18B20 (SENSOR_BACKUP).
-    RUN_TEST(test_ble_auto_restore_allowed);
     // MQTT / Home Assistant: кольцо команд, discovery, парсер команд.
     RUN_TEST(test_command_ring_overflow_returns_false);
     RUN_TEST(test_command_ring_payload_slot_single);

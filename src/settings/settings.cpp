@@ -159,7 +159,10 @@ void SettingsStore::begin() {
 
     lastSaveMs_ = millis();
     // Если настроек не было — записать заводские один раз.
-    if (!loaded_) persist();
+    if (!loaded_) {
+        markDirty(millis());
+        persist();
+    }
     loaded_ = true;
 }
 
@@ -167,12 +170,8 @@ void SettingsStore::begin() {
 //  Сеттеры: только ОЗУ
 // ---------------------------------------------------------------------------
 void SettingsStore::markDirty(uint32_t nowMs) {
-    // [BUG-013] Новое изменение сбрасывает и отложенную попытку, и интервал
-    // повтора: после отказа пользователь ждёт минуту, но если он осознанно
-    // меняет настройку снова, ждать незачем — пробуем с обычной задержкой.
     if (!dirty_) dirtySinceMs_ = nowMs;
     dirty_ = true;
-    saveRetryMs_ = SETTINGS_SAVE_DELAY;
 }
 
 void SettingsStore::setSetpoint(float v) {
@@ -271,8 +270,11 @@ bool SettingsStore::persist() {
 }
 
 bool SettingsStore::flush() {
-    if (!dirty_) return true;
-    return persist();
+    if (dirty_ && (saveRetryMs_ == SETTINGS_SAVE_DELAY ||
+                   (uint32_t)(millis() - dirtySinceMs_) >= saveRetryMs_)) persist();
+    tickAddrs(millis(), true);
+    tickMqtt(millis(), true);
+    return !dirty_ && !addrsDirty_ && !mqttDirty_;
 }
 
 void SettingsStore::factoryReset() {
@@ -318,11 +320,11 @@ bool SettingsStore::setNetwork(const char* ssid, const char* pass, const char* h
     strncpy(candidate.hostname, host, sizeof(candidate.hostname) - 1);
     candidate.staChannel = (staChannel >= 1 && staChannel <= 13) ? staChannel : 0;
     candidate.structureVersion = 1;
-    if (memcmp(&candidate, &net_, sizeof(candidate)) == 0) return true;
     if (!storage().write(REC_NETWORK, &candidate, sizeof(candidate))) {
         LOG_E("CFG", "network settings write failed");
         return false;
     }
+    if (memcmp(&candidate, &net_, sizeof(candidate)) == 0) return true;
     net_ = candidate;
     LOG_I("CFG", "network updated, channel=%u", (unsigned)net_.staChannel);
     return true;
@@ -354,7 +356,16 @@ bool SettingsStore::getSensorAddrs(SensorAddrsPayload& out) const {
 bool SettingsStore::setSensorAddrs(const SensorAddrsPayload& in) {
     addrs_ = in;
     addrs_.structureVersion = SENSOR_ADDRS_VERSION;
-    return storage().write(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_));
+    memset(addrs_.reserved, 0, sizeof(addrs_.reserved));
+    if (storage().write(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_))) {
+        addrsDirty_ = addrsSaveFailed_ = false;
+        return true;
+    }
+    const uint32_t nowMs = millis();
+    markSensorAddrsDirty(nowMs);
+    addrsRetryMs_ = nowMs + SETTINGS_SAVE_RETRY_MS;
+    addrsSaveFailed_ = true;
+    return false;
 }
 
 // [PLAN_SENSOR_HOTSWAP, R5] Отложенная запись. Вызывается из rescan(), который
@@ -372,19 +383,20 @@ void SettingsStore::markSensorAddrsDirty(uint32_t nowMs) {
     // Теперь откат переживает пометку «грязно» и снимается только успехом.
 }
 
-void SettingsStore::tickAddrs(uint32_t nowMs) {
+void SettingsStore::tickAddrs(uint32_t nowMs, bool force) {
     if (!addrsDirty_) return;
-    if ((int32_t)(nowMs - addrsDirtySinceMs_) < (int32_t)SENSOR_ADDRS_SAVE_DELAY) return;
-    if (addrsRetryMs_ != 0 && (int32_t)(nowMs - addrsRetryMs_) < 0) return;
+    if (!force && (uint32_t)(nowMs - addrsDirtySinceMs_) < SENSOR_ADDRS_SAVE_DELAY) return;
+    if (addrsSaveFailed_ && (int32_t)(nowMs - addrsRetryMs_) < 0) return;
 
     addrs_.structureVersion = SENSOR_ADDRS_VERSION;
+    memset(addrs_.reserved, 0, sizeof(addrs_.reserved));
     if (storage().write(REC_SENSOR_ADDRS, &addrs_, sizeof(addrs_))) {
         // [AUD-006, ревью] Флаг «грязно» снимается ТОЛЬКО после успешной
         // записи. Раньше он снимался ДО неё, и откат (60 с) был обещан, но
         // повтора не происходило: tick() выходил по «!addrsDirty_» — и потеря
         // реестра датчиков молчала до перезагрузки.
         addrsDirty_    = false;
-        addrsRetryMs_  = 0;   // отката больше нет
+        addrsSaveFailed_ = false;
         uint8_t known = 0;
         for (uint8_t k = 0; k < 4; k++) { if (addrs_.known[k]) known++; }
         LOG_I("CFG", "sensor registry saved: %u known address(es)", (unsigned)known);
@@ -392,6 +404,7 @@ void SettingsStore::tickAddrs(uint32_t nowMs) {
         // Отказ не должен превращаться в тысячи попыток: тот же приём, что в
         // persist() для настроек (BUG-013).
         addrsRetryMs_ = nowMs + SETTINGS_SAVE_RETRY_MS;
+        addrsSaveFailed_ = true;
         LOG_W("CFG",
               "sensor registry: NVS write failed (code %u), retry in %u s",
               (unsigned)storage().lastError(),
@@ -438,12 +451,10 @@ void SettingsStore::setMqtt(const MqttSettings& in) {
     // стирать — иначе отказ приводит к повторной записи каждые 5 с.
 }
 
-void SettingsStore::tickMqtt(uint32_t nowMs) {
+void SettingsStore::tickMqtt(uint32_t nowMs, bool force) {
     if (!mqttDirty_) return;
-    if ((int32_t)(nowMs - mqttDirtySinceMs_) < (int32_t)MQTT_SAVE_DELAY) return;
-    // [AUD-006, ревью] Контракт тот же, что у реестра датчиков: mqttRetryMs_
-    // — абсолютный момент повтора, 0 — ограничения нет.
-    if (mqttRetryMs_ != 0 && (int32_t)(nowMs - mqttRetryMs_) < 0) return;
+    if (!force && (uint32_t)(nowMs - mqttDirtySinceMs_) < MQTT_SAVE_DELAY) return;
+    if (mqttSaveFailed_ && (int32_t)(nowMs - mqttRetryMs_) < 0) return;
 
     MqttSettingsPayload mp;
     memset(&mp, 0, sizeof(mp));
@@ -461,7 +472,7 @@ void SettingsStore::tickMqtt(uint32_t nowMs) {
         // лишь в ОЗУ и молча пропали после перезагрузки, а строка «retry»
         // обещала бы повтор, которого не будет (top-guard `!mqttDirty_`).
         mqttDirty_   = false;
-        mqttRetryMs_ = 0;   // отката больше нет
+        mqttSaveFailed_ = false;
         LOG_I("MQTT", "settings saved: host=%s port=%u enabled=%d pass=%s",
               mqtt_.host, (unsigned)mqtt_.port, (int)mqtt_.enabled,
               mqtt_.password[0] ? "set" : "none");
@@ -469,6 +480,7 @@ void SettingsStore::tickMqtt(uint32_t nowMs) {
         // Отказ не превращается в тысячи попыток — тот же приём, что в persist():
         // ждём SETTINGS_SAVE_RETRY_MS и повторяем, флаг dirty остаётся поднятым.
         mqttRetryMs_ = nowMs + SETTINGS_SAVE_RETRY_MS;
+        mqttSaveFailed_ = true;
         LOG_W("MQTT",
               "settings: NVS write failed (code %u), retry in %u s",
               (unsigned)storage().lastError(),

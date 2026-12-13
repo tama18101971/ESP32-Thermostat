@@ -21,9 +21,11 @@ const graphModes = process.argv.includes('--graph-modes');
 const favicon = process.argv.includes('--favicon');
 const detailsSchedule = process.argv.includes('--details-schedule');
 const winter = process.argv.includes('--winter');
+const flashDiagnostics = process.argv.includes('--flash-diagnostics');
 const graphWork = join(root, 'work/aura-orbit-y-scale');
 const modesWork = join(root, 'work/aura-orbit-graph-modes');
-const out = process.env.AURA_BROWSER_OUT || (favicon ? join(root, 'work/aura-orbit-favicon') :
+const out = process.env.AURA_BROWSER_OUT || (flashDiagnostics ? join(root, 'work/flash-diagnostics') :
+  favicon ? join(root, 'work/aura-orbit-favicon') :
   winter ? join(root, 'work/aura-winter') :
   detailsSchedule ? join(root, 'work/aura-orbit-details-schedule') :
   graphModes ? join(modesWork, 'screens') :
@@ -50,7 +52,7 @@ if (demo || winter) {
 }
 const graphArchives = structuredClone(graphs);
 const poison = '<img src=x onerror=window.injection=1>';
-let lock = false, reject = false, down = false, blockStatus = false;
+let lock = false, reject = false, down = false, blockStatus = false, blockBle = false;
 const sideEffects = [];
 const calls = [];
 const iconRequests = [];
@@ -153,6 +155,7 @@ const server = createServer(async (request, response) => {
       return send({ accepted: true });
     }
     if (path === '/api/status') return blockStatus ? send({}, 503) : send({ ...status, otaLocked: lock });
+    if (path === '/api/ble' && blockBle) return send({}, 503);
     if (path in fixture) return send(fixture[path]);
     if (path in graphs) return send(graphs[path]);
     return send({}, 404);
@@ -329,7 +332,44 @@ try {
     await visit('/');
   }
 
-  if (process.argv.includes('--readings')) {
+  if (flashDiagnostics) {
+    const wear = { total: 34359738360, max: 4294967295, statsErases: 4294967295,
+      sectors: Array(8).fill(4294967295) };
+    Object.assign(status.system, { nvsHealthy: true, nvsErases: 6, uptimeSeconds: 43200,
+      flash: { writeError: 4, writeErrors: 1, deferred: 61, duplicates: 4294967295,
+        retryMs: 30000, wearError: false, wearIncomplete: true, wear },
+    });
+    for (const [width, height] of [[1440, 900], [320, 844]]) {
+      await viewport(width, height);
+      await visit('/');
+      await openPage('system', width < 681);
+      await waitFor('$("flashRows")?.textContent.includes("34359738360")');
+      assert.deepEqual(await js('Array.from(document.querySelectorAll("#page5 > details"), details => details.id)'),
+        ['deviceDetails', 'clockDetails', 'mqttDetails', 'flashDetails', 'maintenanceDetails', 'authDetails']);
+      assert.ok(await js('$("flashRows").closest("details").id === "flashDetails" && !$("deviceDetails").contains($("flashRows"))'));
+      if (!await js('$("flashDetails").open')) await click('#flashDetails > summary');
+      await js('$("flashRows").scrollIntoView({ block: "start", behavior: "instant" })');
+      for (const light of [false, true]) {
+        if (light !== await js('document.body.classList.contains("light")')) await click('#theme');
+        assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'));
+        const rows = await js('$("flashRows").textContent');
+        for (const value of ['повтор через 0 мин 30 с', 'Статистика неполная',
+          '12,00 · менее суток наблюдения', 'Сектор 7', '4294967295']) assert.ok(rows.includes(value), value);
+        await shot('flash-' + width + (light ? '-light' : '-dark'));
+      }
+    }
+
+    status.system.flash.wearError = true;
+    status.system.nvsHealthy = false;
+    await js('transport.sync()');
+    await waitFor('$("flashRows").textContent.includes("Ошибка статистики") && $("flashRows").textContent.includes("Журнал недоступен")');
+    delete status.system.flash;
+    await js('transport.sync()');
+    await waitFor('$("flashRows").textContent.includes("Нет данных") && !$("flashRows").textContent.includes("Сектор 7")');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sideEffects, []);
+    console.log('PASS Flash diagnostics on desktop and mobile, both themes, large values and older firmware');
+  } else if (process.argv.includes('--readings')) {
     await viewport(360, 800);
     await visit('/');
     await waitFor('fresh() && !$("environment").hidden && !!$("homeRange")');
@@ -354,7 +394,45 @@ try {
     status.source.active = 'ble';
     await js('transport.sync()');
     await waitFor('!$("environment").hidden && $("battery").textContent === "80 %"');
-    console.log('PASS BLE recovery via WebSocket and HTTP');
+    await js(`(() => {
+      const now = performance.now.bind(performance);
+      window.clockOffset = 0;
+      performance.now = () => now() + window.clockOffset;
+    })()`);
+    blockBle = true;
+    const beforeFailure = reads();
+    await js('clockOffset += 31000');
+    await emit(2003, 1);
+    await js('transport.sync()');
+    await poll(() => reads() >= beforeFailure + 2, 'BLE poll and HTTP 503 retry');
+    await js('transport.get("/api/ble").catch(() => {})');
+    assert.ok(await js('fresh() && !$("environment").hidden'),
+      'A failed BLE poll must preserve recent readings while the active BLE temperature is valid');
+    blockBle = false;
+    blockStatus = true;
+    active.b = 79;
+    await js('clockOffset += 6000');
+    await emit(2004, 1);
+    await waitFor('!$("environment").hidden && $("battery").textContent === "79 %"', 'BLE refresh without an HTTP status response');
+    blockBle = true;
+    await js('clockOffset += 46000');
+    await emit(2005, 1);
+    assert.ok(await js('fresh() && $("environment").hidden'), 'Expired BLE readings must be hidden');
+    await js('transport.get("/api/ble").catch(() => {})');
+    blockBle = false;
+    active.act = false;
+    const beforeInactive = reads();
+    await js('clockOffset += 6000');
+    await emit(2006, 1);
+    await poll(() => reads() > beforeInactive, 'BLE poll while the device list catches up');
+    await js('transport.get("/api/ble")');
+    assert.ok(await js('$("environment").hidden'), 'A device without active BLE confirmation must stay hidden');
+    active.act = true;
+    await js('clockOffset += 6000');
+    await emit(2007, 1);
+    await waitFor('!$("environment").hidden', 'BLE refresh after the device list catches up');
+    blockStatus = false;
+    console.log('PASS BLE source changes, transient HTTP errors, expiry and recovery');
     await cdp('Emulation.setTouchEmulationEnabled', { enabled: true });
     const touchGraph = async (selector, name, atTop = false) => {
       await waitFor(`!!document.querySelector("${selector}")`);

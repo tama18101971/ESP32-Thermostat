@@ -71,6 +71,7 @@ LOG_I("SCHED", "loaded, %u points, %s",
     }
 
     dirty_        = false;
+    retryMs_      = TH_SCHEDULE_SAVE_DELAY;
     lastMinute_   = 0xFFFF;
     timeWasTrusted_ = clock().timeTrusted();
     recompute();
@@ -268,12 +269,15 @@ bool ScheduleManager::setEntries(const ScheduleEntryRecord* e, uint8_t n,
 // новом пути изменения: забытый markDirty() означает настройку, которая
 // работает до перезагрузки и пропадает после неё, — худший вид отказа.
 void ScheduleManager::markDirty() {
-    dirty_        = true;
-    dirtySinceMs_ = millis();
+    if (retryMs_ == TH_SCHEDULE_SAVE_DELAY) dirtySinceMs_ = millis();
+    dirty_ = true;
 }
 
 bool ScheduleManager::flush() {
     if (!dirty_) return true;
+    if (retryMs_ != TH_SCHEDULE_SAVE_DELAY && (uint32_t)(millis() - dirtySinceMs_) < retryMs_) {
+        return false;
+    }
     return persist();
 }
 
@@ -282,7 +286,7 @@ bool ScheduleManager::persist() {
     memset(&p, 0, sizeof(p));
     p.enabled = enabled_ ? 1u : 0u;
     p.count   = count_;
-    memcpy(p.e, entries_, sizeof(p.e));
+    memcpy(p.e, entries_, count_ * sizeof(p.e[0]));
     p.structureVersion = SCHEDULE_VERSION;
 
     if (!storage().write(REC_SCHEDULE, &p, sizeof(p))) {

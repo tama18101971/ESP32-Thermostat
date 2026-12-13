@@ -17,6 +17,7 @@
 #include <Arduino.h>
 #include "config.h"
 #include "thermostat/thermostat.h"
+#include "storage/flash_wear.h"
 #include "schedule/schedule_logic.h"
 // Разбор настроек MQTT (реквизиты брокера) — чистый заголовок: правила
 // проверяются нативным тестом, а ThermostatApi только делегирует. Структура
@@ -169,6 +170,12 @@ struct StatusSnapshot {
     // риска R2 «эрэйз на ESP32» без порта, шаг 11.
     uint32_t    nvsEraseMsLast   = 0;
     uint32_t    nvsEraseMsMax    = 0;
+    uint32_t    nvsWriteError    = 0;
+    uint32_t    nvsWriteErrors   = 0;
+    uint32_t    nvsDeferred      = 0;
+    uint32_t    nvsDuplicates    = 0;
+    uint32_t    nvsRetryMs       = 0;
+    FlashWearInfo nvsWear;
     bool        settingsDirty    = false;
     uint32_t    settingsSaveCount= 0;
     uint32_t    cycleSaveCount   = 0;
@@ -330,6 +337,7 @@ public:
 
     // --- сервисные операции (выполняются в основном цикле!) ---
     void requestReboot()     { rebootRequested_ = true; }
+    void flushForRestart();
     void requestFactoryReset(){ factoryResetRequested_ = true; }
     bool rebootPending()     const { return rebootRequested_; }
     bool factoryResetPending()const { return factoryResetRequested_; }

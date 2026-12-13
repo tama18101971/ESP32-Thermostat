@@ -187,6 +187,8 @@ private:
 
     bool     dirty_       = false;
     uint32_t lastSaveMs_  = 0;
+    uint32_t lastSaveAttemptMs_ = 0;
+    bool     saveFailed_ = false;
     uint32_t saveCount_   = 0;
     uint32_t rejected_    = 0;
     uint32_t lastAcceptedMs_ = 0;
@@ -404,6 +406,8 @@ private:
     // --- страница, которая сейчас накапливается ---
     GraphPage  page_{};
     uint16_t   pageFill_     = 0;   // сколько агрегатов в page_
+    uint32_t   pageAttemptMs_ = 0;
+    bool       pageSaveFailed_ = false;
     uint8_t    writePage_    = 0;   // в какую страницу пишем (кольцо)
     uint16_t   baseHourIdx_  = 0;   // hourIdx, с которого пишем дальше
     bool       haveBase_     = false;

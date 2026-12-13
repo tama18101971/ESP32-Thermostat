@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.2.4';
+const UI_VERSION = '6.2.9';
 const $ = id => document.getElementById(id);
 const fmt = (number, digits = 2) => Number.isFinite(number)
   ? number.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—';
@@ -194,18 +194,36 @@ const pages = {
 };
 
 let page = 'home', snapshot, frame, connection = 'offline', manualDraft;
-let hasConnected = false;
 let lastFrameTemperature;
 let commandBusy = false, holdWrites = false, waitingRestart, notice = '';
 let light = false, pageDirty = false, remoteChanged = false, pageGeneration = 0;
-let lastPagePoll = -Infinity, bleFetched = -Infinity;
+let lastPagePoll = -Infinity;
+let homeBle = {}, homeBlePending = false;
 let noticeTimer;
 
-function refreshOnBleReturn(previousSource) {
-  if (esp8266UI || page !== 'home' || !previousSource || previousSource === 'ble') return;
-  if (liveStatus().source.active === 'ble') {
-    bleFetched = -Infinity;
-    void refreshPage({ quiet: true });
+async function refreshHomeBle(previous) {
+  if (esp8266UI) return;
+  const { source } = liveStatus();
+  if (previous && (previous.active !== source.active ||
+      (previous.mac && source.mac && previous.mac !== source.mac))) homeBle = {};
+  if (page !== 'home' || source.active !== 'ble' || transport.inOTA() || homeBlePending ||
+      performance.now() < (homeBle.nextPoll ?? 0)) return;
+
+  const poll = homeBle;
+  homeBlePending = true;
+  try {
+    poll.data = await transport.get('/api/ble');
+    poll.fetchedAt = performance.now();
+    const device = activeBleDevice(poll.data, liveStatus().source);
+    // The BLE list can lag behind a source change reported in telemetry.
+    poll.nextPoll = poll.fetchedAt + (liveBleReading(device, 0) ? 30000 : 5000);
+  } catch {
+    // Keep the last reading until its normal expiry while retrying the HTTP poll.
+    poll.nextPoll = performance.now() + 5000;
+  } finally {
+    homeBlePending = false;
+    if (poll === homeBle) renderHome();
+    else void refreshHomeBle();
   }
 }
 const resources = new Map();
@@ -217,7 +235,7 @@ const detailsKeys = {
   climate: /^climateAdvanced$/,
   home: /^(?:regulationDetails|graphdetails)$/,
   wifi: /^(?:wifiDetails|wifiEdit|authDetails)$/,
-  system: /^(?:deviceDetails|mqttDetails|mqttEdit|clockDetails|clockEdit|maintenanceDetails|authDetails)$/,
+  system: /^(?:deviceDetails|flashDetails|mqttDetails|mqttEdit|clockDetails|clockEdit|maintenanceDetails|authDetails)$/,
   sensors: /^(?:busDiagnostics|ble:(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|ds18b20:28-(?!0{12}$)[0-9a-f]{12})$/,
 };
 const pageDetails = loadDetailsState();
@@ -227,13 +245,13 @@ const focusDial = FocusDial.mount($('focus-dial'), dialMotion);
 
 const transport = createTransport({
   onStatus(status, hasLaterFrame) {
-    const previousSource = liveStatus().source.active;
+    const previousSource = liveStatus().source;
     if (snapshot && status.system?.uptimeSeconds < snapshot.system?.uptimeSeconds && !hasLaterFrame) onDeviceReset();
     if (waitingRestart !== undefined && status.system?.uptimeSeconds < waitingRestart) waitingRestart = undefined;
     snapshot = status;
     if (!hasLaterFrame) frame = lastFrameTemperature = undefined;
-    refreshOnBleReturn(previousSource);
     if (page === 'system' && $('clockRows')) $('clockRows').innerHTML = clockRows(liveStatus().clock);
+    if (page === 'system' && $('flashRows')) $('flashRows').innerHTML = flashRows(status.system || {});
     if (transport.resumeAfterOTA(status)) {
       otaFormat = undefined;
       otaAttempted = false;
@@ -241,15 +259,16 @@ const transport = createTransport({
       holdWrites = false;
     }
     if (holdWrites && !waitingRestart && !transport.inOTA()) holdWrites = false;
+    void refreshHomeBle(previousSource);
     renderHome();
     updateControls();
     updateLivePage();
     if (!transport.inOTA() && performance.now() - lastPagePoll >= 29000) void refreshPage({ quiet: true });
   },
   onFrame(value) {
-    const previousSource = liveStatus().source.active;
+    const previousSource = liveStatus().source;
     frame = value;
-    refreshOnBleReturn(previousSource);
+    void refreshHomeBle(previousSource);
     if (value.tv === true && Number.isFinite(value.t)) lastFrameTemperature = value.t;
     renderHome();
     updateControls();
@@ -257,7 +276,6 @@ const transport = createTransport({
   },
   onConnection(kind) {
     connection = kind;
-    hasConnected ||= fresh();
     renderHome();
     updateControls();
     updateLivePage();
@@ -277,7 +295,7 @@ function onDeviceReset() {
   resources.clear();
   failures.clear();
   manualDraft = undefined;
-  bleFetched = -Infinity;
+  homeBle = {};
   $('graphDetail').replaceChildren();
   graphFetched = undefined;
   lastPagePoll = -Infinity;
@@ -366,44 +384,37 @@ const lockIcon = `<svg class="lockicon" viewBox="0 0 64 64" fill="none" aria-hid
 function orbitState(s) {
   const connected = fresh();
   if (transport.inOTA() || (connected && s.otaLocked === true)) {
-    const favicon = connected || connection === 'paused' ? 'safe' : 'disconnected';
-    return ['lock', 'Блокировка OTA', 'Обновление устройства', '231,125,140', '#ae4357', favicon];
+    return ['lock', 'Блокировка OTA', 'Обновление устройства', '231,125,140', '#ae4357'];
   }
   if (!connected) {
-    return ['offline', snapshot || frame ? 'Нет связи' : 'Подключение', 'Температура', '151,160,172', '#5f6975',
-      hasConnected ? 'disconnected' : 'boot'];
+    return ['offline', snapshot || frame ? 'Нет связи' : 'Подключение', 'Температура', '151,160,172', '#5f6975'];
   }
   if (s.mode === 'FREEZE' && !s.relayForcedOff && !s.relayLatchedNoData) {
-    return ['freeze', 'Антизаморозка · FREEZE', 'Антизаморозка', '145,228,223', '#076d71', 'freeze'];
+    return ['freeze', 'Антизаморозка · FREEZE', 'Антизаморозка', '145,228,223', '#076d71'];
   }
   if (s.mode === 'SAFE MODE' || s.relayForcedOff || s.relayLatchedNoData) {
-    return ['lock', 'Защитный режим', 'Регулирование заблокировано', '231,125,140', '#ae4357', 'safe'];
+    return ['lock', 'Защитный режим', 'Регулирование заблокировано', '231,125,140', '#ae4357'];
   }
   if (s.mode === 'BOOT') return ['boot', 'Инициализация', 'Ожидание измерений', '155,165,178', '#5f6975'];
-  if (s.mode === 'SENSOR BACKUP') return ['backup', 'Резервное регулирование', 'Температура недоступна', '219,190,111', '#88681e', 'backup'];
+  if (s.mode === 'SENSOR BACKUP') return ['backup', 'Резервное регулирование', 'Температура недоступна', '219,190,111', '#88681e'];
   if (s.stuckVerifying) return ['boot', 'Проверка датчика', 'Проверяется застывшее показание', '219,190,111', '#88681e'];
   if (s.mode !== 'NORMAL' || s.temperatureValid !== true || !Number.isFinite(s.temperature)) {
     return ['boot', 'Нет измерений', 'Температура недоступна', '219,190,111', '#88681e'];
   }
-  if (s.autoMode === false) return ['normal', 'Регулирование отключено', 'Температура', '151,160,172', '#5f6975', 'disabled'];
+  if (s.autoMode === false) return ['normal', 'Регулирование отключено', 'Температура', '151,160,172', '#5f6975'];
   return s.relay
-    ? ['normal', 'Нагрев активен', 'Температура', '255,173,114', '#b04c14', 'heating']
-    : ['normal', 'Ожидание нагрева', 'Температура', '137,201,245', '#166ba3', 'idle'];
+    ? ['normal', 'Нагрев активен', 'Температура', '255,173,114', '#b04c14']
+    : ['normal', 'Ожидание нагрева', 'Температура', '137,201,245', '#166ba3'];
 }
 
 const orbitFavicon = $('orbit-favicon');
 const orbitFaviconBoot = orbitFavicon?.getAttribute('href');
-const orbitFaviconColors = {
-  heating: 'eea16e', idle: '8bbee9', disabled: '929ba5',
-  freeze: '91e4df', backup: 'ddba66', safe: 'ec7885', disconnected: '59636f',
-};
-let orbitFaviconState = 'boot';
+let orbitFaviconColor;
 
-function updateOrbitFavicon(state) {
-  if (!orbitFaviconBoot || state === orbitFaviconState) return;
-  const color = orbitFaviconColors[state];
-  orbitFavicon.href = color ? orbitFaviconBoot.replace(/%23777f89/g, '%23' + color) : orbitFaviconBoot;
-  orbitFaviconState = state;
+function updateOrbitFavicon(accent) {
+  if (!orbitFaviconBoot || accent === orbitFaviconColor) return;
+  orbitFavicon.href = orbitFaviconBoot.replace(/%23777f89/g, encodeURIComponent(accent));
+  orbitFaviconColor = accent;
 }
 
 function backupPhase(backup) {
@@ -429,15 +440,21 @@ function nextSetpoint(s, stamp) {
   if (Number.isInteger(point?.setpoint)) return point.setpoint / 100;
 }
 
+function activeBleDevice(ble, source) {
+  const mac = ble?.active?.mac;
+  return ble?.active?.kind === 'ble' && isMac(mac) && (!source.mac || source.mac === mac) &&
+    Array.isArray(ble.devices) && ble.devices.find(d => d.act && d.mac === mac);
+}
+
+function liveBleReading(device, elapsed) {
+  return device?.hasValue === true && device.state === 'live' &&
+    elapsed < 45000 && Number.isFinite(device.ageS) && device.ageS >= 0 && device.ageS + elapsed / 1000 < 300;
+}
+
 function renderSource(s, valid, kind) {
   const wired = valid && (s.source.active === 'ds18b20' || !s.source.active);
-  const ble = !esp8266UI && valid && s.source.active === 'ble' && required('/api/ble');
-  const mac = ble?.active?.mac;
-  const device = ble?.active?.kind === 'ble' && isMac(mac) && (!s.source.mac || s.source.mac === mac) &&
-    Array.isArray(ble.devices) && ble.devices.find(d => d.act && d.mac === mac);
-  const elapsed = performance.now() - bleFetched;
-  const live = device && device.hasValue === true && device.state === 'live' && !failures.has('/api/ble') &&
-    elapsed < 45000 && Number.isFinite(device.ageS) && device.ageS >= 0 && device.ageS + elapsed / 1000 < 300;
+  const device = !esp8266UI && valid && s.source.active === 'ble' && activeBleDevice(homeBle.data, s.source);
+  const live = liveBleReading(device, performance.now() - homeBle.fetchedAt);
   const humidity = live && Number.isInteger(device.h) && device.h >= 0 && device.h <= 10000;
   const battery = live && Number.isInteger(device.b) && device.b >= 0 && device.b <= 100;
   $('environment').hidden = !humidity && !battery;
@@ -535,15 +552,16 @@ function renderWinter(local, relay) {
 /* end ESP32 only */
 function renderHome() {
   const s = liveStatus();
-  const [kind, status, heading, rgb, lightAccent, favicon = 'boot'] = orbitState(s);
-  updateOrbitFavicon(favicon);
+  const [kind, status, heading, rgb, lightAccent] = orbitState(s);
+  const accent = light ? lightAccent : `rgb(${rgb})`;
   const valid = fresh() && s.temperatureValid === true && Number.isFinite(s.temperature);
   const scheduled = s.schedule.state === 'active';
   const normal = kind === 'normal' && valid;
   const manual = normal && ['off', 'no-time', 'unverified-time'].includes(s.schedule.state);
   if (!manual) manualDraft = undefined;
   document.body.style.setProperty('--rgb', rgb);
-  document.body.style.setProperty('--accent', light ? lightAccent : `rgb(${rgb})`);
+  document.body.style.setProperty('--accent', accent);
+  updateOrbitFavicon(accent);
   const local = fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin) : '';
   setText('clockHome', local.slice(11, 16) || '—');
   setText('provenance', (connection === 'ws' ? 'Телеметрия · WebSocket' :
@@ -728,7 +746,11 @@ async function save(path, payload, options = {}) {
       if (!pageDirty) renderPage(true);
     }
     const detail = Object.hasOwn(payload, 'password') && payload.password ? ' · проверено наличие пароля' : '';
-    setNotice(verified ? 'Принято · значения сверены' + detail + '. Сохранение во flash подтверждается отдельно.' :
+    const sourceSelection = path === '/api/ble/source';
+    const sourceFailed = sourceSelection && !verified && result.snapshot?.selectionFailed;
+    setNotice(sourceFailed ? 'Не удалось сохранить выбранный источник. Текущий источник сохранён.' :
+      verified && sourceSelection && result.snapshot?.selectionFailed === false ? 'Выбор источника сохранён.' :
+      verified ? 'Принято · значения сверены' + detail + '. Сохранение во flash подтверждается отдельно.' :
       'Принято · устройство пока не вернуло ожидаемые значения. Проверьте состояние перед новой командой.', verified);
     if (network && !verified) holdWrites = true;
   } catch (error) {
@@ -767,7 +789,6 @@ async function refreshPage({ quiet = false, force = false } = {}) {
   const routes = page === 'graph' ? [graphRoute()] : [...pages[page][2]];
   if (page === 'graph' && graphRange === 'long') routes.push('/api/graph');
   if (page === 'home') {
-    if (!esp8266UI && (!snapshot || liveStatus().source.active === 'ble')) routes.push('/api/ble');
     if (!snapshot || liveStatus().schedule.state === 'active') routes.push('/api/schedule');
   }
   lastPagePoll = performance.now();
@@ -786,7 +807,6 @@ async function refreshPage({ quiet = false, force = false } = {}) {
       const different = JSON.stringify(before) !== JSON.stringify(next);
       if (different && pageDirty && configVersion(route, before) !== configVersion(route, next)) remoteChanged = true;
       resources.set(route, next);
-      if (route === '/api/ble') bleFetched = performance.now();
       if (route.startsWith('/api/graph')) graphFetched = { ...graphFetched, [route]: Date.now() };
       if (route === '/api/graph') graphChanged = different || failures.has(route);
       changed ||= different || failures.has(route);
@@ -1025,6 +1045,7 @@ function navigate(next, focus = true) {
   updateControls();
   if (focus) $(page === 'home' ? 'home5' : 'page5').focus({ preventScroll: true });
   window.scrollTo(0, 0);
+  void refreshHomeBle();
   void refreshPage();
 }
 
@@ -1073,6 +1094,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) focusDial.reset();
   else {
     transport.refreshConnection();
+    void refreshHomeBle();
     renderHome();
   }
 });

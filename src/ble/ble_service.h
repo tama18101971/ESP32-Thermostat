@@ -47,6 +47,9 @@ struct DeviceView {
 
 struct Snapshot {
     bool     available;
+    bool     selectionFailed;
+    bool     preferredBle;
+    uint8_t  preferredMac[6];
     uint32_t dropped;
     uint8_t  count;
     DeviceView devices[TH_BLE_MAX_DEVICES];
@@ -69,15 +72,9 @@ public:
     /** Активный источник для снимка: вызывается Thermostat после выбора. */
     void setActiveView(bool bleActive, bool restoring, const uint8_t* mac);
 
-    /** Загрузить имена из REC_BLE_NAMES (после storage().begin()). */
+    /** Загрузить имена и предпочтительный источник из REC_BLE_NAMES. */
     void loadNames();
-
-    /**
-     * Восстановить сохранённый BLE-выбор, если DS18B20 нет.
-     * Вызывается Thermostat при BOOT: наличие DS18B20 имеет приоритет.
-     * Повторные вызовы безопасны (срабатывает один раз).
-     */
-    void applySavedPreference();
+    bool flushNames();
 
     /** Разобрать очередь реклам; публикует снимок не чаще раза в секунду. */
     void pump(uint32_t nowMs);
@@ -100,7 +97,7 @@ public:
     void preferredMacCopy(uint8_t out[6]) const;
 
     // --- команды (проверка уже выполнена HTTP-слоем) ---
-    void selectDs18b20();
+    bool selectDs18b20();
     bool selectBle(const uint8_t mac[6]);
     RenameResult rename(const uint8_t mac[6], const char* name, uint8_t len);
 
@@ -126,7 +123,7 @@ private:
     void markNamesDirty();
     void publish(uint32_t nowMs, bool force);
     void saveNamesIfDue(uint32_t nowMs);
-    bool writeNames();
+    bool writeNames(const uint8_t* preferredMac);
     bool paused(uint32_t nowMs);
 
     Registry  registry_;
@@ -164,11 +161,7 @@ private:
     bool     namesSaveFailed_ = false;
     uint32_t namesRetryMs_ = 0;
 
-    // Сохранённый в NVS выбор источника. Не активируется при загрузке сам:
-    // Thermostat решает, можно ли применить BLE (нет DS18B20).
-    bool     savedBle_ = false;
-    uint8_t  savedMac_[6] = {0};
-    bool     savedApplied_ = false;
+    bool     selectionFailed_ = false;
 
     mutable bool     snapValid_ = false;
     mutable uint32_t snapMs_ = 0;

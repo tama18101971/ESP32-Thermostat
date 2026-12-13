@@ -1644,12 +1644,6 @@ static const uint8_t TH_BACKUP_WEIGHTS[CYCLE_HISTORY_SIZE] = { 1, 2, 3, 4, 5 };
 #define TH_BLE_RESTORE_SAMPLES        3
 #define TH_BLE_RESTORE_MIN_MS         60000UL
 
-// Авто-BLE без DS18B20: ждём первый цикл опроса DS (иначе на старте online==0
-// ещё до первого чтения), затем в течение окна восстанавливаем сохранённый
-// выбор. Если DS появился — окно закрывается без выбора BLE.
-#define TH_BLE_AUTO_DS_GRACE_MS       5000UL
-#define TH_BLE_AUTO_WINDOW_MS         30000UL
-
 // Правдоподобность пакета. Вне диапазона пакет не меняет состояние.
 #define TH_BLE_TEMP_MIN_C             (-40.0f)
 #define TH_BLE_TEMP_MAX_C             85.0f

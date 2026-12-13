@@ -73,7 +73,10 @@ const char* thermostatModeName(uint8_t mode) {
 //  Инициализация
 // ===========================================================================
 bool Thermostat::begin(uint32_t nowMs) {
-    bootMs_       = nowMs;
+#if TH_BLE_USE
+    blePrefVersion_ = ble::service().preferenceVersion();
+    src::setPreferred(srcSel_, ble::service().preferredBle());
+#endif
     lastSensorTickMs_ = nowMs;
     lastRelayTickMs_  = nowMs;
     // [SPEC §7] ШАГ 1: реле выключено. Пином управляет safety до вызова
@@ -141,6 +144,8 @@ static const uint32_t RUNTIME_SAVE_INTERVAL_MS = 300000UL;
 // аварийном пропадании питания интерфейс мог показать «нагрев прерван на N
 // секунд». Молчащая потеря этой записи и была исходным дефектом.
 void Thermostat::saveRuntimeState(uint32_t nowMs) {
+    if (runtimeSavePending_ && (uint32_t)(nowMs - lastRuntimeAttemptMs_) < TH_TICK_SENSOR_MS) return;
+    lastRuntimeAttemptMs_ = nowMs;
     RuntimePayload rp;
     memset(&rp, 0, sizeof(rp));
     rp.relayOn          = relay_ ? 1 : 0;
@@ -157,18 +162,18 @@ void Thermostat::saveRuntimeState(uint32_t nowMs) {
     // же результат, что и раньше: миграция не нужна.
     rp.cycleStartEpoch  = cycleStartEpoch_;
     rp.structureVersion = 1;
-    storage().write(REC_RUNTIME, &rp, sizeof(rp));
-    lastRuntimeSaveMs_ = nowMs;
+    runtimeSavePending_ = !storage().write(REC_RUNTIME, &rp, sizeof(rp));
+    if (!runtimeSavePending_) lastRuntimeSaveMs_ = nowMs;
 }
 
-void Thermostat::flushRuntimeState(uint32_t nowMs) {
+bool Thermostat::flushRuntimeState(uint32_t nowMs) {
     // [AUD-04] Пишем только когда цикл действительно идёт. Проверка
     // lastRuntimeSaveMs_ отсекает повторный вызов в ту же секунду, а
     // условие relay_ — запись без причины: перезагрузка из веб-интерфейса
     // и так случается редко, лишняя запись Flash тут не нужна.
-    if (!relay_ || seconds_ == 0) return;
-    if (lastRuntimeSaveMs_ == nowMs) return;
+    if (!runtimeSavePending_ && (!relay_ || seconds_ == 0 || lastRuntimeSaveMs_ == nowMs)) return true;
     saveRuntimeState(nowMs);
+    return !runtimeSavePending_;
 }
 
 void Thermostat::loadRuntimeState() {    RuntimePayload rp;
@@ -248,7 +253,8 @@ void Thermostat::update(uint32_t nowMs) {
         // сразу) и далее раз в RUNTIME_SAVE_INTERVAL_MS, пока идёт нагрев.
         // Ошибка в длительности ограничена интервалом, а износ Flash
         // падает примерно в 50 раз.
-        if (relay_ && (uint32_t)(nowMs - lastRuntimeSaveMs_) >= RUNTIME_SAVE_INTERVAL_MS) {
+        if (runtimeSavePending_ ||
+            (relay_ && (uint32_t)(nowMs - lastRuntimeSaveMs_) >= RUNTIME_SAVE_INTERVAL_MS)) {
             saveRuntimeState(nowMs);
         }
 
@@ -326,19 +332,6 @@ void Thermostat::handleSensorTick(uint32_t nowMs) {
     // DS18B20-значение считается ровно как раньше; меняется только то, что
     // попадает в meassured_.
     //
-    // Сохранённый BLE-выбор восстанавливаем только на старте и только когда
-    // DS18B20 нет: если датчики есть, они имеют приоритет. Ждём первый цикл
-    // опроса DS (иначе online==0 ещё до первого чтения) и ограничиваем окно,
-    // чтобы не переключаться на BLE при более поздней потере DS.
-    //
-    // [AUD-002] Восстановление разрешено и в SENSOR_BACKUP: раньше этот режим
-    // был исключён, и при отказе DS18B20 устройство оставалось в резервном
-    // режиме (работа по таймеру, вслепую), хотя сохранённый BLE-датчик был
-    // рядом. Правило вынесено в thermostat.h, его проверяет нативный тест.
-    const uint32_t sinceBootMs = (uint32_t)(nowMs - bootMs_);
-    if (bleAutoRestoreAllowed(mode_, dsOnline, sinceBootMs)) {
-        ble::service().applySavedPreference();
-    }
     const bool bleLive = ble::service().preferredLive(nowMs);
     bleNewTick_ = ble::service().takeNewSample();
     blePreferredLive_ = bleLive;

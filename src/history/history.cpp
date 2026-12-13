@@ -28,6 +28,7 @@ void CycleHistory::begin() {
     heatingCount_ = 0;
     coolingCount_  = 0;
     dirty_         = false;
+    saveFailed_    = false;
     rejected_      = 0;
     lastAcceptedMs_ = 0;
 
@@ -256,11 +257,15 @@ uint32_t CycleHistory::estimatedCooling() const  { return estimate(cooling_,  co
 
 void CycleHistory::tick(uint32_t nowMs) {
     if (!dirty_) return;
-    if (lastSaveMs_ == 0 || (uint32_t)(nowMs - lastSaveMs_) < TH_CYCLE_SAVE_MIN_GAP_MS) return;
+    if ((uint32_t)(nowMs - lastSaveMs_) < TH_CYCLE_SAVE_MIN_GAP_MS) return;
     save();
 }
 
 bool CycleHistory::save() {
+    if (!dirty_) return true;
+    const uint32_t nowMs = millis();
+    if (saveFailed_ && (uint32_t)(nowMs - lastSaveAttemptMs_) < TH_TICK_SENSOR_MS) return false;
+    lastSaveAttemptMs_ = nowMs;
     CycleHistoryPayload p;
     memset(&p, 0, sizeof(p));
     p.heatingCount = heatingCount_;
@@ -276,9 +281,10 @@ bool CycleHistory::save() {
     }
 
     if (!storage().write(REC_CYCLE_HISTORY, &p, sizeof(p))) {
-        LOG_E("CYCLE", "NVS write failed (err=%u)", (unsigned)storage().lastError());
+        saveFailed_ = true;
         return false;
     }
+    saveFailed_ = false;
     dirty_      = false;
     lastSaveMs_ = millis();
     saveCount_++;
@@ -324,6 +330,7 @@ void GraphHistory::begin() {
     hourStartMs_ = 0;
 
     pageFill_     = 0;
+    pageSaveFailed_ = false;
     haveBase_     = false;
     memset(&page_, 0, sizeof(page_));
     page_.structureVersion = 1;
@@ -432,7 +439,7 @@ void GraphHistory::orderPage(uint8_t p) {
 // начнёт новую страницу с честным hourIdx = base + count, а не base + 18 —
 // иначе после каждой перезагрузки в истории зияла бы дыра в 18 часов.
 bool GraphHistory::flushPending() {
-    if (pageFill_ == 0) return false;
+    if (pageFill_ == 0) return true;
     const uint16_t written = pageFill_;
     if (!flushPage()) {
         LOG_E("GRAPH", "flush pending FAILED");
@@ -547,10 +554,15 @@ bool GraphHistory::persistedGet(uint16_t idx, GraphHour& out) const {
 }
 
 void GraphHistory::tick(uint32_t nowMs) {
+    if (pageFill_ >= TH_GRAPH_PAGE_HOURS) flushPage();
     if (!isHourDue(nowMs)) return;
 
-    // A previously full page can remain buffered after an I/O failure.
-    if (pageFill_ >= TH_GRAPH_PAGE_HOURS) flushPage();
+    // Keep the most recent full page during an extended outage.
+    if (pageFill_ == TH_GRAPH_PAGE_HOURS) {
+        memmove(page_.h, page_.h + 1, (TH_GRAPH_PAGE_HOURS - 1) * sizeof(GraphHour));
+        --pageFill_;
+        ++baseHourIdx_;
+    }
 
     GraphHour h;
     // Часовой индекс агрегата — через общую функцию gagg::hourIndex(),
@@ -568,20 +580,17 @@ void GraphHistory::tick(uint32_t nowMs) {
     hourStartMs_   = nowMs;
     lastAccumMs_   = nowMs;
 
-    if (pageFill_ < (uint16_t)TH_GRAPH_PAGE_HOURS) {
-        page_.h[pageFill_] = h;
-        page_.count = (uint8_t)(pageFill_ + 1);
-        pageFill_++;
-        // [AUD-06] Агрегат стал доступен для чтения — он в накопленной
-        // странице, и servedGet/persistedGet отдадут его из ОЗУ.
-        outCount_ = (uint16_t)(flashCount_ + pageFill_);
-        if (pageFill_ >= (uint16_t)TH_GRAPH_PAGE_HOURS) flushPage();
-    }
+    page_.h[pageFill_++] = h;
+    page_.count = (uint8_t)pageFill_;
+    outCount_ = (uint16_t)(flashCount_ + pageFill_);
+    if (pageFill_ >= TH_GRAPH_PAGE_HOURS) flushPage();
 }
 
 bool GraphHistory::flushPage() {
     if (pageFill_ == 0) return false;
-    if (page_.count > TH_GRAPH_PAGE_HOURS) page_.count = TH_GRAPH_PAGE_HOURS;
+    const uint32_t nowMs = millis();
+    if (pageSaveFailed_ && (uint32_t)(nowMs - pageAttemptMs_) < TH_TICK_SENSOR_MS) return false;
+    pageAttemptMs_ = nowMs;
 
     page_.baseHourIdx      = baseHourIdx_;
     page_.structureVersion = 1;
@@ -589,15 +598,10 @@ bool GraphHistory::flushPage() {
     const uint8_t target = writePage_;
 
     if (!storage().write(graphPageType(target), &page_, sizeof(page_))) {
-        LOG_E("GRAPH", "NVS write failed (err=%u)",
-              (unsigned)storage().lastError());
-        // [AUD-015] Метаданные кольца при отказе НЕ трогаем: страница остаётся
-        // в ОЗУ, при следующей попытке запишем её снова. Раньше снятие вклада
-        // старой страницы делалось ДО записи, поэтому при отказе кольцо уже
-        // не совпадало с Flash, а pageFill_ оставался полным — и все
-        // последующие часовые агрегаты молча терялись до успешной записи.
+        pageSaveFailed_ = true;
         return false;
     }
+    pageSaveFailed_ = false;
 
     // Запись удалась — теперь можно менять метаданные кольца.
     //
@@ -629,7 +633,7 @@ bool GraphHistory::flushPage() {
     writePage_   = (uint8_t)((writePage_ + 1) % TH_GRAPH_PAGE_COUNT);
     baseHourIdx_ = (uint16_t)(baseHourIdx_ + pageFill_);
     pageFill_    = 0;
-    page_.count  = 0;
+    page_        = GraphPage{};
     hourSaves_++;
     // Страница ушла в Flash, накопленной больше нет: доступно ровно
     // столько, сколько лежит в Flash.

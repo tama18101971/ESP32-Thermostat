@@ -377,29 +377,30 @@ void loop() {
     //      записи Flash — потому что само расписание в этот же проход может
     //      дописаться в NVS по своему отложенному таймауту.
     s_loopStage = "расписание";
-    th::schedule().tick(now);
+    th::schedule().tick(millis());
 
     // 3) Отложенные записи в Flash (debounce 5 с, циклы — по факту).
     s_loopStage = "запись Flash";
-    th::settings().tick(now);
+    th::settings().tick(millis());
 #if TH_FREEZE_PROTECT
     th::thermostat().saveFreezeCalibration();
 #endif
-    th::cycleHistory().tick(now);
+    th::cycleHistory().tick(millis());
     // Закрытие часа и запись страницы агрегатов графика: 1 запись в Flash
     // на 18 часов, износ пренебрежимо мал [SPEC §13, §17].
-    th::graphHistory().tick(now);
+    th::graphHistory().tick(millis());
 
 #if TH_BLE_USE
     // Автомат BLE-сессий и отложенная запись имён. Стоит рядом с тиками
     // настроек/истории: старт сессии не должен попадать в поток отдачи HTTP.
     s_loopStage = "BLE";
-    th::ble::service().tick(now);
+    th::ble::service().tick(millis());
 #endif
 
     // 4) Отложенные опасные операции (reboot / factory reset).
     s_loopStage = "отложенные операции";
     th::api().service();
+    th::storage().service(millis());
 
     // 5) LEVEL 2 — интерфейс. Может блокировать, поэтому watchdog уже
     //    отработал выше.

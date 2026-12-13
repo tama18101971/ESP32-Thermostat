@@ -59,9 +59,7 @@ void Service::begin(uint32_t nowMs) {
     namesDirtyMs_ = 0;
     namesSaveFailed_ = false;
     namesRetryMs_ = 0;
-    savedBle_ = false;
-    memset(savedMac_, 0, sizeof(savedMac_));
-    savedApplied_ = false;
+    selectionFailed_ = false;
 
     ::port::LockGuard g;
     snap_ = Snapshot();
@@ -80,9 +78,6 @@ void Service::loadNames() {
     BleNamesPayload p;
     memset(&p, 0, sizeof(p));
     names_.reset();
-    savedBle_ = false;
-    memset(savedMac_, 0, sizeof(savedMac_));
-    savedApplied_ = false;
 
     if (!storage().read(REC_BLE_NAMES, &p, sizeof(p))) {
         // v1: 191 байт, только имена (выбора источника ещё не было).
@@ -136,33 +131,22 @@ void Service::loadNames() {
         if (names_.set(r.mac, r.name, r.len)) loaded++;
     }
 
-    // Выбор источника из v2. Применяется не здесь, а из Thermostat при BOOT,
-    // если DS18B20 нет: наличие DS18B20 имеет приоритет.
+    // Восстанавливаем предпочтение до старта измерений. Селектор использует
+    // DS18B20 пока выбранный BLE не подтвердит актуальность показаний.
     if ((p.pref & BLE_NAMES_PREF_BLE) != 0) {
         const uint8_t idx = p.pref & BLE_NAMES_PREF_IDX_MASK;
         if (idx < count) {
-            savedBle_ = true;
-            memcpy(savedMac_, p.entries[idx].mac, 6);
+            activateBle(p.entries[idx].mac);
             char macStr[18];
-            formatMac(macStr, sizeof(macStr), savedMac_);
-            LOG_I("BLE", "saved preferred source: BLE %s", macStr);
+            formatMac(macStr, sizeof(macStr), preferredMac_);
+            LOG_I("BLE", "restored preferred source: BLE %s", macStr);
         } else {
             LOG_W("BLE", "saved BLE index %u >= count %u - ignored",
                   (unsigned)idx, (unsigned)count);
         }
     }
     LOG_I("BLE", "names loaded: %u", (unsigned)loaded);
-}
-
-void Service::applySavedPreference() {
-    if (savedApplied_ || !savedBle_) return;
-    savedApplied_ = true;
-    if (preferredBle_) return;   // пользователь уже выбрал BLE в этой загрузке
-
-    activateBle(savedMac_);
-    char macStr[18];
-    formatMac(macStr, sizeof(macStr), savedMac_);
-    LOG_I("BLE", "no DS18B20: restored BLE source %s", macStr);
+    publish(millis(), true);
 }
 
 void Service::tryInit(uint32_t nowMs) {
@@ -256,6 +240,7 @@ bool Service::canName(const uint8_t mac[6]) {
 }
 
 void Service::activateBle(const uint8_t mac[6]) {
+    ::port::LockGuard g;
     preferredBle_ = true;
     prefVersion_++;
     memcpy(preferredMac_, mac, 6);
@@ -278,50 +263,38 @@ void Service::activateBle(const uint8_t mac[6]) {
 void Service::markNamesDirty() {
     namesDirty_ = true;
     namesDirtyMs_ = millis();
-    namesSaveFailed_ = false;
 }
 
-void Service::selectDs18b20() {
+bool Service::selectDs18b20() {
+    selectionFailed_ = preferredBle_ && !writeNames(nullptr);
+    if (selectionFailed_ || !preferredBle_) {
+        publish(millis(), true);
+        return !selectionFailed_;
+    }
     preferredBle_ = false;
     prefVersion_++;
     newSample_ = false;
     hasValue_ = false;
     lastPreferredNewMs_ = 0;
-    savedBle_ = false;
-    memset(savedMac_, 0, sizeof(savedMac_));
-    markNamesDirty();
     LOG_I("BLE", "preferred source: DS18B20");
+    publish(millis(), true);
+    return true;
 }
 
 bool Service::selectBle(const uint8_t mac[6]) {
-    if (!hasMac(mac)) return false;
-
-    // Выбор хранится индексом в таблице имён: для безымянного датчика создаём
-    // запись с тем же именем по умолчанию, которое UI и так показывает. Иначе
-    // после перезагрузки MAC негде взять и авто-восстановление не сработает.
-    if (names_.indexOf(mac) < 0) {
-        char def[TH_BLE_MAX_NAME_BYTES];
-        NameTable::defaultName(mac, def, sizeof(def));
-        const uint8_t n = (uint8_t)strlen(def);
-        if (!names_.set(mac, def, n)) {
-            // [AUD-020] Таблица имён полна — выбор НЕ сохранится: writeNames()
-            // пишет MAC выбранного источника только если тот есть в таблице,
-            // то есть после перезагрузки источник вернулся бы к DS18B20.
-            // Раньше выбор принимался, а проблема оставалась только в журнале;
-            // теперь отказ честный, и UI покажет ошибку.
-            LOG_W("BLE", "names table is full: BLE source cannot be saved");
-            return false;
-        }
+    const bool unchanged = preferredBle_ && macEqual(mac, preferredMac_);
+    selectionFailed_ = !unchanged && (!hasMac(mac) || !writeNames(mac));
+    if (selectionFailed_ || unchanged) {
+        publish(millis(), true);
+        return !selectionFailed_;
     }
 
     activateBle(mac);
-    savedBle_ = true;
-    memcpy(savedMac_, mac, 6);
-    markNamesDirty();
 
     char macStr[18];
     formatMac(macStr, sizeof(macStr), mac);
     LOG_I("BLE", "preferred source: BLE %s", macStr);
+    publish(millis(), true);
     return true;
 }
 
@@ -342,7 +315,8 @@ RenameResult Service::rename(const uint8_t mac[6], const char* name,
     return RenameResult::kOk;
 }
 
-bool Service::writeNames() {
+bool Service::writeNames(const uint8_t* preferredMac) {
+    if (namesSaveFailed_ && (int32_t)(millis() - namesRetryMs_) < 0) return false;
     BleNamesPayload p;
     memset(&p, 0, sizeof(p));
     p.structureVersion = BLE_NAMES_VERSION;
@@ -354,33 +328,41 @@ bool Service::writeNames() {
         p.entries[i].len = e->len;
         memcpy(p.entries[i].name, e->name, e->len);
     }
-    // Выбор источника. Индекс всегда валиден: для безымянного датчика
-    // selectBle() заранее создал запись с именем по умолчанию.
-    if (preferredBle_) {
-        const int8_t idx = names_.indexOf(preferredMac_);
-        if (idx >= 0) p.pref = BLE_NAMES_PREF_BLE | (uint8_t)idx;
+    int8_t added = -1;
+    if (preferredMac) {
+        int8_t idx = names_.indexOf(preferredMac);
+        if (idx < 0) {
+            if (p.count >= TH_BLE_MAX_NAMES) return false;
+            idx = added = p.count++;
+            auto& record = p.entries[idx];
+            memcpy(record.mac, preferredMac, 6);
+            NameTable::defaultName(preferredMac, record.name, sizeof(record.name));
+            record.len = (uint8_t)strlen(record.name);
+        }
+        p.pref = BLE_NAMES_PREF_BLE | (uint8_t)idx;
     }
-    return storage().write(REC_BLE_NAMES, &p, sizeof(p));
+
+    if (!storage().write(REC_BLE_NAMES, &p, sizeof(p))) {
+        namesSaveFailed_ = true;
+        namesRetryMs_ = millis() + (uint32_t)TH_BLE_NAMES_SAVE_RETRY_MS;
+        return false;
+    }
+    if (added >= 0) {
+        const auto& record = p.entries[added];
+        ::port::LockGuard g;
+        names_.set(record.mac, record.name, record.len);
+    }
+    namesDirty_ = namesSaveFailed_ = false;
+    return true;
+}
+
+bool Service::flushNames() {
+    if (!namesDirty_) return true;
+    return writeNames(preferredBle_ ? preferredMac_ : nullptr);
 }
 
 void Service::saveNamesIfDue(uint32_t nowMs) {
-    if (!namesDirty_) return;
-    if (namesSaveFailed_) {
-        if ((int32_t)(nowMs - namesRetryMs_) < 0) return;
-    } else if ((uint32_t)(nowMs - namesDirtyMs_) < (uint32_t)TH_BLE_NAMES_SAVE_DELAY_MS) {
-        return;
-    }
-
-    if (writeNames()) {
-        namesDirty_ = false;
-        namesSaveFailed_ = false;
-        LOG_I("BLE", "names written to NVS");
-    } else {
-        namesSaveFailed_ = true;
-        namesRetryMs_ = nowMs + (uint32_t)TH_BLE_NAMES_SAVE_RETRY_MS;
-        LOG_W("BLE", "names write failed - retry in %u s",
-              (unsigned)(TH_BLE_NAMES_SAVE_RETRY_MS / 1000UL));
-    }
+    if (namesDirty_ && (uint32_t)(nowMs - namesDirtyMs_) >= TH_BLE_NAMES_SAVE_DELAY_MS) flushNames();
 }
 
 bool Service::paused(uint32_t nowMs) {
@@ -464,6 +446,9 @@ void Service::publish(uint32_t nowMs, bool force) {
 
     Snapshot s;
     s.available = available_;
+    s.selectionFailed = selectionFailed_;
+    s.preferredBle = preferredBle_;
+    memcpy(s.preferredMac, preferredMac_, sizeof(s.preferredMac));
     s.dropped = dropped_;
     s.count = registry_.count();
 

@@ -1310,6 +1310,30 @@ function clockRows(clock) {
     row('Последняя синхронизация', at(clock.lastNtpSyncUtc, clock.utcOffsetMin));
 }
 
+function flashRows(sys) {
+  const flash = sys.flash;
+  const wear = flash?.wear;
+  const uptime = sys.uptimeSeconds;
+  const rate = Number.isFinite(sys.nvsErases) && uptime > 0
+    ? fmt(sys.nvsErases * 86400 / uptime, 2) + (uptime < 86400 ? ' · менее суток наблюдения' : '')
+    : '—';
+  const state = sys.nvsHealthy === false ? 'Журнал недоступен' :
+    flash?.retryMs > 0 ? 'Ошибка записи · повтор через ' + duration(Math.ceil(flash.retryMs / 1000)) :
+    flash?.writeError ? 'Ошибка записи · повтор разрешён' : sys.nvsHealthy ? 'Готов' : 'Нет данных';
+  const wearState = flash?.wearError ? 'Ошибка статистики' :
+    !wear ? 'Нет данных' : flash.wearIncomplete ? 'Статистика неполная' : 'Учтено с начала наблюдения';
+  return row('Журнал Flash', state) +
+    row('Записи с переносами', sys.nvsWrites) + row('Стирания журнала', sys.nvsErases) +
+    row('Ротации', sys.nvsRotations) + row('Пропуски дублей', flash?.duplicates) +
+    row('Ошибки записи', flash?.writeErrors) + row('Отложенные попытки', flash?.deferred) +
+    row('Потери настроек', sys.nvsDropped) + row('Стираний за 24 часа работы', rate) +
+    row('Максимальное время стирания', unit(sys.nvsEraseMsMax, 'мс')) +
+    row('Статистика износа', wearState) + (wear ?
+      row('Стирания с начала наблюдения', wear.total) + row('Максимум на сектор', wear.max) +
+      row('Стирания области статистики', wear.statsErases) +
+      wear.sectors.map((count, index) => row('Сектор ' + index, count)).join('') : '');
+}
+
 function systemView() {
   const s = liveStatus(), settings = required('/api/settings');
   const m = esp8266UI ? null : required('/api/mqtt');
@@ -1317,8 +1341,6 @@ function systemView() {
   const diagnostics = `${row('Устройство', shortDevice(sys.device))}${row('Прошивка', sys.firmware)}${row('Web UI устройства', UI_VERSION)}
     <div class="line5" hidden><span>Температура процессора</span><strong id="chipTempLive"></strong></div>
     ${row('Сборка прошивки', sys.buildTime)}${row('Сокеты', sys.wsSlots === undefined ? '—' : sys.wsClients + ' / ' + sys.wsSlots)}
-    ${row('NVS', sys.nvsHealthy === true ? 'Исправна' : sys.nvsHealthy === false ? 'Ошибка' : '—')}
-    ${row('Записи NVS', sys.nvsWrites)}${row('Стирания NVS', sys.nvsErases)}${row('Потери NVS', sys.nvsDropped)}
     ${row('Сохранения циклов', sys.cycleSaves)}${row('Настройки ожидают записи во flash', binary(settings?.dirty ?? sys.settingsDirty))}`;
   return {
     html: title('07', 'Система', 'Связь, время, память и обслуживание контроллера.') + `
@@ -1329,7 +1351,6 @@ function systemView() {
         <button data-page5="ota"><span>Обновление по Wi-Fi<small>Прошивка и интерфейс LittleFS</small></span></button>
       </div>
       <details id="deviceDetails" open><summary>Устройство и диагностика</summary>${diagnostics}</details>
-      ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
       <details id="clockDetails"><summary>Часы и время</summary>
       <div class="line5"><span>Локальное время</span><strong id="clockLive">${escapeHTML(clock.valid ? at(clock.epochUtc, clock.utcOffsetMin) : '—')}</strong></div>
       <div id="clockRows">${clockRows(clock)}</div>
@@ -1338,6 +1359,8 @@ function systemView() {
       ${input('offset', 'Смещение UTC, минут', settings.utcOffsetMin, 'number', 'min="-720" max="840" step="1" required')}
       ${saveButton('Применить')}</form></fieldset>` : loadMessage('/api/settings')}
       <p class="note5">Фиксированное смещение UTC. Автоматический переход на летнее время не предусмотрен.</p></details></details>
+      ${esp8266UI || m?.supported === false ? '' : `<details id="mqttDetails"><summary>MQTT</summary>${m ? mqttView(m) : loadMessage('/api/mqtt')}</details>`}
+      <details id="flashDetails"><summary>Флеш-память</summary><div id="flashRows">${flashRows(sys)}</div></details>
       <details id="maintenanceDetails"><summary>Обслуживание</summary>
       ${systemAction('exportBtn', 'Экспорт', 'Настройки и статистика в JSON', 'Скачать')}
       ${systemAction('rebootBtn', 'Перезагрузка', 'Устройство временно потеряет связь', 'Перезапустить', 'write')}
