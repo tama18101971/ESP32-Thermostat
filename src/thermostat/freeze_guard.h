@@ -123,9 +123,10 @@ struct Calibration {
     Save lastSave = Save::Idle;
     uint32_t saveErrors = 0;
 
-    void load(int32_t k) {
+    void load(int32_t k, bool quantized = false) {
         active = saved = validOffset(k) ? k : missing;
         learned = false;
+        quantizedSaved_ = quantized && saved != missing;
     }
 
     void select(const Reference& ref) {
@@ -158,9 +159,17 @@ struct Calibration {
     int32_t usableOffset(uint32_t uptime) const {
         return uptime >= TH_FREEZE_WARMUP_S ? active : missing;
     }
+    int32_t estimate(int32_t chip, uint32_t uptime) const {
+        const int32_t k = usableOffset(uptime);
+        if (chip == missing || k == missing) return missing;
+        // The old C3 driver could truncate up to 1 °C. Avoid delaying FREEZE
+        // with that saved offset until a reference qualifies a new one.
+        constexpr int32_t legacyMarginCentiC = 100;
+        return chip - k - (quantizedSaved_ && !learned ? legacyMarginCentiC : 0);
+    }
     bool pending() const {
         if (!learned) return false;
-        return saved == missing || active - saved >= TH_FREEZE_SAVE_DELTA_CENTI_C ||
+        return quantizedSaved_ || saved == missing || active - saved >= TH_FREEZE_SAVE_DELTA_CENTI_C ||
                saved - active >= TH_FREEZE_SAVE_DELTA_CENTI_C;
     }
     bool shouldSave(uint32_t uptime) const {
@@ -173,6 +182,7 @@ struct Calibration {
         lastSave = ok ? Save::Ok : Save::Error;
         if (ok) {
             saved = active;
+            quantizedSaved_ = false;
             written_ = true;
             lastWriteS_ = uptime;
         } else {
@@ -185,6 +195,7 @@ private:
     uint32_t lastAttemptS_ = 0;
     uint32_t lastWriteS_ = 0;
     bool written_ = false;
+    bool quantizedSaved_ = false;
 };
 
 enum class Action : uint8_t { None, Enter, Heat, Warm, Invalid, Safe, Backup };

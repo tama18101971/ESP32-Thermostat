@@ -34,7 +34,7 @@ uint32_t sysMaxFreeBlock();
 
 /** Температура кристалла, °C, и её достоверность.
  *
- *  ESP32/ESP32-C3: встроенный сенсор чипа (temperatureRead() из Arduino-ядра).
+ *  ESP32/ESP32-C3: встроенный сенсор чипа.
  *  Измеряется температура die — при активном Wi-Fi и драйвере реле она на
  *  10–30 °C выше температуры корпуса. Индикатор тренда и перегрева, а не
  *  температуры среды; на классическом ESP32 разброс между экземплярами
@@ -45,7 +45,11 @@ bool sysChipTempC(float& outC);
 // FREEZE читает TSENS из loop(), а HTTP использует опубликованное значение.
 #if TH_FREEZE_PROTECT
 int32_t sysSampleChipTempCentiC();  // INT32_MIN при ошибке
-int32_t sysLoadFreezeOffset();
+struct FreezeOffset {
+    int32_t centiC = INT32_MIN;
+    bool quantized = false;
+};
+FreezeOffset sysLoadFreezeOffset();
 bool sysSaveFreezeOffset(int16_t centiC);
 #endif
 // Системная NVS отделена от журнала настроек. Сброс очищает только ключ K.

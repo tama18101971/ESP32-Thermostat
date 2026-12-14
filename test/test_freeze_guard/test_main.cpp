@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "thermostat/freeze_guard.h"
+#include "filters/chip_temperature_filter.h"
+#include "port/c3_chip_temperature.h"
 #include "web/freeze_json.h"
 #include "web/json_scan.h"
 
@@ -378,8 +380,101 @@ static void test_freeze_exit_matrix() {
     }
 }
 
+static void test_c3_chip_temperature_calibration_and_filter() {
+    using th::c3tsens::celsius;
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 50.3946f, celsius(161, 0, -3.0f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 50.8332f, celsius(162, 0, -3.0f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 49.7946f, celsius(161, 0, 3.0f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 50.285f, celsius(225, 1, 0.0f));
+
+    th::ChipTemperatureFilter filter;
+    TEST_ASSERT_EQUAL_INT32(5039, filter.sample(celsius(161, 0, -3.0f)));
+    TEST_ASSERT_EQUAL_INT32(5039, filter.sample(65.0f));
+    TEST_ASSERT_EQUAL_INT32(5061, filter.sample(celsius(162, 0, -3.0f)));
+    TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(NAN));
+    TEST_ASSERT_EQUAL_INT32(3900, filter.sample(39.0f));
+    TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(INFINITY));
+}
+
+static void test_c3_filtered_freeze_with_legacy_offset_and_relearning() {
+    fz::Calibration calibration;
+    calibration.load(4000, true);
+    TEST_ASSERT_EQUAL_INT32(fz::missing, calibration.estimate(4540, 599));
+    TEST_ASSERT_EQUAL_INT32(440, calibration.estimate(4540, 600));
+
+    th::ChipTemperatureFilter filter;
+    fz::Control control;
+    TEST_ASSERT_EQUAL_INT32(4620, filter.sample(46.2f));
+    for (uint32_t seconds = 1; seconds <= 11; ++seconds) {
+        const auto room = calibration.estimate(filter.sample(45.4f), 600 + seconds);
+        const auto action = control.transition(seconds * 1000, false, false, false, room, false);
+        // The median ignores the first cold sample. The next ten estimates
+        // below 5 °C satisfy the normal FREEZE confirmation.
+        TEST_ASSERT_TRUE(action == (seconds == 11 ? fz::Action::Enter : fz::Action::None));
+    }
+    control.relayOn(11000);
+    const auto invalid = calibration.estimate(filter.sample(NAN), 612);
+    TEST_ASSERT_TRUE(control.transition(12000, true, true, false, invalid, false) == fz::Action::Safe);
+
+    calibration.select({fz::Source::Ds18b20, 1});
+    for (uint32_t i = 0; i < fz::minSamples; ++i) {
+        calibration.observe(700000 + 15000 * i, 700 + 15 * i, 6400, 2350);
+    }
+    TEST_ASSERT_EQUAL_INT32(490, calibration.estimate(4540, 850));
+    TEST_ASSERT_TRUE(calibration.shouldSave(850));
+    calibration.saveResult(850, true);
+    TEST_ASSERT_FALSE(calibration.pending());
+
+    fz::Control warm;
+    warm.relayOn(1000);
+    const auto coldRoom = calibration.estimate(filter.sample(45.0f), 850);
+    TEST_ASSERT_TRUE(warm.transition(2000, true, true, false, coldRoom, false) == fz::Action::None);
+    auto action = fz::Action::None;
+    for (uint32_t ms = 3000; ms <= 6000 && action == fz::Action::None; ms += 1000) {
+        const auto room = calibration.estimate(filter.sample(49.0f), 850);
+        action = warm.transition(ms, true, true, false, room, false);
+    }
+    TEST_ASSERT_TRUE(action == fz::Action::Safe);
+}
+
+static void test_esp32_filtered_freeze_with_saved_offset() {
+    // Whole-degree Fahrenheit codes from the classic ESP32 Arduino reader,
+    // converted to Celsius.
+    constexpr float aboveTrigger = 41.11111f; // 106 °F
+    constexpr float belowTrigger = 40.0f;    // 104 °F
+    constexpr float aboveExit = 44.44444f;   // 112 °F
+    th::ChipTemperatureFilter filter;
+    fz::Calibration calibration;
+    calibration.load(3600);
+    fz::Control control;
+    TEST_ASSERT_EQUAL_INT32(511, calibration.estimate(filter.sample(aboveTrigger), 600));
+    TEST_ASSERT_EQUAL_INT32(511, calibration.estimate(filter.sample(belowTrigger), 601));
+    TEST_ASSERT_EQUAL_INT32(511, calibration.estimate(filter.sample(aboveTrigger), 602));
+    TEST_ASSERT_EQUAL_INT32(511, calibration.estimate(filter.sample(aboveTrigger), 603));
+
+    for (uint32_t seconds = 1; seconds <= 11; ++seconds) {
+        const auto room = calibration.estimate(filter.sample(belowTrigger), 603 + seconds);
+        const auto action = control.transition(seconds * 1000, false, false, false, room, false);
+        TEST_ASSERT_TRUE(action == (seconds == 11 ? fz::Action::Enter : fz::Action::None));
+    }
+
+    control.relayOn(11000);
+    TEST_ASSERT_TRUE(control.transition(12000, true, true, false,
+        calibration.estimate(filter.sample(aboveExit), 615), false) == fz::Action::None);
+    TEST_ASSERT_TRUE(control.transition(13000, true, true, false,
+        calibration.estimate(filter.sample(aboveExit), 616), false) == fz::Action::None);
+    TEST_ASSERT_TRUE(control.transition(14000, true, true, false,
+        calibration.estimate(filter.sample(aboveExit), 617), false) == fz::Action::Safe);
+
+    TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(NAN));
+    TEST_ASSERT_EQUAL_INT32(8500, filter.sample(85.0f)); // 185 °F is valid on classic ESP32.
+}
+
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(test_c3_chip_temperature_calibration_and_filter);
+    RUN_TEST(test_c3_filtered_freeze_with_legacy_offset_and_relearning);
+    RUN_TEST(test_esp32_filtered_freeze_with_saved_offset);
     RUN_TEST(test_freeze_exit_matrix);
     RUN_TEST(test_backup_off_before_freeze);
     RUN_TEST(test_unlock_with_previous_loop_timestamp);

@@ -108,7 +108,8 @@ bool Thermostat::begin(uint32_t nowMs) {
     // ШАГ 3: состояние реле и незавершённого цикла из прошлой сессии.
     loadRuntimeState();
 #if TH_FREEZE_PROTECT
-    freezeCalibration_.load(port::sysLoadFreezeOffset());
+    const auto offset = port::sysLoadFreezeOffset();
+    freezeCalibration_.load(offset.centiC, offset.quantized);
     uint8_t bootId[8];
     port::randomBytes(bootId, sizeof(bootId));
     for (size_t i = 0; i < sizeof(bootId); ++i) {
@@ -1280,8 +1281,7 @@ void Thermostat::calibrateFreeze(uint32_t nowMs, bool use0, bool use1, float fil
 }
 
 int32_t Thermostat::freezeEstimate() const {
-    const int32_t k = freezeCalibration_.usableOffset(uptimeSeconds_);
-    return freezeChip_ != fz::missing && k != fz::missing ? freezeChip_ - k : fz::missing;
+    return freezeCalibration_.estimate(freezeChip_, uptimeSeconds_);
 }
 
 void Thermostat::serviceFreezeRelay(uint32_t nowMs) {
