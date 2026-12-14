@@ -604,6 +604,7 @@ struct HeaderSlot { const char* name; const char* value; };
 HeaderSlot s_headers[4];
 
 void Response::setHeader(const char* name, const char* value) {
+    if (!s_req || s_req->isSent()) return;
     for (auto& h : s_headers) {
         if (!h.name) { h.name = name; h.value = value; return; }
     }
@@ -666,7 +667,7 @@ void Response::send(int code, const char* contentType, const String& body) {
         s_pageBody += body;
         return;
     }
-    if (!s_req) return;
+    if (!s_req || s_req->isSent()) return;
     AsyncWebServerResponse* r = headOnlyResponse(code, contentType, body.length());
     if (!r) {
         r = s_req->beginResponse(code, String(contentType), body);
@@ -693,7 +694,8 @@ void Response::send(int code, const char* contentType, const char* body) {
         s_pageBody += body;
         return;
     }
-    if (!s_req) return;
+    // send() ignores a second response without taking ownership of it.
+    if (!s_req || s_req->isSent()) return;
     AsyncWebServerResponse* r =
         headOnlyResponse(code, contentType, body ? strlen(body) : 0);
     if (!r) {
@@ -997,7 +999,7 @@ void Server::on(const char* path, Method method, Handler uploadHandler,
                 [postHandler](AsyncWebServerRequest* r) {
                     s_req = r;
                     s_upload.stage = UploadStep::kNone;
-                    if (postHandler) postHandler();
+                    if (postHandler && !r->isSent()) postHandler();
                     s_upload.stage = UploadStep::kNone;
                     s_upload.buffer = nullptr;
                     s_req = nullptr;
@@ -1222,12 +1224,12 @@ bool sendStaticFile(const char* path, const char* contentType,
 // тот порядок, который на ESP8266 выполняет ядро само.
     AsyncWebServerResponse* r = nullptr;
     if (isHeadRequest()) {
-        // HEAD: тело файла не льём, но Content-Length — размер файла, как у
-        // GET. Размер берётся открытием файла: вызывающий (serveFile) его
-        // уже открыл, но в порт размер не передаёт.
+        // The local OTA probe must fail if GET could not read this resource.
         File f = LittleFS.open(path, "r");
-        const size_t sz = f ? f.size() : 0;
-        if (f) f.close();
+        uint8_t first;
+        if (!f || !f.size() || f.read(&first, 1) != 1) return false;
+        const size_t sz = f.size();
+        f.close();
         r = new HeadOnlyResponse(200, contentType, sz);
     } else {
         File file = LittleFS.open(path, "r");

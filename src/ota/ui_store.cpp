@@ -77,12 +77,13 @@ const char* UiStore::directory(Slot slot) {
 void UiStore::begin(bool mounted, uint8_t platform) {
     abort();
     mounted_ = mounted;
+    selectionUnknown_ = false;
     platform_ = platform;
     active_ = candidate_ = legacy_ = previous_ = slots_[0] = slots_[1] = kMissing;
     record_ = UiSelection{};
     recordIndex_ = -1;
     if (!mounted_) return;
-    if (verifyLegacy()) active_ = legacy_;
+    if (readLegacy(legacy_, legacyDigest_)) active_ = legacy_;
     for (Slot slot : {Slot::A, Slot::B}) {
         UiManifest manifest;
         if (!readManifest(slot, manifest) || !verify(slot, manifest)) continue;
@@ -116,7 +117,7 @@ void UiStore::begin(bool mounted, uint8_t platform) {
     }
 }
 
-bool UiStore::verifyLegacy() {
+bool UiStore::readLegacy(UiRelease& release, uint8_t result[32]) {
     File app = LittleFS.open("/app.js", "r");
     if (!app) return false;
     char source[256]{};
@@ -142,8 +143,8 @@ bool UiStore::verifyLegacy() {
         uint8_t digest[32];
         if (!fileDigest(path, size, i < 9, digest) || !aggregate.add(digest, sizeof(digest))) return false;
     }
-    if (!aggregate.finish(legacyDigest_)) return false;
-    legacy_ = makeRelease(Slot::Legacy, id);
+    if (!aggregate.finish(result)) return false;
+    release = makeRelease(Slot::Legacy, id);
     return true;
 }
 
@@ -180,24 +181,32 @@ bool UiStore::record(UiRelease active, UiRelease other, bool trial) {
     const int next = recordIndex_ == 0 ? 1 : 0;
     UiSelection readBack;
     if (!writeExact(kTemporary, &selection, sizeof(selection)) || !readExact(kTemporary, readBack) ||
-        memcmp(&readBack, &selection, sizeof(selection)) || !LittleFS.rename(kTemporary, kRecords[next]) ||
-        !readRecord(next, readBack) || memcmp(&readBack, &selection, sizeof(selection))) {
+        memcmp(&readBack, &selection, sizeof(selection)) || !LittleFS.rename(kTemporary, kRecords[next])) {
         LittleFS.remove(kTemporary);
         return false;
     }
-    record_ = selection;
-    recordIndex_ = next;
-    return true;
+    // Rename is the commit point. A failed read cannot establish that the
+    // previous record is still authoritative. Reopen once, then fail closed.
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (readRecord(next, readBack) && !memcmp(&readBack, &selection, sizeof(selection))) {
+            record_ = selection;
+            recordIndex_ = next;
+            return true;
+        }
+    }
+    selectionUnknown_ = true;
+    candidate_ = kMissing;
+    return false;
 }
 
 bool UiStore::fail(const char* reason) {
-    error_ = reason;
+    error_ = selectionUnknown_ ? "ui_selection_unknown_reboot" : reason;
     abort();
     return false;
 }
 
 bool UiStore::start(size_t total) {
-    if (!mounted_ || total < kUiHeaderSize || total > kMaxUiPackage || trial()) return fail("ui_start_refused");
+    if (selectionUnknown_ || !mounted_ || total < kUiHeaderSize || total > kMaxUiPackage || trial()) return fail("ui_start_refused");
     abort();
     expected_ = total;
     error_ = "receiving";
@@ -226,8 +235,12 @@ bool UiStore::startFiles(bool canReplace) {
             free += (old.fileSize(i) / kBlock) * kBlock;
         }
     }
-    if (free < required) return fail("ui_no_space");
     pathFor(path, use, ".ready");
+    // An interrupted download has no manifest. Reclaim its known files
+    // before assessing the actual free space. Protect complete backups.
+    if (free < required && (verified(use).slot != Slot::None || LittleFS.exists(path))) {
+        return fail("ui_no_space");
+    }
     if (LittleFS.exists(path) && !LittleFS.remove(path)) return fail("ui_clear_manifest");
     slots_[slotIndex(use)] = kMissing;
     if (previous_.slot == use) previous_ = kMissing;
@@ -304,7 +317,7 @@ bool UiStore::finish(uint32_t now) {
     }
     const UiRelease release = makeRelease(writing_, incoming_.release());
     if (!record(active_, release, true)) {
-        LittleFS.remove(path);
+        if (!selectionUnknown_) LittleFS.remove(path);
         return fail("ui_trial_write");
     }
     slots_[slotIndex(writing_)] = release;
@@ -322,7 +335,7 @@ void UiStore::abort() {
 }
 
 void UiStore::expire(uint32_t now) {
-    if (trial() && now - trialStarted_ >= kUiTrialMs) {
+    if (trial() && static_cast<int32_t>(now - trialStarted_) >= static_cast<int32_t>(kUiTrialMs)) {
         candidate_ = kMissing;
         error_ = "ui_trial_expired";
     }
@@ -332,7 +345,8 @@ bool UiStore::commit(const char* id, uint32_t now) {
     expire(now);
     if (!trial() || strcmp(candidate_.id, id)) return fail("ui_trial_missing");
     UiManifest manifest;
-    if (!readManifest(candidate_.slot, manifest) || !verify(candidate_.slot, manifest)) return fail("ui_readback");
+    if (!readManifest(candidate_.slot, manifest) || strcmp(candidate_.id, manifest.release()) ||
+        !verify(candidate_.slot, manifest)) return fail("ui_readback");
     if (!record(candidate_, active_, false)) return fail("ui_commit_write");
     previous_ = active_;
     active_ = candidate_;
@@ -348,9 +362,12 @@ bool UiStore::select(const char* id) {
         if (release.slot != Slot::None && !strcmp(release.id, id)) break;
         release = kMissing;
     }
-    if (!mounted_ || trial() || release.slot == Slot::None) return fail("ui_selection_refused");
+    if (selectionUnknown_ || !mounted_ || trial() || release.slot == Slot::None) return fail("ui_selection_refused");
     if (release.slot == Slot::Legacy) {
-        if (!verifyLegacy()) return fail("ui_readback");
+        UiRelease checked;
+        uint8_t digest[32];
+        if (!readLegacy(checked, digest) || strcmp(checked.id, release.id) ||
+            memcmp(digest, legacyDigest_, sizeof(digest))) return fail("ui_readback");
     } else {
         UiManifest manifest;
         if (!readManifest(release.slot, manifest) || !verify(release.slot, manifest) ||
@@ -405,6 +422,21 @@ bool UiStore::identity(uint8_t digest[32]) const {
     const uint8_t* source = active_.slot == Slot::Legacy ? legacyDigest_ : slotDigests_[slotIndex(active_.slot)];
     memcpy(digest, source, 32);
     return true;
+}
+
+bool UiStore::verifyActive() {
+    uint8_t expected[32], actual[32];
+    if (!identity(expected)) return false;
+    if (active_.slot == Slot::Legacy) {
+        UiRelease checked;
+        return readLegacy(checked, actual) && !strcmp(checked.id, active_.id) &&
+               !memcmp(expected, actual, sizeof(actual));
+    }
+    UiManifest manifest;
+    port::Sha256 hash;
+    return readManifest(active_.slot, manifest) && hash.begin() &&
+           hash.add(manifest.bytes, sizeof(manifest.bytes)) && hash.finish(actual) &&
+           !memcmp(expected, actual, sizeof(actual)) && verify(active_.slot, manifest);
 }
 
 } // namespace th::ota

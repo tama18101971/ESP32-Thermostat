@@ -5279,6 +5279,7 @@ static bool startVerifiedUpload(UpdateType type, uintptr_t owner) {
     auto& request = g_server.req();
     auto& response = g_server.res();
     if (!requireAuth()) return false;
+    if (g_ui.selectionUnknown()) { otaReply(409, g_ui.error()); return false; }
     if (!g_otaAllowed.load() || g_otaOwnerRequest.load() || g_verifiedRestart || g_otaRelayOff.load() || g_ui.trial()) {
         otaReply(409, "ota_busy_or_pending");
         return false;
@@ -5453,6 +5454,7 @@ static void verifiedUploadPost() {
 static void handleUiSelect(bool commit) {
     if (!requireAuth()) return;
     const port::OtaLock lock(g_updateMutex);
+    if (g_ui.selectionUnknown()) { otaReply(409, g_ui.error()); return; }
     if (!g_otaAllowed.load() || g_otaOwnerRequest.load() || g_verifiedRestart) {
         otaReply(409, "ota_busy_or_pending");
         return;
@@ -5517,9 +5519,10 @@ static void handleOtaStatus() {
              (unsigned)g_trialMaxGap.load(), (unsigned)g_trialBootExit.load(),
              mounted ? "true" : "false", (unsigned)total, (unsigned)used,
              (unsigned)g_upload.received, (unsigned)g_upload.expected, g_uploadStatus,
-             *g_uploadError ? g_uploadError : g_upload.error ? g_upload.error :
+             g_ui.selectionUnknown() ? g_ui.error() : *g_uploadError ? g_uploadError : g_upload.error ? g_upload.error :
              (strcmp(g_ui.error(), "ui_trial_expired") == 0 ? g_ui.error() : ""),
-             g_otaAllowed.load() && !g_otaOwnerRequest.load() && !g_verifiedRestart ? "true" : "false",
+             g_otaAllowed.load() && !g_otaOwnerRequest.load() && !g_verifiedRestart &&
+                 !g_ui.selectionUnknown() && !g_otaRelayOff.load() ? "true" : "false",
              safety::otaLocked() ? "true" : "false", active.id, ota::UiStore::directory(active.slot),
              candidate.id, ota::UiStore::directory(candidate.slot), available);
     g_server.res().setHeader("Cache-Control", "no-store");
@@ -6155,7 +6158,9 @@ bool begin() {
     {
         g_server.on("/update", port::Method::kGet, handleRecoveryPage);
         g_server.on("/api/update", port::Method::kPost, []() {
-            if (requireAuth()) otaReply(410, "open_/recovery_for_updates");
+            if (g_server.res().uploadStage() == port::UploadStage::kStart && requireAuth()) {
+                otaReply(410, "open_/recovery_for_updates");
+            }
         }, []() {
             if (requireAuth()) otaReply(410, "open_/recovery_for_updates");
         });
@@ -6825,7 +6830,7 @@ void loop() {
     {
         const port::OtaLock lock(g_updateMutex, true);
         if (lock) {
-            g_ui.expire(now);
+            g_ui.expire(millis());
             constexpr int32_t kIdleUploadMs = 30000;
             if (g_otaOwnerRequest.load() &&
                 static_cast<int32_t>(now - g_otaLastProgressMs.load()) >= kIdleUploadMs) {
@@ -6836,7 +6841,10 @@ void loop() {
                 g_otaAllowed.store(false);
                 g_otaRestartPending.store(true);
             }
-            if (!g_otaOwnerRequest.load() && g_otaUnlockPending.exchange(false)) {
+            // AsyncTCP can start and cancel after this pass's applyLatch().
+            // Keep the lock until the core has observed OFF on a subsequent pass.
+            if (!g_otaOwnerRequest.load() && g_otaUnlockPending.load() && !thermostat().relayState()) {
+                g_otaUnlockPending.store(false);
                 g_otaRelayOff.store(false);
                 safety::otaLock(false);
                 LOG_W("OTA", "relay lock released after main-loop reconciliation");
@@ -7032,6 +7040,10 @@ bool otaUiIdentity(uint8_t digest[32], bool& present) {
     if (!lock) return false;
     present = g_ui.identity(digest);
     return true;
+}
+bool otaVerifyRunningUi() {
+    const port::OtaLock lock(g_updateMutex);
+    return g_fsMounted.load() && g_ui.verifyActive();
 }
 bool otaHttpStarted() { return g_serverStarted.load(); }
 void otaSetBootStatus(const char* phase, bool allowUpdates) {

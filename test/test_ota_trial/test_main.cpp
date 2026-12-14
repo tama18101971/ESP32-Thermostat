@@ -1,12 +1,45 @@
 #include <unity.h>
 #include "ota/littlefs_geometry.h"
 #include "ota/trial.h"
+#include "ota/probe.h"
 #include "ota/ui_format.h"
 
 using namespace th::ota;
 
 void setUp() {}
 void tearDown() {}
+
+static void probe_requires_a_complete_nonempty_success_response() {
+    auto healthy = [](const char* bytes) {
+        ProbeHeaders headers;
+        while (*bytes && !headers.complete()) headers.push(*bytes++);
+        return headers.healthy();
+    };
+    TEST_ASSERT_TRUE(healthy("HTTP/1.1 200 OK\r\ncontent-length: 3492\r\n\r\n"));
+    TEST_ASSERT_FALSE(healthy("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+    TEST_ASSERT_FALSE(healthy("HTTP/1.1 200 OK\r\nContent-Length: 300\r\n"));
+    TEST_ASSERT_FALSE(healthy("HTTP/1.1 200 OK\r\n\r\n"));
+    TEST_ASSERT_FALSE(healthy("HTTP/1.1 503 Busy\r\nContent-Length: 100\r\n\r\n"));
+}
+
+static void last_pass_and_journal_faults_restart_the_stable_window() {
+    for (unsigned fault = 0; fault < 4; ++fault) {
+        Trial trial;
+        trial.begin(BootState::Pending, 0);
+        TrialHealth health{true, true, false, 8192, 10};
+        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(4000, health.readiness()));
+        if (fault == 0) health.writeFailed = true;
+        if (fault == 1) health.loopMs = loopDuration(65000, 62000, 10);
+        if (fault == 2) health.largestBlock = 8191;
+        if (fault == 3) health.httpReady = false;
+        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(65000, health.readiness()));
+        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(66000, Readiness::Ready));
+        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(125999, Readiness::Ready));
+        TEST_ASSERT_EQUAL_INT(Action::Confirm, trial.update(126000, Readiness::Ready));
+    }
+    TEST_ASSERT_EQUAL_UINT32(3000, loopDuration(100, UINT32_MAX-2899, 10));
+    TEST_ASSERT_EQUAL_UINT32(3000, loopDuration(100, 95, 3000));
+}
 
 static void fresh_candidate_needs_sixty_continuous_seconds() {
     Trial trial;
@@ -106,6 +139,8 @@ static void recovery_reads_relocated_superblock_and_checks_its_commit() {
 
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(probe_requires_a_complete_nonempty_success_response);
+    RUN_TEST(last_pass_and_journal_faults_restart_the_stable_window);
     RUN_TEST(fresh_candidate_needs_sixty_continuous_seconds);
     RUN_TEST(uptime_wrap_and_interruptions_do_not_extend_deadline);
     RUN_TEST(normal_boot_and_unreadable_state_are_distinct);

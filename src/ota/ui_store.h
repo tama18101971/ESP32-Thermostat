@@ -18,6 +18,7 @@ public:
     bool select(const char* id);
     bool compatible(uint16_t minApi, uint16_t maxApi) const;
     bool identity(uint8_t digest[32]) const;
+    bool verifyActive();
 
     UiRelease active() const { return active_; }
     UiRelease candidate() const { return candidate_; }
@@ -27,6 +28,7 @@ public:
     UiRelease page(const char* trial) const;
     UiRelease assets(const char* id) const;
     bool trial() const { return candidate_.slot != Slot::None; }
+    bool selectionUnknown() const { return selectionUnknown_; }
     const char* error() const { return error_; }
     static const char* directory(Slot slot);
 
@@ -38,7 +40,7 @@ private:
     bool readRecord(int index, UiSelection& record);
     bool record(UiRelease active, UiRelease other, bool trial);
     UiRelease lookup(Slot slot, const char* id) const;
-    bool verifyLegacy();
+    bool readLegacy(UiRelease& release, uint8_t digest[32]);
 
     UiRelease active_{Slot::None, {}};
     UiRelease candidate_{Slot::None, {}};
@@ -60,6 +62,7 @@ private:
     Slot writing_ = Slot::None;
     uint8_t platform_ = 0;
     bool mounted_ = false;
+    bool selectionUnknown_ = false;
     const char* error_ = "idle";
 };
 

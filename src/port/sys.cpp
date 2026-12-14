@@ -15,6 +15,7 @@
 #  include <ESP8266WiFi.h>
 #else
 #  include <esp_system.h>
+#  include <esp_heap_caps.h>
 #  include <esp32-hal.h>
 #  include <mutex>
 #  include <math.h>
@@ -245,7 +246,7 @@ void heapGuardTick() {
 #else  // ESP32 / ESP32-C3
 
 uint32_t sysFreeHeap() { return (uint32_t)esp_get_free_heap_size(); }
-uint32_t sysMaxFreeBlock() { return UINT32_MAX; }   // см. sys.h: ESP32 порог не применяется
+uint32_t sysMaxFreeBlock() { return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT); }
 
 bool sysChipTempC(float& outC) {
 #if TH_FREEZE_PROTECT

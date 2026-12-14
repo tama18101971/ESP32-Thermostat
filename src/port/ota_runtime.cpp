@@ -11,6 +11,7 @@
 #include "atomic.h"
 #include "config.h"
 #include "ota/ui_format.h"
+#include "ota/probe.h"
 
 struct FirmwareDescriptor {
     char magic[8];
@@ -82,17 +83,21 @@ bool partitionMatches(esp_partition_type_t type, esp_partition_subtype_t subtype
     return part && part->address == address && part->size == size;
 }
 
-void httpProbe(void* recovery) {
+struct ProbeOptions {
+    bool recovery;
+    bool (*verifyFiles)();
+};
+
+void httpProbe(void* context) {
+    const auto options = *static_cast<const ProbeOptions*>(context);
     WiFiClient client;
-    if (client.connect(IPAddress(127, 0, 0, 1), 80, 800)) {
+    if ((!options.verifyFiles || options.verifyFiles()) &&
+        client.connect(IPAddress(127, 0, 0, 1), TH_MDNS_DEFAULT_PORT, 800)) {
         client.printf("HEAD %s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                       "Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
-                      recovery ? "/recovery" : "/index.html");
-        char status[32]{};
-        size_t used = 0;
+                      options.recovery ? "/recovery" : "/index.html");
+        th::ota::ProbeHeaders headers;
         size_t headerBytes = 0;
-        uint32_t tail = 0;
-        bool firstLine = true;
         const uint32_t started = millis();
         while (headerBytes < 2048 && millis() - started < 1500) {
             const int next = client.read();
@@ -102,16 +107,10 @@ void httpProbe(void* recovery) {
                 continue;
             }
             ++headerBytes;
-            if (next == '\n') firstLine = false;
-            if (firstLine && used < sizeof(status) - 1) status[used++] = static_cast<char>(next);
-            tail = (tail << 8) | uint8_t(next);
-            if (tail == 0x0d0a0d0a) break;
+            headers.push(static_cast<char>(next));
+            if (headers.complete()) break;
         }
-        if (tail == 0x0d0a0d0a && strncmp(status, "HTTP/1.1 200 ", 13) == 0) {
-            probeSuccessMs.store(millis());
-        } else {
-            probeSuccessMs.store(0);
-        }
+        probeSuccessMs.store(headers.healthy() ? millis() : 0);
     } else {
         probeSuccessMs.store(0);
     }
@@ -292,15 +291,26 @@ bool otaReadTrialTicket(TrialTicket& ticket) {
 #endif
 }
 
-bool otaStartHttpProbe(bool recovery) {
+bool otaStartHttpProbe(bool recovery, bool (*verifyFiles)()) {
 #if defined(TH_PLATFORM_ESP32)
     bool expected = false;
     if (!probeRunning.compare_exchange_strong(expected, true)) return false;
-    if (xTaskCreate(httpProbe, "ota-http", 4096, recovery ? &probeRunning : nullptr,
+    // Only one task owns the options until it publishes probeRunning=false.
+    static ProbeOptions options;
+    options = {recovery, verifyFiles};
+    if (xTaskCreate(httpProbe, "ota-http", verifyFiles ? 6144 : 4096, &options,
                     tskIDLE_PRIORITY + 1, nullptr) == pdPASS) return true;
     probeRunning.store(false);
 #endif
     return false;
+}
+
+bool otaHttpProbeFinished() {
+#if defined(TH_PLATFORM_ESP32)
+    return !probeRunning.load();
+#else
+    return false;
+#endif
 }
 
 bool otaHttpProbeHealthy(uint32_t now) {

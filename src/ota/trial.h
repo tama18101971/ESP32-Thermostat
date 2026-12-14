@@ -9,6 +9,24 @@ enum class Readiness { Waiting, Ready, Critical };
 enum class Action { None, Confirm, Rollback };
 enum class Phase { Normal, Pending, Confirmed, Diagnostic };
 
+inline uint32_t loopDuration(uint32_t now, uint32_t passStart, uint32_t previousGap) {
+    const uint32_t elapsed = now - passStart;
+    return elapsed > previousGap ? elapsed : previousGap;
+}
+
+struct TrialHealth {
+    bool coreReady;
+    bool httpReady;
+    bool writeFailed;
+    uint32_t largestBlock;
+    uint32_t loopMs;
+
+    Readiness readiness() const {
+        return coreReady && httpReady && !writeFailed && largestBlock >= 8192 && loopMs <= 2000
+            ? Readiness::Ready : Readiness::Waiting;
+    }
+};
+
 class Trial {
 public:
     void begin(BootState boot, uint32_t started) {

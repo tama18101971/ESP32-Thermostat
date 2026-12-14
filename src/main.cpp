@@ -106,6 +106,9 @@ static bool s_knownTicket = false;
 static bool s_trialWatchdog = false;
 static bool s_layoutOk = false;
 static uint32_t s_lastProbeMs = 0;
+static bool s_finalProbe = false;
+static uint32_t s_heapSampleMs = 0;
+static uint32_t s_largestBlock = 0;
 static uint32_t s_minHeap = UINT32_MAX;
 static uint32_t s_bootExitMs = 0;
 static uint32_t s_maxGap = 0;
@@ -152,16 +155,38 @@ static void serviceOtaTrial(uint32_t now, uint32_t gap, bool previousPassComplet
     else if (uiChecked && uiPresent && s_knownTicket && !recovery &&
              memcmp(digest, s_ticket.uiDigest, sizeof(digest))) reason = "ui_identity_changed";
 
-    if (!reason && uiChecked && th::web::otaHttpStarted() &&
-        (!s_lastProbeMs || now - s_lastProbeMs >= 8000) && port::otaStartHttpProbe(!uiPresent)) {
-        s_lastProbeMs = now;
+    // The largest-block query walks the heap under allocator locks. Sample it
+    // periodically, and again at confirmation, instead of on every loop turn.
+    if (!s_heapSampleMs || now - s_heapSampleMs >= 250 ||
+        (s_finalProbe && port::otaHttpProbeFinished())) {
+        s_largestBlock = port::sysMaxFreeBlock();
+        s_heapSampleMs = now;
     }
-    constexpr uint32_t kMaxHealthyLoopGapMs = 2000;
-    const bool stable = s_bootExitMs && previousPassCompleted && gap <= kMaxHealthyLoopGapMs &&
-        th::storage().ready() && !port::boardRelayWatchdogTripped() && heap >= TH_HEAP_LOW_WARN &&
-        port::sysMaxFreeBlock() >= 8192 && port::otaHttpProbeHealthy(now);
-    const auto action = s_trial.update(now, reason ? Readiness::Critical : stable ? Readiness::Ready : Readiness::Waiting);
-    if (action == Action::None) return;
+    const TrialHealth health{
+        s_bootExitMs && previousPassCompleted && th::storage().ready() &&
+            !port::boardRelayWatchdogTripped() && heap >= TH_HEAP_LOW_WARN,
+        port::otaHttpProbeHealthy(now), th::storage().writeFailed(), s_largestBlock, gap
+    };
+    const auto action = s_trial.update(now, reason ? Readiness::Critical : health.readiness());
+    if (action == Action::None) {
+        s_finalProbe = false;
+        // Avoid competing with initial BLE/radio setup. No STA connection is required.
+        if (s_bootExitMs && now - s_bootExitMs >= 2000 && uiChecked && th::web::otaHttpStarted() &&
+            (!s_lastProbeMs || now - s_lastProbeMs >= 8000) && port::otaStartHttpProbe(!uiPresent)) {
+            s_lastProbeMs = now;
+        }
+        return;
+    }
+    if (action == Action::Confirm) {
+        // A successful earlier HEAD is insufficient. Re-read all active files
+        // off the regulator task and require a fresh response before marking valid.
+        if (!uiChecked || !th::web::otaHttpStarted()) return;
+        if (!s_finalProbe) {
+            s_finalProbe = port::otaStartHttpProbe(!uiPresent, uiPresent ? th::web::otaVerifyRunningUi : nullptr);
+            return;
+        }
+        if (!port::otaHttpProbeFinished() || !port::otaHttpProbeHealthy(millis())) return;
+    }
     if (action == Action::Confirm && port::otaMarkValid()) {
         s_trial.confirmed();
         th::web::otaSetBootStatus("confirmed", true);
@@ -351,8 +376,15 @@ void setup() {
 
     printAuthToken();
 
+#if TH_RELIABLE_OTA
+    // Only completed setup stages count as progress. A stalled stage still trips WDT.
+    if (s_trialWatchdog) port::otaWatchdogFeed();
+#endif
     // --- LEVEL 2: интерфейс (не блокирует, может не подняться) ---
     th::web::begin();
+#if TH_RELIABLE_OTA
+    if (s_trialWatchdog) port::otaWatchdogFeed();
+#endif
 
     // MQTT / Home Assistant. Стоит ПОСЛЕ web::begin(): топики и discovery
     // привязаны к chip id, а подключение возможно только когда есть сеть.
@@ -490,7 +522,8 @@ void loop() {
     s_loopStage = "диагностика";
     heartbeat(now);
 #if TH_RELIABLE_OTA
-    serviceOtaTrial(millis(), gapMs, previousPassCompleted);
+    const uint32_t passEnd = millis();
+    serviceOtaTrial(passEnd, th::ota::loopDuration(passEnd, now, gapMs), previousPassCompleted);
 #endif
 
     s_loopStage = "yield";
