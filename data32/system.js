@@ -86,13 +86,16 @@ function otaPage() {
   if (!esp8266UI && (uiRelease || recoveryAvailable)) {
     return {
       html: backToSystem + title('09', 'Обновление по Wi-Fi', '') +
-        `<div class="split5">${stat('Контроллер', '<span id="otaDevice"></span>')}
+        `<div class="split5 ota-versions">${stat('Контроллер', '<span id="otaDevice"></span>')}
         ${stat('Прошивка', '<span id="otaFirmware"></span>')}${stat('Интерфейс', UI_VERSION)}</div>
-        <section class="section5">
-        <a href="/recovery#update-firmware">Прошивка</a><p>Запись образа и проверка новой сборки.</p>
-        <a href="/recovery#update-interface">Интерфейс</a><p>Загрузка пакета, проверка и возврат к предыдущему выпуску.</p>
-        <a href="/recovery#emergency">Аварийное восстановление</a><p>Запись полного образа при повреждении LittleFS.</p>
-        </section>`,
+        <nav class="ota-links" aria-label="Обновление и восстановление">
+        <a href="/recovery#update-firmware">${navIcon('M5 5h14v14H5zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z')}
+          <span>Обновить прошивку<small>Выберите firmware.bin. При записи реле временно выключится.</small></span></a>
+        <a href="/recovery#update-interface">${navIcon('M2 4h20v16H2zM2 9h20M10 9v11')}
+          <span>Обновить интерфейс<small>Загрузите thermostat-ui.bin и проверьте новую версию до переключения.</small></span></a>
+        <a href="/recovery#emergency">${navIcon('M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2')}
+          <span>Восстановление<small>Вернитесь к сохранённой версии или восстановите повреждённое хранилище.</small></span></a>
+        </nav><p class="note5">Для изменений понадобится ключ доступа. Его нужно ввести на встроенной странице.</p>`,
     };
   }
   return {

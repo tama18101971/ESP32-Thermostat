@@ -44,3 +44,13 @@ data/*.gz
 screenshots/
 # Локальные снимки, логи, резервные образы и результаты проверок
 /work/
+
+# Локальные документы
+/GLOSSARY.md
+/docs/adr/0001-custom-nvs-journal.md
+/docs/adr/0002-core-independent-of-wifi.md
+/docs/adr/0003-relay-lock-during-ota.md
+/docs/adr/0004-fixed-utc-without-dst.md
+/docs/agents/domain.md
+/docs/agents/issue-tracker.md
+/docs/agents/triage-labels.md

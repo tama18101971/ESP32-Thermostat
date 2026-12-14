@@ -180,6 +180,16 @@ details[open]>summary:after { content: '−' }
 .value5,.edit5 output { font-weight: 300; letter-spacing: -.055em; color: var(--accent); line-height: 1.1 }
 .value5 { font-size: clamp(30px,5vw,54px) }
 .split5 { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 35px }
+/* ESP32 only */
+.split5.ota-versions { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px }
+.ota-versions .value5 { font-size: clamp(20px,5vw,43px) }
+.ota-links { margin: 14px 0; border-top: 1px solid var(--line) }
+.ota-links a { display: flex; gap: 16px; align-items: center; padding: 21px 0; color: var(--text); text-decoration: none; border-bottom: 1px solid var(--line); font-size: 17px }
+.ota-links a:hover,.ota-links a:focus-visible { color: var(--accent) }
+.ota-links small { display: block; margin-top: 4px; font-size: 13px; color: var(--muted) }
+.ota-links svg { width: 26px; height: 26px; flex: none; color: var(--accent); stroke: currentColor; stroke-width: 1.5; fill: none }
+.ota-links a::after { content: '›'; margin-left: auto; font-size: 26px; color: var(--accent) }
+/* end ESP32 only */
 .bigstat5 { display: flex; flex-direction: column; gap: 7px; padding: 20px 0 }
 .bigstat5 span,.muted5 { color: var(--muted); font-size: 12px }
 .edit5 { padding: 18px 0; border-bottom: 1px solid var(--line) }

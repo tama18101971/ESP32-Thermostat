@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.2.13';
+const UI_VERSION = '6.3.1';
 const uiRelease = globalThis.document?.documentElement?.dataset.uiRelease;
 const uiTrial = Boolean(uiRelease && new URLSearchParams(location.search).get('trial') === uiRelease);
 const $ = id => document.getElementById(id);

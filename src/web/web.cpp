@@ -5476,7 +5476,7 @@ static void handleUiSelect(bool commit) {
 
 static void handleRecoveryPage() {
     g_server.res().setHeader("Cache-Control", "no-store");
-    g_server.res().send(200, "text/html; charset=utf-8", kRecoveryPage);
+    g_server.res().sendStaticHtml(kRecoveryPage, sizeof(kRecoveryPage) - 1);
 }
 
 static void handleOtaStatus() {

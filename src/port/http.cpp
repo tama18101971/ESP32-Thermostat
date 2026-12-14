@@ -660,6 +660,18 @@ static AsyncWebServerResponse* headOnlyResponse(int code,
     return new HeadOnlyResponse(code, contentType, contentLength);
 }
 
+void Response::sendStaticHtml(const char* body, size_t length) {
+    if (!s_req || s_req->isSent()) return;
+    constexpr auto type = "text/html; charset=utf-8";
+    auto* response = headOnlyResponse(200, type, length);
+    if (!response) {
+        response = s_req->beginResponse(200, type, reinterpret_cast<const uint8_t*>(body), length);
+    }
+    if (!response) return;
+    applyHeaders(response);
+    s_req->send(response);
+}
+
 void Response::send(int code, const char* contentType, const String& body) {
     if (s_pagePending) {
         s_pageCode = code;

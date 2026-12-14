@@ -226,13 +226,16 @@ const SECRET_PATTERNS = [
   { re: /`[0-9a-f]{8}-[0-9a-f]{8}`/, what: 'токен устройства' },
   { re: /`th[0-9a-f]{6}`/, what: 'пароль точки доступа' },
 ];
+const optionalFiles = dir => fs.existsSync(path.join(root, dir))
+  ? fs.readdirSync(path.join(root, dir)).map(f => dir + '/' + f) : [];
 const SECRET_FILES = [
   'README.md', 'OPEN_ISSUES.md', 'USER_GUIDE_RU.md', 'TROUBLESHOOTING_RU.md', 'QUICK_START_RU.md',
   '.kilo/skills/ha-cleanup/SKILL.md', '.kilo/skills/ota-deploy/SKILL.md',
   '.kilo/skills/ui-release/SKILL.md',
+  '.agents/skills/ha-cleanup/SKILL.md', '.agents/skills/ota-deploy/SKILL.md',
+  '.agents/skills/ui-release/SKILL.md', 'docs/OTA_RECOVERY_RU.md', 'docs/OTA_RELIABILITY_PLAN_RU.md',
 ].concat(
-  fs.readdirSync(path.join(root, '.serena/memories')).map((f) => '.serena/memories/' + f),
-  fs.readdirSync(path.join(root, '.kilo/plans')).map((f) => '.kilo/plans/' + f),
+  optionalFiles('.serena/memories'), optionalFiles('.kilo/plans'),
 );
 let secretHits = 0;
 for (const f of SECRET_FILES) {

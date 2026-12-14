@@ -258,6 +258,10 @@ public:
     void setHeader(const char* name, const char* value);
     void send(int code, const char* contentType, const String& body);
     void send(int code, const char* contentType, const char* body);
+#if defined(TH_PLATFORM_ESP32)
+    // Payload must remain valid after the request handler returns.
+    void sendStaticHtml(const char* body, size_t length);
+#endif
 
     /** Дописать тело без завершения ответа (перенаправление подтверждения OTA).
      *
