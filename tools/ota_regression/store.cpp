@@ -85,5 +85,43 @@ int main() {
     fs = activeA;
     fs.remove("/ui_a/index.html.gz");
     assert(!store.verifyActive());
+    // A legacy installation is the only fallback until two releases are committed.
+    fs = {};
+    for (size_t i = 0; i < kFileCount; ++i) {
+        Bytes file(32, 'L');
+        if (i < 9) memcpy(file.data(), "\x1f\x8b\x08", 3);
+        fs.files[std::string("/") + kUiFiles[i]] = file;
+    }
+    const char script[] = "const UI_VERSION = '6.2.12';";
+    fs.files["/app.js"] = Bytes(script, script + sizeof(script));
+    fs.files["/index.html"] = {'H'};
+    fs.files["/custom.txt"] = {'x'};
+    store.begin(true, 1);
+    assert(store.active().slot == Slot::Legacy);
+    install(store, package('A'), 100);
+    assert(store.commit("A", 200));
+    assert(!store.retireLegacy() && fs.exists("/app.js"));
+    install(store, b, 300);
+    assert(!store.retireLegacy());
+    assert(store.trialRemaining(1300) == 119000 && !store.cancelTrial("A"));
+    assert(store.cancelTrial("B") && !store.trial() && store.active().slot == Slot::A);
+    assert(!store.commit("B", 1400) && !store.retireLegacy());
+    install(store, b, 300);
+    assert(store.commit("B", 400));
+    store.begin(true, 1);
+    fs.files["/ui_a/app.js.gz"][10] ^= 1;
+    assert(!store.retireLegacy() && fs.exists("/app.js"));
+    fs.files["/ui_a/app.js.gz"][10] ^= 1;
+    fs.failRemove = "/app.js";
+    assert(!store.retireLegacy() && fs.exists("/app.js"));
+    store.begin(true, 1);
+    assert(store.active().slot == Slot::B && store.legacy().slot == Slot::None);
+    fs.failRemove.clear();
+    assert(store.retireLegacy() && !fs.exists("/app.js") && !fs.exists("/index.html"));
+    assert(fs.exists("/custom.txt") && !fs.exists("/favicon.ico"));
+    assert(store.legacy().slot == Slot::None);
+    store.begin(true, 1);
+    assert(store.active().slot == Slot::B && store.select("A"));
+    assert(!store.select("6.2.12"));
     puts("A/B regression checks passed");
 }

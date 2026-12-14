@@ -8,17 +8,20 @@ import tempfile
 def main():
     here = Path(__file__).resolve().parent
     root = here.parents[1]
-    toolchain = Path(r"E:\DevTools\MinGW64\16.2.0\bin")
     env = os.environ.copy()
-    env["PATH"] = str(toolchain) + os.pathsep + env["PATH"]
-    cc = env.get("HOST_CC", env.get("CC", str(toolchain / "gcc.exe")))
-    cxx = env.get("HOST_CXX", env.get("CXX", str(toolchain / "g++.exe")))
+    for folder in (r"E:\DevTools\MinGW64\16.2.0\bin", r"C:\mingw_ascii\bin", r"C:\mingw64\bin"):
+        if (Path(folder) / "g++.exe").is_file():
+            env["PATH"] = folder + os.pathsep + env["PATH"]
+            break
+    cc = env.get("HOST_CC", env.get("CC", "gcc"))
+    cxx = env.get("HOST_CXX", env.get("CXX", "g++"))
     for compiler in (cc, cxx):
         print(compiler, flush=True)
         for option in ("--version", "-dumpmachine"):
             subprocess.run([compiler, option], env=env, check=True, timeout=15)
 
     with tempfile.TemporaryDirectory(dir=root) as folder:
+        env.update(TMPDIR=folder, TMP=folder, TEMP=folder)
         exe = Path(folder) / "store.exe"
         subprocess.run([
             cxx, "-std=gnu++17", "-Wall", "-Wextra", "-O1", "-static",

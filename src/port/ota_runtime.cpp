@@ -20,11 +20,14 @@ struct FirmwareDescriptor {
     uint16_t apiMin;
     uint16_t apiMax;
     uint16_t reserved;
+    char versionTag[4];
+    char version[16];
 };
 
 // IDF places this section immediately after esp_app_desc_t in the image.
 extern "C" const FirmwareDescriptor th_ota_descriptor __attribute__((section(".rodata_custom_desc"), used)) = {
-    "THOTA01", TH_TARGET_NAME, TH_FLASH_LAYOUT_ID, th::ota::kHttpApi, th::ota::kHttpApi, 0
+    "THOTA01", TH_TARGET_NAME, TH_FLASH_LAYOUT_ID, th::ota::kHttpApi, th::ota::kHttpApi, 0,
+    {'T','H','V','1'}, TH_FIRMWARE_VERSION
 };
 
 namespace {
@@ -86,6 +89,7 @@ bool partitionMatches(esp_partition_type_t type, esp_partition_subtype_t subtype
 struct ProbeOptions {
     bool recovery;
     bool (*verifyFiles)();
+    void (*onHealthy)();
 };
 
 void httpProbe(void* context) {
@@ -115,6 +119,7 @@ void httpProbe(void* context) {
         probeSuccessMs.store(0);
     }
     client.stop();
+    if (options.onHealthy && probeSuccessMs.load()) options.onHealthy();
     probeRunning.store(false);
     vTaskDelete(nullptr);
 }
@@ -209,14 +214,14 @@ bool otaImageHeaderMatches(const uint8_t* header, size_t length,
     constexpr size_t offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
     constexpr size_t digestOffset = offset + offsetof(esp_app_desc_t, app_elf_sha256);
     constexpr size_t customOffset = offset + sizeof(esp_app_desc_t);
-    static_assert(customOffset + sizeof(FirmwareDescriptor) == kOtaImagePrefix, "OTA image descriptor offset");
+    static_assert(customOffset + offsetof(FirmwareDescriptor, versionTag) == kOtaImagePrefix, "OTA image descriptor offset");
     if (length < kOtaImagePrefix) return false;
     esp_image_header_t image{};
     uint32_t magic = 0;
     FirmwareDescriptor candidate{};
     memcpy(&image, header, sizeof(image));
     memcpy(&magic, header + offset, sizeof(magic));
-    memcpy(&candidate, header + customOffset, sizeof(candidate));
+    memcpy(&candidate, header + customOffset, offsetof(FirmwareDescriptor, versionTag));
     // Keep the descriptor section during link-time garbage collection.
     asm volatile("" : : "r"(&th_ota_descriptor));
     if (image.magic != ESP_IMAGE_HEADER_MAGIC || image.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID ||
@@ -291,14 +296,14 @@ bool otaReadTrialTicket(TrialTicket& ticket) {
 #endif
 }
 
-bool otaStartHttpProbe(bool recovery, bool (*verifyFiles)()) {
+bool otaStartHttpProbe(bool recovery, bool (*verifyFiles)(), void (*onHealthy)()) {
 #if defined(TH_PLATFORM_ESP32)
     bool expected = false;
     if (!probeRunning.compare_exchange_strong(expected, true)) return false;
     // Only one task owns the options until it publishes probeRunning=false.
     static ProbeOptions options;
-    options = {recovery, verifyFiles};
-    if (xTaskCreate(httpProbe, "ota-http", verifyFiles ? 6144 : 4096, &options,
+    options = {recovery, verifyFiles, onHealthy};
+    if (xTaskCreate(httpProbe, "ota-http", onHealthy ? 8192 : verifyFiles ? 6144 : 4096, &options,
                     tskIDLE_PRIORITY + 1, nullptr) == pdPASS) return true;
     probeRunning.store(false);
 #endif

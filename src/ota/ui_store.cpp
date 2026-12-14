@@ -9,6 +9,7 @@ namespace {
 constexpr UiRelease kMissing{Slot::None, {}};
 constexpr const char* kRecords[] = {"/.ui-state0", "/.ui-state1"};
 constexpr const char* kTemporary = "/.ui-state.tmp";
+constexpr const char* kCleanup = "/.ui-retiring";
 constexpr size_t kBlock = 4096;
 constexpr size_t kReserve = 8 * kBlock;
 
@@ -82,6 +83,7 @@ void UiStore::begin(bool mounted, uint8_t platform) {
     active_ = candidate_ = legacy_ = previous_ = slots_[0] = slots_[1] = kMissing;
     record_ = UiSelection{};
     recordIndex_ = -1;
+    cleanupPending_ = mounted && LittleFS.exists(kCleanup);
     if (!mounted_) return;
     if (readLegacy(legacy_, legacyDigest_)) active_ = legacy_;
     for (Slot slot : {Slot::A, Slot::B}) {
@@ -115,6 +117,40 @@ void UiStore::begin(bool mounted, uint8_t platform) {
             if (previous.slot != Slot::None) { active_ = previous; previous_ = kMissing; return; }
         }
     }
+}
+
+bool UiStore::needsMigration() const {
+    return mounted_ && !trial() && !selectionUnknown_ && !expected_ &&
+           (legacy_.slot == Slot::Legacy || cleanupPending_) && recordIndex_ >= 0 &&
+           !record_.trial && directorySlot(active_.slot) && directorySlot(previous_.slot) &&
+           active_.slot != previous_.slot && record_.active == active_.slot && record_.other == previous_.slot;
+}
+
+bool UiStore::retireLegacy() {
+    if (!needsMigration()) return false;
+    UiSelection saved;
+    if (!readRecord(recordIndex_, saved) || memcmp(&saved, &record_, sizeof(saved))) return false;
+    for (const auto& release : {active_, previous_}) {
+        UiManifest manifest;
+        if (!readManifest(release.slot, manifest) || strcmp(release.id, manifest.release()) ||
+            !verify(release.slot, manifest)) return false;
+    }
+    // Keep an interruption marker until every known root asset is gone.
+    if (!cleanupPending_ && !writeExact(kCleanup, "1", 1)) return false;
+    cleanupPending_ = true;
+    legacy_ = kMissing;
+    for (size_t i = 0; i < kFileCount; ++i) {
+        char path[36];
+        pathFor(path, Slot::Legacy, kUiFiles[i]);
+        if (LittleFS.exists(path) && !LittleFS.remove(path)) return false;
+        if (i < 9) {
+            path[strlen(path) - 3] = 0; // matching uncompressed asset
+            if (LittleFS.exists(path) && !LittleFS.remove(path)) return false;
+        }
+        delay(1);
+    }
+    cleanupPending_ = !LittleFS.remove(kCleanup);
+    return !cleanupPending_;
 }
 
 bool UiStore::readLegacy(UiRelease& release, uint8_t result[32]) {
@@ -332,6 +368,18 @@ void UiStore::abort() {
     if (file_) file_.close();
     writing_ = Slot::None;
     expected_ = received_ = fileIndex_ = fileBytes_ = 0;
+}
+
+uint32_t UiStore::trialRemaining(uint32_t now) const {
+    const uint32_t elapsed = now - trialStarted_;
+    return trial() && elapsed < kUiTrialMs ? kUiTrialMs - elapsed : 0;
+}
+
+bool UiStore::cancelTrial(const char* id) {
+    if (!trial() || strcmp(candidate_.id, id)) return fail("ui_trial_missing");
+    candidate_ = kMissing;
+    error_ = "cancelled";
+    return true;
 }
 
 void UiStore::expire(uint32_t now) {

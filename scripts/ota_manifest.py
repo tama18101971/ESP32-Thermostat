@@ -31,15 +31,30 @@ def write_manifest(image, board, kind):
     print(f"OTA manifest: {output}")
 
 
+def bundle(build, board, kind, names):
+    meta = {"type": kind, "profile": board, "layout": 1}
+    payload = bytearray()
+    for name in names:
+        image = (build / (name + ".bin")).read_bytes()
+        meta[name] = {"size": len(image), "sha256": hashlib.sha256(image).hexdigest()}
+        payload.extend(image)
+    header = json.dumps(meta, separators=(",", ":")).encode("ascii")
+    output = build / (kind + ".aura")
+    output.write_bytes(struct.pack("<8sI", b"AURAOTA1", len(header)) + header + payload)
+    print(f"OTA package: {output}")
+
+
 def firmware_manifest(target, source, env):
     build = Path(env.subst("$BUILD_DIR"))
     write_manifest(build / env.subst("${PROGNAME}.bin"), env.subst("$BOARD"), "firmware")
+    bundle(build, env.subst("$BOARD"), "update", [env.subst("$PROGNAME"), "thermostat-ui"])
 
 
 def filesystem_manifest(target, source, env):
     build = Path(env.subst("$BUILD_DIR"))
     write_manifest(build / "littlefs.bin", env.subst("$BOARD"), "filesystem")
+    bundle(build, env.subst("$BOARD"), "recovery", ["littlefs"])
 
 
-env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", firmware_manifest)
+env.AddPostAction("buildprog", firmware_manifest)
 env.AddPostAction("buildfs", filesystem_manifest)

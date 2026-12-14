@@ -1291,10 +1291,13 @@ function otaPage() {
         `<div class="split5 ota-versions">${stat('Контроллер', '<span id="otaDevice"></span>')}
         ${stat('Прошивка', '<span id="otaFirmware"></span>')}${stat('Интерфейс', UI_VERSION)}</div>
         <nav class="ota-links" aria-label="Обновление и восстановление">
+        ${/^2\.[0-5]\./.test(liveStatus().system?.firmware || '') ? '' :
+          `<a class="ota-package" href="/recovery#update-all">${navIcon('M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6')}
+          <span>Обновить термостат<small>Один файл update.aura для прошивки и веб-интерфейса</small></span></a>`}
         <a href="/recovery#update-firmware">${navIcon('M5 5h14v14H5zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z')}
           <span>Обновить прошивку<small>Выберите firmware.bin. При записи реле временно выключится.</small></span></a>
         <a href="/recovery#update-interface">${navIcon('M2 4h20v16H2zM2 9h20M10 9v11')}
-          <span>Обновить интерфейс<small>Загрузите thermostat-ui.bin и проверьте новую версию до переключения.</small></span></a>
+          <span>Обновить интерфейс<small>Выберите thermostat-ui.bin. Проверьте новую версию перед переключением.</small></span></a>
         <a href="/recovery#emergency">${navIcon('M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2')}
           <span>Восстановление<small>Вернитесь к сохранённой версии или восстановите повреждённое хранилище.</small></span></a>
         </nav><p class="note5">Для изменений понадобится ключ доступа. Его нужно ввести на встроенной странице.</p>`,
@@ -1366,7 +1369,7 @@ function systemView() {
       ${stat('Время работы', '<span id="uptimeLive">' + duration(sys.uptimeSeconds, true) + '</span>', 'uptime-extra5')}</div>
       <div class="system-pages">
         <button data-page5="wifi"><span>Настройка Wi-Fi<small>Сеть и точка доступа</small></span></button>
-        <button data-page5="ota"><span>Обновление по Wi-Fi<small>Прошивка и интерфейс LittleFS</small></span></button>
+        <button data-page5="ota"><span>Обновление по Wi-Fi<small>Прошивка, веб-интерфейс и восстановление</small></span></button>
       </div>
       <details id="deviceDetails" open><summary>Устройство и диагностика</summary>${diagnostics}</details>
       <details id="clockDetails"><summary>Часы и время</summary>

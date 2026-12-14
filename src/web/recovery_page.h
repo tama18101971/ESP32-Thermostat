@@ -131,6 +131,36 @@ progress{width:100%;accent-color:var(--accent);height:10px}
   .btn{padding-inline:16px}dialog{padding:20px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+#summary,#result,#steps{white-space:pre-line;overflow-wrap:anywhere}
+#summary,#steps{color:var(--ink);line-height:1.75}
+#summary.warn,#clock{color:var(--amber)}
+#steps{border-left:2px solid var(--accent);padding-left:14px}
+#finish a{margin-top:18px}
+#finish p{line-height:1.7}
+#help{font-size:12px}
+#help summary{padding:6px 0}
+#frame{height:clamp(280px,44vh,540px)}
+#trial .center{gap:8px;margin-top:10px}
+#trial .btn{flex:auto}
+#arc{transition:stroke-dasharray .35s,stroke .3s}
+.dial[data-tone=ok] #arc{stroke:var(--good)}
+.dial[data-tone=error] #arc{stroke:var(--bad)}
+.dial[data-tone=error] b{color:var(--bad)}
+.dial[data-tone=ok] b{color:var(--good)}
+.dial[data-spin=true] #arc{animation:wait 1.6s ease-in-out infinite alternate}
+@keyframes wait{from{stroke-dasharray:12 100}to{stroke-dasharray:90 100}}
+@media(prefers-reduced-motion:reduce){.dial[data-spin=true] #arc{animation:none}#arc{transition:none}}
+.dial[data-pair=true] b{font-size:clamp(14px,2.1vw,28px);letter-spacing:-.03em}
+@media(max-width:680px){
+  nav{display:grid;grid-template-columns:repeat(4,auto);gap:3px}
+  nav button{flex-direction:column;gap:4px;padding:5px 0;font-size:clamp(10px,2.95vw,13px)}
+  .layout{margin-top:4px}aside{padding:0}
+  header,main{width:93%}main{padding-top:16px}
+  #trial .center{padding:8px 0}
+  #trial .btn{padding:9px 10px;font-size:13px}
+  #trial #result{margin:6px 0}
+  #drop{margin-top:12px}
+}
 </style></head>
 <body>
 <header>
@@ -144,7 +174,7 @@ progress{width:100%;accent-color:var(--accent);height:10px}
 <div id="status" role="status"></div>
 <div class="layout">
 <aside>
-  <div class="dial">
+  <div class="dial" id="dial">
     <svg viewBox="0 0 200 200" aria-hidden="true">
       <path d="M37 163 A89 89 0 1 1 163 163"/>
       <path id="arc" d="M37 163 A89 89 0 1 1 163 163" pathLength="100" stroke-dasharray="0 100"/>
@@ -153,19 +183,23 @@ progress{width:100%;accent-color:var(--accent);height:10px}
     <small id="meter">Прошивка</small><b id="value">—</b><span id="chip"></span>
   </div>
   <dl>
-    <div class="pair"><dt>Интерфейс</dt><dd id="version">—</dd></div>
-    <div class="pair"><dt>Хранилище</dt><dd id="disk">—</dd></div>
+    <div class="pair"><dt id="verLabel">Интерфейс</dt><dd id="version">—</dd></div>
+    <div class="pair"><dt id="diskLabel">Хранилище</dt><dd id="disk">—</dd></div>
     <div class="pair"><dt>Блокировка реле</dt><dd id="relay">—</dd></div>
   </dl>
   <details><summary>Диагностика устройства</summary><pre id="info"></pre><a href="/api/ota/status">Открыть данные JSON ↗</a></details>
 </aside>
 <article>
   <nav aria-label="Что обновить">
+    <button data-mode="all"><svg viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6"/></svg>Комплект</button>
     <button data-mode="firmware"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg>Прошивка</button>
     <button data-mode="ui"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M2 9h20M10 9v11"/></svg>Интерфейс</button>
     <button data-mode="filesystem"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"/></svg>Восстановление</button>
   </nav>
   <h2 id="heading"></h2><p id="description"></p>
+  <p id="steps" hidden></p>
+  <div id="finish" hidden><p id="report"></p><a class="btn primary" href="/">Открыть термостат</a>
+    <button class="btn" id="continueUi">Обновить интерфейс</button></div>
   <div id="upload">
     <label id="drop">
       <svg viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
@@ -173,16 +207,19 @@ progress{width:100%;accent-color:var(--accent);height:10px}
       <input id="files" type="file">
     </label>
     <div class="bar" id="selection" hidden><span id="chosen"></span><button id="clear">Очистить</button></div>
+    <p id="summary"></p>
   </div>
   <div id="trial" hidden>
     <p id="trialText"></p>
-    <div class="center"><button id="preview" class="btn">Проверить выпуск</button><button id="commit" class="btn primary" disabled>Подтвердить выпуск</button></div>
+    <p id="clock"></p>
+    <div id="trialResult"></div>
     <iframe id="frame" title="Проверка интерфейса" sandbox="allow-scripts" hidden></iframe>
+    <div class="center"><button id="discard" class="btn">Оставить прежний</button><button id="preview" class="btn" hidden>Повторить проверку</button><button id="commit" class="btn primary" disabled>Применить новый</button></div>
   </div>
   <details id="restore" hidden>
-    <summary>Вернуться к другой версии интерфейса</summary>
+    <summary id="restoreSummary">Вернуться к другой версии интерфейса</summary>
     <select id="releases" aria-label="Сохранённый выпуск"></select>
-    <button class="btn" id="select">Открыть выбранную версию</button>
+    <button class="btn" id="select">Переключить интерфейс</button>
   </details>
   <div id="access">
     <div class="bar">
@@ -194,9 +231,10 @@ progress{width:100%;accent-color:var(--accent);height:10px}
       <div class="group"></div><div class="group"></div>
     </div>
     <p id="keyHint" role="status"></p>
+    <details id="help"><summary>Где взять ключ и файлы?</summary>Ключ из 16 знаков указан в журнале запуска устройства. Используйте файлы выпуска для своей модели от разработчика. На этой странице ключ хранится только до завершения операции или закрытия вкладки.</details>
   </div>
   <progress id="progress" max="100" hidden aria-label="Передача файла"></progress>
-  <div id="result" role="status"></div>
+  <div id="normalResult"><div id="result" role="status"></div></div>
   <button class="btn primary" id="next" disabled></button>
   <p id="hint"></p>
 </article>
@@ -211,14 +249,17 @@ const el = id => document.getElementById(id);
 const text = (id, value) => { el(id).textContent = value; };
 const show = (id, visible) => el(id).toggleAttribute('hidden', !visible);
 const modes = {
+  all:['update-all','Обновить термостат','Один комплект для прошивки и веб-интерфейса. Уже установленные компоненты будут пропущены.','update.aura','Установить обновление'],
   firmware:['update-firmware','Обновить прошивку','Выберите файл прошивки для вашей платы. Термостат проверит его перед установкой.','firmware.bin','Установить прошивку'],
-  ui:['update-interface','Обновить интерфейс','Новая версия откроется для проверки. Текущий интерфейс останется активным до вашего подтверждения.','thermostat-ui.bin','Загрузить для проверки'],
-  filesystem:['emergency','Восстановить хранилище','Используйте полный образ для этой платы. Запись удалит обе копии интерфейса.','littlefs.bin + littlefs.json','Восстановить хранилище']
+  ui:['update-interface','Обновить интерфейс','Проверка начнётся автоматически. До вашего подтверждения работает текущая версия.','thermostat-ui.bin','Загрузить для проверки'],
+  filesystem:['emergency','Восстановить хранилище','Используйте полный образ для этой платы. Запись удалит обе копии интерфейса.','recovery.aura или littlefs.bin + littlefs.json','Восстановить хранилище']
 };
 const tabs = Array.from(document.querySelectorAll('nav button'));
 const hashMode = () => Object.keys(modes).find(k => '#'+modes[k][0] === location.hash);
-let mode = hashMode() || 'firmware', state, online = false, busy = false, reading = false;
+let mode = hashMode() || 'all', state, online = false, busy = false, reading = false;
 let bin, json, checked = '', checkTimer, waiting, progress, first = true;
+let plan, preparing = false, finish = '', trialEnd = 0, previewId = '', timedOut = false;
+let selection = 0, step = '', lastTrial = '';
 const digits = [];
 const key = () => digits.map(field=>field.value).join('');
 const separators = /[\s\-\u2010-\u2015\u2212]/g;
@@ -290,6 +331,7 @@ const board = p => p === 'esp32dev' ? 'ESP32' : p === 'esp32-c3-devkitm-1' ? 'ES
 function tell(message, kind='') {
   text('result', message);
   el('result').className = kind;
+  el('dial').dataset.tone=kind;
 }
 function theme(light) {
   document.body.classList.toggle('light',light);
@@ -311,108 +353,158 @@ function clearKey() {
   for (const field of digits) field.value='';
   reveal(false); keyHint();
 }
+function duration(ms) {
+  const seconds=Math.max(0,Math.ceil(ms/1000));
+  return [Math.floor(seconds/60),seconds%60].map(n=>String(n).padStart(2,'0')).join(':');
+}
 function meter(percent) {
-  const uploading = percent != null;
-  text('meter',uploading ? 'Передача' : 'Прошивка');
-  text('value',uploading ? percent+'%' : state?.firmware || '—');
-  el('arc').setAttribute('stroke-dasharray',(uploading ? percent : online ? 100 : 0)+' 100');
-  show('progress',uploading);
-  if (uploading) el('progress').value = percent;
+  const ui=mode==='ui', fs=mode==='filesystem', f=state?.filesystem;
+  const all=mode==='all';
+  const free=f?.mounted ? f.total-f.used : 0;
+  let label=ui?'Web UI':fs?'Свободно':all?'Комплект':'Прошивка';
+  let value=ui?version(state?.active.id):fs?(f?.mounted?kb(free):'—'):state?.firmware || '—';
+  if(all && state) value=state.firmware+' / '+version(state.active.id);
+  let fill=!online?0:fs?(free/f.total*100 || 0):100;
+  const trial=state?.candidate.id;
+  if(percent!=null) {
+    label='Передача'; value=percent+'%'; fill=percent;
+  } else if(waiting) {
+    label=state.phase==='pending'?'Проверка':'Перезапуск';
+    value=duration(Date.now()-waiting.start);
+  } else if(trial) {
+    label='Осталось'; value=duration(trialEnd-Date.now());
+    fill=Math.min(100,Math.max(0,(trialEnd-Date.now())/1200));
+    text('clock','До отмены изменений · '+value);
+  }
+  text('meter',label); text('value',value);
+  el('dial').dataset.pair=String(all && label==='Комплект');
+  el('dial').dataset.spin=String(!!waiting || preparing);
+  el('arc').setAttribute('stroke-dasharray',fill+' 100');
+  show('progress',percent!=null);
+  if (percent!=null) el('progress').value=percent;
 }
 function clearFiles() {
-  bin = json = null;
-  el('files').value = '';
-  show('selection',false);
+  selection++; preparing=false; plan=bin=json=null;
+  el('files').value=''; show('selection',false); text('summary','');
 }
 function choose(next) {
-  if (busy) return;
-  if (mode !== next) { clearFiles(); tell(''); }
-  mode = next;
+  if(busy || waiting || state?.candidate.id) return;
+  if(mode!==next || finish) { clearFiles(); clearKey(); tell(''); finish=step=''; }
+  mode=next;
   render();
 }
-for (const tab of tabs) tab.onclick = () => {
+for (const tab of tabs) tab.onclick=()=>{
   choose(tab.dataset.mode);
-  try { history.replaceState(null,'','#'+modes[mode][0]); } catch {}
+  history.replaceState(null,'','#'+modes[mode][0]);
 };
-addEventListener('hashchange',()=> choose(hashMode() || 'firmware'));
-el('clear').onclick = () => { clearFiles(); tell(''); render(); };
-function addFiles(list) {
-  if (busy || !list.length) return;
-  const files = Array.from(list);
-  const binaries = files.filter(f=>/\.bin$/i.test(f.name));
-  const metas = files.filter(f=>/\.json$/i.test(f.name));
-  if (files.length !== binaries.length + metas.length || binaries.length > 1 || metas.length > (mode==='filesystem'?1:0)) {
-    clearFiles(); tell('Нужны файлы '+modes[mode][3]+'.','error');
-  } else {
-    bin = binaries[0] || bin;
-    json = metas[0] || json;
-    text('chosen',[bin,json].filter(Boolean).map(f=>f.name+' · '+kb(f.size)).join('  /  '));
-    show('selection',true);
-    tell('');
+addEventListener('hashchange',()=>choose(hashMode() || 'all'));
+el('continueUi').onclick=()=>tabs.find(t=>t.dataset.mode==='ui').click();
+el('clear').onclick=()=>{clearFiles();tell('');render();};
+async function addFiles(list) {
+  if(busy || !list.length) return;
+  const files=Array.from(list);
+  const binaries=files.filter(f=>/\.(bin|aura)$/i.test(f.name));
+  const metas=files.filter(f=>/\.json$/i.test(f.name));
+  const fs=mode==='filesystem';
+  if(files.length!==binaries.length+metas.length || binaries.length>1 || metas.length>(fs?1:0) ||
+     (metas.length && binaries.some(f=>/\.aura$/i.test(f.name)))) {
+    clearFiles(); tell('Нужны файлы '+modes[mode][3]+'.','error'); render(); return;
   }
-  el('files').value = '';
-  render();
+  const seq=++selection;
+  plan=null; preparing=false; tell(''); text('summary','');
+  bin=binaries[0] || bin;
+  if (/\.aura$/i.test(bin?.name)) json=null; else json=metas[0] || json;
+  text('chosen',[bin,json].filter(Boolean).map(f=>f.name+' · '+kb(f.size)).join('  /  '));
+  show('selection',true); el('files').value='';
+  if (!bin || fs && !json && !/\.aura$/i.test(bin.name)) { render(); return; }
+  preparing=true; render(); text('summary','Проверяем файлы…');
+  try {
+    const next=await prepare(bin,json,mode);
+    if(seq!==selection) return;
+    plan=next;
+    text('summary',next.summary);
+    el('summary').className=next.warn?'warn':'';
+  } catch(error) {
+    if(seq===selection) { text('summary',''); tell(error.message,'error'); }
+  } finally { if(seq===selection) { preparing=false; render(); } }
 }
-el('files').onchange = e=>addFiles(e.target.files);
-el('drop').ondragover = e=>{ e.preventDefault(); el('drop').classList.add('over'); };
-el('drop').ondragleave = ()=>el('drop').classList.remove('over');
-el('drop').ondrop = e=>{
+el('files').onchange=e=>addFiles(e.target.files);
+el('drop').ondragover=e=>{e.preventDefault();el('drop').classList.add('over');};
+el('drop').ondragleave=()=>el('drop').classList.remove('over');
+el('drop').ondrop=e=>{
   e.preventDefault(); el('drop').classList.remove('over');
-  if (!el('files').disabled) addFiles(e.dataTransfer.files);
+  if(!el('files').disabled) addFiles(e.dataTransfer.files);
 };
 function render() {
-  const ui = mode==='ui', fs = mode==='filesystem';
-  const trial = state?.candidate.id, active = state?.active.id;
-  const blocked = !online || busy || !state?.canUpdate || state?.relayLocked || !!waiting;
-  const lockedFs = fs && !!active;
-  const unusable = ui && state && !state.filesystem.mounted;
-  const uploading = !trial && !lockedFs && !unusable;
-  const access = uploading || ui && trial || fs && state?.available.length;
-  const cfg = modes[mode];
-  for (const tab of tabs) {
+  const ui=mode==='ui', fs=mode==='filesystem';
+  const trial=state?.candidate.id, active=state?.active.id;
+  const blocked=!online || busy || !state?.canUpdate || state?.relayLocked || !!waiting;
+  const releases=state?.available ?? [];
+  const single=releases.length===1 ? releases[0] : null;
+  const restore=releases.length>0;
+  const lockedFs=fs && (!!active || restore);
+  const unusable=ui && state && !state.filesystem.mounted;
+  const uploading=!trial && !lockedFs && !unusable && !waiting && !finish && !step;
+  const access=!waiting && !finish && (uploading || trial && !validKey() || fs && restore);
+  const cfg=modes[mode];
+  for(const tab of tabs) {
     tab.setAttribute('aria-pressed',String(tab.dataset.mode===mode));
-    tab.disabled = busy || !!trial;
+    tab.disabled=busy || !!trial || !!waiting;
   }
-  text('heading',trial ? 'Проверка интерфейса' : lockedFs ? 'Возврат к сохранённой версии' : cfg[1]);
-  text('description',trial ? 'Проверьте новую версию в течение двух минут. Без подтверждения останется прежняя версия.' :
-    lockedFs ? 'Основной интерфейс работает. Полная перезапись хранилища отключена.' :
-    unusable ? 'Хранилище недоступно. Откройте «Восстановление», чтобы записать полный образ.' : cfg[2]);
-  show('upload',uploading);
-  show('access',access);
-  show('next',uploading);
+  text('heading',finish || (waiting?'Установка обновления':trial?'Проверьте новый интерфейс':
+    lockedFs?(restore?'Возврат к сохранённой версии':'Восстановление интерфейса'):cfg[1]));
+  text('description',finish || waiting?'':trial?'Если не подтвердить выбор, сохранится прежняя версия.':
+    lockedFs ? active?(restore?'Настройки и расписание сохранятся.':'Интерфейс работает. Других сохранённых версий нет.'):
+      'Сначала попробуйте открыть сохранённую версию.':
+    fs && state?.filesystem.mounted?'Сначала попробуйте вкладку «Интерфейс». Полная запись удалит обе копии.':
+    unusable?'Хранилище недоступно. Откройте «Восстановление».':cfg[2]);
+  show('finish',finish); show('continueUi',finish && mode==='firmware' && active);
+  show('steps',step && !trial && !finish); text('steps',step);
+  show('upload',uploading); show('access',access); show('next',uploading);
   show('trial',trial);
-  show('restore',!trial && (fs || ui) && state?.available.length);
-  if (fs && lockedFs) el('restore').open = true;
-  text('pick',fs && bin && !json ? 'Добавить файл .json' : fs && json && !bin ? 'Добавить файл .bin' :
-    ui ? 'Выбрать пакет' : fs ? 'Выбрать файлы' : 'Выбрать прошивку');
+  const box=el(trial?'trialResult':'normalResult');
+  if(el('result').parentNode!==box) box.append(el('result'));
+  show('restore',!waiting && !finish && !trial && (fs || ui) && restore);
+  show('restoreSummary',!single);
+  if(single || fs && lockedFs) el('restore').open=true;
+  show('releases',releases.length>1);
+  text('select',single ? (active?'Вернуться к версии ':'Восстановить версию ')+version(single.id) : 'Переключить интерфейс');
+  text('pick',fs && bin && !json && !/\.aura$/i.test(bin.name)?'Добавить файл .json':
+    fs && json && !bin?'Добавить файл .bin':ui?'Выбрать пакет':fs?'Выбрать файлы':mode==='all'?'Выбрать комплект':'Выбрать прошивку');
   text('formats',cfg[3]);
-  el('files').accept = fs ? '.bin,.json' : '.bin';
-  el('files').multiple = fs;
-  el('files').disabled = el('clear').disabled = el('eye').disabled = busy;
-  for (const field of digits) field.disabled=busy;
-  text('next',busy ? 'Подождите…' : cfg[4]);
-  el('next').disabled = blocked || !bin || (fs && !json);
-  el('commit').disabled = blocked || !trial || checked !== trial;
-  el('preview').disabled = !online || busy;
-  el('select').disabled = blocked || !el('releases').value;
-  text('hint',!access ? '' : trial ? 'Подтверждайте только исправный интерфейс.' :
-    lockedFs ? 'Переключение не затрагивает настройки.' :
-    ui ? 'При загрузке заменится резервная копия интерфейса.' :
-    'Во время записи реле выключится. Не отключайте питание.');
+  el('files').accept=fs?'.aura,.bin,.json':mode==='all'?'.aura':'.bin';
+  el('files').multiple=fs;
+  el('files').disabled=busy || !online;
+  el('clear').disabled=el('eye').disabled=busy;
+  for(const field of digits) field.disabled=busy;
+  text('next',busy?'Подождите…':cfg[4]);
+  el('next').disabled=blocked || preparing || !plan || plan.skip;
+  el('commit').disabled=blocked || !trial || checked!==trial;
+  el('discard').disabled=blocked || !trial;
+  text('discard',active?'Оставить прежний':'Отменить');
+  el('preview').disabled=!online || busy;
+  el('select').disabled=blocked || !el('releases').value;
+  text('hint',!access || trial || lockedFs?'':ui?(restore?'При загрузке заменится резервная копия интерфейса.':'До подтверждения действует прежняя версия.'):
+    'При записи прошивки или хранилища реле выключится. Не отключайте питание.');
   text('link',online?'На связи':state?'Нет связи':'Подключение…');
   el('link').classList.toggle('online', online);
   meter(progress);
   if (!state) return;
-  const f = state.filesystem;
+  const f=state.filesystem;
   text('chip',board(state.profile));
-  text('version',version(active));
-  text('disk',f.mounted ? 'Свободно '+kb(f.total-f.used) : 'Недоступно');
-  text('relay',state.relayLocked ? 'Да' : 'Нет');
+  text('verLabel',ui?'Прошивка':'Интерфейс'); text('version',ui?state.firmware:version(active));
+  text('diskLabel',fs?'Прошивка':'Хранилище');
+  text('disk',fs?state.firmware:f.mounted?'Свободно '+kb(f.total-f.used):'Недоступно');
+  text('relay',state.relayLocked?'Да':'Нет');
   text('info','Плата  '+state.profile+'\nСборка  '+state.running.build+'\nРаздел  0x'+state.running.address.toString(16)+
     '\nСостояние  '+state.running.state+'\nЭтап  '+state.phase+' / '+state.stage+'\nСброс  '+state.resetReason+
     '\nИнтерфейс  '+(active || '—')+' '+(state.active.directory || '/')+'\nОшибка  '+(state.error || '—'));
-  if (trial) text('trialText','Версия '+version(trial)+' · '+trial.split('-').slice(1).join('-'));
-  show('home',active);
+  if(trial) text('trialText',version(active)+' → '+version(trial)+' · Снимок состояния');
+  show('home',active && !waiting);
+  show('report',finish);
+  if(finish) text('report','Прошивка '+state.firmware+' · Web UI '+version(active)+' · '+(online?'На связи':'Нет связи')+
+    (state.relayLocked?' · Реле заблокировано':' · Блокировки реле нет'));
+  el('finish').querySelector('a').hidden=!active;
 }
 const errors = {
   unauthorized:'Проверьте ключ доступа. Он указан в журнале устройства.',
@@ -436,7 +528,9 @@ async function read(path,timeout=4500) {
   const controller = new AbortController();
   const timer = setTimeout(()=>controller.abort(),timeout);
   try {
-    const response = await fetch(path,{cache:'no-store',signal:controller.signal});
+    const headers=path==='/api/ota/access'?{'X-Auth-Token':key()}:{};
+    const response = await fetch(path,{headers,cache:'no-store',redirect:'error',signal:controller.signal});
+    if (response.status===401) throw Error(errors.unauthorized);
     if (!response.ok) throw Error('HTTP '+response.status);
     return await response.json();
   } finally { clearTimeout(timer); }
@@ -446,56 +540,96 @@ function status(message, error=false) {
   el('status').classList.toggle('error',error);
 }
 function resetTrial() {
-  clearTimeout(checkTimer); checked = '';
+  clearTimeout(checkTimer); checked=previewId='';
   if (!el('frame').hidden) el('frame').src='about:blank';
-  show('frame',false);
+  show('frame',false); show('preview',false);
+}
+function completed(title,message) {
+  finish=title; step=''; waiting=null;
+  clearKey(); clearFiles(); resetTrial(); tell(message,'ok');
+}
+function interrupted(message) {
+  waiting=null; step=finish=''; clearKey(); clearFiles(); tell(message,'error');
+}
+function tick() {
+  if(waiting && Date.now()-waiting.start>=240000) {
+    timedOut=true;
+    interrupted('За 4 минуты не удалось подтвердить результат. Проверьте питание, Wi-Fi и версию в диагностике перед повторной записью.');
+    status('Время ожидания истекло. Продолжаем проверять связь.',true);
+    render();
+  }
+  if(state?.candidate.id && Date.now()>=trialEnd) {
+    el('commit').disabled=true;
+    if(!online) clearKey();
+  }
+  meter(progress);
 }
 async function refresh() {
-  if (busy || reading) return;
-  reading = true;
+  if(busy || reading) return;
+  reading=true;
   try {
-    const next = await read('/api/ota/status');
-    if (busy) return;
-    if (state?.candidate.id !== next.candidate.id) resetTrial();
-    state = next; online = true;
-    const {candidate,phase,stage,active,available,filesystem,running} = state;
-    if (candidate.id) {
-      if (mode!=='ui') clearFiles();
-      mode='ui';
-    }
-    else if (first && !hashMode() && !active.id) mode=filesystem.mounted?'ui':'filesystem';
-    const old = el('releases').value;
-    if (JSON.stringify(available) !== el('releases').dataset.list) {
-      el('releases').replaceChildren(...available.map(r=>new Option(version(r.id)+' · '+(r.directory ? r.directory.slice(-1).toUpperCase()+' · '+r.id.split('-').pop() : 'исходная версия'),r.id)));
-      if (available.some(r=>r.id===old)) el('releases').value=old;
+    const next=await read('/api/ota/status');
+    if(busy) return;
+    if(state?.candidate.id!==next.candidate.id) resetTrial();
+    state=next; online=true; timedOut=false;
+    const {candidate,phase,stage,active,available,filesystem,running}=state;
+    if(candidate.id) {
+      if(mode!=='ui') clearFiles();
+      mode='ui'; finish=step='';
+      if(lastTrial!==candidate.id) trialEnd=Date.now()+120000;
+      if(Number.isFinite(state.trialMs)) trialEnd=Date.now()+state.trialMs;
+      if(!previewId) preview();
+    } else if(lastTrial && !finish) {
+      clearKey(); step='';
+      if(active.id===lastTrial) completed('Интерфейс обновлён','Новая версия активна.');
+      else tell(active.id?'Проверка завершилась без подтверждения. Сохранена прежняя версия.':'Проверка завершилась без подтверждения. Загрузите пакет заново.','error');
+    } else if(first && !hashMode() && !active.id) mode=available.length || !filesystem.mounted?'filesystem':'ui';
+    lastTrial=candidate.id;
+    const old=el('releases').value;
+    if(JSON.stringify(available)!==el('releases').dataset.list) {
+      el('releases').replaceChildren(...available.map(r=>new Option(version(r.id)+' · '+(r.directory?'сохранённая версия':'исходная версия'),r.id)));
+      if(available.some(r=>r.id===old)) el('releases').value=old;
       el('releases').dataset.list=JSON.stringify(available);
     }
-    const rolled = state.rollback==='rolled_back' && phase==='normal';
-    if (waiting && stage==='idle' && phase!=='pending') {
-      if (rolled || running.state==='valid') {
-        tell(rolled ? 'Устройство вернулось к прежней прошивке.' :
-          waiting.fs ? active.id ? 'Интерфейс снова доступен.' : 'Проверьте хранилище. Интерфейс не найден.' :
-          'Прошивка подтверждена. Термостат готов к работе.',rolled || !active.id && waiting.fs ? 'error':'ok');
+    const rolled=state.rollback==='rolled_back' && phase==='normal';
+    if(waiting && stage==='idle' && phase!=='pending') {
+      if(rolled && !waiting.fs) interrupted('Устройство вернулось к прежней прошивке. Интерфейс не изменён.');
+      else if(state.canUpdate && !state.relayLocked && (waiting.fs || running.state==='valid')) {
+        const job=waiting;
         waiting=null;
+        if(job.fs) {
+          if(active.id) completed('Хранилище восстановлено','Интерфейс снова доступен. Проверьте настройки и расписание.');
+          else interrupted('Интерфейс не найден. Проверьте образ хранилища.');
+        } else if(job.build!==running.build) interrupted('Запущена другая сборка. Проверьте диагностику. Интерфейс не изменён.');
+        else if(job.pkg) {
+          if(active.id!==job.active || !filesystem.mounted || state.profile!==job.headers['X-OTA-Profile'])
+            interrupted('Прошивка подтверждена. Состояние устройства изменилось. Проверьте интерфейс вручную.');
+          else {
+            busy=true;
+            try {
+              await inspectUi(job.pkg);
+              await sendUi(job.pkg,true);
+            } catch(error) { interrupted('Прошивка подтверждена. '+error.message); }
+            finally { busy=false; progress=null; }
+          }
+        } else completed('Прошивка обновлена','Прошивка подтверждена. Термостат готов к работе.');
       }
     }
-    if (waiting && Date.now()-waiting.start>240000) {
-      waiting=null; tell('Проверьте версию и состояние устройства в диагностике.','error');
-    }
-    if (phase==='pending') status('Термостат проверяет прошивку. Это займёт до трёх минут.');
-    else if (waiting || stage==='written') status('Запись завершена. Ждём перезапуска термостата…');
-    else if (stage==='receiving') status('Идёт запись обновления. Не отключайте питание.');
-    else if (!state.canUpdate && !candidate.id) status(errors[state.error] || 'Обновление недоступно. Проверьте диагностику устройства.',true);
-    else if (rolled) status('Последняя прошивка не прошла проверку. Термостат вернулся к прежней версии.',true);
-    else if (!active.id) status('Основной интерфейс недоступен. Открыта встроенная страница восстановления.',true);
+    if(phase==='pending') status('Термостат проверяет прошивку. Это займёт до трёх минут.');
+    else if(waiting || stage==='written') status('Запись завершена. Ждём перезапуска термостата…');
+    else if(stage==='receiving') status('Идёт запись обновления. Не отключайте питание.');
+    else if(!state.canUpdate && !candidate.id) status(errors[state.error] || 'Обновление недоступно. Проверьте диагностику устройства.',true);
+    else if(rolled) status('Последняя прошивка не прошла проверку. Термостат вернулся к прежней версии.',true);
+    else if(!active.id) status('Основной интерфейс недоступен. Открыта встроенная страница восстановления.',true);
     else status('');
-    if (state.error==='ui_trial_expired' && !candidate.id && !bin) tell(errors[state.error],'error');
-    if (first && stage==='failed') tell(errors[state.error] || 'Предыдущая запись прервана. Проверьте диагностику.','error');
+    if(first && state.error==='ui_trial_expired' && !candidate.id) tell(errors[state.error],'error');
+    if(first && stage==='failed') tell(errors[state.error] || 'Предыдущая запись прервана. Проверьте диагностику.','error');
     first=false;
   } catch {
-    if (busy) return;
+    if(busy) return;
     online=false;
-    status(waiting ? 'Термостат перезапускается. Ждём восстановления связи…' :
+    status(waiting?'Термостат перезапускается. Ждём восстановления связи…':
+      timedOut?'Время ожидания истекло. Проверьте питание и Wi-Fi.':
       'Нет ответа от термостата. Проверьте Wi-Fi. Подключение повторится автоматически.',!waiting);
   } finally { reading=false; render(); }
 }
@@ -593,29 +727,105 @@ async function prepareFirmware(file) {
     'X-OTA-SHA256':await sha256(bytes),'X-OTA-API-Min':apiMin,'X-OTA-API-Max':apiMax
   };
 }
-async function prepare() {
-  const ui=mode==='ui', fs=mode==='filesystem';
-  if (!bin?.size || bin.size>(ui?327680:fs?917504:state.otaMax)) throw Error('Размер файла не подходит. Проверьте выбранное обновление.');
-  if (ui) return ['/api/ota/ui',{}];
-  if (!fs) {
-    tell('Проверяем файл прошивки…');
-    const headers=await prepareFirmware(bin);
-    tell('');
-    return ['/api/ota/firmware'+(state.active.id?'':'?recovery=1'),headers];
+function older(target,current) {
+  const a=target.split('.').map(Number), b=current.split('.').map(Number);
+  for(let i=0;i<3;i++) if(a[i]!==b[i]) return a[i]<b[i];
+  return false;
+}
+const decode=bytes=>new TextDecoder().decode(bytes).split('\0')[0];
+async function unpack(file,kind) {
+  const head=new Uint8Array(await file.slice(0,12).arrayBuffer());
+  if(decode(head.slice(0,8))!=='AURAOTA1' || head.length!==12) throw Error('Выберите файл '+kind+'.aura.');
+  const size=new DataView(head.buffer).getUint32(8,true);
+  let pos=12+size, m;
+  try { if(size<=4096) m=JSON.parse(await file.slice(12,pos).text()); } catch {}
+  if(m?.type!==kind || m.profile!==state.profile || m.layout!==state.layout)
+    throw Error('Нужен комплект '+kind+'.aura для '+board(state.profile)+'.');
+  const files=[];
+  for(const name of kind==='update'?['firmware','thermostat-ui']:['littlefs']) {
+    const item=m[name];
+    if(!Number.isInteger(item?.size) || item.size<1 || pos+item.size>file.size) throw Error(errors.upload_sha256);
+    const part=file.slice(pos,pos+item.size);
+    if(await sha256(new Uint8Array(await part.arrayBuffer()))!==item.sha256) throw Error(errors.upload_sha256);
+    files.push(part); pos+=item.size;
   }
-  if (!json || json.size>4096) throw Error('Выберите файл описания .json из той же сборки.');
-  let m;
-  try { m=JSON.parse(await json.text()); } catch { throw Error('Не удалось прочитать файл .json. Выберите его заново.'); }
-  if (m?.format!==1 || m.type!==mode || m.profile!==state.profile || m.layout!==state.layout ||
-      m.size!==bin.size || !/^[a-f0-9]{64}$/.test(m.sha256)) {
-    throw Error('Файлы не подходят друг к другу или к плате '+board(state.profile)+'. Выберите комплект из одной сборки.');
+  if(pos!==file.size) throw Error(errors.upload_sha256);
+  return files;
+}
+async function inspectUi(file) {
+  const bytes=new Uint8Array(await file.arrayBuffer()), h=new DataView(bytes.buffer);
+  if(bytes.length<476 || bytes.length>327680 || decode(bytes.slice(0,4))!=='THUI' ||
+     bytes[4]!==1 || bytes[5]!==({'esp32dev':1,'esp32-c3-devkitm-1':2})[state.profile] ||
+     bytes[6]!==11 || bytes[7] || h.getUint16(8,true)>state.api || h.getUint16(10,true)<state.api)
+    throw Error(errors.ui_manifest);
+  const id=decode(bytes.slice(12,36));
+  if(!/^\d+\.\d+\.\d+-[a-f0-9]{10}$/.test(id)) throw Error(errors.ui_manifest);
+  let pos=476;
+  for(let i=0;i<11;i++) {
+    const offset=36+40*i, size=h.getUint32(offset+4,true);
+    if(h.getUint32(offset,true)!==i || size>(144<<10) || size<(i<9?18:1) || pos+size>bytes.length ||
+       (i<9 && hex(bytes.slice(pos,pos+3))!=='1f8b08') ||
+       await sha256(bytes.subarray(pos,pos+size))!==hex(bytes.subarray(offset+8,offset+40))) throw Error(errors.ui_hash);
+    pos+=size;
   }
-  if (crypto.subtle) {
-    const hash=await crypto.subtle.digest('SHA-256',await bin.arrayBuffer());
-    if (Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('')!==m.sha256) throw Error(errors.upload_sha256);
+  if(pos!==bytes.length) throw Error(errors.ui_hash);
+  return id;
+}
+async function prepare(file,meta,task) {
+  const fs=task==='filesystem', all=task==='all', ui=task==='ui';
+  if(!file.size || file.size>(all?state.otaMax+332000:fs?921612:ui?327680:state.otaMax))
+    throw Error('Размер файла не подходит. Выберите '+modes[task][3]+'.');
+  const info={active:state.active.id, running:state.running.build, summary:'',warn:false};
+  if(fs) {
+    let image=file;
+    if(/\.aura$/i.test(file.name)) [image]=await unpack(file,'recovery');
+    if(image.size!==917504) throw Error(errors.littlefs_header);
+    const digest=await sha256(new Uint8Array(await image.arrayBuffer()));
+    if(image===file) {
+      let m;
+      try { if(meta && meta.size<=4096) m=JSON.parse(await meta.text()); } catch {}
+      if(m?.format!==1 || m.type!==task || m.profile!==state.profile || m.layout!==state.layout || m.size!==image.size)
+        throw Error('Выберите .bin и .json одной сборки для '+board(state.profile)+'.');
+      if(digest!==m.sha256) throw Error(errors.upload_sha256);
+    }
+    info.image=image;
+    info.headers={'X-OTA-Profile':state.profile,'X-OTA-Layout':state.layout,'X-OTA-Size':image.size,'X-OTA-SHA256':digest};
+    info.summary='✓ Образ для '+board(state.profile)+' проверен';
+    return info;
   }
-  const headers={'X-OTA-Profile':m.profile,'X-OTA-Layout':m.layout,'X-OTA-Size':m.size,'X-OTA-SHA256':m.sha256};
-  return ['/api/ota/recovery-fs?erase=1',headers];
+  const [fw,pkg]=all?await unpack(file,'update'):ui?[null,file]:[file,null];
+  const lines=['✓ Файлы проверены · '+board(state.profile)];
+  if(fw) {
+    if(fw.size<200000 || fw.size>state.otaMax) throw Error(errors.firmware_header);
+    info.headers=await prepareFirmware(fw);
+    const head=new Uint8Array(await fw.slice(0,348).arrayBuffer());
+    const target=decode(head.slice(328,332))==='THV1'?decode(head.slice(332,348)):'';
+    info.build=hex(head.slice(176,184));
+    const known=/^\d+\.\d+\.\d+$/.test(target);
+    if(info.build!==state.running.build) info.image=fw;
+    lines.push('Прошивка '+state.firmware+' → '+(known?target:'версия неизвестна')+(info.image?'':' · уже установлена'));
+    if(info.image && (!known || older(target,state.firmware))) {
+      info.warn=true;
+      lines.push(known?'Внимание! Понижение версии прошивки.':'Версию нельзя проверить. Возможен откат на старую прошивку.');
+    }
+  }
+  if(pkg) {
+    if(!state.filesystem.mounted) throw Error('Сначала восстановите хранилище.');
+    info.release=await inspectUi(pkg);
+    const target=version(info.release);
+    if(info.release!==info.active) info.pkg=pkg;
+    lines.push('Web UI '+version(info.active)+' → '+target+(info.pkg?'':' · уже установлен'));
+    if(info.pkg && state.available.some(r=>r.id===info.release))
+      throw Error('Версия '+target+' уже сохранена. Выберите её на вкладке «Восстановление».');
+    if(info.pkg && info.active && older(target,version(info.active))) {
+      info.warn=true; lines.push('Внимание! Понижение версии интерфейса.');
+    }
+    const backup=state.available.find(r=>r.directory);
+    if(info.pkg && backup) lines.push('Заменится резервная версия '+version(backup.id)+'.');
+  }
+  info.skip=!info.image && !info.pkg;
+  info.summary=lines.join('\n');
+  return info;
 }
 function confirmAction(title,message,caption) {
   text('questionTitle',title);text('warning',message);text('accept',caption);
@@ -637,35 +847,63 @@ function action(id,fn) {
       (digits.find(field=>!field.value) || digits[0]).focus(); return;
     }
     busy=true; render();
-    try { await fn(); }
-    catch(error) { tell(error.message,'error'); }
+    try {
+      if(id==='next') {
+        tell('Проверяем ключ доступа…');
+        if(!(await read('/api/ota/access')).ok) throw Error(errors.unauthorized);
+        tell('');
+      }
+      await fn();
+    } catch(error) {
+      step='';
+      if(state?.candidate.id || error.message===errors.unauthorized) clearKey();
+      tell(error.name==='AbortError' || error instanceof TypeError ?
+        'Нет связи с термостатом. Проверьте Wi-Fi и повторите попытку.' : error.message,'error');
+    }
     finally { progress=null; busy=false; render(); await refresh(); }
   };
 }
+async function sendUi(pkg,confirmed=false) {
+  step=(confirmed?'✓ Прошивка подтверждена':'✓ Файлы проверены')+'\nПередаём веб-интерфейс…';
+  clearFiles(); mode='ui'; progress=0; reveal(false); render();
+  await post('/api/ota/ui',pkg);
+  step='';
+  tell('Открываем новый интерфейс…');
+}
 action('next',async()=>{
-  const [path,headers]=await prepare();
-  const ui=mode==='ui',fs=mode==='filesystem';
-  const warning=ui?'Резервная версия будет заменена. После загрузки проверьте новый интерфейс.':
-    (fs?'Обе копии интерфейса будут удалены. ':'')+'Реле временно выключится. Термостат перезапустится. Не отключайте питание.';
-  if (!await confirmAction(modes[mode][4]+'?',bin.name+' · '+kb(bin.size)+'\n\n'+warning,fs?'Стереть и восстановить':'Начать запись')) return;
-  progress=0; meter(0); tell('Начинаем передачу…');
-  await post(path,bin,headers);
+  const job=plan;
+  if(!job || job.skip) return;
+  const fs=mode==='filesystem';
+  const warning=(fs?'Обе копии интерфейса будут удалены. ':'')+
+    (job.image?'Реле временно выключится. Термостат перезапустится. Не отключайте питание. ':'')+
+    (job.pkg?'После загрузки проверьте интерфейс. ':'')+
+    'Оставьте страницу открытой.';
+  if(!await confirmAction(modes[mode][4]+'?',bin.name+' · '+kb(bin.size)+'\n'+job.summary+'\n\n'+warning,fs?'Стереть и восстановить':job.warn?'Установить с риском отката':'Начать запись')) return;
+  const now=await read('/api/ota/status');
+  if(now.active.id!==job.active || now.running.build!==job.running || now.candidate.id || !now.canUpdate || now.relayLocked)
+    throw Error('Состояние термостата изменилось. Выберите файл заново.');
+  if(!job.image) return sendUi(job.pkg);
+  step='✓ Файлы проверены\nЗаписываем '+(fs?'хранилище':'прошивку')+'…';
+  progress=0; render(); tell('Начинаем передачу…');
+  await post(fs?'/api/ota/recovery-fs?erase=1':'/api/ota/firmware'+(job.active?'':'?recovery=1'),job.image,job.headers);
   clearFiles();
-  if (ui) tell('Пакет записан. Откройте проверку перед подтверждением.','ok');
-  else {
-    waiting={start:Date.now(),fs};
-    clearKey();
-    tell(''); status('Запись завершена. Ждём перезапуска термостата…');
-  }
+  waiting={start:Date.now(),fs,build:job.build,pkg:job.pkg,active:job.active,headers:job.headers};
+  if(!job.pkg) clearKey(); else reveal(false);
+  step='✓ Запись завершена\nПерезапуск и проверка'+(job.pkg?'\nЗатем обновим веб-интерфейс':'');
+  tell(''); status('Запись завершена. Ждём перезапуска термостата…');
 });
-el('preview').onclick=()=>{
+function preview() {
   resetTrial();
+  previewId=state.candidate.id;
   show('frame',true);
-  el('frame').src='/index.html?trial='+encodeURIComponent(state.candidate.id);
-  tell('Проверяем загрузку и чтение состояния термостата…');
-  checkTimer=setTimeout(()=>{resetTrial();tell('Нет ответа от новой версии. Повторите проверку.','error');},25000);
+  el('frame').src='/index.html?trial='+encodeURIComponent(previewId);
+  tell('Проверяем загрузку и связь с термостатом…');
+  checkTimer=setTimeout(()=>{
+    show('preview',true);tell('Нет ответа от новой версии. Повторите проверку.','error');
+  },25000);
   render();
-};
+}
+el('preview').onclick=preview;
 addEventListener('message',async event=>{
   if (event.origin!=='null' || el('frame').hidden || event.source!==el('frame').contentWindow ||
       !state?.candidate.id || event.data?.ui!==state.candidate.id) return;
@@ -676,26 +914,32 @@ addEventListener('message',async event=>{
   } else if (event.data.step==='checked') {
     clearTimeout(checkTimer);
     checked=event.data.ok===true?event.data.ui:'';
-    tell(checked?'Проверка пройдена. Подтвердите выпуск, чтобы переключить интерфейс.':'Проверка не пройдена. Текущая версия сохранена.',checked?'ok':'error');
+    show('preview',!checked);
+    tell(checked?'Проверка пройдена. Убедитесь, что всё отображается правильно.':'Проверка не пройдена. Текущая версия сохранена.',checked?'ok':'error');
     render();
+    el('trial').scrollIntoView({block:'nearest'});
   }
 });
 action('commit',async()=>{
-  if (!checked || checked!==state.candidate.id) return;
+  if(!checked || checked!==state.candidate.id || Date.now()>=trialEnd) throw Error(errors.ui_trial_expired);
   await post('/api/ota/ui/commit?release='+encodeURIComponent(checked),null,{'X-UI-Checked':checked});
-  resetTrial(); clearKey();
-  tell('Интерфейс обновлён. Вернитесь к термостату.','ok');
+  completed('Интерфейс обновлён','Новая версия активна.');
+});
+action('discard',async()=>{
+  await post('/api/ota/ui/cancel?release='+encodeURIComponent(state.candidate.id));
+  lastTrial=''; resetTrial(); clearKey(); step='';
+  tell(state.active.id?'Сохранена прежняя версия.':'Проверка отменена.');
 });
 action('select',async()=>{
   const release=el('releases').value;
-  if (!release || !await confirmAction('Сменить интерфейс?',el('releases').selectedOptions[0].text+' станет основной версией.','Переключить')) return;
+  if(!release || !await confirmAction('Сменить интерфейс?',version(release)+' станет основной версией. Настройки сохранятся.','Переключить')) return;
   await post('/api/ota/ui/select?release='+encodeURIComponent(release));
-  clearFiles(); clearKey();
-  tell('Версия переключена. Вернитесь к термостату.','ok');
+  completed('Версия переключена','Интерфейс переключён на '+version(release)+'.');
 });
 render();
 refresh();
 setInterval(refresh,4000);
+setInterval(tick,500);
 </script></body></html>)RECOVERY";
 
 } // namespace th::web

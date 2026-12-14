@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.3.1';
+const UI_VERSION = '6.4.0';
 const uiRelease = globalThis.document?.documentElement?.dataset.uiRelease;
 const uiTrial = Boolean(uiRelease && new URLSearchParams(location.search).get('trial') === uiRelease);
 const $ = id => document.getElementById(id);
@@ -354,7 +354,7 @@ function liveStatus() {
 }
 
 function fresh() {
-  return connection === 'ws' || connection === 'poll';
+  return connection === 'ws' || connection === 'poll' || (uiTrial && Boolean(snapshot));
 }
 
 function otaLocked() {
@@ -679,7 +679,7 @@ function renderHome() {
   updateOrbitFavicon(accent);
   const local = fresh() && s.clock.valid ? at(s.clock.epochUtc, s.clock.utcOffsetMin) : '';
   setText('clockHome', local.slice(11, 16) || '—');
-  setText('provenance', (connection === 'ws' ? 'Телеметрия · WebSocket' :
+  setText('provenance', (uiTrial ? 'Предпросмотр · снимок состояния' : connection === 'ws' ? 'Телеметрия · WebSocket' :
     connection === 'poll' ? 'Телеметрия · опрос HTTP' :
       transport.inOTA() ? 'Режим OTA · обычный опрос приостановлен' : 'Ожидание связи с термостатом') + ' · UI ' + UI_VERSION);
   $('otaLink').hidden = !otaLocked() || page === 'ota';

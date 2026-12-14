@@ -19,6 +19,10 @@ public:
     bool compatible(uint16_t minApi, uint16_t maxApi) const;
     bool identity(uint8_t digest[32]) const;
     bool verifyActive();
+    bool needsMigration() const;
+    bool retireLegacy();
+    uint32_t trialRemaining(uint32_t now) const;
+    bool cancelTrial(const char* id);
 
     UiRelease active() const { return active_; }
     UiRelease candidate() const { return candidate_; }
@@ -62,6 +66,7 @@ private:
     Slot writing_ = Slot::None;
     uint8_t platform_ = 0;
     bool mounted_ = false;
+    bool cleanupPending_ = false;
     bool selectionUnknown_ = false;
     const char* error_ = "idle";
 };

@@ -31,6 +31,7 @@ struct RamFiles {
     std::map<std::string, Bytes> files;
     size_t occupied = 0;
     bool failRename = false;
+    std::string failRemove;
     unsigned failedReads = 0;
     std::string replaced;
     size_t totalBytes() const { return 917504; }
@@ -40,7 +41,7 @@ struct RamFiles {
         return bytes;
     }
     bool exists(const char* path) { return files.count(path); }
-    bool remove(const char* path) { return files.erase(path); }
+    bool remove(const char* path) { return failRemove != path && files.erase(path); }
     bool mkdir(const char* path) { files[path] = {}; return true; }
     bool rename(const char* from, const char* to) {
         if (failRename || !exists(from)) return false;

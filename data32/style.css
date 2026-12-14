@@ -186,6 +186,8 @@ details[open]>summary:after { content: '−' }
 .ota-links { margin: 14px 0; border-top: 1px solid var(--line) }
 .ota-links a { display: flex; gap: 16px; align-items: center; padding: 21px 0; color: var(--text); text-decoration: none; border-bottom: 1px solid var(--line); font-size: 17px }
 .ota-links a:hover,.ota-links a:focus-visible { color: var(--accent) }
+.ota-links a.ota-package { color: var(--accent); font-weight: 600 }
+.ota-links a.ota-package small { font-weight: 400 }
 .ota-links small { display: block; margin-top: 4px; font-size: 13px; color: var(--muted) }
 .ota-links svg { width: 26px; height: 26px; flex: none; color: var(--accent); stroke: currentColor; stroke-width: 1.5; fill: none }
 .ota-links a::after { content: '›'; margin-left: auto; font-size: 26px; color: var(--accent) }

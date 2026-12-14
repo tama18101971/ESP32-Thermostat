@@ -5451,7 +5451,7 @@ static void verifiedUploadPost() {
     otaReply(202, g_uploadStatus);
 }
 
-static void handleUiSelect(bool commit) {
+static void handleUiSelect(bool commit, bool cancel = false) {
     if (!requireAuth()) return;
     const port::OtaLock lock(g_updateMutex);
     if (g_ui.selectionUnknown()) { otaReply(409, g_ui.error()); return; }
@@ -5465,13 +5465,26 @@ static void handleUiSelect(bool commit) {
         otaReply(400, "ui_check_required");
         return;
     }
-    const bool ok = commit ? g_ui.commit(id.c_str(), millis()) : g_ui.select(id.c_str());
+    g_ui.expire(millis());
+    const bool ok = cancel ? g_ui.cancelTrial(id.c_str()) :
+                    commit ? g_ui.commit(id.c_str(), millis()) : g_ui.select(id.c_str());
     if (ok) {
-        g_uploadStatus = commit ? "ui_committed" : "ui_selected";
+        g_uploadStatus = cancel ? "idle" : commit ? "ui_committed" : "ui_selected";
         g_uploadError = "";
     }
-    LOG_I("OTA", "UI %s release %s: %s", commit ? "confirm" : "select", id.c_str(), g_ui.error());
+    LOG_I("OTA", "UI %s release %s: %s", cancel ? "cancel" : commit ? "confirm" : "select", id.c_str(), g_ui.error());
     otaReply(ok ? 200 : 409, g_ui.error());
+}
+
+// Run on the probe task after a successful local HEAD /recovery. Never hash
+// files or erase blocks on the regulator loop or during a trial boot.
+static void migrateUiAfterProbe() {
+    const port::OtaLock lock(g_updateMutex);
+    if (!g_otaAllowed.load() || g_otaOwnerRequest.load() || g_verifiedRestart ||
+        !g_fsMounted.load() || port::staticFileReaders() || !g_ui.needsMigration()) return;
+    const bool ok = g_ui.retireLegacy();
+    measureUiFilesystem();
+    LOG_I("OTA", "legacy UI migration: %s", ok ? "complete" : "deferred");
 }
 
 static void handleRecoveryPage() {
@@ -5510,7 +5523,7 @@ static void handleOtaStatus() {
              "\"progress\":{\"received\":%u,\"expected\":%u},"
              "\"stage\":\"%s\",\"error\":\"%s\",\"canUpdate\":%s,\"relayLocked\":%s,"
              "\"active\":{\"id\":\"%s\",\"directory\":\"%s\"},"
-             "\"candidate\":{\"id\":\"%s\",\"directory\":\"%s\"},\"available\":[%s]}",
+             "\"candidate\":{\"id\":\"%s\",\"directory\":\"%s\"},\"available\":[%s],\"trialMs\":%u}",
              TH_FIRMWARE_VERSION, TH_TARGET_NAME, (unsigned)TH_FLASH_LAYOUT_ID, (unsigned)ota::kHttpApi,
              port::sysResetReason(), g_trialStatus.load(), rolledBack ? "rolled_back" : "unknown",
              running.build, (unsigned)running.address, (unsigned)running.size, running.state,
@@ -5524,7 +5537,7 @@ static void handleOtaStatus() {
              g_otaAllowed.load() && !g_otaOwnerRequest.load() && !g_verifiedRestart &&
                  !g_ui.selectionUnknown() && !g_otaRelayOff.load() ? "true" : "false",
              safety::otaLocked() ? "true" : "false", active.id, ota::UiStore::directory(active.slot),
-             candidate.id, ota::UiStore::directory(candidate.slot), available);
+             candidate.id, ota::UiStore::directory(candidate.slot), available, (unsigned)g_ui.trialRemaining(millis()));
     g_server.res().setHeader("Cache-Control", "no-store");
     sendJson(output);
 }
@@ -6165,6 +6178,10 @@ bool begin() {
             if (requireAuth()) otaReply(410, "open_/recovery_for_updates");
         });
         g_server.on("/api/ota/status", port::Method::kGet, handleOtaStatus);
+        g_server.on("/api/ota/access", port::Method::kGet, []() {
+            g_server.res().setHeader("Cache-Control", "no-store");
+            if (requireAuth()) otaReply(200, "authorized");
+        });
         g_server.on("/api/ota/firmware", port::Method::kPost,
                     []() { verifiedUploadData(UpdateType::Firmware); }, verifiedUploadPost);
         g_server.on("/api/ota/ui", port::Method::kPost,
@@ -6172,6 +6189,7 @@ bool begin() {
         g_server.on("/api/ota/recovery-fs", port::Method::kPost,
                     []() { verifiedUploadData(UpdateType::RecoveryFs); }, verifiedUploadPost);
         g_server.on("/api/ota/ui/commit", port::Method::kPost, []() { handleUiSelect(true); });
+        g_server.on("/api/ota/ui/cancel", port::Method::kPost, []() { handleUiSelect(false, true); });
         g_server.on("/api/ota/ui/select", port::Method::kPost, []() { handleUiSelect(false); });
     }
 #else
@@ -6832,6 +6850,13 @@ void loop() {
         if (lock) {
             g_ui.expire(millis());
             constexpr int32_t kIdleUploadMs = 30000;
+            static uint32_t lastMigrationProbe = 0;
+            if (g_otaAllowed.load() && g_serverStarted.load() && g_trialBootExit.load() &&
+                !g_otaOwnerRequest.load() && !g_verifiedRestart && g_ui.needsMigration() &&
+                now - lastMigrationProbe >= 30000 && port::sysFreeHeap() >= TH_HEAP_LOW_WARN + 8192) {
+                lastMigrationProbe = now;
+                port::otaStartHttpProbe(true, nullptr, migrateUiAfterProbe);
+            }
             if (g_otaOwnerRequest.load() &&
                 static_cast<int32_t>(now - g_otaLastProgressMs.load()) >= kIdleUploadMs) {
                 closeVerifiedUpload("upload_timeout", false);

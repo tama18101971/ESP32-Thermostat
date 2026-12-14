@@ -83,7 +83,7 @@ void otaWatchdogStop();
 bool otaRequestRollback();
 bool otaSaveTrialTicket(const TrialTicket& ticket);
 bool otaReadTrialTicket(TrialTicket& ticket);
-bool otaStartHttpProbe(bool recovery, bool (*verifyFiles)() = nullptr);
+bool otaStartHttpProbe(bool recovery, bool (*verifyFiles)() = nullptr, void (*onHealthy)() = nullptr);
 bool otaHttpProbeFinished();
 bool otaHttpProbeHealthy(uint32_t now);
 
