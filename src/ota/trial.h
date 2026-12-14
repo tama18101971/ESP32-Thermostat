@@ -5,7 +5,7 @@
 namespace th::ota {
 
 enum class BootState { Normal, Pending, Unreadable };
-enum class Readiness { Waiting, Ready, Critical };
+enum class Readiness { Waiting, Ready, Critical, LowHeap };
 enum class Action { None, Confirm, Rollback };
 enum class Phase { Normal, Pending, Confirmed, Diagnostic };
 
@@ -21,9 +21,10 @@ struct TrialHealth {
     uint32_t largestBlock;
     uint32_t loopMs;
 
-    Readiness readiness() const {
-        return coreReady && httpReady && !writeFailed && largestBlock >= 8192 && loopMs <= 2000
-            ? Readiness::Ready : Readiness::Waiting;
+    Readiness readiness(uint32_t heap, uint32_t warning) const {
+        if (!coreReady || !httpReady || writeFailed || largestBlock < 8192 ||
+            heap < 8192 || loopMs > 2000) return Readiness::Waiting;
+        return heap < warning ? Readiness::LowHeap : Readiness::Ready;
     }
 };
 
@@ -34,12 +35,27 @@ public:
                  boot == BootState::Normal ? Phase::Normal : Phase::Diagnostic;
         started_ = started;
         stable_ = false;
+        paused_ = false;
     }
 
     Action update(uint32_t now, Readiness readiness) {
         if (phase_ != Phase::Pending) return Action::None;
         if (readiness == Readiness::Critical || now - started_ >= 180000u) {
             return Action::Rollback;
+        }
+        // A cold UI load can briefly consume the warning reserve. Never count
+        // this time as healthy or let a pause extend the absolute deadline.
+        if (paused_) {
+            const uint32_t elapsed = now - pausedSince_;
+            if (elapsed >= 2000u) stable_ = false;
+            else if (readiness == Readiness::LowHeap) return Action::None;
+            else stableSince_ += elapsed;
+            paused_ = false;
+        }
+        if (stable_ && readiness == Readiness::LowHeap) {
+            pausedSince_ = now;
+            paused_ = true;
+            return Action::None;
         }
         if (readiness != Readiness::Ready) {
             stable_ = false;
@@ -61,6 +77,8 @@ private:
     Phase phase_ = Phase::Normal;
     uint32_t started_ = 0;
     uint32_t stableSince_ = 0;
+    uint32_t pausedSince_ = 0;
+    bool paused_ = false;
     bool stable_ = false;
 };
 

@@ -164,14 +164,16 @@ static void serviceOtaTrial(uint32_t now, uint32_t gap, bool previousPassComplet
     }
     const TrialHealth health{
         s_bootExitMs && previousPassCompleted && th::storage().ready() &&
-            !port::boardRelayWatchdogTripped() && heap >= TH_HEAP_LOW_WARN,
+            !port::boardRelayWatchdogTripped(),
         port::otaHttpProbeHealthy(now), th::storage().writeFailed(), s_largestBlock, gap
     };
-    const auto action = s_trial.update(now, reason ? Readiness::Critical : health.readiness());
+    const auto readiness = reason ? Readiness::Critical : health.readiness(heap, TH_HEAP_LOW_WARN);
+    const auto action = s_trial.update(now, readiness);
     if (action == Action::None) {
         s_finalProbe = false;
         // Avoid competing with initial BLE/radio setup. No STA connection is required.
-        if (s_bootExitMs && now - s_bootExitMs >= 2000 && uiChecked && th::web::otaHttpStarted() &&
+        if (heap >= TH_HEAP_LOW_WARN && s_largestBlock >= 8192 &&
+            s_bootExitMs && now - s_bootExitMs >= 2000 && uiChecked && th::web::otaHttpStarted() &&
             (!s_lastProbeMs || now - s_lastProbeMs >= 8000) && port::otaStartHttpProbe(!uiPresent)) {
             s_lastProbeMs = now;
         }

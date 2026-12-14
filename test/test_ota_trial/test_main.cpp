@@ -27,18 +27,44 @@ static void last_pass_and_journal_faults_restart_the_stable_window() {
         Trial trial;
         trial.begin(BootState::Pending, 0);
         TrialHealth health{true, true, false, 8192, 10};
-        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(4000, health.readiness()));
+        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(4000, health.readiness(50000, 45000)));
         if (fault == 0) health.writeFailed = true;
         if (fault == 1) health.loopMs = loopDuration(65000, 62000, 10);
         if (fault == 2) health.largestBlock = 8191;
         if (fault == 3) health.httpReady = false;
-        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(65000, health.readiness()));
+        TEST_ASSERT_EQUAL_INT(Action::None, trial.update(65000, health.readiness(50000, 45000)));
         TEST_ASSERT_EQUAL_INT(Action::None, trial.update(66000, Readiness::Ready));
         TEST_ASSERT_EQUAL_INT(Action::None, trial.update(125999, Readiness::Ready));
         TEST_ASSERT_EQUAL_INT(Action::Confirm, trial.update(126000, Readiness::Ready));
     }
     TEST_ASSERT_EQUAL_UINT32(3000, loopDuration(100, UINT32_MAX-2899, 10));
     TEST_ASSERT_EQUAL_UINT32(3000, loopDuration(100, 95, 3000));
+}
+
+static void short_heap_dips_pause_but_never_confirm_a_trial() {
+    Trial trial;
+    TrialHealth h{true, true, false, 16000, 10};
+    const auto ok = h.readiness(45000, 45000);
+    const auto low = h.readiness(19428, 45000);
+    trial.begin(BootState::Pending, 0);
+    trial.update(5000, ok);
+    trial.update(15000, low);
+    trial.update(16000, ok);
+    TEST_ASSERT_EQUAL_INT(Action::None, trial.update(66000, low));
+    TEST_ASSERT_EQUAL_INT(Action::Confirm, trial.update(67000, ok));
+    trial.begin(BootState::Pending, 0);
+    trial.update(5000, ok);
+    trial.update(64000, low);
+    TEST_ASSERT_EQUAL_INT(Action::None, trial.update(66000, ok));
+    TEST_ASSERT_EQUAL_INT(Action::None, trial.update(125999, ok));
+    TEST_ASSERT_EQUAL_INT(Action::Confirm, trial.update(126000, ok));
+    TEST_ASSERT_EQUAL_INT(Readiness::Waiting, h.readiness(8191, 45000));
+    h.httpReady = false;
+    TEST_ASSERT_EQUAL_INT(Readiness::Waiting, h.readiness(19428, 45000));
+    trial.begin(BootState::Pending, 0);
+    trial.update(1, ok);
+    trial.update(59999, low);
+    TEST_ASSERT_EQUAL_INT(Action::Rollback, trial.update(180000, low));
 }
 
 static void fresh_candidate_needs_sixty_continuous_seconds() {
@@ -142,6 +168,7 @@ int main() {
     RUN_TEST(probe_requires_a_complete_nonempty_success_response);
     RUN_TEST(last_pass_and_journal_faults_restart_the_stable_window);
     RUN_TEST(fresh_candidate_needs_sixty_continuous_seconds);
+    RUN_TEST(short_heap_dips_pause_but_never_confirm_a_trial);
     RUN_TEST(uptime_wrap_and_interruptions_do_not_extend_deadline);
     RUN_TEST(normal_boot_and_unreadable_state_are_distinct);
     RUN_TEST(ui_selection_rejects_torn_record_and_orders_across_wrap);

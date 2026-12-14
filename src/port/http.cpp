@@ -1238,6 +1238,7 @@ bool sendStaticFile(const char* path, const char* contentType,
     if (isHeadRequest()) {
         // The local OTA probe must fail if GET could not read this resource.
         File f = LittleFS.open(path, "r");
+        if (f) f.setBufferSize(64);
         uint8_t first;
         if (!f || !f.size() || f.read(&first, 1) != 1) return false;
         const size_t sz = f.size();
@@ -1246,6 +1247,9 @@ bool sendStaticFile(const char* path, const char* contentType,
     } else {
         File file = LittleFS.open(path, "r");
         if (!file) return false;
+        // AsyncFileResponse already buffers the payload. Avoid another 4 KiB
+        // stdio buffer for each concurrent asset fetched on a cold page load.
+        file.setBufferSize(512);
         r = new TrackedFileResponse(std::move(file), path, contentType);
     }
     if (!r) return false;
