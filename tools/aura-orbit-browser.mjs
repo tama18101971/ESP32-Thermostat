@@ -58,6 +58,7 @@ const calls = [];
 const iconRequests = [];
 const key = '0123456789abcdef';
 const assets = /^\/(?:index\.html|style\.css|app\.js|climate\.js|schedule\.js|graph\.js|history\.js|sensors\.js|system\.js)$/;
+let wifiPolls = 0;
 const fixture = {
   '/api/history': await archived('history'), '/api/schedule': await archived('schedule'),
   '/api/export': await archived('export'), '/api/sensors': ds, '/api/ble': ble,
@@ -120,8 +121,10 @@ const server = createServer(async (request, response) => {
         const payload = JSON.parse(body);
         if (path === '/api/settings') {
           if (['ssid', 'hostname', 'staChannel', 'password'].some(key => key in payload)) {
-            assert.ok(!Object.hasOwn(payload, 'password'));
-            if ('ssid' in payload) wifi.ssid = payload.ssid;
+            if ('password' in payload) assert.equal(payload.password, 'test-only');
+            wifi.attempt = (wifi.attempt || 0) + 1;
+            if (payload.ssid === 'Offline') wifi.wifiError = 'timeout';
+            else if ('ssid' in payload) wifi.ssid = payload.ssid;
             if ('hostname' in payload) wifi.mdns = payload.hostname;
           } else {
             Object.assign(settings, payload);
@@ -153,6 +156,15 @@ const server = createServer(async (request, response) => {
       if (path === '/api/ap/enable') return send({ ok: true, apSsid: 'Test AP', apIp: '192.168.4.1', apPassword: 'mock-only-pass' });
       if (path === '/api/wifi/scan') return send(await sample('wifi-scan-started'), 202);
       return send({ accepted: true });
+    }
+    if (path === '/api/wifi/scan') {
+      if (request.headers['x-auth-token'] !== key || request.url !== '/api/wifi/scan?status=1') return send({}, 403);
+      if (++wifiPolls === 1) return send({ scanning: true }, 202);
+      return send({ networks: [
+        { ssid: 'Guest', secure: 0, rssi: -81 },
+        { ssid: wifi.ssid, secure: 1, rssi: -41 },
+        { ssid: 'Fixture LAN', secure: 1, rssi: -61, channel: 8 },
+      ] });
     }
     if (path === '/api/status') return blockStatus ? send({}, 503) : send({ ...status, otaLocked: lock });
     if (path === '/api/ble' && blockBle) return send({}, 503);
@@ -332,7 +344,62 @@ try {
     await visit('/');
   }
 
-  if (flashDiagnostics) {
+  if (process.argv.includes('--wifi')) {
+    Object.assign(wifi, { attempt: 0, ssid: 'ASUS', hasPassword: true });
+    await viewport(390, 844);
+    await visit('/');
+    await waitFor('fresh()');
+    await js(`transport.setToken('${key}')`);
+    await openPage('wifi', true);
+    await waitFor('!!$("scanBtn") && writeAllowed()');
+    await click('#scanBtn');
+    await waitFor('document.querySelectorAll(".wifiNetwork").length === 3');
+    assert.equal(wifiPolls, 2);
+    assert.ok(await js('document.querySelector(".wifiNetwork").textContent.includes("Подключено")'));
+    await shot('wifi-mobile');
+    await click('.wifiNetwork:first-child');
+    assert.deepEqual(await js(`(() => {
+      const dialog = $("modal53");
+      return {
+        open: dialog.open,
+        title: $("modalTitle53").textContent,
+        network: dialog.querySelector('p').textContent,
+        passwordField: Boolean($("wifiPass")),
+        buttons: Array.from(dialog.querySelectorAll('button'), button => button.textContent),
+      };
+    })()`), {
+      open: true, title: 'Вы уже подключены', network: 'ASUS', passwordField: false, buttons: ['Закрыть'],
+    });
+    await click('#modal53 button[type=submit]');
+    await waitFor('!$("modal53").open');
+    assert.deepEqual(sideEffects, ['/api/wifi/scan']);
+    await click('.wifiNetwork:last-child');
+    assert.equal(await js('$("wifiPass").disabled && !$("wifiWarning").hidden'), true);
+    await click('#modal53 [data-cancel]');
+    await click('#otherWifi');
+    assert.equal(await js('$("wifiSSID").required && $("wifiPass").required'), true);
+    await click('#wifiOpen');
+    assert.equal(await js('$("wifiPass").disabled'), true);
+    await click('#modal53 [data-cancel]');
+    await click('.wifiNetwork:nth-child(2)');
+    await shot('wifi-password');
+    await enter('#wifiPass', 'short');
+    await click('#modal53 button[type=submit]');
+    assert.equal(await js('$("modal53").open'), true);
+    await enter('#wifiPass', 'test-only');
+    await click('#modal53 button[type=submit]');
+    await waitFor('!wifiConnecting && $("wifiStatus").textContent.includes("Fixture LAN")');
+    assert.equal(wifi.ssid, 'Fixture LAN');
+    await click('#otherWifi');
+    await enter('#wifiSSID', 'Offline');
+    await enter('#wifiPass', 'test-only');
+    await click('#modal53 button[type=submit]');
+    await waitFor('!wifiConnecting && $("wifiStatus").textContent.includes("Восстановлены параметры")');
+    assert.equal(wifi.ssid, 'Fixture LAN');
+    assert.deepEqual(sideEffects, ['/api/wifi/scan', '/api/settings', '/api/settings']);
+    assert.deepEqual(errors, []);
+    console.log('PASS Wi-Fi scan, selection, open, hidden, protected, validation, connection');
+  } else if (flashDiagnostics) {
     const wear = { total: 34359738360, max: 4294967295, statsErases: 4294967295,
       sectors: Array(8).fill(4294967295) };
     Object.assign(status.system, { nvsHealthy: true, nvsErases: 6, uptimeSeconds: 43200,
@@ -752,17 +819,15 @@ try {
   await openPage('sensors', true);
   await waitFor('document.querySelector("#page5").textContent.includes("<img src=x")');
   await openPage('wifi', true);
-  await waitFor('document.querySelector("#wifiSSID")?.value.includes("<img src=x")');
+  await waitFor('document.querySelector("#wifiDetails")?.textContent.includes("<img src=x")');
+  await click('#scanBtn');
+  await waitFor('document.querySelectorAll(".wifiNetwork").length === 3');
   assert.equal(await js('typeof window.injection'), 'undefined');
   assert.equal(await js('document.querySelectorAll("img[src=x]").length'), 0);
-  await click('#wifiDetails > summary');
-  await click('#scanBtn');
+  await click('.wifiNetwork:nth-child(2)');
+  await enter('#wifiPass', 'test-only');
   await click('#modal53 button[type=submit]');
-  await waitFor('document.querySelector("#scanBtn").textContent === "Проверить результат"');
-  await enter('#wifiSSID', 'Fixture LAN');
-  await click('#wifiForm button[type=submit]');
-  await click('#modal53 button[type=submit]');
-  await confirmedSave();
+  await waitFor('!wifiConnecting && $("wifiStatus").textContent.includes("Fixture LAN")');
   assert.equal(wifi.ssid, 'Fixture LAN');
   await openPage('system', true);
   await waitFor('!!document.querySelector("#mqttEdit")');

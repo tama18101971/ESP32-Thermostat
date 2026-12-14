@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.4.0';
+const UI_VERSION = '6.5.1';
 const uiRelease = globalThis.document?.documentElement?.dataset.uiRelease;
 const uiTrial = Boolean(uiRelease && new URLSearchParams(location.search).get('trial') === uiRelease);
 const $ = id => document.getElementById(id);
@@ -591,7 +591,8 @@ function renderHome() {
 function updateControls() {
   if (page === 'system') updateMaintenanceDetails();
   $('page5').querySelectorAll('fieldset[data-write]').forEach(fieldset => {
-    fieldset.disabled = fieldset.dataset.write === 'climate' ? !canAdjust() : !writeAllowed();
+    const changingWifi = page === 'wifi' && (wifiConnecting || resources.get('/api/wifi')?.testing);
+    fieldset.disabled = fieldset.dataset.write === 'climate' ? !canAdjust() : changingWifi || !writeAllowed();
   });
   $('page5').querySelectorAll('[data-maintenance]').forEach(button => {
     button.disabled = !transport.hasToken() || commandBusy ||

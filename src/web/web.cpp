@@ -2922,12 +2922,55 @@ static void stopApFallback() {
 }
 
 // ---------------------------------------------------------------------------
+static constexpr uint32_t WIFI_TRIAL_TIMEOUT_MS = 45000UL;
+static bool g_wifiTrial = false;
+static uint32_t g_wifiTrialMs = 0;
+static uint32_t g_wifiAttemptId = 0;
+static const char* g_wifiFailure = "";
+
+static void restartWifi() {
+    g_wifiState = WST_IDLE;
+    g_wifiCurrentBackoffMs = TH_WIFI_RETRY_MS;
+    g_wifiAttemptMs = millis() - TH_WIFI_RETRY_MS;
+    g_staFirstFailMs = 0;
+    g_staFailCount = 0;
+    g_lastStatus = WL_IDLE_STATUS;
+    api().setNetworkInfo(false, 0, "", "");
+    g_ip[0] = 0;
+    WiFi.disconnect();
+}
+
+static void restoreWifi(const char* reason) {
+    g_wifiTrial = false;
+    g_wifiFailure = reason;
+    settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass), g_host, sizeof(g_host));
+    g_staChannel = settings().networkChannel();
+    restartWifi();
+}
+
 static void wifiTick(uint32_t nowMs) {
     if (g_apActive && WiFi.getMode() != WIFI_AP && WiFi.getMode() != WIFI_AP_STA) {
         g_apActive = false;
         LOG_W("WIFI", "AP mode lost - starting fallback again");
     }
     const wl_status_t st = WiFi.status();
+
+    if (g_wifiTrial) {
+        // disconnect() is asynchronous. Never commit on the old association.
+        if ((uint32_t)(nowMs - g_wifiTrialMs) >= WIFI_TRIAL_TIMEOUT_MS) {
+            restoreWifi("timeout");
+            return;
+        }
+        if (st == WL_CONNECTED) {
+            if (g_wifiState != WST_CONNECTING || WiFi.SSID() != g_ssid ||
+                !uint32_t(WiFi.localIP())) return;
+            if (!api().setWifi(g_ssid, g_pass, g_host, (uint8_t)WiFi.channel())) {
+                restoreWifi("storage");
+                return;
+            }
+            g_wifiTrial = false;
+        }
+    }
 
     if (st == WL_CONNECTED) {
         if (g_wifiState != WST_CONNECTED) {
@@ -3370,6 +3413,7 @@ static void wifiScanTick(uint32_t nowMs) {
         g_resultFresh = false;
     }
 
+    if (!g_resultFresh && g_scanState == SCAN_DONE) g_scanState = SCAN_IDLE;
     if (g_scanState != SCAN_RUNNING) return;
 
     switch (port::wifiScanPoll()) {
@@ -3499,6 +3543,11 @@ static void handleWifiScan() {
     // сканы и собирать список SSID/BSSID соседей. Теперь — только с токеном.
     if (!requireAuth()) return;
 
+    // A status read must never trigger another radio scan. Bare GET remains
+    // compatible with legacy clients. Allow time for the queued start.
+    const bool statusOnly = g_server.req().method() == port::Method::kGet &&
+                            g_server.req().hasArg("status");
+
     // Нет свежего результата и скан не идёт -> ставим ЗАПРОС на запуск.
     // Сам запуск выполнит wifiScanTick() на следующем проходе loop(),
     // то есть уже ПОСЛЕ того, как этот ответ уйдёт клиенту.
@@ -3508,6 +3557,15 @@ static void handleWifiScan() {
     // читающим его wifiScanTick(). Ответ при этом не меняется ни на байт —
     // он и раньше описывал запрос, а не результат.
     if (g_scanState == SCAN_IDLE && !g_resultFresh) {
+        if (statusOnly) {
+            sendJson(g_scanRequested ? "{\"scanning\":true,\"started\":false}"
+                                     : "{\"scanning\":false,\"idle\":true}");
+            return;
+        }
+        if (g_wifiTrial || g_stream.kind == STREAM_SCAN) {
+            g_server.res().send(503, "application/json", "{\"error\":\"wifi busy\"}");
+            return;
+        }
         if (!postCommand(Command{Cmd::kScanWifiRequest, 0})) {
             LOG_W("WIFI", "scan: queue busy");
             g_server.res().send(503, "application/json",
@@ -4022,6 +4080,10 @@ static void handlePutSettings() {
     // Его отсутствие — «оставить прежний»: UI не показывает сохранённый
     // пароль, иначе пустое поле затирало бы рабочий пароль в NVS.
     const bool hasNetwork = p.hasWifi;
+    if (hasNetwork && (g_wifiTrial || wifiScanInProgress())) {
+        g_server.res().send(503, "application/json", "{\"error\":\"wifi busy\"}");
+        return;
+    }
     if (hasNetwork) {
         strncpy(pay.network.ssid, p.ssid, sizeof(pay.network.ssid) - 1);
         strncpy(pay.network.host, p.hostname, sizeof(pay.network.host) - 1);
@@ -4541,6 +4603,9 @@ static void handleWifi() {
     // тоже открытый (GET), поэтому истина та же.
     j.kvS("wlStatus", wlStatusName(g_lastStatus));
     j.kv("wlStatusCode", (int)g_lastStatus);
+    j.kvU("attempt", g_wifiAttemptId);
+    j.kvB("testing", g_wifiTrial);
+    j.kvS("wifiError", g_wifiFailure);
     j.kvB("hasPassword", settings().networkHasPassword());
     j.kvU("fails", g_staFailCount);
     j.kvU("backoffSec", (unsigned)(g_wifiCurrentBackoffMs / 1000UL));
@@ -6716,23 +6781,24 @@ void serviceCommands() {
                 if (p.settings.present & kHasUtcOffset)
                     api().setUtcOffsetMin(p.settings.utcOffsetMin);
                 if (c.kind != Cmd::kApplyNetwork) break;
-                if (api().setWifi(p.network.hasSsid ? p.network.ssid : g_ssid,
-                                  p.network.hasPassword ? p.network.pass : nullptr,
-                                  p.network.host[0] ? p.network.host : nullptr,
-                                  p.network.staChannel)) {
-                    settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass),
-                                          g_host, sizeof(g_host));
-                    g_staChannel = p.network.staChannel ? p.network.staChannel : 1;
-                    g_wifiState = WST_IDLE;
-                    g_wifiCurrentBackoffMs = TH_WIFI_RETRY_MS;
-                    g_wifiAttemptMs = millis() - TH_WIFI_RETRY_MS;
-                    g_staFirstFailMs = 0;
-                    g_staFailCount = 0;
-                    g_lastStatus = WL_IDLE_STATUS;
-                    api().setNetworkInfo(false, 0, "", "");
-                    g_ip[0] = '\0';
-                    WiFi.disconnect();
+                // Keep the last working credentials in SettingsStore until DHCP succeeds.
+                if (g_wifiTrial) break;
+                // Do not mix fields from separate commands waiting in the same queue.
+                settings().getNetwork(g_ssid, sizeof(g_ssid), g_pass, sizeof(g_pass),
+                                      g_host, sizeof(g_host));
+                if (p.network.hasSsid) strlcpy(g_ssid, p.network.ssid, sizeof(g_ssid));
+                if (p.network.hasPassword) strlcpy(g_pass, p.network.pass, sizeof(g_pass));
+                if (p.network.host[0]) strlcpy(g_host, p.network.host, sizeof(g_host));
+                g_staChannel = p.network.staChannel ? p.network.staChannel : 1;
+                g_wifiTrial = g_ssid[0] && (p.network.hasSsid || p.network.hasPassword);
+                g_wifiTrialMs = millis();
+                g_wifiFailure = "";
+                if (!g_wifiTrial && !api().setWifi(g_ssid, g_pass, g_host, g_staChannel)) {
+                    restoreWifi("storage");
+                } else {
+                    restartWifi();
                 }
+                ++g_wifiAttemptId;
                 break;
 
             case Cmd::kApplySchedule: {

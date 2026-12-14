@@ -510,7 +510,24 @@ textarea, input, select { color: var(--text) }
 .system-pages button { padding: 16px 20px; border: 1px solid var(--line); background: var(--soft); border-radius: 16px; font-size: 18px; text-align: left }
 .system-pages button::after { font-size: 24px }
 .system-pages small { font-size: 13px }
-#wifiEdit form { margin-top: 0 }
+#wifiStatus:not(:empty) { color: var(--accent); overflow-wrap: anywhere }
+#wifiEdit .actions5 { margin: 6px 0 14px }
+#wifiEdit .note5 { margin-top: 12px }
+.wifiNetwork { width: 100%; background: transparent; text-align: left; border-radius: 0 }
+.wifiNetwork:hover,.wifiNetwork:focus-visible { background: var(--soft) }
+.wifiNetwork b { color: var(--text); font-weight: 500; white-space: pre-wrap }
+.wifiNetwork strong,.wifiNetwork .wifiBars { color: var(--accent) }
+.wifiNetwork strong { flex: none; font-size: 14px }
+.wifiBars { margin-right: 8px; letter-spacing: 1px; font-size: 10px }
+.wifiBars i { opacity: .25; font-style: normal }
+#scanResults.searching { color: var(--muted); font-size: 14px }
+#scanResults.searching::before { content: ""; display: inline-block; vertical-align: middle; margin-right: 9px;
+  width: 13px; height: 13px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50% }
+@media (prefers-reduced-motion:no-preference) {
+  #scanResults.searching::before { animation: wifiSpin 1s linear infinite }
+}
+@keyframes wifiSpin { to { transform: rotate(360deg) } }
+.page5[data-view=wifi] .value5,#modalTitle53 { overflow-wrap: anywhere }
 #otaBtn { color: var(--amber) }
 #modal53 input[type=checkbox] { width: 22px; min-height: 22px; flex-shrink: 0 }
 #modal53 .line5 { flex-wrap: wrap }

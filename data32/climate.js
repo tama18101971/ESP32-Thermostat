@@ -147,7 +147,7 @@ function createTransport({
     }
   }
 
-  async function put(path, payload, { confirmed, matches, onAccepted = () => {} } = {}) {
+  async function put(path, payload, { confirmed, matches, acceptedOnly = false, onAccepted = () => {} } = {}) {
     if (!puts.has(path) || ota) throw new DeviceError('Запись сейчас недоступна.');
     const body = JSON.stringify(payload);
     if (new TextEncoder().encode(body).length > 1024) throw new DeviceError('Тело JSON превышает 1024 байта.', 413);
@@ -157,6 +157,7 @@ function createTransport({
       });
       if (reply?.accepted !== true) throw new DeviceError('Нет подтверждения приёма команды.', 0, reply?.ok !== false);
       onAccepted();
+      if (acceptedOnly) return reply;
       const wifi = path === '/api/settings' && ['ssid', 'hostname', 'password', 'staChannel'].some(field => field in payload);
       const target = wifi ? '/api/wifi' : puts.get(path);
       const started = now();
@@ -363,6 +364,7 @@ function createTransport({
   }
 
   return {
+    scanStatus: () => request('/api/wifi/scan?status=1', { command: true }),
     get, put, action, sync, start, stop, setToken, prepareOTA, uploadOTA, observeOTA, resumeAfterOTA,
     hasToken: () => Boolean(key), inOTA: () => ota, refreshConnection: publish,
   };

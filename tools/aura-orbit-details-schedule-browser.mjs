@@ -88,7 +88,7 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   await openWifi();
   await toggle('#wifiDetails', true);
   assert.equal(await js(`${id('wifiEdit')}.open`), true);
-  await enter('#wifiSSID', 'unsaved fixture Wi-Fi');
+  await enter('#wifiHost', 'unsaved fixture Wi-Fi');
   await emit(2003, { ol: true });
   assert.equal(await js(`${id('wifiForm')}.closest('fieldset').disabled`), true);
   await openPage('home', true);
@@ -97,7 +97,7 @@ export async function checkDetailsSchedule({ js, cdp, click, waitFor, visit, vie
   await emit(2004, { ol: false });
   assert.equal(await js(`${id('maintenanceDetails')}.open`), false);
   await openWifi();
-  assert.equal(await js(`${id('wifiSSID')}.value`), 'unsaved fixture Wi-Fi');
+  assert.equal(await js(`${id('wifiHost')}.value`), 'unsaved fixture Wi-Fi');
   assert.equal(await js('pageDirty'), true);
   assert.doesNotMatch(await js(`localStorage.getItem('${storage}')`), /fixture Wi-Fi/);
   await click('#discardDraft');

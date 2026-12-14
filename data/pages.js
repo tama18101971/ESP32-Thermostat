@@ -151,7 +151,7 @@ function createTransport({
     }
   }
 
-  async function put(path, payload, { confirmed, matches, onAccepted = () => {} } = {}) {
+  async function put(path, payload, { confirmed, matches, acceptedOnly = false, onAccepted = () => {} } = {}) {
     if (!puts.has(path) || ota) throw new DeviceError('Запись сейчас недоступна.');
     const body = JSON.stringify(payload);
     if (new TextEncoder().encode(body).length > 1024) throw new DeviceError('Тело JSON превышает 1024 байта.', 413);
@@ -161,6 +161,7 @@ function createTransport({
       });
       if (reply?.accepted !== true) throw new DeviceError('Нет подтверждения приёма команды.', 0, reply?.ok !== false);
       onAccepted();
+      if (acceptedOnly) return reply;
       const wifi = path === '/api/settings' && ['ssid', 'hostname', 'password', 'staChannel'].some(field => field in payload);
       const target = wifi ? '/api/wifi' : puts.get(path);
       const started = now();
@@ -367,6 +368,7 @@ function createTransport({
   }
 
   return {
+    scanStatus: () => request('/api/wifi/scan?status=1', { command: true }),
     get, put, action, sync, start, stop, setToken, prepareOTA, uploadOTA, observeOTA, resumeAfterOTA,
     hasToken: () => Boolean(key), inOTA: () => ota, refreshConnection: publish,
   };
@@ -1223,24 +1225,32 @@ function shortDevice(device) {
 }
 
 function wifiView(w) {
-  return `<details id="wifiDetails"><summary>Параметры подключения</summary>${row('Подключение', ({ CONNECTED: 'Подключено', CONNECTING: 'Подключается', IDLE: 'Нет подключения' })[w.state] || w.state)}
+  const status = wifiProgress || (w.testing ? 'Подключаемся…' : w.wifiError ? wifiFailure(w) : '');
+  return `<p id="wifiStatus" role="status">${escapeHTML(status)}</p>
+    ${wifiOptions(w)}
+    <details id="wifiDetails"><summary>Параметры подключения</summary>${row('Подключение', ({ CONNECTED: 'Подключено', CONNECTING: 'Подключается', IDLE: 'Нет подключения' })[w.state] || w.state)}
     ${row('SSID', w.ssid || '—')}${row('IP', w.ip || '—')}${row('MAC', w.mac || '—')}${row('mDNS', w.mdnsUrl || w.mdns)}
     ${row('RSSI', w.connected ? unit(w.rssi, 'dBm') : '—')}${row('Канал', w.staChannel)}
     ${row('Ошибки подключения', w.fails)}${row('Интервал переподключения', unit(w.backoffSec, 'с'))}
     ${row('Точка доступа', w.apActive ? 'Активна' : 'Выключена')}
     ${w.apActive ? row('SSID точки доступа', w.apSsid) + row('Адрес точки доступа', w.apIp) + row('Клиенты', w.apClients) : ''}
-    </details><details id="wifiEdit" open><summary>Настройки Wi-Fi</summary><div class="config5">
+    </details>`;
+}
+
+function wifiOptions(w) {
+  return `<details id="wifiEdit" open><summary>Доступные сети · 2,4 ГГц</summary>
+    <fieldset data-write disabled>
+      <div class="actions5"><button type="button" class="btn5 primary" id="scanBtn">Найти сети</button>
+      <button type="button" class="btn5" id="otherWifi">Скрытая сеть</button></div>
+      <div id="scanResults" aria-live="polite"></div>
+      <p class="note5">Во время поиска ${w.apActive ? 'связь через точку доступа может прерваться' : 'возможна короткая пауза связи'}${esp8266UI ? '' : ', поиск датчиков BLE приостановится'}.</p>
+    </fieldset></details>
+    <details><summary>Дополнительно</summary><div class="config5">
     <fieldset data-write disabled><form id="wifiForm">
-    ${input('wifiSSID', 'SSID', w.ssid, 'text', 'required maxlength="32" autocomplete="off"')}
     ${input('wifiHost', 'Имя mDNS', w.mdns, 'text', 'required maxlength="32" autocomplete="off"')}
-    ${input('wifiPass', 'Новый пароль', '', 'password', 'maxlength="64" autocomplete="new-password" placeholder="Не менять"')}
-    <label class="line5"><span>Показать новый пароль</span><input type="checkbox" id="wifiShow"></label>
-    <label class="line5"><span>Открытая сеть (сбросить пароль)</span><input type="checkbox" id="wifiOpen"></label>
-    <div class="actions5"><button type="button" id="scanBtn" class="btn5">Найти сети</button>
-    <button type="submit" class="btn5 primary">Сохранить</button></div>
-    <div id="scanResults" aria-live="polite"></div></form></fieldset>
-    <p class="note5">При смене сети соединение с термостатом может прерваться. Пустое поле пароля сохраняет текущий пароль.</p>
-    </div></details>`;
+    <div class="actions5"><button type="submit" class="btn5">Сохранить имя</button>
+    <button type="button" id="editNetwork" class="btn5">Изменить сеть вручную</button></div>
+    </form></fieldset></div></details>`;
 }
 
 function mqttView(m) {
@@ -1272,7 +1282,7 @@ function wifiPage() {
   const w = required('/api/wifi');
   return {
     html: backToSystem + title('08', 'Настройка Wi-Fi', 'Подключение термостата к домашней сети.') +
-      (w ? `<div class="split5">${stat('Сеть', escapeHTML(w.ssid || '—'))}
+      (w ? `<div class="split5">${stat(w.connected ? '✓ Подключено' : 'Сеть', escapeHTML(w.ssid || '—'))}
         ${stat(w.connected ? 'IP-адрес' : 'Подключение', w.connected ? escapeHTML(w.ip) : 'Нет связи с сетью')}</div>
         ${wifiView(w)}` : loadMessage('/api/wifi')) +
       systemAction('apBtn', 'Точка доступа', 'Временное подключение к термостату', 'Включить', 'write') + accessSection(),
@@ -1426,67 +1436,173 @@ function byteLimit(value, max, label, jsonLiteral = false) {
   }
 }
 
-function bindWifi(w) {
-  const form = $('wifiForm');
-  $('wifiShow').onchange = () => { $('wifiPass').type = $('wifiShow').checked ? 'text' : 'password'; };
-  function showScan() {
-    const button = $('scanBtn'), box = $('scanResults');
-    if (scanResult?.scanning) {
-      button.textContent = 'Проверить результат';
-      box.textContent = 'Сканирование запущено. Дождитесь результатов и нажмите «Проверить результат».';
-      return;
+function wifiSignal(rssi) {
+  const n = rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -77 ? 2 : 1;
+  return '<span class="wifiBars" aria-hidden="true">' + '▂▄▆█'.slice(0, n) +
+    '<i>' + '▂▄▆█'.slice(n) + '</i></span><span>' +
+    ['', 'Слабый', 'Средний', 'Хороший', 'Отличный'][n] + ' сигнал</span>';
+}
+
+const wifiDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
+let wifiProgress = '', wifiConnecting = false;
+
+async function findNetworks() {
+  if (scanResult?.scanning || !writeAllowed()) return;
+  wifiProgress = '';
+  setText('wifiStatus', '');
+  const job = scanResult = { scanning: true };
+  const deadline = Date.now() + 32000;
+  showNetworks();
+  try {
+    let reply = await service('/api/wifi/scan');
+    while (reply?.scanning || reply?.idle) {
+      if (Date.now() >= deadline) throw new DeviceError('Поиск занял слишком много времени. Повторите поиск.');
+      await wifiDelay(1100);
+      if (scanResult !== job || page !== 'wifi' || transport.inOTA()) return;
+      try {
+        reply = await transport.scanStatus();
+      } catch (error) {
+        if (error.status && error.status !== 503) throw error;
+      }
     }
-    button.textContent = 'Найти сети';
-    if (!scanResult?.networks) return;
-    box.innerHTML = scanResult.networks.map((net, i) => `<div class="line5"><span>${escapeHTML(net.ssid)}
-      <small>${escapeHTML(unit(net.rssi, 'dBm'))} · канал ${escapeHTML(net.channel)} · ${net.secure ? 'защищена' : 'открыта'}</small></span>
-      <button type="button" class="btn5" data-network="${i}">Выбрать</button></div>`).join('') || '<p>Сети не найдены.</p>';
-    box.querySelectorAll('[data-network]').forEach(item => item.onclick = () => {
-      $('wifiSSID').value = scanResult.networks[Number(item.dataset.network)].ssid;
-      form.dataset.edited = 'true';
-      pageDirty = true;
-      $('wifiSSID').focus();
-    });
+    if (reply?.error || !Array.isArray(reply?.networks)) throw new DeviceError('Не удалось получить список сетей. Повторите поиск.');
+    job.networks = reply.networks.filter(net => net.ssid).sort((a, b) => b.rssi - a.rssi);
+  } catch (error) {
+    job.error = errorText(error);
+  } finally {
+    job.scanning = false;
+    showNetworks();
   }
-  showScan();
-  $('scanBtn').onclick = () => confirmAction('Сканирование Wi-Fi',
-    scanResult?.scanning ? 'Запрос вернёт готовый результат или запустит сканирование, если прежний результат больше недоступен.' :
-      esp8266UI ? 'Сканирование временно прерывает работу точки доступа.'
-        : 'Сканирование временно прерывает работу точки доступа и поиск датчиков BLE.',
-    $('scanBtn').textContent, async () => {
-      const reply = await service('/api/wifi/scan');
-      if (!reply || reply.error || (!reply.scanning && !Array.isArray(reply.networks))) {
-        throw new DeviceError('Устройство не завершило сканирование.');
-      }
-      scanResult = reply;
-      showScan();
-    });
-  form.onsubmit = event => {
-    event.preventDefault();
-    const ssid = $('wifiSSID').value, hostname = $('wifiHost').value.trim();
-    const password = $('wifiPass').value, open = $('wifiOpen').checked;
-    try {
-      byteLimit(ssid, 32, 'SSID');
+}
+
+function showNetworks() {
+  const box = $('scanResults'), w = resources.get('/api/wifi');
+  if (!box || !w) return;
+  const busy = scanResult?.scanning;
+  for (const id of ['scanBtn', 'otherWifi', 'editNetwork']) $(id).disabled = Boolean(busy || w.testing);
+  $('scanBtn').textContent = busy ? 'Ищем сети…' : scanResult?.networks ? 'Обновить' : 'Найти сети';
+  box.classList.toggle('searching', !!busy);
+  box.textContent = busy ? 'Поиск может занять до 30 секунд' : scanResult?.error || '';
+  if (!scanResult?.networks) return;
+  if (!scanResult.networks.length) box.textContent = 'Сети не найдены. Проверьте диапазон 2,4 ГГц или введите имя сети вручную.';
+  for (const net of scanResult.networks) {
+    const current = w.connected && w.ssid === net.ssid && Boolean(w.hasPassword) === Boolean(net.secure);
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'line5 wifiNetwork';
+    item.disabled = !!w.testing;
+    item.innerHTML = `<span><b>${escapeHTML(net.ssid)}</b><small>${wifiSignal(net.rssi)} · ${net.secure ? 'Защищена' : 'Открыта'}</small></span>
+      <strong>${current ? '✓ Подключено' : '›'}</strong>`;
+    item.onclick = () => selectNetwork(w, net);
+    box.append(item);
+  }
+}
+
+function selectNetwork(w, net) {
+  const manual = !net;
+  const same = !manual && net.ssid === w.ssid && Boolean(net.secure) === Boolean(w.hasPassword);
+  if (same && w.connected) {
+    modal('Вы уже подключены', '<p>' + escapeHTML(net.ssid) + '</p>', 'Закрыть');
+    return;
+  }
+  modal(manual ? 'Другая сеть' : net.ssid,
+    (manual ? input('wifiSSID', 'Имя сети', '', 'text', 'required maxlength="32" data-initial-focus autocomplete="off"') +
+      '<label class="line5">Открытая сеть<input id="wifiOpen" type="checkbox"></label>' : '') +
+    `<div id="wifiSecret">${input('wifiPass', 'Пароль Wi-Fi', '', 'password',
+      'maxlength="64" autocomplete="new-password" ' + (manual ? '' : 'data-initial-focus ') +
+      (same ? 'placeholder="Оставить прежний"' : 'required'))}
+      <label class="line5">Показать пароль<input type="checkbox" id="wifiShow"></label></div>
+      <p id="wifiWarning">Сеть открыта. Данные могут быть доступны другим пользователям. Сохранённый пароль будет удалён при подключении.</p>
+      <p>Связь с термостатом может прерваться. После смены сети подключитесь к ней и откройте ${escapeHTML(w.mdnsUrl || 'новый адрес из списка устройств роутера')}.</p>`,
+    'Подключиться', () => {
+      const ssid = manual ? $('wifiSSID').value : net.ssid;
+      const password = $('wifiPass').disabled ? '' : $('wifiPass').value;
+      byteLimit(ssid, 32, 'Имя сети');
       byteLimit(password, 64, 'Пароль');
-      if (!ssid.length || !/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/i.test(hostname)) throw new Error('Укажите SSID и имя mDNS длиной до 32 знаков (латиница, цифры и дефис).');
-      if (open && password) throw new Error('Очистите поле нового пароля для открытой сети.');
-      if (password && (utf8(password) < 8 || (utf8(password) === 64 && !/^[0-9a-f]{64}$/i.test(password)))) {
-        throw new Error('Пароль Wi-Fi должен содержать 8–63 байта или 64 шестнадцатеричных знака.');
-      }
-    } catch (error) { return setNotice(error.message); }
-    const payload = {};
-    if (ssid !== w.ssid) payload.ssid = ssid;
-    if (hostname !== w.mdns) payload.hostname = hostname;
-    if (open) payload.password = '';
-    else if (password) payload.password = password;
-    if (!Object.keys(payload).length) return setNotice('Нет изменений.');
-    const found = scanResult?.networks?.find(net => net.ssid === ssid);
-    if (Number.isInteger(found?.channel) && found.channel >= 1 && found.channel <= 13) payload.staChannel = found.channel;
-    confirmAction('Сохранение Wi-Fi', open ?
-      'Сохранённый пароль будет удалён. Устройство переподключится, связь с этой вкладкой может прерваться.' :
-      'Термостат переподключится к Wi-Fi. Связь с этой вкладкой может прерваться.', 'Сохранить', async () => {
-      await save('/api/settings', payload, { form });
+      if (password && (utf8(password) < 8 || (utf8(password) === 64 && !/^[0-9a-f]{64}$/i.test(password))))
+        throw new DeviceError('Пароль должен содержать 8–63 байта или 64 шестнадцатеричных знака.');
+      const payload = { ssid };
+      if (password || $('wifiPass').disabled) payload.password = password;
+      if (Number.isInteger(net?.channel) && net.channel >= 1 && net.channel <= 13) payload.staChannel = net.channel;
+      if (wifiConnecting || !writeAllowed()) throw new DeviceError('Нет связи или доступа. Повторите попытку.');
+      void connectWifi(w, payload);
     });
+  const pass = $('wifiPass');
+  $('wifiShow').onchange = () => { pass.type = $('wifiShow').checked ? 'text' : 'password'; };
+  function security() {
+    const open = manual ? $('wifiOpen').checked : !net.secure;
+    pass.disabled = $('wifiSecret').hidden = open;
+    $('wifiWarning').hidden = !open;
+    pass.value = '';
+    if (open && !manual) $('modal53').querySelector('[data-cancel]').focus();
+  }
+  if (manual) $('wifiOpen').onchange = security;
+  security();
+}
+
+async function connectWifi(w, payload) {
+  const report = text => {
+    wifiProgress = text;
+    if (page === 'wifi') setText('wifiStatus', text);
+  };
+  const lost = 'Проверьте подключение к сети «' + payload.ssid + '». Откройте ' +
+    (w.mdnsUrl || 'адрес термостата в списке устройств роутера') + ' или вернитесь к прежней сети.';
+  wifiConnecting = true;
+  updateControls();
+  report('Подключаемся к «' + payload.ssid + '»… Если связь прервётся, откройте ' +
+    (w.mdnsUrl || 'новый адрес из списка устройств роутера') + ' в выбранной сети.');
+  const deadline = Date.now() + 60000;
+  try {
+    try {
+      await transport.put('/api/settings', payload, { confirmed: true, acceptedOnly: true });
+    } catch (error) {
+      if (!error.uncertain) throw error;
+    }
+    while (Date.now() < deadline) {
+      await wifiDelay(1500);
+      if (transport.inOTA()) break;
+      let next;
+      try { next = await transport.get('/api/wifi'); } catch { continue; }
+      if (next.testing || (w.attempt != null && next.attempt === w.attempt)) continue;
+      if (next.wifiError || (next.connected && next.ssid === payload.ssid)) {
+        resources.set('/api/wifi', next);
+        report(next.wifiError ? wifiFailure(next) : 'Подключено к ' + next.ssid + ' · ' + next.ip);
+        if (page === 'wifi') showNetworks();
+        return;
+      }
+    }
+    report('Связь не подтверждена. ' + lost);
+  } catch (error) {
+    report(errorText(error));
+  } finally {
+    wifiConnecting = false;
+    updateControls();
+    if (page === 'wifi' && !pageDirty && !commandBusy) renderPage(true);
+  }
+}
+
+function wifiFailure(w) {
+  return (w.wifiError === 'storage' ? 'Не удалось сохранить сеть.' : 'Подключение не удалось. Проверьте пароль и сигнал.') +
+    (w.ssid ? ' Восстановлены параметры сети «' + w.ssid + '».' : ' Выберите сеть ещё раз.');
+}
+
+function bindWifi(w) {
+  showNetworks();
+  $('scanBtn').onclick = findNetworks;
+  $('otherWifi').onclick = () => selectNetwork(resources.get('/api/wifi'));
+  $('editNetwork').onclick = () => {
+    const current = resources.get('/api/wifi');
+    selectNetwork(current);
+    $('wifiSSID').value = current.ssid;
+  };
+  $('wifiForm').onsubmit = event => {
+    event.preventDefault();
+    const hostname = $('wifiHost').value.trim();
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/i.test(hostname))
+      return setNotice('Имя mDNS — до 32 знаков, латиница, цифры и дефис.');
+    const form = event.currentTarget;
+    confirmAction('Имя mDNS', 'Термостат переподключится к сети.', 'Сохранить',
+      () => save('/api/settings', hostname === w.mdns ? {} : { hostname }, { form }));
   };
 }
 
@@ -1601,6 +1717,7 @@ async function restartDevice(factory) {
     remoteChanged = false;
     manualDraft = undefined;
     scanResult = undefined;
+    wifiProgress = '';
     resources.clear();
     renderPage(true);
   }
