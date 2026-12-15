@@ -390,7 +390,8 @@ static void test_c3_chip_temperature_calibration_and_filter() {
     th::ChipTemperatureFilter filter;
     TEST_ASSERT_EQUAL_INT32(5039, filter.sample(celsius(161, 0, -3.0f)));
     TEST_ASSERT_EQUAL_INT32(5039, filter.sample(65.0f));
-    TEST_ASSERT_EQUAL_INT32(5061, filter.sample(celsius(162, 0, -3.0f)));
+    // Median3 rejects the spike; the window averages the two valid samples.
+    TEST_ASSERT_EQUAL_INT32(5054, filter.sample(celsius(162, 0, -3.0f)));
     TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(NAN));
     TEST_ASSERT_EQUAL_INT32(3900, filter.sample(39.0f));
     TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(INFINITY));
@@ -430,7 +431,7 @@ static void test_c3_filtered_freeze_with_legacy_offset_and_relearning() {
     const auto coldRoom = calibration.estimate(filter.sample(45.0f), 850);
     TEST_ASSERT_TRUE(warm.transition(2000, true, true, false, coldRoom, false) == fz::Action::None);
     auto action = fz::Action::None;
-    for (uint32_t ms = 3000; ms <= 6000 && action == fz::Action::None; ms += 1000) {
+    for (uint32_t ms = 3000; ms <= 25000 && action == fz::Action::None; ms += 1000) {
         const auto room = calibration.estimate(filter.sample(49.0f), 850);
         action = warm.transition(ms, true, true, false, room, false);
     }
@@ -463,11 +464,103 @@ static void test_esp32_filtered_freeze_with_saved_offset() {
         calibration.estimate(filter.sample(aboveExit), 615), false) == fz::Action::None);
     TEST_ASSERT_TRUE(control.transition(13000, true, true, false,
         calibration.estimate(filter.sample(aboveExit), 616), false) == fz::Action::None);
-    TEST_ASSERT_TRUE(control.transition(14000, true, true, false,
-        calibration.estimate(filter.sample(aboveExit), 617), false) == fz::Action::Safe);
+    auto warmAction = fz::Action::None;
+    for (uint32_t ms = 14000; ms <= 30000 && warmAction == fz::Action::None; ms += 1000) {
+        warmAction = control.transition(ms, true, true, false,
+            calibration.estimate(filter.sample(aboveExit), 617 + (ms - 14000) / 1000), false);
+    }
+    TEST_ASSERT_TRUE(warmAction == fz::Action::Safe);
 
     TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(NAN));
     TEST_ASSERT_EQUAL_INT32(8500, filter.sample(85.0f)); // 185 °F is valid on classic ESP32.
+}
+
+static void test_chip_filter_smooths_periodic_wave() {
+    // One 15-second BLE scan cycle measured on the board (1 Hz samples).
+    const float wave[15] = {48.9f, 48.9f, 48.9f, 48.9f, 48.9f, 48.9f, 48.9f,
+                            48.9f, 48.9f, 50.0f, 51.7f, 52.5f, 52.9f, 53.1f, 53.2f};
+    th::ChipTemperatureFilter filter;
+    for (uint32_t i = 0; i < 15; ++i) filter.sample(wave[i]);
+    int32_t minOut = INT32_MAX;
+    int32_t maxOut = INT32_MIN;
+    int64_t sum = 0;
+    constexpr uint32_t kSteadySamples = 45;
+    for (uint32_t i = 0; i < kSteadySamples; ++i) {
+        const int32_t out = filter.sample(wave[(15 + i) % 15]);
+        if (out < minOut) minOut = out;
+        if (out > maxOut) maxOut = out;
+        sum += out;
+    }
+    const float mean = static_cast<float>(sum) / kSteadySamples / 100.0f;
+    TEST_ASSERT_TRUE(maxOut - minOut <= 30); // was ~430 centi before the window
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 50.2f, mean);
+}
+
+static void test_chip_filter_rejects_single_spike() {
+    th::ChipTemperatureFilter filter;
+    int32_t out = 0;
+    for (uint32_t i = 0; i < 20; ++i) out = filter.sample(50.0f);
+    TEST_ASSERT_EQUAL_INT32(5000, out);
+    TEST_ASSERT_EQUAL_INT32(5000, filter.sample(53.0f));
+    for (uint32_t i = 0; i < 15; ++i) TEST_ASSERT_EQUAL_INT32(5000, filter.sample(50.0f));
+}
+
+static void test_chip_filter_step_response_and_window_eviction() {
+    th::ChipTemperatureFilter filter;
+    for (uint32_t i = 0; i < 20; ++i) filter.sample(50.0f);
+    int32_t out = 5000;
+    uint32_t seconds = 0;
+    while (out > 4730 && seconds < 30) {
+        out = filter.sample(47.0f);
+        ++seconds;
+        TEST_ASSERT_TRUE(out >= 4700 && out <= 5000); // no overshoot
+    }
+    // 90 % of a 3 °C step is reached within the 15-second window.
+    TEST_ASSERT_TRUE(seconds >= 11 && seconds <= 16);
+    for (; seconds < 30; ++seconds) {
+        out = filter.sample(47.0f);
+        TEST_ASSERT_TRUE(out >= 4700 && out <= 5000);
+    }
+    TEST_ASSERT_EQUAL_INT32(4700, out);
+
+    th::ChipTemperatureFilter ring;
+    for (uint32_t i = 0; i < 15; ++i) ring.sample(40.0f);
+    TEST_ASSERT_EQUAL_INT32(4000, ring.sample(60.0f)); // median still holds the old floor
+    TEST_ASSERT_EQUAL_INT32(4133, ring.sample(60.0f)); // one 40.0 evicted, 60.0 added
+    for (uint32_t i = 0; i < 13; ++i) ring.sample(60.0f);
+    TEST_ASSERT_EQUAL_INT32(6000, ring.sample(60.0f));
+}
+
+static void test_chip_filter_resets_on_invalid_sample() {
+    th::ChipTemperatureFilter filter;
+    for (uint32_t i = 0; i < 15; ++i) filter.sample(50.0f);
+    TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(NAN));
+    TEST_ASSERT_EQUAL_INT32(4000, filter.sample(40.0f));
+    TEST_ASSERT_EQUAL_INT32(4000, filter.sample(44.0f));
+    TEST_ASSERT_EQUAL_INT32(4133, filter.sample(44.0f));
+    TEST_ASSERT_EQUAL_INT32(fz::missing, filter.sample(INFINITY));
+    TEST_ASSERT_EQUAL_INT32(4200, filter.sample(42.0f));
+}
+
+static void test_chip_filter_periodic_wave_calibration() {
+    const float wave[15] = {48.9f, 48.9f, 48.9f, 48.9f, 48.9f, 48.9f, 48.9f,
+                            48.9f, 48.9f, 50.0f, 51.7f, 52.5f, 52.9f, 53.1f, 53.2f};
+    th::ChipTemperatureFilter filter;
+    fz::Calibration calibration;
+    calibration.select({fz::Source::Ds18b20, 1});
+    uint32_t accepted = 0;
+    for (uint32_t second = 1; second <= 1200; ++second) {
+        const int32_t chip = filter.sample(wave[(second - 1) % 15]);
+        if (second >= 600 && second % 15 == 0) {
+            calibration.observe(second * 1000, second, chip, 2400);
+            ++accepted;
+        }
+    }
+    TEST_ASSERT_TRUE(accepted >= fz::minSamples);
+    TEST_ASSERT_TRUE(calibration.spread >= 0 && calibration.spread <= 20);
+    TEST_ASSERT_TRUE(calibration.active > 2400);
+    const int32_t estimate = calibration.estimate(filter.sample(wave[0]), 1201);
+    TEST_ASSERT_TRUE(estimate >= 2350 && estimate <= 2450);
 }
 
 int main() {
@@ -475,6 +568,11 @@ int main() {
     RUN_TEST(test_c3_chip_temperature_calibration_and_filter);
     RUN_TEST(test_c3_filtered_freeze_with_legacy_offset_and_relearning);
     RUN_TEST(test_esp32_filtered_freeze_with_saved_offset);
+    RUN_TEST(test_chip_filter_smooths_periodic_wave);
+    RUN_TEST(test_chip_filter_rejects_single_spike);
+    RUN_TEST(test_chip_filter_step_response_and_window_eviction);
+    RUN_TEST(test_chip_filter_resets_on_invalid_sample);
+    RUN_TEST(test_chip_filter_periodic_wave_calibration);
     RUN_TEST(test_freeze_exit_matrix);
     RUN_TEST(test_backup_off_before_freeze);
     RUN_TEST(test_unlock_with_previous_loop_timestamp);

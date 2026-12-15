@@ -286,6 +286,11 @@
 #define TH_FREEZE_SAVE_DELTA_CENTI_C   200
 #define TH_FREEZE_SAVE_INTERVAL_S   3600UL
 #define TH_FREEZE_SAVE_RETRY_S        300UL
+// Окно скользящего среднего температуры чипа (сверх Median3). Период
+// тепловой волны от BLE-скана на плате — 15–16 с, окно 15 с гасит её
+// до ±0.15 °C; меньше — пропускает волну, больше — растёт задержка.
+#define TH_CHIP_TEMP_FILTER_WINDOW_S  15UL
+#define TH_CHIP_TEMP_FILTER_SAMPLES   ((TH_CHIP_TEMP_FILTER_WINDOW_S * 1000UL) / TH_TICK_SENSOR_MS)
 
 // ---------------------------------------------------------------------------
 //  Фильтр выбросов в оценке длительности фазы  [AUD-07]
