@@ -1,3 +1,7 @@
+# aislop: локальный конфиг (.aislop/config.yml) и артефакты сканера
+# (история, сессии агента) не коммитятся.
+.aislop/
+
 # PlatformIO compilation database for clangd (pio run -t compiledb).
 # Contains absolute paths of the machine that generated it (home directory,
 # PlatformIO packages dir), so it must never be committed.
