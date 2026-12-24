@@ -999,9 +999,11 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
     if (mode_ == mode) return;
 
     // Сколько секунд текущая фаза уже отработана. Сохраняем ДО обнуления
-    // счётчика: в SENSOR_BACKUP это время засчитывается в текущую фазу,
-    // иначе нагрев, шедший уже 20 минут, продлился бы ещё на полный цикл.
+    // счётчика: при входе в SENSOR_BACKUP после нагрева это нижняя граница
+    // длительности фазы, которую ещё нельзя взять из завершённой истории.
     const uint32_t elapsedInPhase = seconds_;
+    const uint8_t  prevMode       = mode_;
+    const bool     relayWasOn     = relay_;
 
     // [8.3 п.6] Учёт времени, потерянного на аварийном переходе.
     //
@@ -1084,11 +1086,29 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // цикла», на который режим опирался с 01.10.2026.
             //
             // Потолок [BUG-008] остаётся внутри backupSchedule(): оценка тоже
-            // может быть длиннее двух часов, и тогда автоматика держала бы
-            // реле включённым дальше любой разумной границы.
+            // может быть длиннее потолка фазы, и тогда автоматика держала бы
+            // реле включённым дольше любой разумной границы.
+            //
+            // Последний завершённый нагрев уже учтён как нижняя граница в
+            // estimatedHeating(). Здесь добавляется незавершённый нагрев:
+            // история пишется только на переходе ON->OFF, поэтому нагрев,
+            // шедший в момент отказа датчиков, в heating_ отсутствует. Его
+            // elapsedInPhase — нижняя граница реальной длительности (нагрев
+            // безопаснее охлаждения), поэтому поднимаем оценку нагрева до неё,
+            // но не выше потолка. Для охлаждения так не делаем: длинная пауза
+            // реле в резерве означает больше холода, а не безопаснее.
+            const uint32_t baseHeat = estimatedHeating();
+            const uint32_t baseCool = estimatedCooling();
+            const uint32_t pendingHeat =
+                (prevMode == THERMOSTAT_MODE_NORMAL && relayWasOn && lastTempValid_)
+                    ? elapsedInPhase : 0u;
+            const uint32_t effHeat = cyc::withHeatingFloor(
+                baseHeat, pendingHeat, TH_BACKUP_MAX_HEAT_SECONDS);
+            const uint32_t effCool = baseCool;
+
             const mrl::BackupSchedule sched = mrl::backupSchedule(
                     lastTempValid_,
-                    estimatedHeating(), estimatedCooling(),
+                    effHeat, effCool,
                     TH_BACKUP_MAX_HEAT_SECONDS, TH_BACKUP_MAX_COOL_SECONDS,
                     TH_BACKUP_COLD_HEAT_SECONDS, TH_BACKUP_COLD_COOL_SECONDS);
 
@@ -1103,16 +1123,22 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
                       (unsigned)(TH_BACKUP_COLD_HEAT_SECONDS / 60UL),
                       (unsigned)(TH_BACKUP_COLD_COOL_SECONDS / 60UL));
             } else {
+                if (pendingHeat > 0 && effHeat > baseHeat) {
+                    LOG_I("SENSOR",
+                          "unfinished heating %u s raises estimate %u s -> %u s",
+                          (unsigned)elapsedInPhase, (unsigned)baseHeat,
+                          (unsigned)effHeat);
+                }
                 LOG_I("SENSOR",
                       "weighted estimate over history - heating %u min %u s%s,"
                       " cooling %u min %u s%s",
                       (unsigned)(sched.heatingSeconds / 60),
                       (unsigned)(sched.heatingSeconds % 60),
-                      mrl::phaseCapped(estimatedHeating(),
+                      mrl::phaseCapped(effHeat,
                                        TH_BACKUP_MAX_HEAT_SECONDS) ? " (CAPPED)" : "",
                       (unsigned)(sched.coolingSeconds / 60),
                       (unsigned)(sched.coolingSeconds % 60),
-                      mrl::phaseCapped(estimatedCooling(),
+                      mrl::phaseCapped(effCool,
                                        TH_BACKUP_MAX_COOL_SECONDS) ? " (CAPPED)" : "");
             }
 
@@ -1140,9 +1166,9 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
                   backupHeating_ ? "HEATING" : "COOLING",
                   (unsigned)(phaseDuration_ / 60), (unsigned)(phaseDuration_ % 60));
 
-            // elapsedInPhase здесь НЕ засчитывается: отработанное время
-            // относится к фазе, которая только что закончилась, а расписание
-            // новой фазы начинается с нуля.
+            // elapsedInPhase в таймер новой фазы не засчитывается: это время
+            // уже учтено в оценке нагрева выше, а расписание новой фазы
+            // начинается с нуля.
             phaseElapsed_  = 0;
             phaseStartMs_  = nowMs;
             phaseRunning_  = fromFreeze;
@@ -1729,7 +1755,7 @@ void Thermostat::handleRecovery(uint32_t nowMs) {
         //
         // Раньше здесь стоял только `return`, и реле оставалось ровно в том
         // состоянии, в каком его оставил аварийный режим: в SENSOR_BACKUP это
-        // означало до двух часов непрерывного нагрева вслепую, и статус был
+        // означало до потолка фазы непрерывного нагрева вслепую, и статус был
         // «восстановление датчиков» — то есть по внешнему виду всё выглядело
         // штатно. Ровно то же делает проверка охлаждением у stuck-детектора,
         // и по той же причине: измерений для оценки ещё нет, а греть по

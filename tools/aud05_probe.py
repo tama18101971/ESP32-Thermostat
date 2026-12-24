@@ -70,6 +70,7 @@ while time.time() - t0 < 25:
     if send_done and sent >= send_len and tail:
         try:
             s.sendall(tail)
+        # aislop-ignore-next-line ai-slop/swallowed-exception -- хвост ответа пир мог уже закрыть; итог пробы определяет recv-цикл ниже
         except OSError:
             pass
         tail = b""
@@ -93,6 +94,7 @@ while time.time() - t0 < 25:
         time.sleep(0.01)
 try:
     s.close()
+# aislop-ignore-next-line ai-slop/swallowed-exception -- закрытие уже мёртвого сокета на выходе пробы
 except OSError:
     pass
 

@@ -93,7 +93,8 @@ bool addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpochUtc,
             && coolingCount_  >= TH_MIN_CYCLES_FOR_BACKUP;
     }
 
-    /** Взвешенная оценка длительности фазы, сек. 0 = данных нет. */
+    /** Взвешенная оценка длительности фазы, сек (с ограничением выбросов, потолком
+     *  и нижней границей по последнему завершённому нагреву). 0 = данных нет. */
     uint32_t estimatedHeating() const;
     uint32_t estimatedCooling() const;
 
@@ -160,7 +161,7 @@ private:
     static void  pushCycle(uint32_t* arr, uint32_t* starts, uint32_t* stamps,
                            uint8_t& count, uint32_t seconds,
                            uint32_t startStamp, uint32_t stamp);
-    static uint32_t estimate(const uint32_t* arr, uint8_t count);
+    static uint32_t estimate(const uint32_t* arr, uint8_t count, uint32_t cap);
     static bool  isPlausible(uint32_t seconds);
     /** Расчётное начало цикла = конец минус длительность. Запасной путь для
      *  записей прежней версии и для циклов без записанного начала. */

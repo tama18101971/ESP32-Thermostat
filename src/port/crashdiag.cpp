@@ -149,7 +149,7 @@ void installCrashDiag() {
     const uint32_t before = ESP.getFreeHeap();
     void* stolen = malloc(TH_CRASHDIAG_HEAP_STEAL);
     const uint32_t after = ESP.getFreeHeap();
-    memset(stolen, 0xA5, TH_CRASHDIAG_HEAP_STEAL);  // блок не оптимизируется прочь
+    if (stolen) memset(stolen, 0xA5, TH_CRASHDIAG_HEAP_STEAL);  // блок не оптимизируется прочь
     Serial.print(F("CRASHDIAG: heap steal "));
     Serial.print((unsigned)TH_CRASHDIAG_HEAP_STEAL);
     Serial.print(stolen ? F(" OK, ptr=") : F(" FAILED, free="));

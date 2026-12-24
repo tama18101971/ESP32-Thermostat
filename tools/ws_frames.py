@@ -82,6 +82,7 @@ while time.time() - t0 < seconds:
         elif opcode == 0x9:  # ping -> pong
             try:
                 s.sendall(b"\x8A" + bytes([len(payload)]) + payload)
+            # aislop-ignore-next-line ai-slop/swallowed-exception -- пир мог закрыться между recv и pong; разрыв покажет следующий recv
             except OSError:
                 pass
     try:
@@ -98,6 +99,7 @@ while time.time() - t0 < seconds:
         break
 try:
     s.close()
+# aislop-ignore-next-line ai-slop/swallowed-exception -- закрытие уже мёртвого сокета на выходе захвата кадров
 except OSError:
     pass
 

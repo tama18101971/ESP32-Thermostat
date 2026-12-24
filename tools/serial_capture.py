@@ -31,7 +31,8 @@ def main():
     # ровно тогда, когда в журнале есть что смотреть.
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    except Exception:
+    # aislop-ignore-next-line ai-slop/swallowed-exception -- поток не перенастраивается на старой консоли; захват продолжим как есть
+    except (AttributeError, ValueError, OSError):
         pass
 
     s = serial.Serial(port, 115200, timeout=0.2)

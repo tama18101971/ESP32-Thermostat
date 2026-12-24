@@ -33,7 +33,6 @@ native_gcc.py — готовит компилятор MinGW для нативн�
 
 import os
 import shutil
-import subprocess
 
 Import("env")  # noqa: F821  (переменная добавляется SCons)
 
@@ -74,7 +73,9 @@ def _find_mingw():
         core = env.GetProjectOption("platformio", "core_dir")
         if core:
             candidates.append(core)
+    # aislop-ignore-next-line ai-slop/swallowed-exception -- в этой сборке SCons опция core_dir может отсутствовать; ниже фолбэк на ~/.platformio
     except Exception:
+        # Нет опции core_dir — candidates дополнит путь по умолчанию ниже.
         pass
     candidates.append(os.path.join(os.path.expanduser("~"), ".platformio"))
 
@@ -119,7 +120,9 @@ def _copy_to_ascii(root):
             with open(stamp, "r") as f:
                 if f.read().strip() == want:
                     return dst_bin
+        # aislop-ignore-next-line ai-slop/swallowed-exception -- stamp отсутствует или не читается: ниже тулчейн перекопируется
         except OSError:
+            # Маркер не прочитался — перекопируем тулчейн ниже, а не падаем.
             pass
 
     try:

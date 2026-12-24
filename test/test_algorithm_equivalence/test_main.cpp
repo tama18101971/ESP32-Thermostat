@@ -63,7 +63,7 @@
 // накапливается по часу.
 #include "storage/record_pick.h"
 // [AUD-07] Арифметика оценки длительности фазы: тоже чистая и тоже из
-// прошивки. Ошибка в ней означала бы до двух часов работы реле вслепую.
+// Ошибка в ней означала бы работу реле вслепую на весь потолок фазы.
 #include "history/cycle_estimate.h"
 #include "clock/ds3231_codec.h"
 #include "schedule/schedule_logic.h"
@@ -1835,27 +1835,53 @@ static void test_capped_phase_seconds(void) {
 }
 
 // ===========================================================================
-//  [AUD-07] Оценка длительности фазы не должна раздуваться выбросом
+//  [AUD-07] Длинный / аномальный цикл ограничивается, а не выбрасывается
 // ===========================================================================
 
-// Взвешенное среднее без фильтра: 4 нормальных цикла и один на сутки.
-// Сумма 604800*5 + 3600*(1+2+3+4) = 3 042 000, делим на 15 = 202 800 с,
-// то есть более двух суток. Потолок [BUG-008] срежет это до двух часов, и
-// автоматика два часа подряд будет держать реле включённым вслепую.
-static void test_cycle_estimate_ignores_outlier(void) {
+// 4 нормальных цикла по часу и один на неделю: выброс ограничивается
+// потолком фазы (3 ч), а не отбрасывается и не раздувает среднее до 25 ч.
+// (3600*(1+2+3+4) + 10800*5) / 15 = 90000 / 15 = 6000 с (100 мин).
+static void test_cycle_estimate_clamps_outlier(void) {
     const uint32_t hist[5] = {3600, 3600, 3600, 3600, 604800};
-    const uint32_t est = th::cyc::cycleEstimate(hist, 5);
+    const uint32_t est = th::cyc::cycleEstimate(hist, 5, TH_BACKUP_MAX_HEAT_SECONDS);
 
-    TEST_ASSERT_EQUAL_UINT32(3600, est);
+    TEST_ASSERT_EQUAL_UINT32(6000, est);
     TEST_ASSERT_TRUE_MESSAGE(
         est < TH_BACKUP_MAX_HEAT_SECONDS,
         "estimate must stay under the backup cap, otherwise the relay is held "
         "on blind for the whole cap");
 }
 
-// Отбрасывается ТОЛЬКО заведомо неправдоподобное. Разброс в 2-3 раза — это
-// норма для домашнего контура (разные помещения, разные уставки), и такой
-// разброс резать нельзя: получилась бы оценка по одному циклу.
+// Реальная история с котла: последний нагрев 11:16 ограничивается в среднем
+// потолком 3 ч (3*медиана = 8190 с меньше потолка):
+// (2380*1 + 2320*2 + 3130*3 + 2730*4 + 8190*5) / 15 = 4552 с (1:15:52).
+// Но последний завершённый нагрев как нижняя граница поднимает оценку до
+// потолка 10800 с (3:00:00). Охлаждение без выбросов остаётся 1651 с (27:31).
+static void test_cycle_estimate_device_history(void) {
+    const uint32_t heat[5] = {2380, 2320, 3130, 2730, 40570};
+    const uint32_t cool[5] = {1600, 1890, 1970, 1680, 1350};
+    const uint32_t base = th::cyc::cycleEstimate(heat, 5, TH_BACKUP_MAX_HEAT_SECONDS);
+
+    TEST_ASSERT_EQUAL_UINT32(4552, base);
+    TEST_ASSERT_EQUAL_UINT32(10800, TH_BACKUP_MAX_HEAT_SECONDS);
+    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withHeatingFloor(base, 40570, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(1651, th::cyc::cycleEstimate(cool, 5, TH_BACKUP_MAX_COOL_SECONDS));
+}
+
+// Нижняя граница нагрева: последний завершённый или незавершённый длинный
+// нагрев поднимает оценку (с потолком), а короткий её не опускает.
+static void test_heating_floor(void) {
+    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withHeatingFloor(4222, 0, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withHeatingFloor(4222, 300, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withHeatingFloor(4222, 3000, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(5000, th::cyc::withHeatingFloor(4222, 5000, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withHeatingFloor(4222, 36000, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withHeatingFloor(0, 36000, TH_BACKUP_MAX_HEAT_SECONDS));
+}
+
+// Порог ограничения остаётся 3x медианы: разброс в 2-3 раза — норма для
+// домашнего контура (разные помещения, разные уставки), и такой разброс
+// резать нельзя.
 static void test_cycle_estimate_keeps_plausible_spread(void) {
     const uint32_t hist[5] = {1800, 2400, 3600, 5400, 7200};
     TEST_ASSERT_EQUAL_UINT32(th::cyc::cycleMedian(hist, 5), 3600);
@@ -1863,6 +1889,8 @@ static void test_cycle_estimate_keeps_plausible_spread(void) {
     TEST_ASSERT_TRUE(th::cyc::cycleIsOutlier(10801, 3600));   // 3x + 1 сек
     TEST_ASSERT_FALSE_MESSAGE(
         th::cyc::cycleIsOutlier(10800, 3600), "exactly 3x median is kept");
+    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::cycleClamped(604800, 3600, 14400));
+    TEST_ASSERT_EQUAL_UINT32(7200, th::cyc::cycleClamped(604800, 3600, 7200));
 }
 
 // Нулевая медиана (почти пустая история) фильтр выключает: иначе отсёк бы
@@ -1871,23 +1899,23 @@ static void test_cycle_estimate_zero_median_no_filter(void) {
     const uint32_t hist[3] = {0, 0, 3600};
     TEST_ASSERT_EQUAL_UINT32(0, th::cyc::cycleMedian(hist, 3));
     TEST_ASSERT_FALSE(th::cyc::cycleIsOutlier(3600, 0));
-    TEST_ASSERT_TRUE_MESSAGE(th::cyc::cycleEstimate(hist, 3) > 0,
-                             "a real cycle must not vanish from the estimate");
+    TEST_ASSERT_TRUE_MESSAGE(
+        th::cyc::cycleEstimate(hist, 3, TH_BACKUP_MAX_HEAT_SECONDS) > 0,
+        "a real cycle must not vanish from the estimate");
 }
 
-// Если выбросами оказались ВСЕ циклы, история сорвана целиком. Ноль
-// означал бы «данных нет» и вывел бы устройство из резервного режима, хотя
-// данные на диске есть, — поэтому возвращается медиана.
-static void test_cycle_estimate_all_outliers_returns_median(void) {
+// Если история сорвана целиком, она не даёт ноль и не превышает потолок.
+static void test_cycle_estimate_all_outliers_capped(void) {
     const uint32_t hist[2] = {604800, 604800};
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(
-        604800, th::cyc::cycleEstimate(hist, 2),
-        "a fully broken history must still report something, not 0");
+        TH_BACKUP_MAX_HEAT_SECONDS,
+        th::cyc::cycleEstimate(hist, 2, TH_BACKUP_MAX_HEAT_SECONDS),
+        "a fully broken history must report the capped value, not 0");
 }
 
 // Пустая история — честный ноль, из него следует «данных нет».
 static void test_cycle_estimate_empty(void) {
-    TEST_ASSERT_EQUAL_UINT32(0, th::cyc::cycleEstimate(nullptr, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, th::cyc::cycleEstimate(nullptr, 0, TH_BACKUP_MAX_HEAT_SECONDS));
 }
 
 // Вес по ПОЗИЦИИ, а не по времени записи: вытеснение старых циклов не
@@ -1900,7 +1928,7 @@ static void test_cycle_estimate_empty(void) {
 static void test_cycle_estimate_weights_newest(void) {
     const uint32_t hist[5] = {600, 600, 600, 600, 900};
     // (600*(1+2+3+4) + 900*5) / 15 = 10500 / 15 = 700
-    TEST_ASSERT_EQUAL_UINT32(700, th::cyc::cycleEstimate(hist, 5));
+    TEST_ASSERT_EQUAL_UINT32(700, th::cyc::cycleEstimate(hist, 5, TH_BACKUP_MAX_HEAT_SECONDS));
 }
 
 // [BUG-039] Пока идёт проверка охлаждением, правило ВЛАДЕЕТ реле — на всём
@@ -3436,10 +3464,12 @@ int main(int, char**) {
     RUN_TEST(test_backup_schedule_cold_start_ignores_history);
     RUN_TEST(test_manual_mode_blocks_relay_in_any_mode);
     RUN_TEST(test_capped_phase_seconds);
-    RUN_TEST(test_cycle_estimate_ignores_outlier);
+    RUN_TEST(test_cycle_estimate_clamps_outlier);
+    RUN_TEST(test_cycle_estimate_device_history);
+    RUN_TEST(test_heating_floor);
     RUN_TEST(test_cycle_estimate_keeps_plausible_spread);
     RUN_TEST(test_cycle_estimate_zero_median_no_filter);
-    RUN_TEST(test_cycle_estimate_all_outliers_returns_median);
+    RUN_TEST(test_cycle_estimate_all_outliers_capped);
     RUN_TEST(test_cycle_estimate_empty);
     RUN_TEST(test_cycle_estimate_weights_newest);
     RUN_TEST(test_ds3231_bcd);

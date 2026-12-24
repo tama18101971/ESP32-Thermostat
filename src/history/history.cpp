@@ -235,25 +235,32 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
 // Взвешенная оценка длительности фазы.
 //
 // Арифметика вынесена в cycle_estimate.h, чтобы нативный тест проверял тот
-// же код, что работает в прошивке. Там же разбор [AUD-07]: без фильтра по
-// медиане один цикл длиной в сутки раздувал оценку в 25 часов, и
-// автоматика два часа подряд держала реле включённым вслепую. Здесь
-// остаётся чистый вызов: сам отбрасываемый цикл пользователю по-прежнему
-// виден в истории и в интерфейсе.
+// же код, что работает в прошивке. Там же разбор [AUD-07]: выброс не
+// выбрасывается, а ограничивается сверху (3x медианы и потолком фазы), чтобы
+// длинный реальный нагрев учитывался, но один залипший цикл не раздувал
+// расписание до потолка. Сам длинный цикл пользователю по-прежнему виден в
+// истории и в интерфейсе.
 //
-// Журнала здесь намеренно НЕТ. Первая версия писала «N s ignored as outlier»
+// Журнала здесь намеренно НЕТ: первая версия писала «N s ignored as outlier»
 // на каждом вызове, а estimate() дёргается из снимка состояния, то есть
 // десятки раз в секунду: журнал забивался четырьмя строками вместо
 // полезных сообщений, и разбор на стенде стал невозможен. Решение
 // принимается из одних и тех же данных, значит повторять его вывод бессмысленно;
-// предупреждение о выбросе идёт один раз в addHeating()/addCooling(), где
-// цикл реально появляется.
-uint32_t CycleHistory::estimate(const uint32_t* arr, uint8_t count) {
-    return cyc::cycleEstimate(arr, count);
+// предупреждение о длинном цикле идёт один раз в addHeating()/addCooling().
+uint32_t CycleHistory::estimate(const uint32_t* arr, uint8_t count, uint32_t cap) {
+    return cyc::cycleEstimate(arr, count, cap);
 }
 
-uint32_t CycleHistory::estimatedHeating() const { return estimate(heating_, heatingCount_); }
-uint32_t CycleHistory::estimatedCooling() const  { return estimate(cooling_,  coolingCount_); }
+uint32_t CycleHistory::estimatedHeating() const {
+    const uint32_t base = estimate(heating_, heatingCount_, TH_BACKUP_MAX_HEAT_SECONDS);
+    // Последний завершённый нагрев — нижняя граница: реальный длинный цикл
+    // не должен теряться в среднем со старыми короткими. Для охлаждения
+    // такого пола нет: длинная пауза реле в резерве менее безопасна.
+    return cyc::withHeatingFloor(base, lastHeating(), TH_BACKUP_MAX_HEAT_SECONDS);
+}
+uint32_t CycleHistory::estimatedCooling() const {
+    return estimate(cooling_, coolingCount_, TH_BACKUP_MAX_COOL_SECONDS);
+}
 
 void CycleHistory::tick(uint32_t nowMs) {
     if (!dirty_) return;

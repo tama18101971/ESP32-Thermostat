@@ -304,7 +304,7 @@ void TemperatureSensors::readChannel(uint8_t idx, uint32_t nowMs) {
     // обрыв/CRC: одиночный наводящий импульс не должен выглядеть как отказ.
     // Проверки диапазона и 85 °C ниже НЕ повторяются — это свойство данных,
     // а не транзакции, и повтор ничего бы не изменил.
-    float rawC;
+    float rawC = static_cast<float>(TH_DS18B20_DISCONNECTED_C);
     for (uint8_t attempt = 0; attempt < TH_SENSOR_READ_ATTEMPTS; attempt++) {
         rawC = sensors_.getTempC(c.info.rom);
         if (rawC != static_cast<float>(TH_DS18B20_DISCONNECTED_C)) break;

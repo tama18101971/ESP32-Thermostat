@@ -460,7 +460,7 @@ try {
       // на opcode: на close отвечаем close и закрываемся.
       if (buf.length >= 2) {
         const op = buf[0] & 0x0f;
-        if (op === 0x8) { try { sock.end(Buffer.from([0x88, 0])); } catch (e) { } }
+        if (op === 0x8) { try { sock.end(Buffer.from([0x88, 0])); } catch (e) { /* сокет уже закрыт пиром — закрытие best-effort */ } }
         buf = Buffer.alloc(0);
       }
     });
