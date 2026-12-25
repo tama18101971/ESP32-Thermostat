@@ -1547,7 +1547,8 @@ static void streamExportStep() {
                 txAdd("%s%u", i ? "," : "", (unsigned)TH_BACKUP_WEIGHTS[i]);
             }
             txAdd("],\"estimatedHeating\":%u,\"estimatedCooling\":%u},",
-                  (unsigned)h.estimatedHeating(), (unsigned)h.estimatedCooling());
+                  (unsigned)s.estimatedHeatingSeconds,
+                  (unsigned)s.estimatedCoolingSeconds);
             break;
 
         case EXP_ESTIMATES:
@@ -4342,8 +4343,8 @@ static void handleHistory() {
     g_stream.histCool     = h.coolingCount();
     g_stream.histLastHeat = thermostat().lastHeatingSeconds();
     g_stream.histLastCool = thermostat().lastCoolingSeconds();
-    g_stream.histEstHeat  = h.estimatedHeating();
-    g_stream.histEstCool  = h.estimatedCooling();
+    g_stream.histEstHeat  = thermostat().estimatedHeating();
+    g_stream.histEstCool  = thermostat().estimatedCooling();
 
     strncpy(g_stream.path, "history", sizeof(g_stream.path) - 1);
     // legacyNoCache=true: прежний sendJson() отдавал и Cache-Control, и

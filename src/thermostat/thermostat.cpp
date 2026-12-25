@@ -1834,8 +1834,19 @@ uint32_t Thermostat::lastCoolingSeconds() const {
     return v;
 }
 
-uint32_t Thermostat::estimatedHeating() const { return cycleHistory().estimatedHeating(); }
-uint32_t Thermostat::estimatedCooling()  const { return cycleHistory().estimatedCooling();  }
+/**
+ * Взвешенная оценка длительности фазы с учётом текущего незавершённого
+ * нагрева в NORMAL (нижняя граница, не выше потолка фазы). В SENSOR_BACKUP
+ * возвращает оценку по завершённой истории: расписание там уже выбрано.
+ */
+uint32_t Thermostat::estimatedHeating() const {
+    const uint32_t base = cycleHistory().estimatedHeating();
+    if (mode_ == THERMOSTAT_MODE_NORMAL && relay_ && lastTempValid_) {
+        return cyc::withHeatingFloor(base, seconds_, TH_BACKUP_MAX_HEAT_SECONDS);
+    }
+    return base;
+}
+uint32_t Thermostat::estimatedCooling() const { return cycleHistory().estimatedCooling(); }
 
 // [AUD-02] Защёлка стоит, а снять её некому.
 //

@@ -123,8 +123,8 @@ void ThermostatApi::snapshot(StatusSnapshot& o) const {
     }
 
     // --- резервный режим ---
-    o.estimatedHeatingSeconds  = h.estimatedHeating();
-    o.estimatedCoolingSeconds  = h.estimatedCooling();
+    o.estimatedHeatingSeconds  = t.estimatedHeating();
+    o.estimatedCoolingSeconds  = t.estimatedCooling();
     o.scheduleHeatingSeconds   = t.backupHeatSeconds();
     o.scheduleCoolingSeconds   = t.backupCoolSeconds();
     o.backupHeatingPhase       = t.backupPhaseHeating();
