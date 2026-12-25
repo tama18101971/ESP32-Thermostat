@@ -877,17 +877,39 @@ function renderHomeGraph() {
 // ---- history.js ----
 'use strict';
 
+function backupPrediction(history, status) {
+  const b = status?.backup || {};
+  const active = status?.mode === 'SENSOR BACKUP';
+  const heat = active ? b.scheduleHeatingSeconds : b.estimatedHeatingSeconds ?? history.estimatedHeatingSeconds;
+  const cool = active ? b.scheduleCoolingSeconds : b.estimatedCoolingSeconds ?? history.estimatedCoolingSeconds;
+  const available = active || (b.available ?? history.backupAvailable);
+  if (!available) return '<p class="note5">Для расчёта недостаточно завершённых циклов.</p>';
+  if (!Number.isSafeInteger(heat) || !Number.isSafeInteger(cool) || !heat || !cool)
+    return '<p class="note5">Нет данных для расчёта.</p>';
+  return `<div class="split5 phases">
+      ${stat('Нагрев', phaseTime(heat), 'hot') }
+      ${stat('Охлаждение', phaseTime(cool), 'ice')}
+      ${stat('Полный цикл', phaseTime(heat + cool))}</div>
+      <div class="balance"><i style="width:${100 * heat / (heat + cool)}%"></i></div>
+      <p class="note5">${active ? 'Расписание при входе в резерв.' : 'Прогноз при отказе датчиков сейчас с учётом текущей фазы.'}</p>`;
+}
+
 function updateBackupCycle(s) {
+  const prediction = $('backupPrediction');
+  if (prediction) {
+    const html = backupPrediction(required('/api/history') || {}, fresh() ? s : null);
+    if (prediction.dataset.value !== html) {
+      prediction.innerHTML = html;
+      prediction.dataset.value = html;
+    }
+  }
   const box = $('backupLive');
   if (!box) return;
   const b = s.backup;
   const phase = backupPhase(b);
   const active = fresh() && s.mode === 'SENSOR BACKUP';
-  const known = active && b.scheduleHeatingSeconds > 0 && b.scheduleCoolingSeconds > 0;
   const live = active ? row(b.coldStart ? 'Холодный старт' : 'Текущая фаза',
-    [phase.name, b.suspended ? 'приостановлена' : 'осталось ' + phaseTime(phase.remaining)].filter(Boolean).join(' · ')) +
-    (known ? row('Цикл при входе в резерв', phaseTime(b.scheduleHeatingSeconds) + ' + ' + phaseTime(b.scheduleCoolingSeconds) +
-      ' = ' + phaseTime(b.scheduleHeatingSeconds + b.scheduleCoolingSeconds)) : '') : '';
+    [phase.name, b.suspended ? 'приостановлена' : 'осталось ' + phaseTime(phase.remaining)].filter(Boolean).join(' · ')) : '';
   if (box.dataset.value !== live) {
     box.innerHTML = live;
     box.dataset.value = live;
@@ -915,20 +937,12 @@ function historyView() {
         <strong>${elapsed}</strong></div>`;
     }).join('');
   }
-  const heat = history.estimatedHeatingSeconds, cool = history.estimatedCoolingSeconds;
-  const available = history.backupAvailable === true && Number.isSafeInteger(heat) && heat > 0 && Number.isSafeInteger(cool) && cool > 0;
   const daily = graphRelayUsage(required('/api/graph'));
   return { html: heading + `
     <div class="line5"><span>Текущая фаза</span><strong id="currentCycleLive">${phaseTime(currentCycle)}</strong></div>
     ${daily ? `<p class="muted5">${usagePeriod(daily)}</p><div class="split5 compactstats5">${graphRelayCards(daily)}</div>` : ''}
     <section class="section5 backup"><h2>Резервный цикл <small>SENSOR BACKUP</small></h2>
-    ${available ? `<div class="split5 phases">
-      ${stat('Нагрев', phaseTime(heat), 'hot') }
-      ${stat('Охлаждение', phaseTime(cool), 'ice')}
-      ${stat('Полный цикл', phaseTime(heat + cool))}</div>
-      <div class="balance"><i style="width:${100 * heat / (heat + cool)}%"></i></div>
-      <p class="note5">Расчёт по сохранённым циклам. При входе в резерв контроллер может ограничить длительность фаз.</p>` :
-      '<p class="note5">Для расчёта недостаточно завершённых циклов.</p>'}
+    <div id="backupPrediction">${backupPrediction(history, fresh() ? liveStatus() : null)}</div>
     <div id="backupLive"></div></section>
     <section class="section5"><h2>Нагрев</h2>${cycles(history.heating, '#d8a17b')}</section>
     <section class="section5"><h2>Охлаждение</h2>${cycles(history.cooling, '#bf733f')}</section>` };

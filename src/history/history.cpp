@@ -247,17 +247,11 @@ bool CycleHistory::addCooling(uint32_t seconds, uint32_t nowMs, uint32_t endEpoc
 // полезных сообщений, и разбор на стенде стал невозможен. Решение
 // принимается из одних и тех же данных, значит повторять его вывод бессмысленно;
 // предупреждение о длинном цикле идёт один раз в addHeating()/addCooling().
-uint32_t CycleHistory::estimate(const uint32_t* arr, uint8_t count, uint32_t cap) {
-    return cyc::cycleEstimate(arr, count, cap);
+uint32_t CycleHistory::estimatedHeating(uint32_t elapsed) const {
+    return cyc::cycleEstimate(heating_, heatingCount_, TH_BACKUP_MAX_HEAT_SECONDS, elapsed);
 }
-
-uint32_t CycleHistory::estimatedHeating() const {
-    const uint32_t base = estimate(heating_, heatingCount_, TH_BACKUP_MAX_HEAT_SECONDS);
-    return cyc::withPhaseFloor(base, lastHeating(), TH_BACKUP_MAX_HEAT_SECONDS);
-}
-uint32_t CycleHistory::estimatedCooling() const {
-    const uint32_t base = estimate(cooling_, coolingCount_, TH_BACKUP_MAX_COOL_SECONDS);
-    return cyc::withPhaseFloor(base, lastCooling(), TH_BACKUP_MAX_COOL_SECONDS);
+uint32_t CycleHistory::estimatedCooling(uint32_t elapsed) const {
+    return cyc::cycleEstimate(cooling_, coolingCount_, TH_BACKUP_MAX_COOL_SECONDS, elapsed);
 }
 
 void CycleHistory::tick(uint32_t nowMs) {

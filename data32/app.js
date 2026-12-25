@@ -1,6 +1,6 @@
 'use strict';
 
-const UI_VERSION = '6.5.1';
+const UI_VERSION = '6.5.2';
 const uiRelease = globalThis.document?.documentElement?.dataset.uiRelease;
 const uiTrial = Boolean(uiRelease && new URLSearchParams(location.search).get('trial') === uiRelease);
 const $ = id => document.getElementById(id);
@@ -322,6 +322,14 @@ function backupStatus(backup, telemetry) {
     ? lastFrameTemperature ?? (backup.lastTempValid === true ? backup.lastTemperature : undefined) : undefined;
   return {
     ...backup, phase: ({ H: 'HEATING', C: 'COOLING' })[f.ph],
+    available: f.bA === undefined ? backup.available : f.bA === 1,
+    ...(f.m === 'SENSOR BACKUP' ? {
+      scheduleHeatingSeconds: f.bH ?? backup.scheduleHeatingSeconds,
+      scheduleCoolingSeconds: f.bC ?? backup.scheduleCoolingSeconds,
+    } : {
+      estimatedHeatingSeconds: f.bH ?? backup.estimatedHeatingSeconds,
+      estimatedCoolingSeconds: f.bC ?? backup.estimatedCoolingSeconds,
+    }),
     phaseDurationSeconds: f.pd, phaseElapsedSeconds: f.pe, phaseRemainingSeconds: f.pr,
     suspended: f.bs, coldStart: f.bc === 1, lastTemperature, lastTempValid: Number.isFinite(lastTemperature),
     lastTempAgeSeconds: Number.isFinite(f.bl) ? f.bl * 60 : undefined,

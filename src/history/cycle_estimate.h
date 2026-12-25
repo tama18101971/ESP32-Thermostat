@@ -102,7 +102,7 @@ inline uint32_t cycleClamped(uint32_t seconds, uint32_t median, uint32_t cap) {
  * @param count  сколько элементов заполнено в arr
  * @param cap    потолок фазы (TH_BACKUP_MAX_HEAT/COOL_SECONDS); 0 = без потолка
  */
-inline uint32_t cycleEstimate(const uint32_t* arr, uint8_t count, uint32_t cap) {
+inline uint32_t weightedEstimate(const uint32_t* arr, uint8_t count, uint32_t cap) {
     if (count == 0) return 0;
     const uint8_t n = (count > CYCLE_HISTORY_SIZE) ? CYCLE_HISTORY_SIZE : count;
 
@@ -122,25 +122,20 @@ inline uint32_t cycleEstimate(const uint32_t* arr, uint8_t count, uint32_t cap) 
     return (uint32_t)((sum + wsum / 2) / wsum);
 }
 
-/**
- * Нижняя граница оценки фазы по уже наблюдённому времени.
- *
- * Используется для нагрева и охлаждения:
- *   - последний завершённый цикл (lastHeating/lastCooling): длинный реальный
- *     цикл не должен размываться старыми короткими;
- *   - незавершённая фаза в NORMAL и при входе в SENSOR_BACKUP: история
- *     пишется только на переходе реле, поэтому идущая фаза в массиве
- *     отсутствует, а её отработанное время — нижняя граница длительности.
- *
- * Оценку можно поднять до наблюдённого времени, но не выше потолка фазы.
- * Короткое наблюдение оценку не опускает.
- */
-inline uint32_t withPhaseFloor(uint32_t baseSeconds, uint32_t observedSeconds,
-                               uint32_t cap) {
-    if (observedSeconds == 0) return baseSeconds;
-    uint32_t floorSeconds = observedSeconds;
-    if (cap != 0 && floorSeconds > cap) floorSeconds = cap;
-    return (floorSeconds > baseSeconds) ? floorSeconds : baseSeconds;
+// Виртуальное завершение текущей фазы. Только реальные записи дают
+// право на резерв. Короткая текущая фаза не снижает прогноз.
+inline uint32_t cycleEstimate(const uint32_t* arr, uint8_t count, uint32_t cap,
+                              uint32_t elapsed = 0) {
+    const uint32_t base = weightedEstimate(arr, count, cap);
+    if (!elapsed || count < TH_MIN_CYCLES_FOR_BACKUP || count > CYCLE_HISTORY_SIZE)
+        return base;
+
+    uint32_t projected[CYCLE_HISTORY_SIZE];
+    const uint8_t first = count == CYCLE_HISTORY_SIZE ? 1 : 0;
+    for (uint8_t i = first; i < count; ++i) projected[i - first] = arr[i];
+    projected[count - first] = elapsed;
+    const uint32_t live = weightedEstimate(projected, count - first + 1, cap);
+    return live > base ? live : base;
 }
 
 } // namespace cyc

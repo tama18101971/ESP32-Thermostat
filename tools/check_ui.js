@@ -158,14 +158,15 @@ check('cycle timestamps are added BESIDE durations, not instead of them',
   /uint32_t heating\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')) &&
   /uint32_t heatingEnd\[CYCLE_HISTORY_SIZE\]/.test(read('src/storage/storage.h')));
 check('SENSOR_BACKUP still estimates from durations only',
-  /return cyc::cycleEstimate\(arr, count\);/.test(read('src/history/history.cpp')) &&
-  /uint32_t estimatedHeating\(\) const;/.test(read('src/history/history.h')));
+  ['heating', 'cooling'].every(name => read('src/history/history.cpp').includes(
+    'return cyc::cycleEstimate(' + name + '_, ' + name + 'Count_, TH_BACKUP_MAX_' +
+    (name === 'heating' ? 'HEAT' : 'COOL') + '_SECONDS, elapsed);')));
 // Решение владельца 16.10.2026: автомат резерва снова берёт ВЗВЕШЕННУЮ ОЦЕНКУ,
 // а не «ровно последний цикл» (как было с 01.10.2026). Проверяется точка
 // вызова: именно она, а не чистая backupSchedule(), решает, какие числа
 // попадут в расписание фаз.
 check('SENSOR_BACKUP schedule uses the weighted estimate, not the last cycle',
-  /mrl::backupSchedule\(\s*lastTempValid_,\s*estimatedHeating\(\), estimatedCooling\(\)/
+  /effHeat = enteringBackup \? estimatedHeating\(\) : 0;[\s\S]*effCool = enteringBackup \? estimatedCooling\(\) : 0;[\s\S]*seconds_\s*= 0;[\s\S]*mrl::backupSchedule\(\s*lastTempValid_,\s*effHeat, effCool,/
     .test(read('src/thermostat/thermostat.cpp')));
 // Поток графика обязан применять базу слотов: без неё после переполнения
 // uint16-слота (~227 суток) отданное время «переезжает» на 227 суток назад,

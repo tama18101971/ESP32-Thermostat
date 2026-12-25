@@ -3121,7 +3121,7 @@ static uint32_t g_wsLastPushMs = 0;
 // (778..1072 байта) — доставка не меняется. При 1024 байтах худший
 // расчётный кадр (все счётчики по 10 знаков, длинные имена режимов)
 // укладывается примерно в 620 байт, то есть в окно.
-static char g_wsBuf[1024];
+static char g_wsBuf[1088];
 // [5.2] Счётчик отправленных кадров. Позволяет в DevTools отличить «устройство
 // не прислало кадр» от «браузер потерял кадр в сети»: без номера кадра по
 // времени последнего сообщения это неразличимо.
@@ -3160,6 +3160,11 @@ static bool buildWsMessage(char* buf, size_t cap) {
     j.add(",\"rc\":%u",  (unsigned)s.recovering ? 1u : 0u);
     j.add(",\"bt\":%u",  (unsigned)s.uptimeSeconds);
     // Фаза резервного режима [SPEC §5]
+    // Прогноз в NORMAL и зафиксированное расписание в резерве.
+    const bool inBackup = s.mode == THERMOSTAT_MODE_SENSOR_BACKUP;
+    j.add(",\"bA\":%u,\"bH\":%u,\"bC\":%u", (unsigned)s.backupAvailable,
+          (unsigned)(inBackup ? s.scheduleHeatingSeconds : s.estimatedHeatingSeconds),
+          (unsigned)(inBackup ? s.scheduleCoolingSeconds : s.estimatedCoolingSeconds));
     j.add(",\"ph\":");   j.raw(s.backupHeatingPhase ? "\"H\"" : "\"C\"");
     j.add(",\"pd\":%u",  (unsigned)s.phaseDurationSeconds);
     j.add(",\"pe\":%u",  (unsigned)s.phaseElapsedSeconds);
