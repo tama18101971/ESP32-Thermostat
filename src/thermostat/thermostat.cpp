@@ -1089,22 +1089,25 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
             // может быть длиннее потолка фазы, и тогда автоматика держала бы
             // реле включённым дольше любой разумной границы.
             //
-            // Последний завершённый нагрев уже учтён как нижняя граница в
-            // estimatedHeating(). Здесь добавляется незавершённый нагрев:
-            // история пишется только на переходе ON->OFF, поэтому нагрев,
-            // шедший в момент отказа датчиков, в heating_ отсутствует. Его
-            // elapsedInPhase — нижняя граница реальной длительности (нагрев
-            // безопаснее охлаждения), поэтому поднимаем оценку нагрева до неё,
-            // но не выше потолка. Для охлаждения так не делаем: длинная пауза
-            // реле в резерве означает больше холода, а не безопаснее.
+            // Последний завершённый цикл уже учтён как нижняя граница в
+            // estimatedHeating()/estimatedCooling(). Здесь добавляется
+            // незавершённая фаза: история пишется только на переходе реле,
+            // поэтому фаза, шедшая в момент отказа датчиков, в массивах
+            // отсутствует. Её elapsedInPhase — нижняя граница реальной
+            // длительности, поэтому поднимаем оценку фазы до неё, но не выше
+            // соответствующего потолка.
             const uint32_t baseHeat = estimatedHeating();
             const uint32_t baseCool = estimatedCooling();
             const uint32_t pendingHeat =
                 (prevMode == THERMOSTAT_MODE_NORMAL && relayWasOn && lastTempValid_)
                     ? elapsedInPhase : 0u;
-            const uint32_t effHeat = cyc::withHeatingFloor(
+            const uint32_t pendingCool =
+                (prevMode == THERMOSTAT_MODE_NORMAL && !relayWasOn && lastTempValid_)
+                    ? elapsedInPhase : 0u;
+            const uint32_t effHeat = cyc::withPhaseFloor(
                 baseHeat, pendingHeat, TH_BACKUP_MAX_HEAT_SECONDS);
-            const uint32_t effCool = baseCool;
+            const uint32_t effCool = cyc::withPhaseFloor(
+                baseCool, pendingCool, TH_BACKUP_MAX_COOL_SECONDS);
 
             const mrl::BackupSchedule sched = mrl::backupSchedule(
                     lastTempValid_,
@@ -1128,6 +1131,12 @@ void Thermostat::enterMode(uint8_t mode, uint32_t nowMs, const __FlashStringHelp
                           "unfinished heating %u s raises estimate %u s -> %u s",
                           (unsigned)elapsedInPhase, (unsigned)baseHeat,
                           (unsigned)effHeat);
+                }
+                if (pendingCool > 0 && effCool > baseCool) {
+                    LOG_I("SENSOR",
+                          "unfinished cooling %u s raises estimate %u s -> %u s",
+                          (unsigned)elapsedInPhase, (unsigned)baseCool,
+                          (unsigned)effCool);
                 }
                 LOG_I("SENSOR",
                       "weighted estimate over history - heating %u min %u s%s,"
@@ -1835,18 +1844,24 @@ uint32_t Thermostat::lastCoolingSeconds() const {
 }
 
 /**
- * Взвешенная оценка длительности фазы с учётом текущего незавершённого
- * нагрева в NORMAL (нижняя граница, не выше потолка фазы). В SENSOR_BACKUP
- * возвращает оценку по завершённой истории: расписание там уже выбрано.
+ * Взвешенная оценка длительности фазы с учётом текущей незавершённой фазы в
+ * NORMAL (нижняя граница, не выше потолка фазы). В SENSOR_BACKUP возвращает
+ * оценку по завершённой истории: расписание там уже выбрано.
  */
 uint32_t Thermostat::estimatedHeating() const {
     const uint32_t base = cycleHistory().estimatedHeating();
     if (mode_ == THERMOSTAT_MODE_NORMAL && relay_ && lastTempValid_) {
-        return cyc::withHeatingFloor(base, seconds_, TH_BACKUP_MAX_HEAT_SECONDS);
+        return cyc::withPhaseFloor(base, seconds_, TH_BACKUP_MAX_HEAT_SECONDS);
     }
     return base;
 }
-uint32_t Thermostat::estimatedCooling() const { return cycleHistory().estimatedCooling(); }
+uint32_t Thermostat::estimatedCooling() const {
+    const uint32_t base = cycleHistory().estimatedCooling();
+    if (mode_ == THERMOSTAT_MODE_NORMAL && !relay_ && lastTempValid_) {
+        return cyc::withPhaseFloor(base, seconds_, TH_BACKUP_MAX_COOL_SECONDS);
+    }
+    return base;
+}
 
 // [AUD-02] Защёлка стоит, а снять её некому.
 //

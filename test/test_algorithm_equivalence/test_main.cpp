@@ -1864,19 +1864,22 @@ static void test_cycle_estimate_device_history(void) {
 
     TEST_ASSERT_EQUAL_UINT32(4552, base);
     TEST_ASSERT_EQUAL_UINT32(10800, TH_BACKUP_MAX_HEAT_SECONDS);
-    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withHeatingFloor(base, 40570, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withPhaseFloor(base, 40570, TH_BACKUP_MAX_HEAT_SECONDS));
     TEST_ASSERT_EQUAL_UINT32(1651, th::cyc::cycleEstimate(cool, 5, TH_BACKUP_MAX_COOL_SECONDS));
 }
 
-// Нижняя граница нагрева: последний завершённый или незавершённый длинный
-// нагрев поднимает оценку (с потолком), а короткий её не опускает.
-static void test_heating_floor(void) {
-    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withHeatingFloor(4222, 0, TH_BACKUP_MAX_HEAT_SECONDS));
-    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withHeatingFloor(4222, 300, TH_BACKUP_MAX_HEAT_SECONDS));
-    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withHeatingFloor(4222, 3000, TH_BACKUP_MAX_HEAT_SECONDS));
-    TEST_ASSERT_EQUAL_UINT32(5000, th::cyc::withHeatingFloor(4222, 5000, TH_BACKUP_MAX_HEAT_SECONDS));
-    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withHeatingFloor(4222, 36000, TH_BACKUP_MAX_HEAT_SECONDS));
-    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withHeatingFloor(0, 36000, TH_BACKUP_MAX_HEAT_SECONDS));
+// Нижняя граница фазы: последний завершённый или незавершённый длинный
+// цикл поднимает оценку (с потолком), а короткий её не опускает.
+static void test_phase_floor(void) {
+    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withPhaseFloor(4222, 0, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withPhaseFloor(4222, 300, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(4222, th::cyc::withPhaseFloor(4222, 3000, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(5000, th::cyc::withPhaseFloor(4222, 5000, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withPhaseFloor(4222, 36000, TH_BACKUP_MAX_HEAT_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(10800, th::cyc::withPhaseFloor(0, 36000, TH_BACKUP_MAX_HEAT_SECONDS));
+    // Охлаждение: реальная история .106 с длинным циклом 7510 с.
+    TEST_ASSERT_EQUAL_UINT32(7510, th::cyc::withPhaseFloor(620, 7510, TH_BACKUP_MAX_COOL_SECONDS));
+    TEST_ASSERT_EQUAL_UINT32(14400, th::cyc::withPhaseFloor(620, 36000, TH_BACKUP_MAX_COOL_SECONDS));
 }
 
 // Порог ограничения остаётся 3x медианы: разброс в 2-3 раза — норма для
@@ -3466,7 +3469,7 @@ int main(int, char**) {
     RUN_TEST(test_capped_phase_seconds);
     RUN_TEST(test_cycle_estimate_clamps_outlier);
     RUN_TEST(test_cycle_estimate_device_history);
-    RUN_TEST(test_heating_floor);
+    RUN_TEST(test_phase_floor);
     RUN_TEST(test_cycle_estimate_keeps_plausible_spread);
     RUN_TEST(test_cycle_estimate_zero_median_no_filter);
     RUN_TEST(test_cycle_estimate_all_outliers_capped);

@@ -253,13 +253,11 @@ uint32_t CycleHistory::estimate(const uint32_t* arr, uint8_t count, uint32_t cap
 
 uint32_t CycleHistory::estimatedHeating() const {
     const uint32_t base = estimate(heating_, heatingCount_, TH_BACKUP_MAX_HEAT_SECONDS);
-    // Последний завершённый нагрев — нижняя граница: реальный длинный цикл
-    // не должен теряться в среднем со старыми короткими. Для охлаждения
-    // такого пола нет: длинная пауза реле в резерве менее безопасна.
-    return cyc::withHeatingFloor(base, lastHeating(), TH_BACKUP_MAX_HEAT_SECONDS);
+    return cyc::withPhaseFloor(base, lastHeating(), TH_BACKUP_MAX_HEAT_SECONDS);
 }
 uint32_t CycleHistory::estimatedCooling() const {
-    return estimate(cooling_, coolingCount_, TH_BACKUP_MAX_COOL_SECONDS);
+    const uint32_t base = estimate(cooling_, coolingCount_, TH_BACKUP_MAX_COOL_SECONDS);
+    return cyc::withPhaseFloor(base, lastCooling(), TH_BACKUP_MAX_COOL_SECONDS);
 }
 
 void CycleHistory::tick(uint32_t nowMs) {
