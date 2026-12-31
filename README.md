@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="docs/images/aura-orbit-mobile.jpg">
-    <img src="docs/images/aura-orbit-mobile.jpg" width="320" alt="Главный экран Aura Orbit на телефоне. В комнате 22,45 °C, по расписанию задано 24 °C, реле включено.">
+    <img src="docs/images/aura-orbit-mobile.jpg" width="320" alt="Главный экран Aura Orbit на телефоне. В гостиной 23,35 °C, по расписанию задано 24 °C. Внизу виден график температуры и работы реле за последние 24 часа.">
   </a>
 </p>
 
