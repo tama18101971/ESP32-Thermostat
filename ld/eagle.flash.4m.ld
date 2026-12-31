@@ -1,4 +1,5 @@
-/* Flash Split for 4M chips - Thermostat NVS-aware layout
+/* Modified by ESP32-Thermostat on 2026-09-28. See THIRD_PARTY_NOTICES.md.
+ * Flash Split for 4M chips - Thermostat NVS-aware layout
  *
  * This is a COPY of the stock eagle.flash.4m3m.ld from the ESP8266 Arduino
  * core (tools/sdk/ld). The ONLY change is the filesystem boundary.

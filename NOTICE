@@ -1,0 +1,14 @@
+Required Notice: Copyright (c) 2026 tama18101971 (https://github.com/tama18101971), ESP32-Thermostat
+
+PolyForm Noncommercial License 1.0.0 applies to the original project
+software, including the firmware, web UI, tests and scripts. See LICENSE.
+For commercial rights outside that license, obtain a separate written
+agreement from the rights holder. No commercial license is granted here
+for third-party material.
+
+Third-party code, including local modifications to the vendored
+ESP8266WebServer library, retains its separate terms. No project term
+limits rights granted by third-party licenses, including the right to
+modify LGPL libraries and reverse engineer for debugging those changes.
+See THIRD_PARTY_NOTICES.md. Documentation, photographs, artwork and
+other non-software materials are excluded unless expressly licensed.

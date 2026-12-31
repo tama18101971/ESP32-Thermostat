@@ -1,3 +1,5 @@
+// Modified by ESP32-Thermostat on 2026-11-27 under LGPL-2.1-or-later.
+// Reject oversized non-multipart requests before allocating the body.
 /*
   Parsing.cpp - HTTP request parsing.
 
